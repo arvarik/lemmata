@@ -180,7 +180,7 @@ pub struct CompletionsArgs {
 
 #[derive(Args, Debug)]
 pub struct DownloadArgs {
-    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert)
+    /// Model checkpoint (english, multilingual, typed-decisions, route, modernbert-zeroshot, modernbert-nli, deberta-v3, eurobert, neobert)
     #[arg(
         short,
         long,
@@ -190,7 +190,7 @@ pub struct DownloadArgs {
     )]
     pub checkpoint: String,
 
-    /// Download or verify all 7 local System 1 checkpoints
+    /// Download or verify all 8 local System 1 checkpoints
     #[arg(long)]
     pub all: bool,
 
@@ -1792,7 +1792,7 @@ pub struct FinetunePrepareArgs {
     #[arg(long)]
     pub multi_label: bool,
 
-    /// PyTorch wheel index target written into PEP 723 metadata (`cu126`, `cu128`, or `cpu`)
+    /// PyTorch wheel index target written into PEP 723 metadata (`cu126`, `cu129`, or `cpu`; `cu128` selects `cu129`)
     #[arg(long, default_value = "cu126")]
     pub cuda: String,
 

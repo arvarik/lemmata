@@ -171,3 +171,32 @@ fn test_synthetic_custom_gliclass_mmbert_directory() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+// Laya's Hub repo ships a stub root config.json; the encoder's fields live in encoder/config.json.
+#[test]
+fn test_stub_root_config_falls_back_to_encoder_config() {
+    let temp_dir = std::env::temp_dir().join(format!("lemmata_stub_root_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(temp_dir.join("encoder")).unwrap();
+    std::fs::write(
+        temp_dir.join("config.json"),
+        r#"{"model_type": "laya", "architectures": ["LayaTypedDecisions"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        temp_dir.join("encoder/config.json"),
+        r#"{"model_type": "modernbert", "hidden_size": 1024, "num_hidden_layers": 28,
+            "num_attention_heads": 16, "max_position_embeddings": 8192, "vocab_size": 50368}"#,
+    )
+    .unwrap();
+
+    let spec = inspect_model_directory(&temp_dir).unwrap();
+    assert_eq!(spec.model_type, "laya");
+    assert_eq!(spec.detected_paradigm, HeadParadigm::JointSinglePass);
+    assert_eq!(spec.max_position_embeddings, 8192);
+    assert_eq!(spec.hidden_size, 1024);
+    assert_eq!(spec.num_hidden_layers, 28);
+    assert_eq!(spec.vocab_size, 50368);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

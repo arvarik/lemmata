@@ -427,7 +427,7 @@ fn test_positional_classify_auto_explain_and_download_all_e2e() {
     assert_ne!(parsed_exp["contrast_choice"].as_str(), Some("technical"));
     assert!(!parsed_exp["attributions"].as_array().unwrap().is_empty());
 
-    // 3. `lemmata download --all --verify-only` checks all 7 local System 1 checkpoints
+    // 3. `lemmata download --all --verify-only` checks all 8 local System 1 checkpoints
     let all_present = [
         lemmata::model::Checkpoint::English,
         lemmata::model::Checkpoint::Multilingual,

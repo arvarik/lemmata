@@ -82,13 +82,13 @@ pub fn inspect_model_directory(dir: &Path) -> Result<DynamicModelSpec> {
     let rl_cfg_path = dir.join("rl_agent_config.json");
     let gliclass_cfg_path = dir.join("gliclass_config.json");
 
-    let cfg = read_json_opt(&root_cfg_path)
-        .or_else(|| read_json_opt(&enc_cfg_path))
-        .unwrap_or(Value::Null);
+    let cfg = read_json_opt(&root_cfg_path).unwrap_or(Value::Null);
+    // Laya's root config.json is a stub; its encoder's fields live in encoder/config.json.
+    let enc_cfg = read_json_opt(&enc_cfg_path).unwrap_or(Value::Null);
     let rl_cfg = read_json_opt(&rl_cfg_path).unwrap_or(Value::Null);
     let gliclass_cfg = read_json_opt(&gliclass_cfg_path).unwrap_or(Value::Null);
 
-    if cfg.is_null() && rl_cfg.is_null() && gliclass_cfg.is_null() {
+    if cfg.is_null() && enc_cfg.is_null() && rl_cfg.is_null() && gliclass_cfg.is_null() {
         bail!(
             "No valid config.json, encoder/config.json, rl_agent_config.json, or gliclass_config.json in {}",
             dir.display()
@@ -97,6 +97,7 @@ pub fn inspect_model_directory(dir: &Path) -> Result<DynamicModelSpec> {
 
     let get_val = |key: &str| -> Option<&Value> {
         cfg.get(key)
+            .or_else(|| enc_cfg.get(key))
             .or_else(|| cfg.get("encoder_config").and_then(|v| v.get(key)))
             .or_else(|| gliclass_cfg.get(key))
             .or_else(|| gliclass_cfg.get("encoder_config").and_then(|v| v.get(key)))
