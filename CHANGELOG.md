@@ -11,9 +11,9 @@ All notable changes to lemmata are listed here. The format follows [Keep a Chang
 - `compare` and `ensemble` accept `base+adapter` and local checkpoint directories.
 
 ### Changed
-- `install.sh` installs the static musl build on Linux, so one binary runs on every distribution. It verifies the checksum file the release publishes, replaces the binary atomically, finds the latest release without the GitHub API rate limit, and takes `LEMMATA_TARGET` and `LEMMATA_DOWNLOAD_BASE` overrides.
+- `install.sh` installs the static musl build on Linux, so one binary runs on every distribution. It verifies the checksum file the release publishes, replaces the binary atomically, finds the latest release from the `releases/latest` redirect before trying the GitHub API, checks that the install directory is writable before downloading, and takes `LEMMATA_TARGET` and `LEMMATA_DOWNLOAD_BASE` overrides.
 - Releases add a static ARM64 Linux build (`aarch64-unknown-linux-musl`) and build the x86_64 glibc binary against an older glibc. Each published release is installed with the README command on Ubuntu (x86_64 and ARM64), Amazon Linux 2023, and macOS.
-- The minimum Rust version is 1.89. All Rust dependencies are updated, including `zip` 9.9.
+- The minimum Rust version is 1.89. Rust dependencies are updated, including `zip` 9.9. `tokenizers` stays on 0.23: 1.0 depends on `fxhash`, which is unmaintained (RUSTSEC-2025-0057) and fails `cargo audit`.
 - `train.py` targets torch 2.13+, transformers 5, and peft 0.22, and installs CUDA wheels on ARM64 Linux GPU hosts too. Every resolved Python dependency passes `pip-audit`.
 - `finetune prepare --cuda cu128` selects the CUDA 12.9 wheels: PyTorch's last CUDA 12.8 build (2.11) fails `pip-audit`.
 - Calibration, conformal prediction, routing, and ingestion fixes, and single-pass evaluation (#36).

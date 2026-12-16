@@ -158,3 +158,22 @@ jobs:
           fi
           BIN_DIR="$RUNNER_TEMP/insecure" sh install.sh --allow-insecure-no-checksum
           "$RUNNER_TEMP/insecure/lemmata" --version
+
+          # An unwritable BIN_DIR fails before downloading.
+          mkdir -p "$RUNNER_TEMP/ro" && chmod 555 "$RUNNER_TEMP/ro"
+          if BIN_DIR="$RUNNER_TEMP/ro" sh install.sh 2>"$RUNNER_TEMP/ro.err"; then
+            echo "::error::install.sh accepted an unwritable BIN_DIR"
+            exit 1
+          fi
+          grep -q "Cannot write to" "$RUNNER_TEMP/ro.err"
+
+          # A download cut short must run nothing: no install, no files in the working directory.
+          last_line_start=$(( $(wc -c < install.sh) - $(tail -n 1 install.sh | wc -c) ))
+          mkdir -p "$RUNNER_TEMP/cut"
+          for n in $(seq 1 97 "$last_line_start") "$last_line_start"; do
+            head -c "$n" install.sh | (cd "$RUNNER_TEMP/cut" && BIN_DIR="$RUNNER_TEMP/cutbin" sh) >/dev/null 2>&1 || true
+            if [ -n "$(ls -A "$RUNNER_TEMP/cut")" ] || [ -e "$RUNNER_TEMP/cutbin/lemmata" ]; then
+              echo "::error::install.sh cut at byte $n ran part of the install"
+              exit 1
+            fi
+          done

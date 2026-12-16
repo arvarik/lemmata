@@ -97,6 +97,29 @@ jobs:
           TAR: ${{ steps.upload.outputs.tar }}
         run: test -n "$TAR" && test -f "$TAR"
 
+      # musl builds must stay static, and glibc builds must run on Amazon Linux 2023 (glibc 2.34).
+      - name: Check the binary links as promised
+        if: contains(matrix.target, '-linux-')
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -eu
+          bin="target/${TARGET}/release/lemmata"
+          test -f "$bin"
+          case "$TARGET" in
+            *-musl)
+              if readelf -d "$bin" | grep -q '(NEEDED)'; then
+                echo "::error::$bin links shared libraries"; exit 1
+              fi ;;
+            *-gnu)
+              max=$(readelf -V "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+              echo "Highest glibc symbol version: $max"
+              test -n "$max"
+              if [ "$(printf '%s\n' "$max" 2.34 | sort -V | tail -1)" != 2.34 ]; then
+                echo "::error::$bin needs glibc $max, newer than Amazon Linux 2023's 2.34"; exit 1
+              fi ;;
+          esac
+
       - name: Attest Build Provenance
         uses: actions/attest@v4
         with:

@@ -659,6 +659,13 @@ def run_dry_validate(bundle_dir: Path, artifacts_dir: Path | None) -> int:
 # ---------------------------------------------------------------------------
 
 
+def model_type_of(model_dir: Path) -> str | None:
+    cfg = model_dir / "config.json"
+    if not cfg.exists():
+        return None
+    return json.loads(cfg.read_text(encoding="utf-8")).get("model_type")
+
+
 def needs_remote_code(model_dir: Path) -> bool:
     """Run a checkpoint's own modeling code only when transformers has no native class for it.
 
@@ -667,21 +674,19 @@ def needs_remote_code(model_dir: Path) -> bool:
     """
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
 
-    cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
-    return cfg.get("model_type") not in CONFIG_MAPPING_NAMES
+    return model_type_of(model_dir) not in CONFIG_MAPPING_NAMES
 
 
 def install_xformers_swiglu_shim() -> None:
     """NeoBERT's model.py imports `xformers.ops.SwiGLU`, which this script does not install.
 
     This pure-PyTorch SwiGLU has the same parameters (`w12`, `w3`) and math, and calls them as
-    modules, so LoRA layers on `w12` and `w3` train.
+    modules, so LoRA layers on `w12` and `w3` train. It also replaces an installed xformers,
+    whose fused kernel reads the weights directly and would skip those LoRA layers.
     """
-    import importlib.util
+    import importlib.machinery
     import types
 
-    if importlib.util.find_spec("xformers") is not None:
-        return
     import torch.nn as nn
     import torch.nn.functional as F
 
@@ -704,10 +709,12 @@ def install_xformers_swiglu_shim() -> None:
             return self.w3(F.silu(x1) * x2)
 
     ops = types.ModuleType("xformers.ops")
+    ops.__spec__ = importlib.machinery.ModuleSpec("xformers.ops", None)
     ops.SwiGLU = SwiGLU  # type: ignore[attr-defined]
     pkg = types.ModuleType("xformers")
-    pkg.ops = ops  # type: ignore[attr-defined]
+    pkg.__spec__ = importlib.machinery.ModuleSpec("xformers", None, is_package=True)
     pkg.__path__ = []  # type: ignore[attr-defined]
+    pkg.ops = ops  # type: ignore[attr-defined]
     sys.modules["xformers"] = pkg
     sys.modules["xformers.ops"] = ops
 
@@ -964,8 +971,9 @@ def run_training(args: argparse.Namespace) -> int:
         if (base_dir / "tokenizer" / "tokenizer.json").exists()
         else base_dir
     )
-    # Loading the tokenizer already imports a remote config's modeling code (NeoBERT's).
-    install_xformers_swiglu_shim()
+    # Loading the tokenizer already imports NeoBERT's remote modeling code.
+    if model_type_of(base_dir) == "neobert":
+        install_xformers_swiglu_shim()
     tokenizer = AutoTokenizer.from_pretrained(str(tok_dir), trust_remote_code=True)
 
     entail_idx = 0

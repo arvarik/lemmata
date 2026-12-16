@@ -24,10 +24,12 @@ jobs:
         with:
           tool: cross
 
-      - name: Build both binaries like the release
+      # The gnu binary loads the runner's glibc at run time, so a native build has the same allocator
+      # as the cross-built release. Separate target dirs keep the two builds' build scripts apart.
+      - name: Build both binaries
         run: |
           cross build --release --locked --target x86_64-unknown-linux-musl
-          cross build --release --locked --target x86_64-unknown-linux-gnu
+          cargo build --release --locked --target x86_64-unknown-linux-gnu --target-dir target-gnu
 
       - name: Download the English Laya checkpoint
         run: pipx run --spec huggingface_hub hf download convaiinnovations/laya --local-dir models/laya --exclude "onnx/*" --exclude "*.bin" --exclude "img/*" --exclude "*.jpeg"
@@ -38,7 +40,8 @@ jobs:
           nproc
           for round in 1 2; do
             for libc in musl gnu; do
-              bin="target/x86_64-unknown-linux-${libc}/release/lemmata"
+              bin="target/x86_64-unknown-linux-musl/release/lemmata"
+              [ "$libc" = gnu ] && bin="target-gnu/x86_64-unknown-linux-gnu/release/lemmata"
               printf '%s round %s: ' "$libc" "$round"
               "$bin" bench --device cpu -c english --file data/system1_golden_benchmark.jsonl \
                 --schema schema/questions.json --iterations 3 --warmup 1 --json | tr -d '\n '
