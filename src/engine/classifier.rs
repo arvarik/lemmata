@@ -116,6 +116,9 @@ impl ClassifierConfig {
 
         let mut temp_map = BTreeMap::new();
         let active_dir = spec.active_config_dir();
+        if let Some(mismatch) = crate::finetune::transform_mismatch(&active_dir) {
+            eprintln!("⚠️  {}: {mismatch}", active_dir.display());
+        }
         let rl_cfg_path = active_dir.join("rl_agent_config.json");
         // Only read `temperature_by_options` from `rl_agent_config.json` in the active custom/adapter
         // directory (never from the un-finetuned base checkpoint).

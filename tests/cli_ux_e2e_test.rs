@@ -745,3 +745,41 @@ fn ensemble_takes_model_specs_like_compare() {
         "{votes:?}"
     );
 }
+
+#[test]
+fn serving_warns_when_items_are_transformed_unlike_training() {
+    let bin = env!("CARGO_BIN_EXE_lemmata");
+    let dir = std::env::temp_dir().join(format!("lemmata_transform_{}", std::process::id()));
+    let model = dir.join("ft-turns");
+    std::fs::create_dir_all(&model).unwrap();
+    std::fs::write(model.join("rl_agent_config.json"), "{}").unwrap();
+    std::fs::write(model.join("config.json"), r#"{"vocab_size": 1000}"#).unwrap();
+    let manifest = r#"{"run_id": "r", "preprocessor": {"trajectory_format": "turns", "max_tool_chars": 2000}}"#;
+    std::fs::write(model.join("training_manifest.json"), manifest).unwrap();
+    let classify = |extra: &[&str]| {
+        let out = Command::new(bin)
+            .env("LEMMATA_BACKEND", "mock")
+            .args([
+                "classify",
+                "-c",
+                model.to_str().unwrap(),
+                "-s",
+                "schema/questions.json",
+            ])
+            .args(extra)
+            .arg("Refund my invoice")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let bare = classify(&[]);
+    let same = classify(&["--trajectory-format", "turns"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(bare.contains("--trajectory-format"), "{bare}");
+    assert!(!same.contains("--trajectory-format"), "{same}");
+}

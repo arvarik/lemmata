@@ -1556,7 +1556,7 @@ pub fn transform_mismatch(artifact_dir: &Path) -> Option<String> {
     let show = |r: &Option<PreprocessorRecord>| serde_json::to_string(r).unwrap_or_default();
     (trained != serving).then(|| {
         format!(
-            "Items were transformed with {} for training but with {} now: pass the same --trajectory-format, --max-tool-chars, and --preprocessor, or the leakage checks compare different text",
+            "Items were transformed with {} for training but with {} now: pass the same --trajectory-format, --max-tool-chars, and --preprocessor, or the model reads text unlike its training text and the leakage checks compare different text",
             show(&trained),
             show(&serving)
         )
