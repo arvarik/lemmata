@@ -585,3 +585,40 @@ fn a_failed_labelling_attempt_is_reused_and_counted_against_the_budget() {
     );
     assert_eq!(r1["teacher_rows"], 10, "{r1}");
 }
+
+#[test]
+fn tier_2_never_unpickles_a_planted_trainer_state() {
+    if std::env::var_os("LEMMATA_TRAIN_SMOKE").is_none() || !ready() {
+        eprintln!("skipping: set LEMMATA_TRAIN_SMOKE=1 with the english weights installed");
+        return;
+    }
+    let dir = fixture("planted");
+    let last = dir.join("flywheel/round_1/tier2/checkpoints/last");
+    std::fs::create_dir_all(&last).unwrap();
+    // A pickle that creates `pwned` when unpickled with code allowed (protocol 0: builtins.open).
+    let marker = dir.join("pwned");
+    std::fs::write(
+        last.join("trainer_state.pt"),
+        format!("cbuiltins\nopen\n(V{}\nVw\ntR.", marker.display()),
+    )
+    .unwrap();
+    let tier2 = ["--tier", "2", "--smoke-test", "--cpu"];
+    let out = round(&dir, "1", &tier2);
+    assert!(!out.status.success());
+    assert!(!marker.exists(), "the planted pickle ran");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("trainer_state.pt"), "{stderr}");
+
+    // Without it, the same command picks the round up at Tier 2: no new teacher call.
+    let calls = std::fs::read_to_string(dir.join("teacher_calls.txt")).unwrap();
+    std::fs::remove_dir_all(dir.join("flywheel/round_1/tier2/checkpoints")).unwrap();
+    ok(&round(&dir, "1", &tier2));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("teacher_calls.txt")).unwrap(),
+        calls
+    );
+    assert_eq!(
+        read_json(&dir.join("flywheel/round_1/round.json"))["complete"],
+        true
+    );
+}

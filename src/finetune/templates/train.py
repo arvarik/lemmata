@@ -2217,7 +2217,15 @@ def run_training(args: argparse.Namespace) -> int:
     last_ckpt = checkpoints_dir / "last"
 
     if args.resume and (last_ckpt / "trainer_state.pt").exists():
-        st = torch.load(str(last_ckpt / "trainer_state.pt"), map_location="cpu", weights_only=False)
+        # Tensors and plain values only: unpickling anything else could run code planted there.
+        state_path = last_ckpt / "trainer_state.pt"
+        try:
+            st = torch.load(str(state_path), map_location="cpu", weights_only=True)
+        except Exception as e:
+            raise SystemExit(
+                f"Refusing {state_path}: it does not load as tensors and plain values ({e}). "
+                f"Delete {last_ckpt} to train from the start."
+            ) from None
         if mode in ("lora", "dora"):
             from peft import set_peft_model_state_dict
 
