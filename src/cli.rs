@@ -1862,7 +1862,7 @@ pub struct FinetunePrepareArgs {
     #[arg(short, long)]
     pub schema: PathBuf,
 
-    /// Base checkpoint to fine-tune (`english`, `multilingual`, `typed-decisions`, `modernbert-zeroshot`, `modernbert-nli`, `deberta-v3`, `eurobert`, `neobert`)
+    /// Base checkpoint to fine-tune (`english`, `multilingual`, `typed-decisions`, `modernbert-zeroshot`, `modernbert-nli`, `deberta-v3`, `eurobert`, `neobert`), or a downloaded `hf:<org>/<repo>`
     #[arg(
         short,
         long,
@@ -1871,6 +1871,37 @@ pub struct FinetunePrepareArgs {
         default_value = "english"
     )]
     pub checkpoint: String,
+
+    /// Train one linear head per question on the encoder's pooled output instead of the base's
+    /// own head (NLI or MLM). Any non-Laya backbone; automatic for a base encoder without a task head
+    #[arg(long)]
+    pub direct_head: bool,
+
+    /// Laya only: tokens for the question-and-options head input (default: the checkpoint's head budget)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=8192))]
+    pub head_max_len: Option<u32>,
+
+    /// How a training text longer than `--max-len` is cut: truncate-prefix, head-tail, or
+    /// sliding-window (direct heads read up to `--max-windows` windows)
+    #[arg(long, default_value = "truncate-prefix")]
+    pub chunk_strategy: crate::model::ChunkStrategy,
+
+    /// Windows per text with `--chunk-strategy sliding-window`
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=64))]
+    pub max_windows: u32,
+
+    /// Per-option loss weights: `auto` (inverse frequency in train.jsonl), `none`, or a JSON file
+    /// or inline JSON object `{"question_id": {"option": weight}}`
+    #[arg(long, default_value = "none")]
+    pub class_weights: String,
+
+    /// Focal-loss gamma (0 = plain cross-entropy)
+    #[arg(long, default_value_t = 0.0)]
+    pub focal_gamma: f64,
+
+    /// Gradient checkpointing: `auto` (on for long `--max-len`), `on`, or `off`
+    #[arg(long, default_value = "auto", value_parser = ["auto", "on", "off"])]
+    pub grad_checkpointing: String,
 
     /// Fine-tuning adaptation strategy: `lora` (rsLoRA), `dora`, or `full`
     #[arg(long, default_value = "lora")]

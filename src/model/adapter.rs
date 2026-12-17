@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::checkpoint::Checkpoint;
+use super::direct::{HEAD_CONFIG, HEAD_WEIGHTS, is_direct_classifier};
+use super::downloader::HfRepo;
 use super::head_dispatch::head_paradigm_for;
 use super::registry::inspect_model_directory;
 use super::safetensors::{inspect_safetensors, safetensors_header_sha256};
@@ -434,19 +436,51 @@ impl ModelSpec {
             h.update(mdir.to_string_lossy().as_bytes());
         }
         if let Some(adir) = &self.adapter_dir {
-            let cfg_bytes = std::fs::read(adir.join("adapter_config.json"))
-                .with_context(|| format!("Missing adapter_config.json in {}", adir.display()))?;
-            h.update(b"|adapter_cfg:");
-            h.update(&cfg_bytes);
-            let adapter_st = adir.join("adapter_model.safetensors");
-            h.update(b"|adapter_sha:");
-            h.update(sha256_file(&adapter_st)?.as_bytes());
+            if is_direct_classifier(adir) && !adir.join("adapter_config.json").exists() {
+                // A direct classifier's full fine-tune: the encoder itself, not an adapter.
+                h.update(b"|tuned_hdr:");
+                h.update(safetensors_header_sha256(&adir.join("model.safetensors"))?.as_bytes());
+            } else {
+                let cfg_bytes =
+                    std::fs::read(adir.join("adapter_config.json")).with_context(|| {
+                        format!("Missing adapter_config.json in {}", adir.display())
+                    })?;
+                h.update(b"|adapter_cfg:");
+                h.update(&cfg_bytes);
+                let adapter_st = adir.join("adapter_model.safetensors");
+                h.update(b"|adapter_sha:");
+                h.update(sha256_file(&adapter_st)?.as_bytes());
+            }
+        }
+        // Direct-classifier heads, beside the adapter or the fine-tuned model.
+        let active = self.active_config_dir();
+        for name in [HEAD_CONFIG, HEAD_WEIGHTS] {
+            let path = active.join(name);
+            if path.exists() {
+                h.update(format!("|{name}:").as_bytes());
+                h.update(sha256_file(&path)?.as_bytes());
+            }
         }
         Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
     }
 
-    /// Resolve CLI `--checkpoint <slug_or_dir_or_base+adapter>` and optional `--adapter <dir>`.
+    /// Resolve CLI `--checkpoint <slug|dir|hf:<org>/<repo>|base+adapter>` and optional
+    /// `--adapter <dir>` to a model lemmata can classify with: a base encoder without a task
+    /// head is refused, with the command that fine-tunes it.
     pub fn resolve(checkpoint_arg: &str, adapter_arg: Option<&Path>) -> Result<Self> {
+        let spec = Self::locate(checkpoint_arg, adapter_arg)?;
+        if spec.adapter_dir.is_none() && spec.model_dir.as_deref().is_some_and(is_base_encoder) {
+            let arg = checkpoint_arg.trim();
+            bail!(
+                "{arg} is a base encoder without a task head; fine-tune it with `lemmata finetune run -c {arg} --split-dir <splits> --schema <schema.json>`, then pass `--adapter <run>/artifacts`"
+            );
+        }
+        Ok(spec)
+    }
+
+    /// [`Self::resolve`] without the task-head check, for commands that inspect or fine-tune a
+    /// model rather than classify with it.
+    pub fn locate(checkpoint_arg: &str, adapter_arg: Option<&Path>) -> Result<Self> {
         let trimmed = checkpoint_arg.trim();
 
         // Support inline `base+adapter_dir` specification (e.g. in `compare` or `experiment`).
@@ -458,7 +492,7 @@ impl ModelSpec {
             let rhs_path = Path::new(rhs.trim());
             if rhs_path.exists() || rhs.contains('/') || rhs.contains('\\') || rhs.starts_with('.')
             {
-                return Self::resolve(lhs.trim(), Some(rhs_path));
+                return Self::locate(lhs.trim(), Some(rhs_path));
             }
         }
 
@@ -471,7 +505,13 @@ impl ModelSpec {
         let mut model_dir: Option<PathBuf> = None;
         let mut inline_adapter_dir: Option<PathBuf> = None;
 
-        let parsed_ckpt = if let Ok(ckpt) = Checkpoint::from_str(trimmed) {
+        let parsed_ckpt = if let Some(hf) = HfRepo::parse(trimmed)? {
+            let dir = hf.local_dir();
+            hf.verify_download(&dir)?;
+            let detected = detect_checkpoint_family(&dir)?;
+            model_dir = Some(dir);
+            Some(detected)
+        } else if let Ok(ckpt) = Checkpoint::from_str(trimmed) {
             Some(ckpt)
         } else if looks_like_path {
             let raw_path = Path::new(trimmed);
@@ -489,7 +529,12 @@ impl ModelSpec {
                     dir.display()
                 );
             }
-            if dir.join("adapter_config.json").exists() && !dir.join("model.safetensors").exists() {
+            // `--merge-full` leaves merged weights beside a direct classifier's adapter. The
+            // directory stays an adapter on its base: loading the adapter over the merged
+            // weights would apply it twice.
+            if dir.join("adapter_config.json").exists()
+                && (!dir.join("model.safetensors").exists() || is_direct_classifier(&dir))
+            {
                 inline_adapter_dir = Some(dir);
                 None
             } else {
@@ -514,6 +559,19 @@ impl ModelSpec {
 
         if let Some(ref adir) = effective_adapter {
             validate_adapter_directory(adir)?;
+            // Trained on an hf: base: that download is the base, unless -c names one.
+            if let Some(hf) = TrainingManifest::load_opt(adir)
+                .and_then(|m| HfRepo::parse(&m.base_model.checkpoint_slug).ok().flatten())
+                && model_dir.is_none()
+            {
+                if parsed_ckpt.is_some() && !trimmed.eq_ignore_ascii_case("english") {
+                    bail!(
+                        "Adapter in '{}' was trained on {hf}; pass -c {hf}",
+                        adir.display()
+                    );
+                }
+                return Self::locate(&hf.to_string(), Some(adir));
+            }
             let inferred = infer_base_checkpoint_from_adapter(adir);
             let family = match (parsed_ckpt, inferred) {
                 (None, Some(inf)) => inf,
@@ -584,9 +642,10 @@ fn normalize_adapter_dir(path: &Path) -> Result<PathBuf> {
             .map(Path::to_path_buf)
             .ok_or_else(|| anyhow!("Invalid adapter file path: {}", path.display()))
     } else {
+        let is_artifacts =
+            |d: &Path| d.join("adapter_config.json").exists() || d.join(HEAD_CONFIG).exists();
         let nested = path.join("artifacts");
-        if !path.join("adapter_config.json").exists() && nested.join("adapter_config.json").exists()
-        {
+        if !is_artifacts(path) && is_artifacts(&nested) {
             Ok(nested)
         } else {
             Ok(path.to_path_buf())
@@ -595,9 +654,26 @@ fn normalize_adapter_dir(path: &Path) -> Result<PathBuf> {
 }
 
 /// Validate that an adapter directory contains `adapter_config.json` and `adapter_model.safetensors`.
+/// A direct classifier's directory also holds its heads, and after a full fine-tune it holds
+/// `model.safetensors` in place of the adapter.
 pub fn validate_adapter_directory(dir: &Path) -> Result<()> {
     if !dir.exists() {
         bail!("Adapter directory does not exist: {}", dir.display());
+    }
+    if is_direct_classifier(dir) {
+        let heads = dir.join(HEAD_WEIGHTS);
+        if !heads.exists() {
+            bail!(
+                "Missing {HEAD_WEIGHTS} in direct-classifier directory {}",
+                dir.display()
+            );
+        }
+        inspect_safetensors(&heads)?;
+        let tuned = dir.join("model.safetensors");
+        if !dir.join("adapter_config.json").exists() && tuned.exists() {
+            inspect_safetensors(&tuned)?;
+            return Ok(());
+        }
     }
     let cfg = dir.join("adapter_config.json");
     if !cfg.exists() {
@@ -623,6 +699,10 @@ pub fn infer_base_checkpoint_from_adapter(adapter_dir: &Path) -> Option<Checkpoi
     if let Some(manifest) = TrainingManifest::load_opt(adapter_dir) {
         if let Ok(c) = Checkpoint::from_str(&manifest.base_model.checkpoint_slug) {
             return Some(c);
+        }
+        // An hf: base's family is whatever its download holds.
+        if let Ok(Some(hf)) = HfRepo::parse(&manifest.base_model.checkpoint_slug) {
+            return detect_checkpoint_family(&hf.local_dir()).ok();
         }
         if let Ok(c) = Checkpoint::from_str(&manifest.base_model.repo_id) {
             return Some(c);
@@ -653,6 +733,22 @@ pub fn infer_base_checkpoint_from_adapter(adapter_dir: &Path) -> Option<Checkpoi
     } else {
         None
     }
+}
+
+/// A ModernBERT or DeBERTa encoder without the classification head lemmata's NLI loaders read,
+/// such as `answerdotai/ModernBERT-base` (an MLM head) or `microsoft/deberta-v3-base`. It can
+/// only be served once fine-tuned. EuroBERT and NeoBERT bases are served by MLM cloze instead,
+/// and direct-classifier heads beside the weights make any encoder servable.
+pub fn is_base_encoder(dir: &Path) -> bool {
+    let model_type = std::fs::read_to_string(dir.join("config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|c| c["model_type"].as_str().map(str::to_lowercase));
+    model_type.is_some_and(|mt| mt == "modernbert" || mt.contains("deberta"))
+        && !is_direct_classifier(dir)
+        && inspect_safetensors(&dir.join("model.safetensors")).is_ok_and(|st| {
+            !st.is_laya_compatible && !st.tensor_shapes.contains_key("classifier.weight")
+        })
 }
 
 /// Detect the native `Checkpoint` loader family for an arbitrary local model directory.
@@ -1449,4 +1545,234 @@ pub fn merge_adapter_to_dir(
         merged_file_bytes: merged_bytes,
         merged_header_sha256,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::direct::{HEAD_CONFIG, HEAD_WEIGHTS};
+    use super::*;
+    use serde_json::json;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lemmata_spec_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A safetensors file that names these tensors and holds no data: enough for header reads.
+    fn header_only(path: &Path, names: &[&str]) {
+        let entry = json!({"dtype": "F32", "shape": [0], "data_offsets": [0, 0]});
+        let header: serde_json::Map<String, serde_json::Value> = names
+            .iter()
+            .map(|n| (n.to_string(), entry.clone()))
+            .collect();
+        let header = serde_json::Value::Object(header).to_string();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header.as_bytes());
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn encoder_dir(tag: &str, config: serde_json::Value, tensors: &[&str]) -> PathBuf {
+        let dir = temp_dir(tag);
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        header_only(&dir.join("model.safetensors"), tensors);
+        dir
+    }
+
+    /// What train.py leaves for a direct classifier trained on `slug`: heads, a manifest, and
+    /// the encoder as a LoRA adapter or, for a full fine-tune, model.safetensors.
+    fn direct_artifacts(tag: &str, slug: &str, lora: bool) -> PathBuf {
+        let dir = temp_dir(tag);
+        let head = json!({"paradigm": "direct_classifier", "pooling": "mean", "hidden_size": 8,
+            "model_type": "eurobert", "questions": []});
+        std::fs::write(dir.join(HEAD_CONFIG), head.to_string()).unwrap();
+        header_only(&dir.join(HEAD_WEIGHTS), &["heads.0.weight", "heads.0.bias"]);
+        let manifest = json!({"manifest_version": TRAINING_MANIFEST_VERSION, "run_id": "ft_x",
+            "status": "completed", "base_model": {"checkpoint_slug": slug, "paradigm": "direct_classifier"}});
+        std::fs::write(dir.join("training_manifest.json"), manifest.to_string()).unwrap();
+        if lora {
+            let cfg = json!({"peft_type": "LORA", "r": 4, "lora_alpha": 8.0});
+            std::fs::write(dir.join("adapter_config.json"), cfg.to_string()).unwrap();
+            let key = "base_model.model.layers.0.self_attn.q_proj";
+            header_only(
+                &dir.join("adapter_model.safetensors"),
+                &[
+                    &format!("{key}.lora_A.weight"),
+                    &format!("{key}.lora_B.weight"),
+                ],
+            );
+        } else {
+            std::fs::write(
+                dir.join("config.json"),
+                json!({"model_type": "eurobert"}).to_string(),
+            )
+            .unwrap();
+            header_only(&dir.join("model.safetensors"), &["embed_tokens.weight"]);
+        }
+        dir
+    }
+
+    #[test]
+    fn an_hf_spec_that_is_not_downloaded_says_how_to_download_it() {
+        let lora = direct_artifacts("hf_missing", "eurobert-210m", true);
+        let inline = format!("hf:acme/never-downloaded+{}", lora.display());
+        for err in [
+            ModelSpec::resolve("hf:acme/never-downloaded", None),
+            ModelSpec::resolve("hf:acme/never-downloaded", Some(&lora)),
+            ModelSpec::resolve(&inline, None),
+        ] {
+            let err = err.unwrap_err().to_string();
+            assert!(
+                err.contains("Run `lemmata download -c hf:acme/never-downloaded`"),
+                "{err}"
+            );
+        }
+        let err = ModelSpec::resolve("hf:acme/../x", None).unwrap_err();
+        assert!(err.to_string().contains("hf:<org>/<repo>"), "{err}");
+    }
+
+    #[test]
+    fn base_encoders_without_a_task_head_are_told_to_fine_tune() {
+        let modernbert =
+            json!({"model_type": "modernbert", "architectures": ["ModernBertForMaskedLM"]});
+        let mlm = encoder_dir(
+            "mb_mlm",
+            modernbert.clone(),
+            &[
+                "model.embeddings.tok_embeddings.weight",
+                "head.dense.weight",
+                "decoder.bias",
+            ],
+        );
+        // DeBERTa-v3 bases list no architectures and keep an lm_head.
+        let deberta = encoder_dir(
+            "deb_base",
+            json!({"model_type": "deberta-v2"}),
+            &[
+                "deberta.embeddings.word_embeddings.weight",
+                "lm_predictions.lm_head.bias",
+            ],
+        );
+        let nli = encoder_dir(
+            "mb_nli",
+            json!({"model_type": "modernbert", "architectures": ["ModernBertForSequenceClassification"]}),
+            &[
+                "model.embeddings.tok_embeddings.weight",
+                "classifier.weight",
+            ],
+        );
+        let euro = encoder_dir(
+            "euro_mlm",
+            json!({"model_type": "eurobert", "architectures": ["EuroBertForMaskedLM"]}),
+            &["model.embed_tokens.weight", "lm_head.weight"],
+        );
+        assert!(is_base_encoder(&mlm) && is_base_encoder(&deberta));
+        assert!(!is_base_encoder(&nli) && !is_base_encoder(&euro));
+        let no_weights = temp_dir("mb_config_only");
+        std::fs::write(no_weights.join("config.json"), modernbert.to_string()).unwrap();
+        assert!(!is_base_encoder(&no_weights));
+
+        // The family stays the nearest backbone archetype; serving the base is what fails.
+        let arg = mlm.to_str().unwrap();
+        let spec = ModelSpec::locate(arg, None).unwrap();
+        assert_eq!(spec.family, Checkpoint::ModernBertZeroShot);
+        let err = ModelSpec::resolve(arg, None).unwrap_err().to_string();
+        assert!(
+            err.contains("is a base encoder without a task head"),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!("lemmata finetune run -c {arg} ")),
+            "{err}"
+        );
+        assert!(err.contains("--adapter"), "{err}");
+        assert!(ModelSpec::resolve(nli.to_str().unwrap(), None).is_ok());
+        assert!(ModelSpec::resolve(euro.to_str().unwrap(), None).is_ok());
+
+        // With direct heads beside it, it classifies.
+        std::fs::write(
+            mlm.join(HEAD_CONFIG),
+            json!({"paradigm": "direct_classifier"}).to_string(),
+        )
+        .unwrap();
+        assert!(!is_base_encoder(&mlm));
+    }
+
+    #[test]
+    fn direct_artifacts_validate_and_name_their_base() {
+        let lora = direct_artifacts("direct_lora", "eurobert-210m", true);
+        let full = direct_artifacts("direct_full", "eurobert-210m", false);
+        for dir in [&lora, &full] {
+            validate_adapter_directory(dir).unwrap();
+            assert_eq!(
+                infer_base_checkpoint_from_adapter(dir),
+                Some(Checkpoint::EuroBert)
+            );
+        }
+        // `-c <base> --adapter <artifacts>` and a bare `-c <artifacts>` both resolve.
+        let spec = ModelSpec::resolve("eurobert", Some(&full)).unwrap();
+        assert_eq!(spec.family, Checkpoint::EuroBert);
+        assert_eq!(spec.adapter_dir.as_deref(), Some(full.as_path()));
+        let spec = ModelSpec::resolve(full.to_str().unwrap(), None).unwrap();
+        assert_eq!(spec.family, Checkpoint::EuroBert);
+        let spec = ModelSpec::resolve(lora.to_str().unwrap(), None).unwrap();
+        assert_eq!(spec.family, Checkpoint::EuroBert);
+        assert_eq!(spec.model_dir, None);
+        assert_eq!(spec.adapter_dir.as_deref(), Some(lora.as_path()));
+
+        // `--merge-full` adds merged weights beside the adapter. Loading the adapter over them
+        // would apply it twice, so the directory stays an adapter on its base.
+        header_only(&lora.join("model.safetensors"), &["embed_tokens.weight"]);
+        let spec = ModelSpec::resolve(lora.to_str().unwrap(), None).unwrap();
+        assert_eq!(spec.adapter_dir.as_deref(), Some(lora.as_path()));
+        assert_eq!(spec.model_dir, None);
+
+        std::fs::remove_file(full.join(HEAD_WEIGHTS)).unwrap();
+        let err = validate_adapter_directory(&full).unwrap_err().to_string();
+        assert!(err.contains(HEAD_WEIGHTS), "{err}");
+    }
+
+    #[test]
+    fn artifacts_trained_on_an_hf_base_resolve_to_that_base() {
+        let lora = direct_artifacts("direct_hf", "hf:acme/never-downloaded", true);
+        // Classify's default `-c english` does not override the base the heads were trained on.
+        for spec in [
+            ModelSpec::resolve(lora.to_str().unwrap(), None),
+            ModelSpec::resolve("english", Some(&lora)),
+        ] {
+            let err = spec.unwrap_err().to_string();
+            assert!(
+                err.contains("lemmata download -c hf:acme/never-downloaded"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_fingerprint_covers_direct_heads() {
+        let a = direct_artifacts("fp_a", "eurobert-210m", true);
+        let b = direct_artifacts("fp_b", "eurobert-210m", true);
+        let fp = |spec: &ModelSpec| spec.portable_fingerprint().unwrap();
+        let spec_a = ModelSpec::resolve("eurobert", Some(&a)).unwrap();
+        let spec_b = ModelSpec::resolve("eurobert", Some(&b)).unwrap();
+        assert_eq!(fp(&spec_a), fp(&spec_b));
+        header_only(&b.join(HEAD_WEIGHTS), &["heads.0.weight", "heads.1.weight"]);
+        assert_ne!(fp(&spec_a), fp(&spec_b));
+
+        // A full fine-tune has no adapter_config.json, as `--adapter` or as `-c`.
+        let full = direct_artifacts("fp_full", "eurobert-210m", false);
+        for (n, spec) in [
+            ModelSpec::resolve("eurobert", Some(&full)).unwrap(),
+            ModelSpec::resolve(full.to_str().unwrap(), None).unwrap(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let before = fp(&spec);
+            let head = json!({"paradigm": "direct_classifier", "questions": [{"id": n}]});
+            std::fs::write(full.join(HEAD_CONFIG), head.to_string()).unwrap();
+            assert_ne!(before, fp(&spec));
+        }
+    }
 }

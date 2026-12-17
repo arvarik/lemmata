@@ -1050,6 +1050,8 @@ def run_training(args: argparse.Namespace) -> int:
     paradigm = bm["paradigm"]
     repo_id = bm["repo_id"]
     sub_dir = bm.get("local_subdir") or ""
+    # `hf/<org>--<repo>` is lemmata's local copy of a whole Hub repo, not a folder inside it.
+    sub_dir = "" if sub_dir.startswith("hf/") else sub_dir
 
     if args.local_base_dir:
         base_dir = Path(args.local_base_dir).resolve()

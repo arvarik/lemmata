@@ -26,7 +26,9 @@ use lemmata::engine::{
     StatsEngine, compute_schema_hash, infer_base_checkpoint_from_artifact, parse_cost_weights,
     parse_key_val_pairs, parse_value_map_specs, read_dataset_items,
 };
-use lemmata::model::{Checkpoint, Downloader, HierarchicalSchema, ModelSpec, inspect_safetensors};
+use lemmata::model::{
+    Checkpoint, Downloader, HfRepo, HierarchicalSchema, ModelSpec, inspect_safetensors,
+};
 use lemmata::{
     create_inline_question, load_questions_from_file, resolve_data_source,
     resolve_data_source_filtered,
@@ -79,7 +81,7 @@ fn run(cli: Cli) -> Result<()> {
         },
         Commands::Report(args) => handle_report(args),
         Commands::Dataset(args) => handle_dataset(args),
-        Commands::Finetune(args) => handle_finetune(args),
+        Commands::Finetune(args) => handle_finetune(args, cli.max_len),
         Commands::Gpu(args) => handle_gpu(args),
         Commands::Experiment(args) => handle_experiment(args),
         Commands::Learn(args) => handle_learn(args),
@@ -232,6 +234,19 @@ fn apply_calibrated_config(
 
 fn handle_download(args: DownloadArgs) -> Result<()> {
     let download_all = args.all || args.checkpoint.eq_ignore_ascii_case("all");
+    if !download_all && let Some(hf) = HfRepo::parse(&args.checkpoint)? {
+        let dir = if args.target_dir == std::path::Path::new("models/laya") {
+            hf.local_dir()
+        } else {
+            args.target_dir.clone()
+        };
+        if args.verify_only {
+            hf.verify_download(&dir)?;
+            println!("✅ {hf} in {} has what lemmata reads", dir.display());
+            return Ok(());
+        }
+        return Downloader::detect()?.download_hf(&hf, &dir, args.dry_run);
+    }
     let checkpoints: Vec<Checkpoint> = if download_all {
         Checkpoint::downloadable_checkpoints().to_vec()
     } else {
@@ -934,7 +949,13 @@ fn checkpoint_domain_summary(ckpt: Checkpoint) -> &'static str {
 }
 
 fn handle_info(args: InfoArgs) -> Result<()> {
-    if let Some(dir) = &args.inspect_dir {
+    // An hf: spec or a model directory: inspect what it resolves to.
+    let resolved = (!args.checkpoint.eq_ignore_ascii_case("all")
+        && Checkpoint::from_str(&args.checkpoint).is_err())
+    .then(|| ModelSpec::locate(&args.checkpoint, None))
+    .transpose()?
+    .map(|spec| spec.active_config_dir());
+    if let Some(dir) = args.inspect_dir.as_ref().or(resolved.as_ref()) {
         let spec = lemmata::model::inspect_model_directory(dir)?;
         if args.json {
             println!("{}", serde_json::to_string_pretty(&spec)?);
@@ -2742,12 +2763,14 @@ fn handle_gpu(args: GpuArgs) -> Result<()> {
     }
 }
 
-/// `finetune prepare` options from its arguments, with the wheels already chosen.
+/// `finetune prepare` options from its arguments and the global `--max-len`, with the wheels
+/// already chosen.
 fn prepare_options(
     prep: &lemmata::cli::FinetunePrepareArgs,
     cuda: lemmata::finetune::CudaBackend,
+    max_len: Option<u32>,
 ) -> Result<lemmata::finetune::PrepareOptions> {
-    let checkpoint = parse_checkpoint(&prep.checkpoint)?;
+    let model = ModelSpec::locate(&prep.checkpoint, None)?;
     let method = prep.method.parse::<lemmata::finetune::FinetuneMethod>()?;
     Ok(lemmata::finetune::PrepareOptions {
         split_dir: prep.split_dir.clone(),
@@ -2756,7 +2779,9 @@ fn prepare_options(
         cal_file: prep.cal.clone(),
         forbid_test_file: prep.forbid_test.clone(),
         schema_path: prep.schema.clone(),
-        checkpoint,
+        model,
+        hf: HfRepo::parse(&prep.checkpoint)?,
+        direct_head: prep.direct_head,
         method,
         rank: prep.rank,
         alpha: prep.alpha,
@@ -2771,6 +2796,13 @@ fn prepare_options(
         neftune_alpha: prep.neftune_alpha,
         rdrop_alpha: prep.rdrop_alpha,
         multi_label: prep.multi_label,
+        max_len: max_len.map(|n| n as usize),
+        head_max_len: prep.head_max_len.map(|n| n as usize),
+        chunk_strategy: prep.chunk_strategy,
+        max_windows: prep.max_windows as usize,
+        class_weights: prep.class_weights.clone(),
+        focal_gamma: prep.focal_gamma,
+        grad_checkpointing: prep.grad_checkpointing.clone(),
         cuda,
         seed: prep.seed,
         create_tar: prep.tar,
@@ -2779,7 +2811,7 @@ fn prepare_options(
 }
 
 /// `finetune run`: train on this host, then verify, and print what to run next.
-fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs) -> Result<()> {
+fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>) -> Result<()> {
     let prep = &run.prepare;
     let cuda = match &prep.cuda {
         Some(c) => c.parse::<lemmata::finetune::CudaBackend>()?,
@@ -2814,7 +2846,7 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs) -> Result<()> {
         train_args.extend(["--on-checkpoint-cmd".into(), cmd.clone()]);
     }
     let opts = lemmata::finetune::RunOptions {
-        prepare: prepare_options(prep, cuda)?,
+        prepare: prepare_options(prep, cuda, max_len)?,
         train_args,
         s3_backup: run.s3_backup.clone(),
     };
@@ -2827,7 +2859,7 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs) -> Result<()> {
                     report.errors.join("; ")
                 );
             }
-            let ckpt = parse_checkpoint(&prep.checkpoint)?.short_name();
+            let ckpt = prep.checkpoint.trim();
             let (art, schema) = (artifacts.display(), prep.schema.display());
             if run.auto_eval {
                 let val = prep
@@ -2875,7 +2907,10 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs) -> Result<()> {
                 lemmata::finetune::verified_summary(&report)
             );
             println!("  lemmata classify -c {ckpt} --adapter {art} --schema {schema} \"<text>\"");
-            if let Some(dir) = &prep.split_dir {
+            // A base encoder without a task head has no baseline to compare against.
+            if let Some(dir) = &prep.split_dir
+                && ModelSpec::resolve(ckpt, None).is_ok()
+            {
                 println!(
                     "  lemmata experiment --base {ckpt} --candidate {art} --split-dir {} --schema {schema}",
                     dir.display()
@@ -2915,7 +2950,7 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs) -> Result<()> {
     }
 }
 
-fn handle_finetune(args: FinetuneArgs) -> Result<()> {
+fn handle_finetune(args: FinetuneArgs, max_len: Option<u32>) -> Result<()> {
     match args.action {
         FinetuneCommands::Prepare(prep) => {
             let cuda = prep
@@ -2923,7 +2958,7 @@ fn handle_finetune(args: FinetuneArgs) -> Result<()> {
                 .as_deref()
                 .unwrap_or("cu126")
                 .parse::<lemmata::finetune::CudaBackend>()?;
-            let opts = prepare_options(&prep, cuda)?;
+            let opts = prepare_options(&prep, cuda, max_len)?;
             let report = lemmata::finetune::prepare_bundle(&opts)?;
             if prep.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -2954,7 +2989,7 @@ fn handle_finetune(args: FinetuneArgs) -> Result<()> {
             }
             Ok(())
         }
-        FinetuneCommands::Run(run) => handle_finetune_run(*run),
+        FinetuneCommands::Run(run) => handle_finetune_run(*run, max_len),
         FinetuneCommands::Verify(ver) => {
             let opts = lemmata::finetune::VerifyArtifactOptions {
                 artifact_dir: ver.artifact,
