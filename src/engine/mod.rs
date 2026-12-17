@@ -93,7 +93,11 @@ pub use paired_eval::{
     mcnemar_test, normal_cdf, verify_experiment_provenance,
     verify_experiment_provenance_with_base_dir,
 };
-pub use probe::{PROBE_KIND, Probe, choice_labels, fit_probe, fit_probe_with_spec};
+pub use probe::{
+    BUNDLE_KIND, DEFAULT_TEACHER_WEIGHT, PROBE_KIND, Probe, ProbeBundle, ProbeFitOptions,
+    RefreshOptions, RefreshReport, ValMetrics, choice_labels, fit_probe, fit_probe_bundle,
+    fit_probe_with_spec, is_teacher_row, probe_labels, refresh, sample_weight,
+};
 pub use shortlist::{ShortlistResult, expand_shortlisted_logits, shortlist_options};
 pub use slicing::{
     ArenaSliceRow, SliceBy, SliceMetricEntry, compute_arena_slice_matrix, evaluate_slices,

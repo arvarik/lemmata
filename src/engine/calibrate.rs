@@ -957,7 +957,11 @@ fn compute_expected_asymmetric_cost(
 }
 
 /// Compute (ECE, NLL, Brier) metrics for a bucket at temperature T.
-fn compute_bucket_metrics(samples: &[ValidationSample], t: f64, bins: usize) -> (f64, f64, f64) {
+pub(crate) fn compute_bucket_metrics(
+    samples: &[ValidationSample],
+    t: f64,
+    bins: usize,
+) -> (f64, f64, f64) {
     if samples.is_empty() {
         return (0.0, 0.0, 0.0);
     }

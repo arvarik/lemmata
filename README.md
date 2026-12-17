@@ -486,6 +486,23 @@ lemmata test -c eurobert --file data/test.jsonl --schema schema/topics.json --pr
 lemmata classify -c eurobert --text "Stocks fell after the earnings report" --schema schema/topics.json --probe probes/eurobert-topics.json
 ```
 
+#### Every question type, teacher rows, refresh, and OOD (`lemmata probe refresh`, `lemmata ood`)
+`probe fit` fits a probe for every question a probe can learn and saves them as one bundle; `--question` (repeatable) picks some. A noul question gets a binary logistic probe, chosen by held-out log-loss (the Brier score is reported too). A score question gets an ordinal softmax probe trained with the loss of the fine-tuning script (a Gaussian soft target, KL plus ranked probability score), chosen by held-out accuracy, then loss. Multi-label choice questions cannot be probed. `--probe` in `classify`, `test`, `report`, and `defer fit`/`defer run` takes a bundle or an older single-probe file, and applies each probe, with its own temperature, to its question.
+
+Teacher-labelled rows (`metadata.label_source` starting with `teacher:`) weigh `--teacher-weight` (default 0.7) times their `metadata.teacher_confidence` for the question, and gold rows weigh 1. The weights enter the loss and the held-out choice of L2. `--embedding-cache FILE` keeps the embeddings between fits, keyed by the model's weight fingerprint, the chunk strategy, the maximum length, and each item's text, so a refit embeds only new items. Another model's cache is ignored with a warning.
+
+`probe refresh` refits the bundle on `train.jsonl` plus the `--teacher-data` rows, fits each probe's temperature on `cal.jsonl` (and, with `--target-accuracy`, a deferral policy as `defer fit` does), and compares it on `val.jsonl` with the bundle already in `--out`, or with the model alone. It promotes the candidate (`probe_bundle.json`, and `defer_policy.json`) only if val accuracy drops by at most `--max-val-acc-drop` and val NLL rises by at most `--max-val-nll-rise` (both 0 by default). Otherwise the promoted files stay as they were. `refresh_report.json` records the comparison either way. Cal and val must hold human labels only, and a teacher row in either is refused.
+
+`ood fit` fits an out-of-distribution profile on in-distribution items, from two signals: the energy of one question's logits, and each item's word-feature distance to its class centroid. Each threshold flags `--fpr` (default 0.05) of the in-distribution items. The profile records the model, and `ood score` refuses another model's profile, because energies depend on the model's logits.
+
+```bash
+lemmata probe fit -c english --data data/train.jsonl --schema schema/questions.json --embedding-cache runs/embeddings.safetensors --output runs/probes.json
+lemmata classify -c english --probe runs/probes.json --file data/customer_support.jsonl --schema schema/questions.json
+lemmata probe refresh --split-dir splits/ --schema schema/questions.json --teacher-data teacher/round1.jsonl --embedding-cache runs/embeddings.safetensors --target-accuracy 0.9 --out runs/tier1
+lemmata ood fit -f data/system1_golden_benchmark.jsonl -s schema/system1_benchmark_questions.json --question department -o runs/ood.json
+lemmata ood score --profile runs/ood.json -f data/customer_support.jsonl
+```
+
 ### 20. Evaluation Report (`lemmata report`)
 A full evaluation of one checkpoint on one labelled file: accuracy, ECE, Brier score, latency percentiles, and throughput. For each choice question it adds per-label precision, recall, and F1, macro-F1 and weighted F1, the most confused label pairs, and the risk-coverage curve with its area (AURC, lower is better). `lemmata test` stays the quick accuracy check, and `lemmata bench` the speed check.
 

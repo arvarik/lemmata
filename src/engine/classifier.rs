@@ -41,9 +41,10 @@ pub struct ClassifierConfig {
     pub chunk_strategy: crate::model::ChunkStrategy,
     #[serde(default)]
     pub shortlist_k: usize,
-    /// A supervised probe that replaces zero-shot scoring for its one question.
+    /// Supervised probes (a bundle, or one probe file) that replace zero-shot scoring for their
+    /// questions.
     #[serde(skip)]
-    pub probe: Option<std::sync::Arc<crate::engine::probe::Probe>>,
+    pub probe: Option<std::sync::Arc<crate::engine::probe::ProbeBundle>>,
 }
 
 impl ClassifierConfig {
@@ -231,7 +232,8 @@ struct Plan {
     plans: Vec<(Vec<String>, Option<crate::engine::ShortlistResult>)>,
     /// The options each question is scored over (the shortlist's, when there is one).
     plan_options: Vec<Vec<String>>,
-    /// Questions the native model scores in one batch: all but the probed one.
+    /// Questions the native model scores in one batch: the unprobed ones, and the probed ones
+    /// whose probe reads their zero-shot logits.
     batch_index: Vec<usize>,
 }
 
@@ -509,12 +511,15 @@ impl LayaClassifier {
         };
         let plan_options: Vec<Vec<String>> = plans.iter().map(eval_options).collect();
         // Native models score every question in one call (Laya batches them in one forward pass).
-        let probed = |qid: &str| self.config.probe.as_ref().filter(|p| p.question_id == qid);
-        // The probed question gets its scores from the probe, so the batch leaves it out.
+        // A probed question gets its scores from its probe, so the batch leaves it out unless the
+        // probe reads its zero-shot logits over every option.
         let batch_index: Vec<usize> = questions
             .keys()
             .enumerate()
-            .filter(|(_, qid)| probed(qid).is_none())
+            .filter(|&(i, qid)| {
+                self.probe_for(qid)
+                    .is_none_or(|p| p.uses_zero_shot() && plans[i].1.is_none())
+            })
             .map(|(i, _)| i)
             .collect();
         Ok(Plan {
@@ -592,9 +597,10 @@ impl LayaClassifier {
         let (state_text, active_ckpt, dir, native) =
             (&plan.state_text, plan.active_ckpt, &plan.dir, plan.native);
         let (plans, plan_options) = (&plan.plans, &plan.plan_options);
-        let probed = |qid: &str| self.config.probe.as_ref().filter(|p| p.question_id == qid);
         let mut total_tokens = 0;
         let mut answers = BTreeMap::new();
+        // The text's embedding, computed once for all its probes.
+        let mut embedding = None;
 
         for (i, (qid, q)) in questions.iter().enumerate() {
             let (options, shortlist) = &plans[i];
@@ -627,9 +633,12 @@ impl LayaClassifier {
             }
 
             // Raw logits for the options, pooled across windows for the sliding-window strategy
-            let probe = probed(qid);
+            let probe = self.probe_for(qid);
             let scored = match (probe, batched[i].take()) {
-                (Some(p), _) => self.probe_scores(p, state_text, q, active_ckpt, native, dir)?,
+                (Some(p), zero_shot) => {
+                    let ctx = (state_text.as_str(), active_ckpt, native, dir.as_path());
+                    self.probe_scores(p, q, ctx, zero_shot, &mut embedding)?
+                }
                 (None, Some(scored)) => scored,
                 (None, None) => {
                     self.score_options(state_text, q, Some(qid), eval_options, active_ckpt, true)?
@@ -715,9 +724,10 @@ impl LayaClassifier {
                 }
             }
 
-            // A probe is trained by cross-entropy, so its logits need no temperature.
-            if probe.is_some() {
-                temp = 1.0;
+            // A probe is trained by its own loss and has its own temperature (1 unless `probe
+            // refresh` fitted one on cal).
+            if let Some(p) = probe {
+                temp = p.temperature;
             }
             let scaled_logits: Vec<f64> = raw_logits.iter().map(|&z| z / temp.max(0.01)).collect();
 
@@ -984,16 +994,24 @@ impl LayaClassifier {
         Ok(out)
     }
 
+    /// The probe that scores question `qid`, if any.
+    fn probe_for(&self, qid: &str) -> Option<&crate::engine::probe::Probe> {
+        self.config.probe.as_ref()?.probes.get(qid)
+    }
+
     /// Logits for a probed question: the probe applied to the encoder's embedding of the text.
+    /// `ctx` is the text, its checkpoint, whether it runs natively, and the weights' directory.
+    /// `zero_shot` holds the question's batched zero-shot scores when the plan batched them, and
+    /// `embedding` caches the text's embedding across the item's probes.
     fn probe_scores(
         &self,
         probe: &crate::engine::probe::Probe,
-        state_text: &str,
         q: &Question,
-        ckpt: Checkpoint,
-        native: bool,
-        dir: &std::path::Path,
+        ctx: (&str, Checkpoint, bool, &std::path::Path),
+        zero_shot: Option<crate::model::native::Scored>,
+        embedding: &mut Option<Vec<f32>>,
     ) -> Result<crate::model::native::Scored> {
+        let (state_text, ckpt, native, dir) = ctx;
         if !native {
             bail!("A probe needs the real weights of {ckpt}, but this run uses the mock.");
         }
@@ -1005,11 +1023,18 @@ impl LayaClassifier {
                 probe.checkpoint.short_name()
             );
         }
-        if probe.labels != crate::engine::probe::choice_labels(q) {
+        if probe.qtype != q.qtype || probe.labels != crate::engine::probe::probe_labels(q) {
             bail!(
-                "The probe for '{}' has labels {:?}, which do not match the schema.",
+                "The probe for '{}' scores a {:?} question with labels {:?}, which do not match the schema.",
                 probe.question_id,
+                probe.qtype,
                 probe.labels
+            );
+        }
+        if self.config.multi_label && q.qtype == QuestionType::Choice {
+            bail!(
+                "The probe for '{}' scores one label per item, and this run is multi-label. Probes fit single-label questions.",
+                probe.question_id
             );
         }
         if let Some(expected_fp) = &probe.model_fingerprint
@@ -1023,9 +1048,13 @@ impl LayaClassifier {
                 &actual_fp[..actual_fp.len().min(12)]
             );
         }
-        let embedding =
-            crate::model::native::shared_with_adapter(ckpt, dir, self.adapter_dir(ckpt))?
-                .embed(state_text, self.config.chunk_strategy)?;
+        let embedding = match embedding {
+            Some(e) => e,
+            None => embedding.insert(
+                crate::model::native::shared_with_adapter(ckpt, dir, self.adapter_dir(ckpt))?
+                    .embed(state_text, self.config.chunk_strategy)?,
+            ),
+        };
         if embedding.len() != probe.embedding_dim() {
             bail!(
                 "The probe expects {}-dimensional embeddings, and {ckpt} produced {}. Refit the probe.",
@@ -1037,8 +1066,13 @@ impl LayaClassifier {
         // Residual and stacked probes read the zero-shot logits, which they were fitted on
         // rounded to 4 decimals, as answers report them.
         let zero_shot = if probe.uses_zero_shot() {
-            let qid = Some(probe.question_id.as_str());
-            let scored = self.score_options(state_text, q, qid, &q.render_options(), ckpt, true)?;
+            let scored = match zero_shot {
+                Some(scored) => scored,
+                None => {
+                    let qid = Some(probe.question_id.as_str());
+                    self.score_options(state_text, q, qid, &q.render_options(), ckpt, true)?
+                }
+            };
             input_tokens += scored.input_tokens;
             Some(
                 scored
@@ -1051,7 +1085,7 @@ impl LayaClassifier {
             None
         };
         Ok(crate::model::native::Scored {
-            logits: probe.logits(&embedding, zero_shot.as_deref()),
+            logits: probe.logits(embedding, zero_shot.as_deref()),
             input_tokens,
             evidence: Vec::new(),
         })

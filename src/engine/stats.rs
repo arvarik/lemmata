@@ -1191,7 +1191,7 @@ fn interpolated_percentile(sorted: &[f64], pct: f64) -> f64 {
 }
 
 /// Precision, recall, and F1 for every label that occurs as a true or a predicted label.
-fn label_stats(truth_predicted: &[(String, String)]) -> Vec<LabelStats> {
+pub(crate) fn label_stats(truth_predicted: &[(String, String)]) -> Vec<LabelStats> {
     // (support, predicted, true positives) per label.
     let mut counts: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::new();
     for (truth, predicted) in truth_predicted {
@@ -1229,7 +1229,7 @@ fn label_stats(truth_predicted: &[(String, String)]) -> Vec<LabelStats> {
 }
 
 /// Macro F1 over the labels that occur as true labels, and F1 weighted by their support.
-fn f1_averages(labels: &[LabelStats]) -> (Option<f64>, Option<f64>) {
+pub(crate) fn f1_averages(labels: &[LabelStats]) -> (Option<f64>, Option<f64>) {
     let present: Vec<&LabelStats> = labels.iter().filter(|l| l.support > 0).collect();
     if present.is_empty() {
         return (None, None);
