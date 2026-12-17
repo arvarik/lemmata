@@ -942,6 +942,8 @@ fn check_answer(
                 }
             },
         };
+        // A teacher is never more sure of a label than its own probability for it.
+        let c = c.map(|c| top.map_or(c, |t| c.min(t)));
         if min_confidence > 0.0 {
             match c.or(top) {
                 None => {
@@ -1114,6 +1116,20 @@ mod tests {
             .unwrap_err(),
             ["missing_confidence:escalate", "missing_confidence:urgency"]
         );
+    }
+
+    #[test]
+    fn a_stated_confidence_never_exceeds_the_top_probability() {
+        let answer = json!({"ground_truth": {"urgency": 2, "escalate": true},
+            "teacher_probs": {"urgency": {"0": 0.1, "1": 0.2, "2": 0.7}, "escalate": {"true": 0.55, "false": 0.45}},
+            "teacher_confidence": {"urgency": 0.6, "escalate": 0.95}});
+        assert_eq!(
+            check(answer.clone(), 0.6).unwrap_err(),
+            ["low_confidence:escalate"]
+        );
+        let ok = check(answer, 0.5).unwrap();
+        assert_eq!(ok.confidence["escalate"], 0.55);
+        assert_eq!(ok.confidence["urgency"], 0.6);
     }
 
     #[test]
