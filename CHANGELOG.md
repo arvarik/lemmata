@@ -2,6 +2,18 @@
 
 All notable changes to lemmata are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **The decision cache served a model's old answers after it was retrained in place.** A model folder passed as `-c` is now fingerprinted with its heads and `training_manifest.json`, not only its weights' header.
+- **A teacher could state more confidence than its own probabilities gave.** The gate now takes the smaller of the two, for `--min-teacher-confidence` and for the confidence that weighs the row in training.
+- **`train.py` ran precompiled kernels from the Hub.** transformers 5 fetches them on its own; `train.py` now sets `USE_HUB_KERNELS=NO` unless you set it, and refuses an `hf:` base whose `config.json` asks for a Hub kernel, `flash_attention_*`, or a quantization method.
+- **Distillation gave a NaN loss** at `--distill-temp` below about 0.01.
+- **`climb run` failed late on a bad stage.** An `ensemble_top_k` outside 2 to 5, or a `defer_targets` value not strictly between 0 and 1, is now refused when the plan loads, before any stage runs.
+- **A smoke-test fine-tune could become the climb champion** or join a top-k ensemble. `finetune run --smoke-test` now marks its ledger record, as `climb run --smoke-test` did.
+- **`finetune run` printed "train.py failed (exit None)"** when train.py was killed. It now names the signal, as in `signal: 9 (SIGKILL)`.
+- **The CUDA release build's glibc check passed** when `readelf` found no GLIBC_ versions at all.
+
 ## [0.1.5] - 2026-12-17
 
 ### Added
