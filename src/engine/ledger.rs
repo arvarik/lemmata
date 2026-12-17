@@ -100,6 +100,27 @@ pub struct Rates {
     pub system2_accuracy: f64,
 }
 
+impl Rates {
+    /// Rates a budget can trip on and a cascade can be priced with.
+    pub fn validate(&self) -> Result<()> {
+        let ok = self.gpu_hourly_usd.is_finite()
+            && self.gpu_hourly_usd > 0.0
+            && self.system2_cost_per_call_usd.is_finite()
+            && self.system2_cost_per_call_usd >= 0.0
+            && self.system2_accuracy > 0.0
+            && self.system2_accuracy <= 1.0;
+        if !ok {
+            bail!(
+                "Rates need gpu_hourly_usd above 0, system2_cost_per_call_usd of 0 or more, and system2_accuracy in (0, 1], not {}, {}, and {}",
+                self.gpu_hourly_usd,
+                self.system2_cost_per_call_usd,
+                self.system2_accuracy
+            );
+        }
+        Ok(())
+    }
+}
+
 impl Default for Rates {
     fn default() -> Self {
         Self {
@@ -489,7 +510,7 @@ pub fn sort_records(records: &mut [LedgerRecord], by: BoardSort) {
 }
 
 /// The board's rows: val and cal runs (only the Pareto front with `pareto`) sorted by `by`,
-/// then the test-split finals, which are never ranked against them.
+/// then the test-split finals oldest first: never ranked, against those or each other.
 pub fn board_rows(records: Vec<LedgerRecord>, by: BoardSort, pareto: bool) -> Vec<LedgerRecord> {
     let (mut finals, mut rows): (Vec<_>, Vec<_>) =
         records.into_iter().partition(|r| r.split_eval == "test");
@@ -497,9 +518,24 @@ pub fn board_rows(records: Vec<LedgerRecord>, by: BoardSort, pareto: bool) -> Ve
         rows = self::pareto(&rows);
     }
     sort_records(&mut rows, by);
-    sort_records(&mut finals, by);
+    finals.sort_by(|a, b| a.timestamp_utc.cmp(&b.timestamp_utc));
     rows.extend(finals);
     rows
+}
+
+/// What the ledger's fine-tunes have cost, for the board.
+pub fn training_spend(records: &[LedgerRecord]) -> String {
+    let costs: Vec<f64> = records
+        .iter()
+        .filter_map(|r| r.training.as_ref())
+        .map(|t| t.estimated_train_cost_usd)
+        .collect();
+    format!(
+        "Training spend: ${:.2} on {} fine-tune{}",
+        costs.iter().fold(0.0, |total, c| total + c),
+        costs.len(),
+        if costs.len() == 1 { "" } else { "s" }
+    )
 }
 
 /// The board as a Markdown table, for a PR or a model card.
@@ -570,6 +606,29 @@ mod tests {
         r.cascade = Some(LedgerCascade::keep_all(0.0, accuracy, &Rates::default()).unwrap());
         r.cascade.as_mut().unwrap().cost_per_1k_correct_usd = cost;
         r
+    }
+
+    #[test]
+    fn the_board_lists_test_finals_in_the_order_they_were_taken() {
+        let fin = |id: &str, at: &str, accuracy: f64| {
+            let mut r = rec(id, accuracy, 1.0, 10.0);
+            r.kind = "climb_final".into();
+            r.split_eval = "test".into();
+            r.timestamp_utc = at.into();
+            r
+        };
+        let rows = board_rows(
+            vec![
+                fin("later_better", "2026-02-01T00:00:00Z", 0.9),
+                rec("val_run", 0.5, 1.0, 10.0),
+                fin("first", "2026-01-01T00:00:00Z", 0.4),
+            ],
+            BoardSort::Accuracy,
+            false,
+        );
+        let ids: Vec<&str> = rows.iter().map(|r| r.run_id.as_str()).collect();
+        // Never a leaderboard on test: finals come after the val runs, oldest first.
+        assert_eq!(ids, ["val_run", "first", "later_better"]);
     }
 
     fn tmp(name: &str) -> PathBuf {

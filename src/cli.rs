@@ -2364,6 +2364,9 @@ pub enum ClimbCommands {
         /// Overwrite an existing plan
         #[arg(long)]
         force: bool,
+        /// GPU price in USD per hour that the plan prices training at (default: AWS g6.xlarge on demand)
+        #[arg(long, env = "LEMMATA_GPU_HOURLY_USD", value_name = "USD")]
+        gpu_hourly_usd: Option<f64>,
     },
     /// Run the plan's stages, recording each candidate in the ledger
     Run {
@@ -2385,6 +2388,9 @@ pub enum ClimbCommands {
         /// A few training steps per fine-tune, to check the pipeline (train.py `--smoke-test`)
         #[arg(long)]
         smoke_test: bool,
+        /// GPU price in USD per hour, in place of the plan's, for costs and --budget-usd
+        #[arg(long, env = "LEMMATA_GPU_HOURLY_USD", value_name = "USD")]
+        gpu_hourly_usd: Option<f64>,
     },
     /// Leaderboard of the ledger's runs
     Board {

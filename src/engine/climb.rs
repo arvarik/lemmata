@@ -19,6 +19,7 @@ use crate::datasource::DataItem;
 use crate::engine::calibrate::CalibrationTuner;
 use crate::engine::cascade::CascadeRouter;
 use crate::engine::classifier::{ClassifierConfig, LayaClassifier};
+use crate::engine::consensus::{ConsensusEngine, EnsembleFit};
 use crate::engine::dataset::{
     DatasetVerifier, DatasetVerifyConfig, TrainedInputsFilter, file_sha256_hex, read_dataset_items,
 };
@@ -58,7 +59,8 @@ fn default_ledger() -> PathBuf {
 
 /// One stage. It runs its `candidates`; with `top_k_from_previous` and `vary`, also each of the
 /// previous stage's best `k` fine-tunes under every combination of `vary`; with
-/// `defer_targets`, a deferral policy on the champion per target accuracy.
+/// `ensemble_top_k`, an ensemble of the best `k` models on val; with `defer_targets`, a deferral
+/// policy on the champion per target accuracy.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Stage {
     pub name: String,
@@ -115,6 +117,9 @@ impl ClimbPlan {
                 plan.ledger.display()
             );
         }
+        plan.rates
+            .validate()
+            .with_context(|| format!("The plan {}", path.display()))?;
         let normalized = |m: Map<String, Value>| -> Result<Map<String, Value>> {
             m.into_iter().map(|(k, v)| Ok((setting(&k)?, v))).collect()
         };
@@ -140,7 +145,9 @@ impl ClimbPlan {
         for stage in &plan.stages {
             for c in &stage.candidates {
                 match (&c.eval, &c.finetune) {
-                    (Some(_), None) => {}
+                    (Some(spec), None) => {
+                        check_eval_spec(spec).with_context(|| format!("Candidate {}", c.id))?;
+                    }
                     (None, Some(map)) => {
                         finetune_args(map, &plan, Path::new("."))
                             .with_context(|| format!("Candidate {}", c.id))?;
@@ -384,9 +391,14 @@ impl Bench {
         })
     }
 
-    /// The classifier `spec` names: a fine-tune with the calibration it trained with, a stock
-    /// model with temperatures fit on cal.
+    /// The classifier `spec` names: an ensemble file (stage 3), a fine-tune with the calibration
+    /// it trained with, or a stock model with temperatures fit on cal.
     fn classifier(&self, spec: &str) -> Result<LayaClassifier> {
+        if is_ensemble_file(spec) {
+            return Ok(LayaClassifier::new(
+                ConsensusEngine::load(Path::new(spec))?.into_config(),
+            ));
+        }
         let spec = ModelSpec::resolve(spec, None)?;
         let mut cfg = ClassifierConfig::with_model_spec(&spec);
         if !spec.is_custom_or_adapted()
@@ -409,6 +421,11 @@ impl Bench {
 
     /// The most accurate model scored on this val split.
     fn champion(&self, records: &[LedgerRecord]) -> Option<LedgerRecord> {
+        self.ranked(records).into_iter().next()
+    }
+
+    /// The models scored on this val split, most accurate first.
+    fn ranked(&self, records: &[LedgerRecord]) -> Vec<LedgerRecord> {
         let mut scored: Vec<LedgerRecord> = records
             .iter()
             .filter(|r| {
@@ -419,7 +436,7 @@ impl Bench {
             .cloned()
             .collect();
         ledger::sort_records(&mut scored, BoardSort::Accuracy);
-        scored.into_iter().next()
+        scored
     }
 
     fn record(&self, run_id: &str) -> Result<LedgerRecord> {
@@ -438,6 +455,8 @@ pub struct InitOptions {
     /// More encoders to fine-tune (and score, when they have a task head).
     pub candidates: Vec<String>,
     pub force: bool,
+    /// GPU price per hour the plan prices training at; the default rate without one.
+    pub gpu_hourly_usd: Option<f64>,
 }
 
 /// Stock encoders by the name `-c` takes, and whether a starter plan fine-tunes them.
@@ -455,7 +474,7 @@ const ENCODERS: [(Checkpoint, &str, bool); 8] = [
 /// `climb init`: write a starter plan, and say what is in it. Stage 0 scores the installed
 /// encoders zero-shot; stage 1 fine-tunes the strong ones and `--candidate`s at the shortest
 /// `max_len` that holds the p95 training text; stage 2 tries recipes on the best two; stage 3
-/// fits deferral policies on the champion.
+/// pools the best three into an ensemble and fits deferral policies on the champion.
 pub fn init(o: &InitOptions) -> Result<String> {
     if o.out.exists() && !o.force {
         bail!("{} exists; pass --force to overwrite it", o.out.display());
@@ -523,7 +542,10 @@ pub fn init(o: &InitOptions) -> Result<String> {
         split_dir: o.split_dir.clone(),
         schema: o.schema.clone(),
         ledger: default_ledger(),
-        rates: Rates::default(),
+        rates: Rates {
+            gpu_hourly_usd: o.gpu_hourly_usd.unwrap_or(ledger::DEFAULT_GPU_HOURLY_USD),
+            ..Rates::default()
+        },
         stages: vec![
             Stage {
                 name: "baselines".into(),
@@ -555,6 +577,7 @@ pub fn init(o: &InitOptions) -> Result<String> {
     if let Some(dir) = o.out.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
+    plan.rates.validate()?;
     std::fs::write(&o.out, serde_json::to_string_pretty(&plan)? + "\n")?;
     Ok(summary)
 }
@@ -608,6 +631,8 @@ pub struct RunOptions {
     pub resume: bool,
     pub cpu: bool,
     pub smoke_test: bool,
+    /// GPU price per hour in place of the plan's.
+    pub gpu_hourly_usd: Option<f64>,
 }
 
 /// How `climb run` ended.
@@ -620,11 +645,36 @@ pub enum ClimbOutcome {
     Interrupted { checkpoints: PathBuf },
 }
 
-/// `climb run`: each stage's candidates in order, skipping those the ledger has.
+/// `climb run`: each stage's candidates in order, skipping those the ledger has. A step that
+/// fails is reported and the climb goes on; the run then fails, listing them, and `--resume`
+/// tries them again.
 pub fn run(opts: &RunOptions) -> Result<ClimbOutcome> {
-    let b = Bench::load(&opts.plan)?;
+    let mut b = Bench::load(&opts.plan)?;
+    if let Some(rate) = opts.gpu_hourly_usd {
+        b.plan.rates.gpu_hourly_usd = rate;
+        b.plan.rates.validate()?;
+    }
+    let mut failed = Vec::new();
+    let outcome = run_stages(&b, opts, &mut failed)?;
+    if failed.is_empty() {
+        return Ok(outcome);
+    }
+    let list = format!(
+        "{} step(s) failed; fix them and `climb run --resume` runs them again:\n  {}",
+        failed.len(),
+        failed.join("\n  ")
+    );
+    match outcome {
+        ClimbOutcome::Done => bail!("{list}"),
+        ClimbOutcome::Stopped(why) => Ok(ClimbOutcome::Stopped(format!("{why}\n{list}\n"))),
+        interrupted => Ok(interrupted),
+    }
+}
+
+fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<ClimbOutcome> {
     let plan = &b.plan;
-    // A result depends on the candidate, the splits, the schema, and smoke-test training.
+    // A result depends on the candidate, the splits, the schema, smoke-test training, and what
+    // the model reads.
     let sha = |name: &str| plan.split(name).map(|p| file_sha256_hex(&p)).transpose();
     let inputs = json!({
         "train": sha("train")?,
@@ -632,6 +682,9 @@ pub fn run(opts: &RunOptions) -> Result<ClimbOutcome> {
         "cal": sha("cal")?,
         "schema": file_sha256_hex(&plan.schema)?,
         "smoke_test": opts.smoke_test,
+        // What the model reads: the item transform, and a global --max-len.
+        "transform": crate::datasource::trajectory::item_transform().record(),
+        "max_len": crate::model::native::max_len_override(),
     });
     let key = |c: &Candidate| ledger::content_id(&c.id, &(c, &inputs));
     if !opts.resume {
@@ -668,14 +721,24 @@ pub fn run(opts: &RunOptions) -> Result<ClimbOutcome> {
                 println!("⏭  {}: already in the ledger", cand.id);
                 continue;
             }
-            if let Some(why) = stop_reason(&b, opts, &cand, &records, &keys, started) {
+            if let Some(why) = stop_reason(b, opts, &cand, &records, &keys, started) {
                 return Ok(ClimbOutcome::Stopped(why));
             }
             println!("\n==> {}: {}", stage.name, cand.id);
-            let rec = match run_candidate(&b, opts, &cand, &run_id, parent, &stage.name)? {
-                ControlFlow::Continue(rec) => rec,
-                ControlFlow::Break(checkpoints) => {
+            let attempt = Instant::now();
+            let rec = match run_candidate(b, opts, &cand, &run_id, parent, &stage.name) {
+                Ok(ControlFlow::Continue(rec)) => rec,
+                Ok(ControlFlow::Break(checkpoints)) => {
                     return Ok(ClimbOutcome::Interrupted { checkpoints });
+                }
+                Err(e) => {
+                    if let Some(map) = &cand.finetune {
+                        let secs = attempt.elapsed().as_secs_f64();
+                        record_failed_spend(b, &stage.name, &cand, map, &run_id, secs, &e)?;
+                    }
+                    failed_step(failed, &cand.id, &e);
+                    crate::model::native::release_models();
+                    continue;
                 }
             };
             let champion = b.champion(&records);
@@ -683,14 +746,21 @@ pub fn run(opts: &RunOptions) -> Result<ClimbOutcome> {
             println!("{}", delta_line(&cand.id, &rec, champion.as_ref()));
             crate::model::native::release_models();
         }
-        if let Some(k) = stage.ensemble_top_k {
-            println!(
-                "ℹ️  {}: climb does not build ensembles of the top {k} yet; fit one with `lemmata ensemble --fit-weights`",
-                stage.name
-            );
+        if let Some(k) = stage.ensemble_top_k
+            && let Some(why) =
+                ensemble_top_k(b, opts, &stage.name, k, started).unwrap_or_else(|e| {
+                    failed_step(failed, &format!("ensemble_top{k}"), &e);
+                    None
+                })
+        {
+            return Ok(ClimbOutcome::Stopped(why));
         }
         for &target in &stage.defer_targets {
-            if let Some(why) = defer_on_champion(&b, opts, target, started)? {
+            let why = defer_on_champion(b, opts, target, started).unwrap_or_else(|e| {
+                failed_step(failed, &format!("defer{:.0}", target * 100.0), &e);
+                None
+            });
+            if let Some(why) = why {
                 return Ok(ClimbOutcome::Stopped(why));
             }
         }
@@ -772,12 +842,17 @@ fn stop_reason(
         .as_ref()
         .map_or(0.0, |m| estimate_secs(m, records, opts.smoke_test));
     if let Some(budget) = opts.budget_usd {
+        // This plan's fine-tunes, and the GPU time its failed attempts took.
         let spent: f64 = records
             .iter()
-            .filter(|r| keys.contains(&r.run_id))
+            .filter(|r| {
+                keys.contains(&r.run_id)
+                    || (r.kind == "climb_failed"
+                        && r.parent_run_id.as_ref().is_some_and(|p| keys.contains(p)))
+            })
             .filter_map(|r| r.training.as_ref())
             .map(|t| t.estimated_train_cost_usd)
-            .sum();
+            .fold(0.0, |total, c| total + c);
         let est = ledger::training_cost_usd(est_secs, &b.plan.rates);
         if spent + est > budget {
             return Some(format!(
@@ -892,6 +967,136 @@ fn delta_line(id: &str, rec: &LedgerRecord, champion: Option<&LedgerRecord>) -> 
             acc * 100.0
         ),
     }
+}
+
+/// A stage-3 ensemble file, which climb writes as `climb/<run id>.json` and records by path.
+fn is_ensemble_file(spec: &str) -> bool {
+    ConsensusEngine::is_ensemble_file(Path::new(spec))
+}
+
+/// An eval candidate's model is there before anything runs: an ensemble file (read when it is
+/// scored), or a model or adapter that resolves.
+fn check_eval_spec(spec: &str) -> Result<()> {
+    if is_ensemble_file(spec) {
+        return Ok(());
+    }
+    ModelSpec::resolve(spec, None).map(drop)
+}
+
+/// The GPU time a failed fine-tune took, kept in the ledger as `climb_failed` so that
+/// `--budget-usd` counts it now and after `--resume`. Never ranked; the candidate runs again.
+fn record_failed_spend(
+    b: &Bench,
+    stage: &str,
+    cand: &Candidate,
+    map: &Map<String, Value>,
+    run_id: &str,
+    secs: f64,
+    e: &anyhow::Error,
+) -> Result<()> {
+    let checkpoint = map.get("checkpoint").and_then(Value::as_str);
+    let mut rec = LedgerRecord::new(
+        "climb_failed",
+        ledger::content_id(&format!("{}_failed", cand.id), &(run_id, secs.to_bits())),
+        checkpoint.unwrap_or_default(),
+    );
+    rec.parent_run_id = Some(run_id.to_string());
+    rec.split_eval = "-".into();
+    rec.config = json!({"stage": stage, "candidate": cand, "error": format!("{e:#}")});
+    rec.training = Some(ledger::LedgerTraining {
+        gpu_name: String::new(),
+        wall_secs: secs,
+        estimated_train_cost_usd: ledger::training_cost_usd(secs, &b.plan.rates),
+    });
+    ledger::append(&b.plan.ledger, &rec)
+}
+
+/// Report a step that failed and keep it for the end of the run; the climb goes on.
+fn failed_step(failed: &mut Vec<String>, name: &str, e: &anyhow::Error) {
+    eprintln!("❌ {name}: {e:#}");
+    failed.push(format!("{name}: {e:#}"));
+}
+
+/// Stage 3: the best `k` single models on val pooled into one ensemble, its weights fit on cal
+/// (on val without one), written beside the fine-tunes and scored on val like a candidate.
+/// Returns why to stop, past `--max-hours`.
+fn ensemble_top_k(
+    b: &Bench,
+    opts: &RunOptions,
+    stage: &str,
+    k: usize,
+    started: Instant,
+) -> Result<Option<String>> {
+    let records = ledger::read(&b.plan.ledger)?;
+    let mut top: Vec<LedgerRecord> = Vec::new();
+    for r in b.ranked(&records) {
+        if top.len() < k
+            && !is_ensemble_file(&r.model_spec)
+            && top.iter().all(|t| t.model_spec != r.model_spec)
+        {
+            top.push(r);
+        }
+    }
+    if top.len() < 2 {
+        println!("ℹ️  Fewer than 2 models scored on val: no ensemble to pool");
+        return Ok(None);
+    }
+    let (items, split, sha) = match &b.cal {
+        Some((cal, sha)) => (cal, "cal", sha),
+        None => (&b.val, "val", &b.val_sha),
+    };
+    let ids: Vec<&str> = top.iter().map(|r| r.run_id.as_str()).collect();
+    let id = format!("ensemble_top{}", top.len());
+    let run_id = ledger::content_id(&id, &(&ids, sha));
+    if records.iter().any(|r| r.run_id == run_id) {
+        println!("⏭  {id}: already in the ledger");
+        return Ok(None);
+    }
+    if let Some(h) = opts.max_hours
+        && started.elapsed().as_secs_f64() > h * 3600.0
+    {
+        return Ok(Some(format!("Stopped before {id}: past --max-hours {h}.")));
+    }
+    println!("\n==> {id}: {}", ids.join(" + "));
+    let members: Vec<String> = top.iter().map(|r| r.model_spec.clone()).collect();
+    let specs = members
+        .iter()
+        .map(|m| ModelSpec::resolve(m, None))
+        .collect::<Result<Vec<_>>>()?;
+    let engine = ConsensusEngine::new(specs);
+    let fit = engine.fit_weights(
+        items,
+        &b.questions,
+        &engine.member_results(items, &b.questions)?,
+    )?;
+    let engine = engine.with_weights(fit.weights.clone())?;
+    let path = b
+        .plan
+        .ledger
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("climb")
+        .join(format!("{run_id}.json"));
+    std::fs::create_dir_all(path.parent().context("climb/ has a parent")?)?;
+    let file = engine.to_file(
+        members,
+        Some(EnsembleFit {
+            file_sha256: sha.clone(),
+            labelled_decisions: fit.labelled_decisions,
+            log_loss: fit.log_loss,
+            equal_weights_log_loss: fit.equal_weights_log_loss,
+        }),
+    );
+    std::fs::write(&path, serde_json::to_string_pretty(&file)?)?;
+    let spec = path.to_string_lossy().into_owned();
+    let mut rec = LedgerRecord::new("climb", &run_id, spec.as_str())
+        .with_report(&b.score(&spec)?, &b.plan.rates);
+    rec.split_sha256 = b.val_sha.clone();
+    rec.config = json!({"stage": stage, "ensemble_of": ids, "weights": fit.weights, "weights_fit_on": split});
+    ledger::append(&b.plan.ledger, &rec)?;
+    println!("{}", delta_line(&id, &rec, b.champion(&records).as_ref()));
+    crate::model::native::release_models();
+    Ok(None)
 }
 
 /// Stage 3: a deferral policy for the champion at `target` accuracy, fit on cal (on val without
@@ -1014,9 +1219,10 @@ pub fn diff(
     Ok((report, fixed))
 }
 
-/// `climb finalize`: the champion (or `run`) against the best other zero-shot baseline on the
-/// test split, with `experiment`'s provenance checks, recorded as `climb_final`. Once per run
-/// and test split, unless `force`.
+/// `climb finalize`: the champion (or `run`, a climb or fine-tune run) against the best other
+/// climb run on val, scored on the test split with `experiment`'s provenance checks and recorded
+/// as `climb_final`. Once per test split, unless `force`: every look after the first is chosen
+/// knowing the first.
 pub fn finalize(
     plan: &Path,
     test: &Path,
@@ -1027,7 +1233,16 @@ pub fn finalize(
     refuse_test_leakage("", &b.plan.split_dir, &b.questions, Some(test))?;
     let records = ledger::read(&b.plan.ledger)?;
     let target = match run {
-        Some(id) => b.record(id)?,
+        Some(id) => {
+            let r = b.record(id)?;
+            if !matches!(r.kind.as_str(), "climb" | "finetune") {
+                bail!(
+                    "{id} is a {} record; finalize scores a climb or fine-tune run",
+                    r.kind
+                );
+            }
+            r
+        }
         None => b
             .champion(&records)
             .context("No run scored on this plan's val split yet: `lemmata climb run` first")?,
@@ -1035,20 +1250,19 @@ pub fn finalize(
     let test_sha = file_sha256_hex(test)?;
     let finals: Vec<&LedgerRecord> = records
         .iter()
-        .filter(|r| {
-            r.kind == "climb_final"
-                && r.parent_run_id.as_deref() == Some(target.run_id.as_str())
-                && r.split_sha256 == test_sha
-        })
+        .filter(|r| r.kind == "climb_final" && r.split_sha256 == test_sha)
         .collect();
-    if let Some(prev) = finals.first()
-        && !force
-    {
+    if !finals.is_empty() && !force {
+        let earlier: Vec<String> = finals
+            .iter()
+            .map(|r| {
+                let of = r.parent_run_id.as_deref().unwrap_or("?");
+                format!("{of} ({} at {})", r.run_id, r.timestamp_utc)
+            })
+            .collect();
         bail!(
-            "{} was already scored on this test split ({} at {}). Scoring it again makes test a split you choose by; pass --force if you must.",
-            target.run_id,
-            prev.run_id,
-            prev.timestamp_utc
+            "This test split was already scored: {}. Scoring again makes test a split you choose by; pass --force if you must.",
+            earlier.join(", ")
         );
     }
     let mut baselines: Vec<LedgerRecord> = records

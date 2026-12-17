@@ -772,10 +772,21 @@ fn ensemble_file_scores_wherever_one_model_does() {
     let report: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
     assert_eq!(report["checkpoint"].as_str(), model.strip_prefix("mock:"));
 
-    // A deferral policy fitted on the ensemble names it, and `defer run --ensemble` accepts it.
+    // A deferral policy fitted on the ensemble names it, as does its ledger record, and
+    // `defer run --ensemble` accepts it.
+    let led = dir.join("ledger.jsonl");
     let fit = ["defer", "fit", "--ensemble", e, "--target-accuracy", "0.2"];
     let val = ["--val-data", data[1], "-s", data[3], "--export-policy", p];
-    ok(&[&fit[..], &val[..]].concat());
+    ok(&[&fit[..], &val[..], &["--ledger", led.to_str().unwrap()]].concat());
+    let recorded: serde_json::Value = serde_json::from_str(
+        std::fs::read_to_string(&led)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recorded["model_spec"].as_str(), Some(e), "{recorded}");
     let fitted: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&policy).unwrap()).unwrap();
     assert_eq!(fitted["checkpoint"].as_str(), model.strip_prefix("mock:"));
@@ -794,6 +805,159 @@ fn ensemble_file_scores_wherever_one_model_does() {
     let both = run(&["classify", "--ensemble", e, "-c", "english", "Refund me"]);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!both.status.success());
+}
+
+#[test]
+fn an_ensemble_scored_on_the_file_its_weights_were_fit_on_is_leakage() {
+    let bin = env!("CARGO_BIN_EXE_lemmata");
+    let dir = std::env::temp_dir().join(format!("lemmata_ens_fit_leak_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let run = |args: &[&str]| {
+        Command::new(bin)
+            .env("LEMMATA_BACKEND", "mock")
+            .env("LEMMATA_CACHE_DIR", dir.join("cache"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let schema = "schema/system1_benchmark_questions.json";
+    let splits = dir.join("splits");
+    let sp = splits.to_str().unwrap();
+    let split = run(&[
+        "dataset",
+        "split",
+        "--file",
+        "data/system1_golden_benchmark.jsonl",
+        "--schema",
+        schema,
+        "--out-dir",
+        sp,
+        "--seed",
+        "42",
+    ]);
+    assert!(
+        split.status.success(),
+        "{}",
+        String::from_utf8_lossy(&split.stderr)
+    );
+    let (test, train, ens) = (
+        splits.join("test.jsonl"),
+        splits.join("train.jsonl"),
+        dir.join("ens.json"),
+    );
+    let (t, e) = (test.to_str().unwrap(), ens.to_str().unwrap());
+    let members = [
+        "ensemble",
+        "-c",
+        "english,deberta-v3",
+        "-s",
+        schema,
+        "--no-ledger",
+    ];
+    let fit = run(&[&members[..], &["--fit-weights", t, "--export-ensemble", e]].concat());
+    assert!(
+        fit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fit.stderr)
+    );
+    let refused = |args: &[&str]| {
+        let out = run(args);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            !out.status.success() && err.contains("weights were fit on"),
+            "{args:?}: {err}"
+        );
+    };
+    refused(&[
+        "experiment",
+        "--candidate",
+        e,
+        "--split-dir",
+        sp,
+        "-s",
+        schema,
+    ]);
+    refused(&["test", "--ensemble", e, "-f", t, "-s", schema]);
+    refused(&[
+        "report",
+        "--ensemble",
+        e,
+        "-f",
+        t,
+        "-s",
+        schema,
+        "-i",
+        "1",
+        "-w",
+        "0",
+    ]);
+    // --allow-leakage runs it, marked as leaked.
+    let out = run(&[
+        "experiment",
+        "--candidate",
+        e,
+        "--split-dir",
+        sp,
+        "-s",
+        schema,
+        "--allow-leakage",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["provenance"]["leakage_detected"], true);
+    // Scoring it on another file is no leak.
+    let other = run(&[
+        "test",
+        "--ensemble",
+        e,
+        "-f",
+        train.to_str().unwrap(),
+        "-s",
+        schema,
+    ]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        other.status.success(),
+        "{}",
+        String::from_utf8_lossy(&other.stderr)
+    );
+}
+
+#[test]
+fn a_candidate_named_by_its_config_file_is_that_model() {
+    // As before ensemble files: a path to a model's file names its directory. Only a file with
+    // ensemble members is an ensemble.
+    let bin = env!("CARGO_BIN_EXE_lemmata");
+    let dir = std::env::temp_dir().join(format!("lemmata_cand_file_{}", std::process::id()));
+    let custom = dir.join("my-laya");
+    std::fs::create_dir_all(&custom).unwrap();
+    std::fs::write(custom.join("rl_agent_config.json"), "{}").unwrap();
+    std::fs::write(custom.join("config.json"), r#"{"vocab_size": 1000}"#).unwrap();
+    let out = Command::new(bin)
+        .env("LEMMATA_BACKEND", "mock")
+        .env("LEMMATA_CACHE_DIR", dir.join("cache"))
+        .args(["experiment", "--base", "english", "--candidate"])
+        .arg(custom.join("config.json"))
+        .args([
+            "-f",
+            "data/system1_golden_benchmark.jsonl",
+            "-s",
+            "schema/system1_benchmark_questions.json",
+        ])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
