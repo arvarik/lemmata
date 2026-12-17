@@ -250,34 +250,30 @@ impl FileSource {
                 let mut final_gt = gt.unwrap_or_default();
                 final_gt.extend(prefixed_gt);
 
+                // A "metadata" object is never model-visible, with or without an explicit "state".
+                let metadata: BTreeMap<_, _> = match map.remove("metadata") {
+                    Some(serde_json::Value::Object(obj)) => obj.into_iter().collect(),
+                    Some(other) => {
+                        map.insert("metadata".to_string(), other);
+                        BTreeMap::new()
+                    }
+                    None => BTreeMap::new(),
+                };
                 // If "state" is explicitly provided, treat this object as a canonical DataItem envelope
-                // and preserve any sibling "metadata" / "source_uri" / "evidence_units" fields cleanly.
+                // and preserve any sibling "source_uri" / "evidence_units" fields cleanly.
                 let mut evidence_units = Vec::new();
-                let (state, metadata, resolved_source) = if let Some(st) = map.remove("state") {
+                let (state, resolved_source) = if let Some(st) = map.remove("state") {
                     evidence_units = map
                         .remove("evidence_units")
                         .and_then(|v| serde_json::from_value(v).ok())
-                        .unwrap_or_default();
-                    let meta = map
-                        .remove("metadata")
-                        .and_then(|v| match v {
-                            serde_json::Value::Object(obj) => {
-                                Some(obj.into_iter().collect::<BTreeMap<_, _>>())
-                            }
-                            _ => None,
-                        })
                         .unwrap_or_default();
                     let src = map
                         .remove("source_uri")
                         .and_then(|v| v.as_str().map(str::to_string))
                         .unwrap_or_else(|| source_uri.to_string());
-                    (st, meta, src)
+                    (st, src)
                 } else {
-                    (
-                        serde_json::Value::Object(map),
-                        BTreeMap::new(),
-                        source_uri.to_string(),
-                    )
+                    (serde_json::Value::Object(map), source_uri.to_string())
                 };
 
                 let mut item = DataItem::new(id, state, resolved_source);

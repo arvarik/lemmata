@@ -477,6 +477,12 @@ pub struct PrepareOptions {
     pub focal_gamma: f64,
     /// `auto`, `on`, or `off`.
     pub grad_checkpointing: String,
+    /// Weight of the task loss against the teacher's soft targets, 0 to 1.
+    pub distill_alpha: f64,
+    /// Distillation temperature, > 0.
+    pub distill_temp: f64,
+    /// Loss weight of a teacher-labelled row (times its confidence), 0 to 1.
+    pub teacher_weight: f64,
     pub cuda: CudaBackend,
     pub seed: u64,
     pub create_tar: bool,
@@ -663,9 +669,123 @@ fn position_limit(dir: &Path) -> Option<usize> {
         .map(|n| n as usize)
 }
 
+/// The index of the option of `q` that `name` names, as train.py reads ground truth: a choice's
+/// key or text, a score level's number, a noul's true/false (yes/no, 1/0).
+fn option_index(q: &Question, name: &str) -> Option<usize> {
+    let n = name.trim().to_lowercase();
+    let rendered = q.render_options();
+    match q.qtype {
+        QuestionType::Choice => rendered.iter().position(|o| {
+            let key = o.split(':').next().unwrap_or(o).trim();
+            o.to_lowercase() == n || key.to_lowercase() == n
+        }),
+        QuestionType::Score => n
+            .parse::<f64>()
+            .ok()
+            .map(f64::round)
+            .filter(|v| *v >= 0.0 && *v < rendered.len() as f64)
+            .map(|v| v as usize),
+        QuestionType::Noul => match n.as_str() {
+            "false" | "no" | "0" => Some(0),
+            "true" | "yes" | "1" => Some(1),
+            _ => None,
+        },
+    }
+}
+
+/// A row a teacher labelled (`metadata.label_source` = `teacher:<provider>:<model>`), not a human.
+pub fn is_teacher_row(item: &DataItem) -> bool {
+    item.metadata
+        .get("label_source")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.split(':').next() == Some("teacher"))
+}
+
+/// Refuse teacher fields train.py cannot use (Interface 1): a confidence outside [0, 1], and
+/// probabilities that name no option or fall outside [0, 1], or, unless multi-label, do not sum to 1.
+fn check_teacher_fields(
+    items: &[DataItem],
+    questions: &BTreeMap<String, Question>,
+    multi_label: bool,
+) -> Result<()> {
+    for item in items {
+        let row = &item.id;
+        let per_question = |field: &str| -> Result<Vec<(&Question, &str, &serde_json::Value)>> {
+            let Some(v) = item.metadata.get(field).filter(|v| !v.is_null()) else {
+                return Ok(Vec::new());
+            };
+            let map = v.as_object().ok_or_else(|| {
+                anyhow!("row {row}: metadata.{field} must be an object {{question_id: ...}}")
+            })?;
+            map.iter()
+                .map(|(qid, v)| match questions.get(qid) {
+                    Some(q) => Ok((q, qid.as_str(), v)),
+                    None => {
+                        bail!("row {row}: {field}.{qid}: '{qid}' is not a question in the schema")
+                    }
+                })
+                .collect()
+        };
+        for (_, qid, c) in per_question("teacher_confidence")? {
+            if !c.as_f64().is_some_and(|c| (0.0..=1.0).contains(&c)) {
+                bail!("row {row}: teacher_confidence.{qid} must be in [0, 1], not {c}");
+            }
+        }
+        for (q, qid, dist) in per_question("teacher_probs")? {
+            let dist = dist.as_object().ok_or_else(|| {
+                anyhow!("row {row}: teacher_probs.{qid} must be an object {{option: probability}}")
+            })?;
+            let mut seen = BTreeSet::new();
+            let mut sum = 0.0;
+            for (name, p) in dist {
+                let i = option_index(q, name).ok_or_else(|| {
+                    anyhow!(
+                        "row {row}: teacher_probs.{qid}: '{name}' is not an option of '{qid}' (options: {})",
+                        q.render_options().join(" | ")
+                    )
+                })?;
+                if !seen.insert(i) {
+                    bail!("row {row}: teacher_probs.{qid} names option '{name}' twice");
+                }
+                let p = p
+                    .as_f64()
+                    .filter(|p| (0.0..=1.0).contains(p))
+                    .ok_or_else(|| {
+                        anyhow!("row {row}: teacher_probs.{qid}.{name} must be in [0, 1], not {p}")
+                    })?;
+                sum += p;
+            }
+            let multi = multi_label && q.qtype == QuestionType::Choice;
+            if !multi && (sum - 1.0).abs() > 1e-3 {
+                bail!("row {row}: teacher_probs.{qid} sums to {sum}, not 1");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Val, cal, and test hold gold labels only: refuse `path` when it holds teacher-labelled rows.
+fn refuse_teacher_rows(path: &Path, items: &[DataItem]) -> Result<()> {
+    let ids: Vec<&str> = items
+        .iter()
+        .filter(|it| is_teacher_row(it))
+        .map(|it| it.id.as_str())
+        .collect();
+    if !ids.is_empty() {
+        bail!(
+            "{} holds {} teacher-labelled row(s) ({}{}): val, cal, and test take gold labels only, so teacher rows go in train",
+            path.display(),
+            ids.len(),
+            ids[..ids.len().min(10)].join(", "),
+            if ids.len() > 10 { ", ..." } else { "" }
+        );
+    }
+    Ok(())
+}
+
 /// `--class-weights` as the bundle records it: `"auto"`, `"none"`, or the
-/// `{question_id: {option: weight}}` object (from a file or inline), each option named as train.py
-/// reads ground truth: a choice's key or text, a score level's number, a noul's true/false.
+/// `{question_id: {option: weight}}` object (from a file or inline), each option named as
+/// [`option_index`] reads it.
 fn parse_class_weights(
     spec: &str,
     questions: &BTreeMap<String, Question>,
@@ -692,25 +812,11 @@ fn parse_class_weights(
         let options = options.as_object().ok_or_else(|| {
             anyhow!("--class-weights: '{qid}' needs an object {{option: weight}}")
         })?;
-        let rendered = q.render_options();
         for (name, w) in options {
-            let n = name.trim().to_lowercase();
-            let known = match q.qtype {
-                QuestionType::Choice => rendered.iter().any(|o| {
-                    let key = o.split(':').next().unwrap_or(o).trim();
-                    o.to_lowercase() == n || key.to_lowercase() == n
-                }),
-                QuestionType::Score => n
-                    .parse::<f64>()
-                    .is_ok_and(|v| v.round() >= 0.0 && v.round() < rendered.len() as f64),
-                QuestionType::Noul => {
-                    matches!(n.as_str(), "true" | "false" | "yes" | "no" | "1" | "0")
-                }
-            };
-            if !known {
+            if option_index(q, name).is_none() {
                 bail!(
                     "--class-weights: '{name}' is not an option of '{qid}' (options: {})",
-                    rendered.join(" | ")
+                    q.render_options().join(" | ")
                 );
             }
             if !w.as_f64().is_some_and(|w| w.is_finite() && w >= 0.0) {
@@ -814,6 +920,18 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         );
     }
     let class_weights = parse_class_weights(&opts.class_weights, &questions)?;
+    if !(0.0..=1.0).contains(&opts.distill_alpha) {
+        bail!("--distill-alpha must be 0 to 1, not {}", opts.distill_alpha);
+    }
+    if !(opts.distill_temp.is_finite() && opts.distill_temp > 0.0) {
+        bail!("--distill-temp must be > 0, not {}", opts.distill_temp);
+    }
+    if !(0.0..=1.0).contains(&opts.teacher_weight) {
+        bail!(
+            "--teacher-weight must be 0 to 1, not {}",
+            opts.teacher_weight
+        );
+    }
 
     let mut warnings = Vec::new();
     for (qid, q) in &questions {
@@ -912,6 +1030,11 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
     if val_items.is_empty() {
         bail!("Validation split {} is empty", val_src.display());
     }
+    check_teacher_fields(&train_items, &questions, opts.multi_label)?;
+    refuse_teacher_rows(&val_src, &val_items)?;
+    if let (Some(path), Some(items)) = (&cal_src, &cal_items) {
+        refuse_teacher_rows(path, items)?;
+    }
 
     // Verify ground-truth presence across schema questions
     let count_labeled = |items: &[DataItem]| -> usize {
@@ -988,6 +1111,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
             Ok(())
         };
         let test_items = FileSource::new(ts).read_items()?;
+        refuse_teacher_rows(ts, &test_items)?;
         check(&test_items)?;
         if transformed {
             check(&prepare_items(test_items)?)?;
@@ -1165,6 +1289,9 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
             "class_weights": class_weights,
             "focal_gamma": opts.focal_gamma,
             "grad_checkpointing": opts.grad_checkpointing,
+            "distill_alpha": opts.distill_alpha,
+            "distill_temp": opts.distill_temp,
+            "teacher_weight": opts.teacher_weight,
         }),
         chunking: serde_json::json!({
             "strategy": opts.chunk_strategy.as_str(),

@@ -1905,6 +1905,19 @@ pub struct FinetunePrepareArgs {
     #[arg(long, default_value = "auto", value_parser = ["auto", "on", "off"])]
     pub grad_checkpointing: String,
 
+    /// On rows with teacher probabilities, the weight of the task loss against the teacher's
+    /// soft targets (0 to 1; the rest is `T^2 * KL(teacher || student)` at `--distill-temp`)
+    #[arg(long, default_value_t = 0.5)]
+    pub distill_alpha: f64,
+
+    /// Distillation temperature `T` (> 0)
+    #[arg(long, default_value_t = 2.0)]
+    pub distill_temp: f64,
+
+    /// Loss weight of a teacher-labelled row, times its `teacher_confidence` (0 to 1; gold rows weigh 1)
+    #[arg(long, default_value_t = 0.7)]
+    pub teacher_weight: f64,
+
     /// Fine-tuning adaptation strategy: `lora` (rsLoRA), `dora`, or `full`
     #[arg(long, default_value = "lora")]
     pub method: String,
