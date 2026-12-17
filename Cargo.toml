@@ -1,6 +1,6 @@
 [package]
 name = "lemmata"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.89.0"
 authors = ["Lemmata Developers"]
@@ -30,11 +30,23 @@ tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-
 sha2 = "0.11.3"
 hmac = "0.13.0"
 
+# `finetune run` passes SIGTERM on to train.py. libc is already in the dependency tree.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 # On macOS, Accelerate runs candle's CPU matrix multiplies, and Metal runs models on the GPU.
 [target.'cfg(target_os = "macos")'.dependencies]
 candle-core = { version = "0.11.1", features = ["accelerate", "metal"] }
 candle-nn = { version = "0.11.1", features = ["accelerate", "metal"] }
 candle-transformers = { version = "0.11.1", features = ["accelerate", "metal"] }
+
+# The CUDA build: `RUSTFLAGS="--cfg lemmata_cuda" cargo build --release` with the CUDA 12 toolkit
+# (see .github/cuda12-build.sh). A cfg, not a feature, because `--all-features` would then need
+# nvcc everywhere; Cargo.lock still pins these crates, so `cargo audit` covers them.
+[target.'cfg(lemmata_cuda)'.dependencies]
+candle-core = { version = "0.11.1", features = ["cuda"] }
+candle-nn = { version = "0.11.1", features = ["cuda"] }
+candle-transformers = { version = "0.11.1", features = ["cuda"] }
 
 [lib]
 name = "lemmata"

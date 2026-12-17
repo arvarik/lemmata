@@ -31,7 +31,7 @@ Latency and accuracy figures above are Convai's own measurements on a Tesla T4, 
 
 ### Inference backends
 
-lemmata runs every checkpoint's real weights natively with [candle](https://github.com/huggingface/candle). On macOS it runs models on the Metal GPU, and does CPU matrix math through Apple's Accelerate framework. Linux runs on the CPU. `tests/native_probe_test.rs` fits a probe and classifies through it. `tests/native_robustness_test.rs` checks every installed model's answers on hostile inputs (empty, mask tokens, control characters, mixed scripts, very long text). `tests/native_consistency_test.rs` checks that answers do not change across repeated calls, batch and single calls, a question asked alone or with others, chunk strategies on short text, and (for NLI) option order. Parity tests compare each port with its Python reference: `tests/native_parity_test.rs` (Laya against the upstream code, NLI models against `transformers`), `tests/eurobert_parity_test.rs`, and `tests/neobert_parity_test.rs` (against the models' own `trust_remote_code` files).
+lemmata runs every checkpoint's real weights natively with [candle](https://github.com/huggingface/candle). On macOS it runs models on the Metal GPU, and does CPU matrix math through Apple's Accelerate framework. Linux runs on the CPU, or on an NVIDIA GPU with the CUDA 12 build. `tests/native_probe_test.rs` fits a probe and classifies through it. `tests/native_robustness_test.rs` checks every installed model's answers on hostile inputs (empty, mask tokens, control characters, mixed scripts, very long text). `tests/native_consistency_test.rs` checks that answers do not change across repeated calls, batch and single calls, a question asked alone or with others, chunk strategies on short text, and (for NLI) option order. Parity tests compare each port with its Python reference: `tests/native_parity_test.rs` (Laya against the upstream code, NLI models against `transformers`), `tests/eurobert_parity_test.rs`, and `tests/neobert_parity_test.rs` (against the models' own `trust_remote_code` files).
 
 | `--backend` (or `LEMMATA_BACKEND`) | Behavior |
 |---|---|
@@ -43,11 +43,12 @@ Every mock result has a `mock:` model id, so simulated decisions cannot pass for
 
 | `--device` (or `LEMMATA_DEVICE`) | Behavior |
 |---|---|
-| `auto` (default) | The Metal GPU when one is present (macOS), otherwise the CPU |
+| `auto` (default) | The Metal GPU (macOS), else an NVIDIA GPU (CUDA build), else the CPU |
 | `cpu` | The CPU |
 | `metal` | The Metal GPU. Fails when none is present |
+| `cuda` | An NVIDIA GPU (`LEMMATA_CUDA_ORDINAL` picks one, default 0). Fails without the CUDA 12 build or a GPU |
 
-On the GPU, batch commands classify items in order, because calls from many threads only queue on one GPU. On the CPU they run in parallel. Latency for one item with 3 questions, and the peak memory of the process (`lemmata --device cpu bench -m <ckpt> --iterations 5 --warmup 2`, and the same with `--device metal`, on `data/customer_support.jsonl`, Apple M5 Pro, peak memory from `/usr/bin/time -l`):
+`lemmata info` prints the device in use. On a GPU, batch commands classify items in order, because calls from many threads only queue on one GPU. On the CPU they run in parallel. `--gpu-batch N` (or `LEMMATA_GPU_BATCH`) scores N items in one batched forward call on a GPU instead; each item's `latency_ms` is then its share of its batch. Batched scores match single-item scores (the largest probability difference on 96 items was 1e-4 on Metal), but on Apple Metal batches of 16 ran 18–22% slower than single items, so the default is 1. Measure before raising it. Latency for one item with 3 questions, and the peak memory of the process (`lemmata --device cpu bench -m <ckpt> --iterations 5 --warmup 2`, and the same with `--device metal`, on `data/customer_support.jsonl`, Apple M5 Pro, peak memory from `/usr/bin/time -l`):
 
 | Checkpoint | CPU p50 / p95 | CPU peak memory | Metal p50 / p95 | Metal peak memory |
 |---|---|---|---|---|
@@ -129,6 +130,10 @@ The glibc build needs glibc 2.18 or newer, and on x86_64 it runs CPU inference a
 ```bash
 curl -fsSL https://raw.githubusercontent.com/arvarik/lemmata/main/install.sh | LEMMATA_TARGET="$(uname -m)-unknown-linux-gnu" sh
 ```
+On x86_64 Linux with an NVIDIA driver 560 or newer and the CUDA 12 runtime libraries (`libcudart.so.12`), the installer picks the CUDA 12 build, which runs models on the GPU. Its kernels are compiled for the GPU when first loaded, so it runs on T4, A10G, L4, L40S, A100, H100, and newer. The AWS Deep Learning AMIs have both. On other hosts, install the CUDA 12 runtime libraries (such as the `cuda-libraries-12-6` package from NVIDIA's repository) next to the driver. When the host is missing either, or the CUDA build cannot load its libraries, the installer says why and installs the musl build. `LEMMATA_CUDA=1` requires the CUDA build, and `LEMMATA_CUDA=0` skips it:
+```bash
+curl -fsSL https://raw.githubusercontent.com/arvarik/lemmata/main/install.sh | LEMMATA_CUDA=1 sh
+```
 
 ### 2. Via `cargo binstall` (Fast Prebuilt Binary)
 The crates.io name `lemmata` belongs to an unrelated project, so point binstall at this repository:
@@ -157,6 +162,10 @@ git clone https://github.com/arvarik/lemmata.git
 cd lemmata
 cargo build --release
 cp target/release/lemmata /usr/local/bin/
+```
+For the CUDA build, on Linux with the CUDA 12 toolkit (`nvcc`), set the compute capability of the oldest GPU it should run on:
+```bash
+CUDA_COMPUTE_CAP=75 RUSTFLAGS="--cfg lemmata_cuda" cargo build --release
 ```
 
 ### 🐚 Shell Auto-Completions
@@ -534,6 +543,19 @@ lemmata finetune verify --artifact runs/ft_v1/artifacts --split-dir splits --sch
 # 4. Run zero-overhead native PEFT inference directly, or merge into a standalone local checkpoint
 lemmata classify -c english --adapter runs/ft_v1/artifacts "Charged twice on invoice #4411" --schema schema/questions.json
 lemmata finetune merge --adapter runs/ft_v1/artifacts --output models/laya-ft-v1
+```
+
+#### On the GPU host itself (`lemmata gpu`, `lemmata finetune run`)
+
+`gpu doctor` reports the GPUs, the driver, whether this lemmata build can use CUDA, `uv`, the Hugging Face CLI and login, free disk space, a fast scratch disk (such as `/opt/dlami/nvme`), and the EC2 instance type and Spot status. It suggests a precision, CUDA wheels, and a batch size for training. `gpu setup` installs `uv` when missing, writes `.env.lemmata` with the Hugging Face, `uv`, and lemmata caches on the scratch disk, and downloads the PyTorch wheels once (`--no-warm-uv` skips that).
+
+`finetune run` takes the `finetune prepare` options and trains in one step: it prepares the bundle, picks the CUDA wheels from the GPU it finds (`--cuda` overrides), reuses the base weights in `models/`, streams `uv run train.py`, and runs the five-layer verification on the artifact. Ctrl-C, a `SIGTERM`, or a dropped SSH session makes `train.py` save a checkpoint; run long jobs in `tmux` anyway, so their output stays visible. After a Spot interruption it exits 75 and prints the command to resume (the same command with `--resume`). With `--s3-backup s3://bucket/prefix` the checkpoints are copied there, and on a new instance the resume command restores them first.
+
+```bash
+lemmata gpu doctor
+lemmata gpu setup
+. ./.env.lemmata
+lemmata finetune run --split-dir splits --schema schema/questions.json -c english --out runs/ft_v1 --auto-eval
 ```
 
 ### 23. Paired Base-vs-Candidate Experimentation (`lemmata experiment`)

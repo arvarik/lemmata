@@ -73,6 +73,16 @@ jobs:
 
   # Builds and packages the static musl binary exactly as release.yml does, then installs it through
   # install.sh from a local mirror, so a broken installer or a dynamic binary fails before a tag.
+  cuda-build:
+    name: CUDA 12 build (x86_64 Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build with CUDA and check what the binary links
+        run: sh .github/cuda12-build.sh
+
   release-smoke:
     name: Release smoke (static musl + install.sh)
     runs-on: ubuntu-latest
@@ -177,3 +187,46 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Pick the CUDA build on an NVIDIA host, and fall back when it cannot run
+        run: |
+          set -eu
+          mirror="$RUNNER_TEMP/cuda-mirror"
+          fake="$RUNNER_TEMP/fake-nvidia"
+          mkdir -p "$mirror" "$fake/pkg"
+          cp "lemmata-${TARGET}.tar.gz" "lemmata-${TARGET}.sha256" "$mirror/"
+          # An NVIDIA host: driver 570 and the CUDA 12 runtime.
+          printf '#!/bin/sh\necho 570.133.20\n' > "$fake/nvidia-smi"
+          printf '#!/bin/sh\necho "libcudart.so.12 (libc6,x86-64) => /usr/local/cuda/lib64/libcudart.so.12"\n' > "$fake/ldconfig"
+          chmod +x "$fake/nvidia-smi" "$fake/ldconfig"
+          cuda=lemmata-x86_64-unknown-linux-gnu-cuda12
+          publish_cuda() {
+            printf '#!/bin/sh\n%s\n' "$1" > "$fake/pkg/lemmata"
+            chmod +x "$fake/pkg/lemmata"
+            tar -C "$fake/pkg" -czf "$mirror/$cuda.tar.gz" lemmata
+            (cd "$mirror" && sha256sum "$cuda.tar.gz" > "$cuda.sha256")
+          }
+          python3 -m http.server 8766 --bind 127.0.0.1 --directory "$mirror" >/dev/null 2>&1 &
+          for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:8766/ >/dev/null && break; sleep 0.2; done
+          export LEMMATA_DOWNLOAD_BASE=http://127.0.0.1:8766 PATH="$fake:$PATH"
+
+          # A CUDA build that runs is installed.
+          publish_cuda 'echo "lemmata cuda"'
+          BIN_DIR="$RUNNER_TEMP/cuda" sh install.sh
+          test "$("$RUNNER_TEMP/cuda/lemmata" --version)" = "lemmata cuda"
+
+          # One that cannot load its libraries gives way to the musl build, unless LEMMATA_CUDA=1.
+          publish_cuda 'echo "libcublas.so.12: cannot open shared object file" >&2; exit 127'
+          BIN_DIR="$RUNNER_TEMP/fallback" sh install.sh
+          "$RUNNER_TEMP/fallback/lemmata" --version | grep -q "^lemmata [0-9]"
+          if BIN_DIR="$RUNNER_TEMP/strict" LEMMATA_CUDA=1 sh install.sh; then
+            echo "::error::LEMMATA_CUDA=1 installed a CUDA build that does not run"
+            exit 1
+          fi
+          test ! -e "$RUNNER_TEMP/strict/lemmata"
+
+          # An NVIDIA host whose driver is too old gets the musl build, and is told why.
+          printf '#!/bin/sh\necho 550.54.15\n' > "$fake/nvidia-smi"
+          BIN_DIR="$RUNNER_TEMP/old-driver" sh install.sh 2>&1 | tee "$RUNNER_TEMP/old-driver.log"
+          grep -q "driver 550.54.15 is too old" "$RUNNER_TEMP/old-driver.log"
+          "$RUNNER_TEMP/old-driver/lemmata" --version | grep -q "^lemmata [0-9]"

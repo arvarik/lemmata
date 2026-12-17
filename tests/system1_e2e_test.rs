@@ -249,7 +249,7 @@ fn test_ensemble_disagreement_and_checkpoint_verification() {
     assert!(res[0].questions["dept"].disagreement > 0.0);
 
     let dl = Downloader {
-        cli_binary: "hf".into(),
+        cli: lemmata::model::HfCli::named("hf"),
     };
     let laya_dir = Path::new("models/laya");
     if laya_dir.exists() {
@@ -327,7 +327,7 @@ fn test_multi_model_system1_golden_benchmark_and_local_checkpoints() {
 
     // 4. Verify local checkpoints and safetensors headers when downloaded on disk
     let dl = Downloader {
-        cli_binary: "hf".into(),
+        cli: lemmata::model::HfCli::named("hf"),
     };
     for ckpt in [
         Checkpoint::ModernBertZeroShot,

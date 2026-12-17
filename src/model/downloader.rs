@@ -1,49 +1,91 @@
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use super::checkpoint::Checkpoint;
 
-pub struct Downloader {
-    pub cli_binary: String,
+/// How lemmata runs the Hugging Face CLI: `hf`, else `huggingface-cli`, else
+/// `uvx --from huggingface_hub hf`, which needs no global install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HfCli {
+    /// The program, then the arguments that come before the subcommand.
+    pub argv: Vec<String>,
 }
 
-impl Downloader {
-    /// Detect whether `hf` or `huggingface-cli` is installed and available in PATH.
+impl HfCli {
+    /// The first Hugging Face CLI that runs from `PATH`.
     pub fn detect() -> Result<Self> {
-        if Self::check_binary("hf") {
-            Ok(Self {
-                cli_binary: "hf".to_string(),
-            })
-        } else if Self::check_binary("huggingface-cli") {
-            Ok(Self {
-                cli_binary: "huggingface-cli".to_string(),
-            })
-        } else {
-            bail!(
-                "Neither `hf` nor `huggingface-cli` was found in PATH.\n\
-                 Install the Hugging Face CLI via:\n\
-                   brew install huggingface-cli\n\
-                 or:\n\
+        Self::detect_with(|probe| {
+            Command::new(probe[0])
+                .args(&probe[1..])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+    }
+
+    /// `detect`, with `runs` saying whether a probe command succeeds.
+    pub fn detect_with(runs: impl Fn(&[&str]) -> bool) -> Result<Self> {
+        // uvx fetches huggingface_hub on first use, so the probe only checks that uvx runs.
+        let candidates: [(&[&str], &[&str]); 3] = [
+            (&["hf", "--help"], &["hf"]),
+            (&["huggingface-cli", "--help"], &["huggingface-cli"]),
+            (
+                &["uvx", "--version"],
+                &["uvx", "--from", "huggingface_hub", "hf"],
+            ),
+        ];
+        match candidates.into_iter().find(|(probe, _)| runs(probe)) {
+            Some((_, argv)) => Ok(Self {
+                argv: argv.iter().map(|a| a.to_string()).collect(),
+            }),
+            None => bail!(
+                "No Hugging Face CLI found: neither `hf`, `huggingface-cli`, nor `uvx` is in PATH.\n\
+                 Install uv (lemmata then runs `uvx --from huggingface_hub hf`):\n\
+                   curl -LsSf https://astral.sh/uv/install.sh | sh\n\
+                 or the CLI itself:\n\
                    pip install -U huggingface_hub"
-            );
+            ),
         }
     }
 
-    fn check_binary(bin: &str) -> bool {
-        Command::new(bin)
-            .arg("--help")
-            .output()
-            .map(|out| out.status.success())
-            .unwrap_or(false)
+    /// A CLI that is assumed to be installed, such as `hf`.
+    pub fn named(bin: &str) -> Self {
+        Self {
+            argv: vec![bin.to_string()],
+        }
+    }
+
+    /// A `Command` that runs the CLI, ready for a subcommand.
+    pub fn command(&self) -> Command {
+        let mut cmd = Command::new(&self.argv[0]);
+        cmd.args(&self.argv[1..]);
+        cmd
+    }
+}
+
+impl std::fmt::Display for HfCli {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.argv.join(" "))
+    }
+}
+
+pub struct Downloader {
+    pub cli: HfCli,
+}
+
+impl Downloader {
+    /// Use the first Hugging Face CLI that runs (see [`HfCli::detect`]).
+    pub fn detect() -> Result<Self> {
+        Ok(Self {
+            cli: HfCli::detect()?,
+        })
     }
 
     /// Check if the user is authenticated in Hugging Face CLI.
     pub fn check_auth(&self) -> Option<String> {
-        let output = Command::new(&self.cli_binary)
-            .args(["auth", "whoami"])
-            .output()
-            .ok()?;
+        let output = self.cli.command().args(["auth", "whoami"]).output().ok()?;
 
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -97,7 +139,7 @@ impl Downloader {
             println!("\n[DRY RUN] Would execute command:");
             println!(
                 "   {} download {} --local-dir {} --exclude \"onnx/*\" --exclude \"*.bin\"",
-                self.cli_binary, repo_id, target_str
+                self.cli, repo_id, target_str
             );
             return Ok(());
         }
@@ -105,8 +147,8 @@ impl Downloader {
         std::fs::create_dir_all(&effective_dir)
             .with_context(|| format!("Failed to create directory: {}", target_str))?;
 
-        println!("\n📥 Downloading model files via {}...", self.cli_binary);
-        let mut cmd = Command::new(&self.cli_binary);
+        println!("\n📥 Downloading model files via {}...", self.cli);
+        let mut cmd = self.cli.command();
         cmd.args([
             "download",
             repo_id,
@@ -124,7 +166,7 @@ impl Downloader {
 
         let status = cmd
             .status()
-            .with_context(|| format!("Failed to execute {} download", self.cli_binary))?;
+            .with_context(|| format!("Failed to execute {} download", self.cli))?;
 
         if !status.success() {
             bail!(
@@ -247,4 +289,34 @@ pub struct VerificationReport {
     pub is_valid: bool,
     pub found: Vec<(String, u64)>,
     pub missing: Vec<String>,
+}
+
+#[cfg(test)]
+mod hf_cli_tests {
+    use super::HfCli;
+
+    fn found(installed: &[&str]) -> anyhow::Result<HfCli> {
+        HfCli::detect_with(|probe| installed.contains(&probe[0]))
+    }
+
+    #[test]
+    fn hf_cli_prefers_hf_then_huggingface_cli_then_uvx() {
+        let argv = |cli: HfCli| cli.argv;
+        assert_eq!(
+            argv(found(&["hf", "huggingface-cli", "uvx"]).unwrap()),
+            ["hf"]
+        );
+        assert_eq!(
+            argv(found(&["huggingface-cli", "uvx"]).unwrap()),
+            ["huggingface-cli"]
+        );
+        let uvx = found(&["uvx"]).unwrap();
+        assert_eq!(uvx.argv, ["uvx", "--from", "huggingface_hub", "hf"]);
+        assert_eq!(uvx.to_string(), "uvx --from huggingface_hub hf");
+        let cmd = uvx.command();
+        assert_eq!(cmd.get_program(), "uvx");
+        assert_eq!(cmd.get_args().count(), 3);
+        let err = found(&[]).unwrap_err().to_string();
+        assert!(err.contains("astral.sh/uv/install.sh"), "{err}");
+    }
 }

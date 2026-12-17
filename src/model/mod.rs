@@ -18,7 +18,7 @@ pub use adapter::{
 };
 pub use checkpoint::{Checkpoint, DecisionModel};
 pub use chunking::{ChunkStrategy, chunk_text_for_window, pool_window_logits};
-pub use downloader::{Downloader, VerificationReport};
+pub use downloader::{Downloader, HfCli, VerificationReport};
 pub use head_dispatch::{
     HeadParadigm, head_paradigm_for, render_mlm_verbalizer_prompt, render_nli_hypothesis,
     score_head_paradigm_adjustment,

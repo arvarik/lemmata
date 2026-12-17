@@ -389,12 +389,21 @@ class InterruptionMonitor:
 
     def _install_signals(self) -> None:
         def _handler(signum: int, _frame: Any) -> None:
+            if signum == getattr(signal, "SIGHUP", None):
+                # The terminal hung up (a dropped SSH session): printing to it would now fail,
+                # so output goes nowhere, and training stops at a checkpoint as on Spot.
+                devnull = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(devnull, 1)
+                os.dup2(devnull, 2)
             sig_name = signal.Signals(signum).name
             self.reason = f"signal:{sig_name}"
             self.stop_event.set()
 
         signal.signal(signal.SIGTERM, _handler)
         signal.signal(signal.SIGINT, _handler)
+        # Under nohup, hangups stay ignored.
+        if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+            signal.signal(signal.SIGHUP, _handler)
 
     def _fetch_imdsv2_token(self) -> str | None:
         req = urllib.request.Request(
@@ -843,6 +852,7 @@ def run_training(args: argparse.Namespace) -> int:
         device = torch.device("cuda:0")
         props = torch.cuda.get_device_properties(0)
         gpu_name = props.name
+        driver_ver = nvidia_driver_version()
         vram_gb = round(props.total_memory / (1024**3), 2)
         cap = torch.cuda.get_device_capability(0)
         torch.backends.cuda.matmul.allow_tf32 = cap >= (8, 0)
@@ -1588,6 +1598,13 @@ def run_training(args: argparse.Namespace) -> int:
         resume_batch_idx = int(st["batch_idx"])
         global_step = int(st["global_step"])
         best_val_nll = float(st["best_val_nll"])
+        print(f"Resuming from {last_ckpt}: epoch {start_epoch}, step {global_step}", flush=True)
+    elif args.resume:
+        print(
+            f"WARNING: --resume found no checkpoint in {last_ckpt}; training starts from scratch.",
+            file=sys.stderr,
+            flush=True,
+        )
 
     val_pre_metrics, _ = evaluate_examples(val_examples)
     best_val_metrics = dict(val_pre_metrics)
@@ -1880,6 +1897,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Validate bundle digests, schema options, and leakage filter using Python stdlib only",
     )
     p.add_argument("--cpu", action="store_true", help="Force CPU execution")
+    p.add_argument(
+        "--check-cuda",
+        action="store_true",
+        help="Check that PyTorch can use the first CUDA GPU, then exit",
+    )
     p.add_argument("--merge-full", action="store_true", help="Also emit merged model.safetensors")
     p.add_argument("--eval-steps", type=int, default=0, help="Validation interval in steps")
     p.add_argument("--patience", type=int, default=3, help="Early stopping patience on val_nll")
@@ -1891,9 +1913,41 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return p
 
 
+def nvidia_driver_version() -> str:
+    """The NVIDIA driver version from `nvidia-smi`, or "n/a" when it cannot be read."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return "n/a"
+    return out.strip().splitlines()[0].strip() if out.strip() else "n/a"
+
+
+def check_cuda() -> int:
+    """Allocate on the first CUDA GPU and report it (`lemmata gpu setup` runs this)."""
+    import torch
+
+    if not torch.cuda.is_available():
+        print(f"PyTorch {torch.__version__} sees no CUDA GPU.", file=sys.stderr)
+        return 1
+    total = torch.ones(1024, device="cuda:0").sum().item()
+    print(
+        f"PyTorch {torch.__version__} (CUDA {torch.version.cuda}) runs on "
+        f"{torch.cuda.get_device_name(0)}, driver {nvidia_driver_version()} (sum {total:.0f})"
+    )
+    return 0 if total == 1024 else 1
+
+
 def main() -> int:
     parser = build_arg_parser()
     args = parser.parse_args()
+    if args.check_cuda:
+        return check_cuda()
     if args.dry_validate:
         out_art = Path(args.artifacts_dir) if args.artifacts_dir else None
         return run_dry_validate(Path(args.bundle_dir), out_art)

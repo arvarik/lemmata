@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -42,12 +42,35 @@ pub enum Backend {
 /// Where native models run.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceChoice {
-    /// The Metal GPU when one is present (macOS), otherwise the CPU
+    /// The Metal GPU (macOS), else an NVIDIA GPU (CUDA build), else the CPU
     Auto,
     /// The CPU
     Cpu,
     /// The Metal GPU. Fails when none is present
     Metal,
+    /// An NVIDIA GPU (`LEMMATA_CUDA_ORDINAL` picks one, default 0). Needs the CUDA build
+    Cuda,
+}
+
+/// What to say when this build has no CUDA support. The CUDA build exists for x86_64 Linux only.
+pub const NO_CUDA: &str = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    "this lemmata build has no CUDA support. Install the CUDA build with: curl -fsSL https://raw.githubusercontent.com/arvarik/lemmata/main/install.sh | LEMMATA_CUDA=1 sh"
+} else {
+    "this lemmata build has no CUDA support; the CUDA build is for x86_64 Linux only"
+};
+
+fn cuda_device() -> Result<Device> {
+    if !candle_core::utils::cuda_is_available() {
+        bail!("{NO_CUDA}");
+    }
+    let ordinal = match std::env::var("LEMMATA_CUDA_ORDINAL") {
+        Ok(v) => v
+            .trim()
+            .parse()
+            .with_context(|| format!("LEMMATA_CUDA_ORDINAL={v} is not a GPU index"))?,
+        Err(_) => 0,
+    };
+    Device::new_cuda(ordinal).map_err(|e| anyhow!("no CUDA GPU {ordinal}: {e}"))
 }
 
 static BACKEND: AtomicU8 = AtomicU8::new(Backend::Mock as u8);
@@ -74,9 +97,69 @@ pub fn device() -> Result<Device> {
     let device = match choice.unwrap_or(DeviceChoice::Cpu) {
         DeviceChoice::Cpu => Device::Cpu,
         DeviceChoice::Metal => metal()?,
-        DeviceChoice::Auto => metal().unwrap_or(Device::Cpu),
+        DeviceChoice::Cuda => cuda_device()?,
+        DeviceChoice::Auto => metal().or_else(|_| cuda_device()).unwrap_or(Device::Cpu),
     };
     Ok(DEVICE.get_or_init(|| device).clone())
+}
+
+/// The device native models run on, for output: `CUDA:0`, `Metal`, or `CPU`.
+pub fn device_label() -> String {
+    use candle_core::DeviceLocation;
+    if backend() == Backend::Mock {
+        return "none (mock backend)".into();
+    }
+    match device().map(|d| d.location()) {
+        Ok(DeviceLocation::Cuda { gpu_id }) => format!("CUDA:{gpu_id}"),
+        Ok(DeviceLocation::Metal { .. }) => "Metal".into(),
+        Ok(DeviceLocation::Cpu) => "CPU".into(),
+        Err(e) => format!("unavailable ({e})"),
+    }
+}
+
+static BATCH_SIZE: AtomicUsize = AtomicUsize::new(DEFAULT_BATCH_SIZE);
+/// One item at a time: on Apple Metal, batches of 16 ran 18-22% slower than single items.
+pub const DEFAULT_BATCH_SIZE: usize = 1;
+
+/// How many items a GPU scores in one batch (`--gpu-batch`). The CPU scores items in parallel.
+pub fn set_batch_size(n: usize) {
+    BATCH_SIZE.store(n.max(1), Ordering::Relaxed);
+}
+
+pub fn batch_size() -> usize {
+    BATCH_SIZE.load(Ordering::Relaxed)
+}
+
+/// Padded tokens one forward pass may hold. Larger batches run in several passes, so memory
+/// grows with this budget rather than with the batch size.
+const MAX_PASS_TOKENS: usize = 16 * 1024;
+
+/// `run` over `seqs` in groups that keep `count x longest` under MAX_PASS_TOKENS. Groups are
+/// cut from the sequences sorted by length, so a pass pads little. Results keep input order.
+fn in_passes<S: Clone, R>(
+    seqs: &[S],
+    len: impl Fn(&S) -> usize,
+    mut run: impl FnMut(&[S]) -> Result<Vec<R>>,
+) -> Result<Vec<R>> {
+    let mut order: Vec<usize> = (0..seqs.len()).collect();
+    order.sort_by_key(|&i| len(&seqs[i]));
+    let mut out: Vec<Option<R>> = (0..seqs.len()).map(|_| None).collect();
+    let mut start = 0;
+    while start < order.len() {
+        let mut end = start + 1;
+        // Sorted ascending, so the sequence being added is the longest of its pass.
+        while end < order.len() && (end - start + 1) * len(&seqs[order[end]]) <= MAX_PASS_TOKENS {
+            end += 1;
+        }
+        let pass: Vec<S> = order[start..end].iter().map(|&i| seqs[i].clone()).collect();
+        for (&i, r) in order[start..end].iter().zip(run(&pass)?) {
+            out[i] = Some(r);
+        }
+        start = end;
+    }
+    out.into_iter()
+        .map(|r| r.ok_or_else(|| anyhow!("a forward pass returned fewer rows than sequences")))
+        .collect()
 }
 type ModelCacheKey = (PathBuf, Option<PathBuf>);
 static MODELS: OnceLock<Mutex<HashMap<ModelCacheKey, Arc<NativeModel>>>> = OnceLock::new();
@@ -151,7 +234,7 @@ pub(crate) fn warn_simulated(ckpt: Checkpoint, dir: &Path) {
 
 /// True when native models run on a GPU, where classify calls from many threads only queue.
 pub fn runs_on_gpu() -> bool {
-    backend() != Backend::Mock && device().is_ok_and(|d| d.is_metal())
+    backend() != Backend::Mock && device().is_ok_and(|d| d.is_metal() || d.is_cuda())
 }
 
 /// Map `f` over `items`: in parallel on the CPU, in order on a GPU.
@@ -357,7 +440,7 @@ impl NativeModel {
     pub fn score_batch(&self, reqs: &[ScoreRequest]) -> Result<Vec<Scored>> {
         match self {
             Self::Laya(m) => m.score_batch(reqs),
-            Self::Nli(m) => reqs.iter().map(|r| m.score(r)).collect(),
+            Self::Nli(m) => m.score_batch(reqs),
             Self::Mlm(m) => reqs.iter().map(|r| m.score(r)).collect(),
         }
     }
@@ -903,8 +986,8 @@ impl LayaModel {
         }
         let tokens: Vec<usize> = seqs.iter().map(|(ids, _, _)| ids.len()).collect();
         let mut per_req: Vec<(Vec<Vec<f64>>, usize)> = vec![(Vec::new(), 0); reqs.len()];
-        // ponytail: one batch for all windows; a very long sliding-window input pads every
-        // question's sequences to its longest window. Split the batch if memory matters.
+        // All windows of all questions go through `forward_batch`, whose passes are cut by length
+        // under MAX_PASS_TOKENS.
         for ((logits, i), n) in self
             .forward_batch(&seqs)?
             .into_iter()
@@ -923,11 +1006,15 @@ impl LayaModel {
             .collect())
     }
 
-    /// Raw option logits for several `(ids, markers, qtype)` sequences in one padded pass.
+    /// Raw option logits for several `(ids, markers, qtype)` sequences, in padded passes.
     fn forward_batch(
         &self,
         seqs: &[(Vec<u32>, Vec<usize>, QuestionType)],
     ) -> Result<Vec<Vec<f64>>> {
+        in_passes(seqs, |s| s.0.len(), |chunk| self.forward_pass(chunk))
+    }
+
+    fn forward_pass(&self, seqs: &[(Vec<u32>, Vec<usize>, QuestionType)]) -> Result<Vec<Vec<f64>>> {
         let dev = &self.device;
         let (b, t) = (
             seqs.len(),
@@ -1162,9 +1249,13 @@ impl NliModel {
         Ok(rows.remove(0))
     }
 
-    /// Raw classifier logits for several encoded pairs in one forward pass. Shorter pairs are
-    /// padded, and the attention mask and the pooling ignore the padding.
+    /// Raw classifier logits for several encoded pairs, in padded passes. The attention mask and
+    /// the pooling ignore the padding.
     pub fn forward_batch(&self, seqs: &[Vec<u32>]) -> Result<Vec<Vec<f64>>> {
+        in_passes(seqs, Vec::len, |chunk| self.forward_pass(chunk))
+    }
+
+    fn forward_pass(&self, seqs: &[Vec<u32>]) -> Result<Vec<Vec<f64>>> {
         let len = seqs.iter().map(Vec::len).max().unwrap_or(0);
         let mut ids = Vec::with_capacity(seqs.len() * len);
         let mut mask = Vec::with_capacity(seqs.len() * len);
@@ -1218,60 +1309,101 @@ impl NliModel {
     /// the zero-shot pipeline softmaxes across labels. A `noul` question is one hypothesis (its
     /// statement) scored as [not entailment, entailment]. Multi-label choice uses entailment minus
     /// not-entailment, so a sigmoid gives the pipeline's per-label probability.
-    fn score(&self, req: &ScoreRequest) -> Result<Scored> {
-        let q = req.question;
-        // A `noul` question with false/true descriptions scores them as two competing hypotheses,
-        // like a choice. Without descriptions, its statement is the one hypothesis.
-        let noul_pair = q.qtype == QuestionType::Noul && q.noul_descriptions().is_some();
-        let hypotheses: Vec<String> = if q.qtype == QuestionType::Noul && !noul_pair {
-            vec![q.instructions.clone()]
-        } else if noul_pair {
-            req.options
+    /// Scores several requests. On a GPU every option pair of every window of every request goes
+    /// into one batched forward call; on the CPU each window is its own call (see `nli_calls`).
+    fn score_batch(&self, reqs: &[ScoreRequest]) -> Result<Vec<Scored>> {
+        let mut pairs = Vec::new();
+        // Per request: its windows, its hypotheses, and whether it is a single-statement `noul`.
+        let mut shapes = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            let q = req.question;
+            // A `noul` question with false/true descriptions scores them as two competing
+            // hypotheses, like a choice. Without descriptions, its statement is the one hypothesis.
+            let noul_pair = q.qtype == QuestionType::Noul && q.noul_descriptions().is_some();
+            let single = q.qtype == QuestionType::Noul && !noul_pair;
+            let hypotheses: Vec<String> = if single {
+                vec![q.instructions.clone()]
+            } else if noul_pair {
+                req.options
+                    .iter()
+                    .map(|o| {
+                        let desc = o.split_once(':').map_or(o.as_str(), |(_, d)| d).trim();
+                        format!("{}.", desc.trim_end_matches('.'))
+                    })
+                    .collect()
+            } else {
+                req.options
+                    .iter()
+                    .map(|o| hypothesis(q, o, req.hypothesis_template))
+                    .collect()
+            };
+            let hyp_ids = hypotheses
                 .iter()
-                .map(|o| {
-                    let desc = o.split_once(':').map_or(o.as_str(), |(_, d)| d).trim();
-                    format!("{}.", desc.trim_end_matches('.'))
-                })
-                .collect()
-        } else {
-            req.options
-                .iter()
-                .map(|o| hypothesis(q, o, req.hypothesis_template))
-                .collect()
-        };
-        let hyp_ids = hypotheses
-            .iter()
-            .map(|h| self.encode(h))
-            .collect::<Result<Vec<_>>>()?;
-        let longest = hyp_ids.iter().map(Vec::len).max().unwrap_or(0);
-        let text = self.encode(req.state)?;
-
-        let mut input_tokens = 0;
-        let mut per_window = Vec::new();
-        let room = self.max_len.saturating_sub(longest + 3);
-        for window in state_windows(&text, room, req.strategy) {
-            let pairs: Vec<Vec<u32>> = hyp_ids.iter().map(|h| self.join(&window, h)).collect();
-            input_tokens += pairs.iter().map(Vec::len).sum::<usize>();
-            let mut scores = Vec::with_capacity(req.options.len());
-            for z in self.forward_batch(&pairs)? {
-                let (ent, not) = (z[self.entail], z[self.not_entail]);
-                if q.qtype == QuestionType::Noul && !noul_pair {
-                    // Marginalize all non-entailment classes (`contradiction + neutral` on 3-class
-                    // NLI heads; identical to `not` on 2-class zero-shot heads).
-                    scores.extend([non_entail_lse(&z, self.entail), ent]);
-                } else if req.multi_label {
-                    scores.push(ent - not);
-                } else {
-                    scores.push(ent);
-                }
+                .map(|h| self.encode(h))
+                .collect::<Result<Vec<_>>>()?;
+            let longest = hyp_ids.iter().map(Vec::len).max().unwrap_or(0);
+            let text = self.encode(req.state)?;
+            let room = self.max_len.saturating_sub(longest + 3);
+            let windows = state_windows(&text, room, req.strategy);
+            for window in &windows {
+                pairs.extend(hyp_ids.iter().map(|h| self.join(window, h)));
             }
-            per_window.push(scores);
+            shapes.push((windows.len(), hyp_ids.len(), single, req.multi_label));
         }
-        Ok(Scored {
-            logits: pool(per_window),
-            input_tokens,
-        })
+        let wh: Vec<(usize, usize)> = shapes.iter().map(|&(w, h, ..)| (w, h)).collect();
+        let mut rows = Vec::with_capacity(pairs.len());
+        for call in nli_calls(&wh, runs_on_gpu()) {
+            rows.extend(self.forward_batch(&pairs[call])?);
+        }
+        let mut rows = rows.into_iter().zip(pairs.iter().map(Vec::len));
+        let mut out = Vec::with_capacity(reqs.len());
+        for (windows, hyps, single, multi_label) in shapes {
+            let mut input_tokens = 0;
+            let mut per_window = Vec::with_capacity(windows);
+            for _ in 0..windows {
+                let mut scores = Vec::with_capacity(hyps);
+                for (z, len) in rows.by_ref().take(hyps) {
+                    input_tokens += len;
+                    let (ent, not) = (z[self.entail], z[self.not_entail]);
+                    if single {
+                        // Marginalize all non-entailment classes (`contradiction + neutral` on
+                        // 3-class NLI heads; identical to `not` on 2-class zero-shot heads).
+                        scores.extend([non_entail_lse(&z, self.entail), ent]);
+                    } else if multi_label {
+                        scores.push(ent - not);
+                    } else {
+                        scores.push(ent);
+                    }
+                }
+                per_window.push(scores);
+            }
+            out.push(Scored {
+                logits: pool(per_window),
+                input_tokens,
+            });
+        }
+        Ok(out)
     }
+}
+
+/// The slices of the NLI pairs (laid out request by request, window by window) that each forward
+/// call gets: all of them on a GPU, where `in_passes` sizes the passes; one window's hypotheses at
+/// a time on the CPU, where rayon already scores many items at once and bigger calls only
+/// multiply memory.
+fn nli_calls(windows_and_hyps: &[(usize, usize)], gpu: bool) -> Vec<std::ops::Range<usize>> {
+    let total = windows_and_hyps.iter().map(|&(w, h)| w * h).sum();
+    if gpu {
+        return std::iter::once(0..total).collect();
+    }
+    let mut calls = Vec::new();
+    let mut at = 0;
+    for &(windows, hyps) in windows_and_hyps {
+        for _ in 0..windows {
+            calls.push(at..at + hyps);
+            at += hyps;
+        }
+    }
+    calls
 }
 
 /// Longest label, in tokens, that the masked-LM scorer fills in.
@@ -1616,6 +1748,70 @@ fn hypothesis(q: &Question, option: &str, template: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cuda_without_the_cuda_build_says_how_to_get_it() {
+        if candle_core::utils::cuda_is_available() {
+            return; // The CUDA build: CI checks it reaches the driver.
+        }
+        let err = cuda_device().unwrap_err().to_string();
+        assert!(err.contains("no CUDA support"), "{err}");
+        // Only x86_64 Linux has a CUDA build to install.
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert!(err.contains("LEMMATA_CUDA=1"), "{err}");
+        } else {
+            assert!(err.contains("x86_64 Linux only"), "{err}");
+        }
+    }
+
+    #[test]
+    fn nli_on_the_cpu_forwards_one_window_at_a_time() {
+        // Two requests: 2 windows of 3 hypotheses, then 1 window of 2.
+        let shapes = [(2, 3), (1, 2)];
+        assert_eq!(nli_calls(&shapes, false), vec![0..3, 3..6, 6..8]);
+        let gpu = nli_calls(&shapes, true);
+        assert_eq!((gpu.len(), gpu[0].clone()), (1, 0..8));
+    }
+
+    #[test]
+    fn passes_keep_order_and_stay_under_the_token_budget() {
+        // Lengths 1..=600 tokens: short ones share passes, and every pass fits the budget.
+        let seqs: Vec<usize> = (1..=600).rev().collect();
+        let mut passes = Vec::new();
+        let out = in_passes(
+            &seqs,
+            |&l| l,
+            |chunk| {
+                passes.push(chunk.to_vec());
+                Ok(chunk.to_vec())
+            },
+        )
+        .unwrap();
+        assert_eq!(out, seqs, "results come back in input order");
+        assert!(passes.len() > 1, "a large batch runs in several passes");
+        for p in &passes {
+            let longest = p.iter().copied().max().unwrap();
+            assert!(p.len() == 1 || p.len() * longest <= MAX_PASS_TOKENS);
+        }
+        // One sequence longer than the budget still runs, alone.
+        let huge = [MAX_PASS_TOKENS * 2, 10];
+        let runs = std::cell::Cell::new(0);
+        in_passes(
+            &huge,
+            |&l| l,
+            |c| {
+                runs.set(runs.get() + 1);
+                Ok(c.to_vec())
+            },
+        )
+        .unwrap();
+        assert_eq!(runs.get(), 2);
+        assert!(
+            in_passes(&[] as &[usize], |&l| l, |c| Ok(c.to_vec()))
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn state_windows_follow_the_strategy() {

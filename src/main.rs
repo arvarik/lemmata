@@ -11,9 +11,9 @@ use lemmata::cli::{
     AttestArgs, AttestCommands, BenchArgs, CacheArgs, CacheCommands, CalibrateArgs, Cli, Commands,
     CompareArgs, CompletionsArgs, ConformalArgs, DatasetArgs, DatasetCommands, DeferArgs,
     DeferCommands, DownloadArgs, EnsembleArgs, ExperimentArgs, ExperimentFormat, ExplainArgs,
-    FinetuneArgs, FinetuneCommands, GuideArgs, InfoArgs, InspectArgs, LearnArgs, OutputFormat,
-    ReportArgs, ReportFormat, SchemaArgs, SchemaCommands, SchemaInferArgs, SchemaOptimizeArgs,
-    SchemaValidateArgs, TaxonomyCommands, TestArgs,
+    FinetuneArgs, FinetuneCommands, GpuArgs, GpuCommands, GuideArgs, InfoArgs, InspectArgs,
+    LearnArgs, OutputFormat, ReportArgs, ReportFormat, SchemaArgs, SchemaCommands, SchemaInferArgs,
+    SchemaOptimizeArgs, SchemaValidateArgs, TaxonomyCommands, TestArgs,
 };
 use lemmata::datasource::{DataItem, DataSource};
 use lemmata::engine::{
@@ -36,6 +36,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     lemmata::model::native::set_backend(cli.backend);
     lemmata::model::native::set_device(cli.device);
+    lemmata::model::native::set_batch_size(cli.gpu_batch as usize);
     if let Err(e) = run(cli) {
         if let Some(io_err) = e.downcast_ref::<std::io::Error>()
             && io_err.kind() == std::io::ErrorKind::BrokenPipe
@@ -71,6 +72,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Report(args) => handle_report(args),
         Commands::Dataset(args) => handle_dataset(args),
         Commands::Finetune(args) => handle_finetune(args),
+        Commands::Gpu(args) => handle_gpu(args),
         Commands::Experiment(args) => handle_experiment(args),
         Commands::Learn(args) => handle_learn(args),
         Commands::Guide(args) => handle_guide(args),
@@ -224,7 +226,7 @@ fn handle_download(args: DownloadArgs) -> Result<()> {
 
     let downloader = if args.verify_only {
         Downloader::detect().unwrap_or(Downloader {
-            cli_binary: "hf".into(),
+            cli: lemmata::model::HfCli::named("hf"),
         })
     } else {
         Downloader::detect()?
@@ -887,6 +889,7 @@ fn handle_bench(args: BenchArgs) -> Result<()> {
             "latency_p99_ms": report.latency_p99_ms,
             "latency_avg_ms": report.latency_avg_ms,
             "total_items": report.total_items,
+            "device": lemmata::model::native::device_label(),
         });
         println!("{}", serde_json::to_string_pretty(&json_report)?);
     }
@@ -946,7 +949,7 @@ fn handle_info(args: InfoArgs) -> Result<()> {
     };
 
     let verifier = Downloader {
-        cli_binary: "hf".into(),
+        cli: lemmata::model::HfCli::named("hf"),
     };
     let primary_ckpt = checkpoints.first().copied().unwrap_or(Checkpoint::English);
     let local_verification = verifier
@@ -973,6 +976,7 @@ fn handle_info(args: InfoArgs) -> Result<()> {
             .collect();
         let out = serde_json::json!({
             "checkpoints": ckpt_json,
+            "device": lemmata::model::native::device_label(),
             "local_dir": args.local_dir,
             "local_valid": local_verification.as_ref().map(|r| r.is_valid).unwrap_or(false),
         });
@@ -983,6 +987,7 @@ fn handle_info(args: InfoArgs) -> Result<()> {
     println!(
         "\n🧠 System 1 Decision Model Registry\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     );
+    println!("Device: {}", lemmata::model::native::device_label());
 
     let mut table = Table::new();
     table.set_header(vec![
@@ -2352,6 +2357,10 @@ fn handle_report(args: ReportArgs) -> Result<()> {
     }
     let classifier = LayaClassifier::new(cfg);
 
+    log_status(
+        args.format != ReportFormat::Table,
+        format!("Device: {}", lemmata::model::native::device_label()),
+    );
     let report = StatsEngine::new(classifier)
         .with_iterations(args.iterations)
         .with_warmup(args.warmup)
@@ -2702,39 +2711,198 @@ fn handle_dataset(args: DatasetArgs) -> Result<()> {
     }
 }
 
+fn handle_gpu(args: GpuArgs) -> Result<()> {
+    match args.action {
+        GpuCommands::Doctor { json } => {
+            let report = lemmata::gpu::doctor();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                lemmata::gpu::print_doctor(&report);
+            }
+            Ok(())
+        }
+        GpuCommands::Setup {
+            nvme_dir,
+            no_warm_uv,
+            dry_run,
+        } => lemmata::gpu::setup(&lemmata::gpu::SetupOptions {
+            scratch_dir: nvme_dir,
+            warm_uv: !no_warm_uv,
+            dry_run,
+        }),
+    }
+}
+
+/// `finetune prepare` options from its arguments, with the wheels already chosen.
+fn prepare_options(
+    prep: &lemmata::cli::FinetunePrepareArgs,
+    cuda: lemmata::finetune::CudaBackend,
+) -> Result<lemmata::finetune::PrepareOptions> {
+    let checkpoint = parse_checkpoint(&prep.checkpoint)?;
+    let method = prep.method.parse::<lemmata::finetune::FinetuneMethod>()?;
+    Ok(lemmata::finetune::PrepareOptions {
+        split_dir: prep.split_dir.clone(),
+        train_file: prep.train.clone(),
+        val_file: prep.val.clone(),
+        cal_file: prep.cal.clone(),
+        forbid_test_file: prep.forbid_test.clone(),
+        schema_path: prep.schema.clone(),
+        checkpoint,
+        method,
+        rank: prep.rank,
+        alpha: prep.alpha,
+        use_rslora: !prep.no_rslora,
+        lora_dropout: prep.lora_dropout,
+        unfreeze_laya_head: prep.unfreeze_laya_head,
+        epochs: prep.epochs,
+        lr: prep.lr,
+        batch_size: prep.batch_size,
+        grad_accum: prep.grad_accum,
+        label_smoothing: prep.label_smoothing,
+        neftune_alpha: prep.neftune_alpha,
+        rdrop_alpha: prep.rdrop_alpha,
+        multi_label: prep.multi_label,
+        cuda,
+        seed: prep.seed,
+        create_tar: prep.tar,
+        out_dir: prep.out.clone(),
+    })
+}
+
+/// `finetune run`: train on this host, then verify, and print what to run next.
+fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs) -> Result<()> {
+    let prep = &run.prepare;
+    let cuda = match &prep.cuda {
+        Some(c) => c.parse::<lemmata::finetune::CudaBackend>()?,
+        None => {
+            let gpus = lemmata::gpu::gpus();
+            let wheels = lemmata::gpu::wheels_for(&gpus);
+            match gpus.first() {
+                Some(g) => println!("==> {} found: {} PyTorch wheels", g.name, wheels.as_str()),
+                None => println!("==> No NVIDIA GPU found: CPU PyTorch wheels"),
+            }
+            wheels
+        }
+    };
+    let mut train_args = Vec::new();
+    for (on, flag) in [
+        (run.resume, "--resume"),
+        (run.smoke_test, "--smoke-test"),
+        (run.cpu, "--cpu"),
+        (run.merge_full, "--merge-full"),
+    ] {
+        if on {
+            train_args.push(flag.to_string());
+        }
+    }
+    if let Some(n) = run.eval_steps {
+        train_args.extend(["--eval-steps".into(), n.to_string()]);
+    }
+    if let Some(n) = run.patience {
+        train_args.extend(["--patience".into(), n.to_string()]);
+    }
+    if let Some(cmd) = &run.on_checkpoint_cmd {
+        train_args.extend(["--on-checkpoint-cmd".into(), cmd.clone()]);
+    }
+    let opts = lemmata::finetune::RunOptions {
+        prepare: prepare_options(prep, cuda)?,
+        train_args,
+        s3_backup: run.s3_backup.clone(),
+    };
+    match lemmata::finetune::run(&opts)? {
+        lemmata::finetune::RunOutcome::Trained { artifacts, report } => {
+            print!("{}", lemmata::finetune::format_verification_table(&report));
+            if !report.valid {
+                bail!(
+                    "Fine-tuning artifact verification failed: {}",
+                    report.errors.join("; ")
+                );
+            }
+            let ckpt = parse_checkpoint(&prep.checkpoint)?.short_name();
+            let (art, schema) = (artifacts.display(), prep.schema.display());
+            if run.auto_eval {
+                let val = prep
+                    .val
+                    .clone()
+                    .or_else(|| prep.split_dir.as_ref().map(|d| d.join("val.jsonl")));
+                match val {
+                    Some(val) => {
+                        // Training picked its best step on val, so its rows are in the
+                        // trained-inputs filter that `report` refuses by default.
+                        println!(
+                            "\n==> Report on {} (training chose its best step on these rows, so the numbers flatter the model; `lemmata experiment` on the test split is the real check)",
+                            val.display()
+                        );
+                        let status = std::process::Command::new(std::env::current_exe()?)
+                            .args(["report", "-c", ckpt, "--allow-leakage", "--adapter"])
+                            .arg(&artifacts)
+                            .arg("--file")
+                            .arg(&val)
+                            .arg("--schema")
+                            .arg(&prep.schema)
+                            .status()?;
+                        if !status.success() {
+                            bail!("`lemmata report` on {} failed", val.display());
+                        }
+                    }
+                    None => eprintln!("⚠️  --auto-eval needs --split-dir or --val"),
+                }
+            }
+            println!(
+                "\n✅ {}: {art}\nNext:",
+                lemmata::finetune::verified_summary(&report)
+            );
+            println!("  lemmata classify -c {ckpt} --adapter {art} --schema {schema} \"<text>\"");
+            if let Some(dir) = &prep.split_dir {
+                println!(
+                    "  lemmata experiment --base {ckpt} --candidate {art} --split-dir {} --schema {schema}",
+                    dir.display()
+                );
+            }
+            Ok(())
+        }
+        lemmata::finetune::RunOutcome::Interrupted { checkpoints } => {
+            let mut argv: Vec<String> = std::env::args().collect();
+            if !argv.iter().any(|a| a == "--resume") {
+                argv.push("--resume".into());
+            }
+            let quoted: Vec<String> = argv
+                .iter()
+                .map(|a| {
+                    if a.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-_./=:@,+".contains(c))
+                    {
+                        a.clone()
+                    } else {
+                        format!("'{}'", a.replace('\'', "'\\''"))
+                    }
+                })
+                .collect();
+            println!(
+                "\n⏸  Training stopped at a checkpoint in {} (Spot interruption or a signal).\nResume with:\n  {}",
+                checkpoints.display(),
+                quoted.join(" ")
+            );
+            if run.s3_backup.is_some() {
+                println!(
+                    "On a new instance, the same command first restores the checkpoints from S3."
+                );
+            }
+            std::process::exit(lemmata::finetune::EXIT_INTERRUPTED);
+        }
+    }
+}
+
 fn handle_finetune(args: FinetuneArgs) -> Result<()> {
     match args.action {
         FinetuneCommands::Prepare(prep) => {
-            let checkpoint = parse_checkpoint(&prep.checkpoint)?;
-            let method = prep.method.parse::<lemmata::finetune::FinetuneMethod>()?;
-            let cuda = prep.cuda.parse::<lemmata::finetune::CudaBackend>()?;
-            let opts = lemmata::finetune::PrepareOptions {
-                split_dir: prep.split_dir,
-                train_file: prep.train,
-                val_file: prep.val,
-                cal_file: prep.cal,
-                forbid_test_file: prep.forbid_test,
-                schema_path: prep.schema,
-                checkpoint,
-                method,
-                rank: prep.rank,
-                alpha: prep.alpha,
-                use_rslora: !prep.no_rslora,
-                lora_dropout: prep.lora_dropout,
-                unfreeze_laya_head: prep.unfreeze_laya_head,
-                epochs: prep.epochs,
-                lr: prep.lr,
-                batch_size: prep.batch_size,
-                grad_accum: prep.grad_accum,
-                label_smoothing: prep.label_smoothing,
-                neftune_alpha: prep.neftune_alpha,
-                rdrop_alpha: prep.rdrop_alpha,
-                multi_label: prep.multi_label,
-                cuda,
-                seed: prep.seed,
-                create_tar: prep.tar,
-                out_dir: prep.out,
-            };
+            let cuda = prep
+                .cuda
+                .as_deref()
+                .unwrap_or("cu126")
+                .parse::<lemmata::finetune::CudaBackend>()?;
+            let opts = prepare_options(&prep, cuda)?;
             let report = lemmata::finetune::prepare_bundle(&opts)?;
             if prep.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -2765,6 +2933,7 @@ fn handle_finetune(args: FinetuneArgs) -> Result<()> {
             }
             Ok(())
         }
+        FinetuneCommands::Run(run) => handle_finetune_run(*run),
         FinetuneCommands::Verify(ver) => {
             let opts = lemmata::finetune::VerifyArtifactOptions {
                 artifact_dir: ver.artifact,

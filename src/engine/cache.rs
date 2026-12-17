@@ -152,10 +152,11 @@ pub fn fingerprint(classifier: &LayaClassifier) -> Result<String> {
     let cfg = classifier.config();
     let mut h = Sha256::new();
     h.update(env!("CARGO_PKG_VERSION"));
+    // CPU, Metal, and CUDA kernels round differently, so each device keeps its own entries.
     h.update(format!(
-        "{:?}|gpu={}",
+        "{:?}|device={}",
         native::backend(),
-        native::runs_on_gpu()
+        native::device_label()
     ));
     h.update(serde_json::to_vec(cfg)?);
     if let Some(probe) = &cfg.probe {

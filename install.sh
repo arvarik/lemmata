@@ -8,6 +8,8 @@
 #   VERSION                 Release tag to install, e.g. v0.1.1 (default: the latest release)
 #   BIN_DIR                 Install directory (default: /usr/local/bin when writable, else ~/.local/bin)
 #   LEMMATA_TARGET          Target triple to download (default: detected; Linux gets the static musl build)
+#   LEMMATA_CUDA            auto (default): on x86_64 Linux with an NVIDIA driver 560+ and the CUDA 12
+#                           runtime, install the CUDA 12 build, else the musl build. 1: require it. 0: never.
 #   LEMMATA_DOWNLOAD_BASE   URL that holds the release assets (default: the GitHub release of VERSION)
 #
 # Options (pass with `sh -s -- <option>` when piping):
@@ -82,6 +84,88 @@ insecure_or_fail() {
   fi
 }
 
+# True on an NVIDIA host that can run the CUDA 12 build: a driver new enough for CUDA 12.6 PTX
+# (560 or newer) and the CUDA 12 runtime libraries.
+cuda_host() {
+  CUDA_SKIP=""
+  command -v nvidia-smi >/dev/null 2>&1 || return 1
+  _driver="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n 1)"
+  if [ -z "$_driver" ]; then
+    CUDA_SKIP="nvidia-smi sees no GPU"
+    return 1
+  fi
+  if ! [ "${_driver%%.*}" -ge 560 ] 2>/dev/null; then
+    CUDA_SKIP="the NVIDIA driver ${_driver} is too old; the CUDA 12 build needs 560 or newer"
+    return 1
+  fi
+  if { ldconfig -p 2>/dev/null || /sbin/ldconfig -p 2>/dev/null; } | grep -q 'libcudart\.so\.12'; then
+    return 0
+  fi
+  for _lib in /usr/local/cuda/lib64/libcudart.so.12 /usr/local/cuda-12*/lib64/libcudart.so.12; do
+    [ -e "$_lib" ] && return 0
+  done
+  CUDA_SKIP="there is no CUDA 12 runtime (libcudart.so.12); install the CUDA 12 libraries (such as the cuda-libraries-12-6 package) or use a Deep Learning AMI"
+  return 1
+}
+
+# Download the build for $1, verify its checksum, and stage its binary next to the destination.
+# Returns 1, with STAGE_FAILED set to `download` or `run`, when the build cannot be downloaded or
+# does not run here. A wrong checksum exits. Callers test it with `if`, which turns off `set -e`
+# inside, so every step checks its own result.
+stage_build() {
+  _tarball="${BINARY_NAME}-$1.tar.gz"
+  _sums="${BINARY_NAME}-$1.sha256"
+  STAGE_FAILED=""
+  log_info "Downloading ${DOWNLOAD_BASE}/${_tarball}..."
+  if ! download_file "${DOWNLOAD_BASE}/${_tarball}" "${TMP_DIR}/${_tarball}"; then
+    STAGE_FAILED="download"
+    return 1
+  fi
+
+  # A missing checksum or hash tool is an error unless the caller opts out.
+  if ! download_file "${DOWNLOAD_BASE}/${_sums}" "${TMP_DIR}/${_sums}"; then
+    insecure_or_fail "Could not download ${_sums}"
+  else
+    _actual="$(sha256_of "${TMP_DIR}/${_tarball}")"
+    if [ -z "$_actual" ]; then
+      insecure_or_fail "No SHA-256 tool found (sha256sum, shasum, or openssl)"
+    else
+      _expected="$(head -n 1 "${TMP_DIR}/${_sums}" | cut -d ' ' -f 1)"
+      if [ "$_expected" != "$_actual" ]; then
+        log_error "Checksum verification failed for ${_tarball}."
+        printf "  Expected: %s\n" "$_expected" >&2
+        printf "  Actual:   %s\n" "$_actual" >&2
+        exit 1
+      fi
+      log_info "Checksum verified (${_actual})"
+    fi
+  fi
+
+  log_info "Extracting archive..."
+  rm -rf "${TMP_DIR}/unpack"
+  if ! mkdir "${TMP_DIR}/unpack" || ! tar -xzf "${TMP_DIR}/${_tarball}" -C "${TMP_DIR}/unpack"; then
+    log_error "Could not extract ${_tarball}."
+    exit 1
+  fi
+  if [ ! -f "${TMP_DIR}/unpack/${BINARY_NAME}" ]; then
+    log_error "Could not find '${BINARY_NAME}' in ${_tarball}."
+    exit 1
+  fi
+  if [ -z "$TMP_DEST" ] && ! TMP_DEST="$(mktemp "${DEST_DIR}/.${BINARY_NAME}.XXXXXX")"; then
+    log_error "Cannot create a temporary file in ${DEST_DIR}."
+    exit 1
+  fi
+  if ! cp "${TMP_DIR}/unpack/${BINARY_NAME}" "$TMP_DEST" || ! chmod 755 "$TMP_DEST"; then
+    log_error "Cannot write ${TMP_DEST}."
+    exit 1
+  fi
+  if ! INSTALLED_VERSION="$("$TMP_DEST" --version 2>&1)"; then
+    STAGE_FAILED="run"
+    return 1
+  fi
+  return 0
+}
+
 cleanup() {
   rm -rf "$TMP_DIR"
   if [ -n "$TMP_DEST" ]; then
@@ -140,7 +224,43 @@ main() {
   esac
 
   TARGET="${LEMMATA_TARGET:-${ARCH_TARGET}-${OS_TARGET}}"
-  log_info "Target: ${TARGET}"
+
+  # The CUDA 12 build exists for x86_64 Linux. An explicit LEMMATA_TARGET wins over detection.
+  CUDA_MODE="${LEMMATA_CUDA:-auto}"
+  case "$CUDA_MODE" in
+    0 | 1 | auto) ;;
+    *)
+      log_error "LEMMATA_CUDA must be 0, 1, or auto (got '${CUDA_MODE}')."
+      exit 1
+      ;;
+  esac
+  CUDA_TARGET="x86_64-unknown-linux-gnu-cuda12"
+  TRY_CUDA=0
+  if [ -z "${LEMMATA_TARGET:-}" ] && [ "$TARGET" = "x86_64-unknown-linux-musl" ]; then
+    if [ "$CUDA_MODE" = 1 ]; then
+      TRY_CUDA=1
+      CUDA_WHY="LEMMATA_CUDA=1"
+    elif [ "$CUDA_MODE" = auto ]; then
+      if cuda_host; then
+        TRY_CUDA=1
+        CUDA_WHY="NVIDIA GPU found"
+      elif [ -n "$CUDA_SKIP" ]; then
+        log_warn "Not installing the CUDA 12 build: ${CUDA_SKIP}."
+      fi
+    fi
+  elif [ "$CUDA_MODE" = 1 ]; then
+    if [ -n "${LEMMATA_TARGET:-}" ]; then
+      log_error "LEMMATA_CUDA=1 does not combine with LEMMATA_TARGET. To force the CUDA build, set LEMMATA_TARGET=x86_64-unknown-linux-gnu-cuda12 alone."
+    else
+      log_error "The CUDA 12 build is for x86_64 Linux; this machine is ${TARGET}."
+    fi
+    exit 1
+  fi
+  if [ "$TRY_CUDA" -eq 1 ]; then
+    log_info "Target: ${CUDA_TARGET} (${CUDA_WHY}), else ${TARGET}"
+  else
+    log_info "Target: ${TARGET}"
+  fi
 
   # 2. Choose the install directory first, so an unwritable one fails before any download.
   if [ -n "${BIN_DIR:-}" ]; then
@@ -186,56 +306,36 @@ main() {
     DOWNLOAD_BASE="https://github.com/${REPO}/releases/download/${TAG}"
   fi
 
-  TARBALL="${BINARY_NAME}-${TARGET}.tar.gz"
-  CHECKSUM_FILE="${BINARY_NAME}-${TARGET}.sha256"
-
   TMP_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t 'lemmata-install')"
   trap cleanup EXIT
   trap 'exit 1' HUP INT TERM
 
-  # 4. Download the archive and its checksum.
-  log_info "Downloading ${DOWNLOAD_BASE}/${TARBALL}..."
-  if ! download_file "${DOWNLOAD_BASE}/${TARBALL}" "${TMP_DIR}/${TARBALL}"; then
-    log_error "Download failed: ${DOWNLOAD_BASE}/${TARBALL}"
-    exit 1
-  fi
-
-  # 5. Verify the SHA-256 checksum. A missing checksum or hash tool is an error unless the caller opts out.
-  if ! download_file "${DOWNLOAD_BASE}/${CHECKSUM_FILE}" "${TMP_DIR}/${CHECKSUM_FILE}"; then
-    insecure_or_fail "Could not download ${CHECKSUM_FILE}"
-  else
-    ACTUAL_HASH="$(sha256_of "${TMP_DIR}/${TARBALL}")"
-    if [ -z "$ACTUAL_HASH" ]; then
-      insecure_or_fail "No SHA-256 tool found (sha256sum, shasum, or openssl)"
+  # 4. Download, verify, and stage the build next to the destination; check that it runs.
+  #    The CUDA build falls back to the musl build when it is missing or does not run.
+  INSTALLED_VERSION=""
+  if [ "$TRY_CUDA" -eq 1 ]; then
+    if stage_build "$CUDA_TARGET"; then
+      TARGET="$CUDA_TARGET"
+      TRY_CUDA=2
     else
-      EXPECTED_HASH="$(head -n 1 "${TMP_DIR}/${CHECKSUM_FILE}" | cut -d ' ' -f 1)"
-      if [ "$EXPECTED_HASH" != "$ACTUAL_HASH" ]; then
-        log_error "Checksum verification failed for ${TARBALL}."
-        printf "  Expected: %s\n" "$EXPECTED_HASH" >&2
-        printf "  Actual:   %s\n" "$ACTUAL_HASH" >&2
+      if [ "$STAGE_FAILED" = "run" ]; then
+        REASON="The CUDA 12 build does not run here (${INSTALLED_VERSION}). It needs the CUDA 12 libraries on the loader path, such as LD_LIBRARY_PATH=/usr/local/cuda/lib64."
+      else
+        REASON="Could not download the CUDA 12 build."
+      fi
+      if [ "$CUDA_MODE" = 1 ]; then
+        log_error "$REASON"
         exit 1
       fi
-      log_info "Checksum verified (${ACTUAL_HASH})"
+      log_warn "$REASON Installing the musl build."
+      INSTALLED_VERSION=""
     fi
   fi
-
-  # 6. Unpack the binary.
-  log_info "Extracting archive..."
-  tar -xzf "${TMP_DIR}/${TARBALL}" -C "${TMP_DIR}"
-  UNPACKED_BIN="${TMP_DIR}/${BINARY_NAME}"
-  if [ ! -f "$UNPACKED_BIN" ]; then
-    log_error "Could not find '${BINARY_NAME}' in the downloaded archive."
-    exit 1
-  fi
-
-  # 7. Install atomically: copy next to the destination, check it runs, then rename over the old binary.
-  #    A rename never writes into a running executable, so upgrading in place cannot hit ETXTBSY.
-  DEST_PATH="${DEST_DIR}/${BINARY_NAME}"
-  TMP_DEST="$(mktemp "${DEST_DIR}/.${BINARY_NAME}.XXXXXX")"
-  cp "$UNPACKED_BIN" "$TMP_DEST"
-  chmod 755 "$TMP_DEST"
-  if ! INSTALLED_VERSION="$("$TMP_DEST" --version 2>&1)"; then
-    if [ -n "${LEMMATA_TARGET:-}" ]; then
+  if [ "$TRY_CUDA" -ne 2 ] && ! stage_build "$TARGET"; then
+    if [ "$STAGE_FAILED" = "download" ]; then
+      log_error "Download failed: ${DOWNLOAD_BASE}/${BINARY_NAME}-${TARGET}.tar.gz"
+      exit 1
+    elif [ -n "${LEMMATA_TARGET:-}" ]; then
       log_warn "The ${TARGET} binary does not run on this host; installing it anyway because LEMMATA_TARGET is set."
       INSTALLED_VERSION=""
     else
@@ -244,6 +344,9 @@ main() {
     fi
   fi
 
+  # 5. Install atomically: rename the staged binary over the old one. A rename never writes into
+  #    a running executable, so upgrading in place cannot hit ETXTBSY.
+  DEST_PATH="${DEST_DIR}/${BINARY_NAME}"
   log_info "Installing ${BINARY_NAME} to ${DEST_PATH}..."
   mv -f "$TMP_DEST" "$DEST_PATH"
   TMP_DEST=""

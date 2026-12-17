@@ -843,23 +843,6 @@ fn collect_sorted_files(dir: &Path, recursive: bool, allowed_exts: &[String]) ->
     out
 }
 
-fn detect_hf_cli() -> Result<String> {
-    for bin in ["hf", "huggingface-cli"] {
-        if Command::new(bin)
-            .arg("--help")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-        {
-            return Ok(bin.to_string());
-        }
-    }
-    bail!(
-        "Neither `hf` nor `huggingface-cli` was found in PATH. Install `huggingface_hub` CLI to use `--hf <repo>`."
-    )
-}
-
 type ClassLabelMap = BTreeMap<String, Vec<String>>;
 type HfDownloadResult = (
     Vec<(PathBuf, Option<String>)>,
@@ -894,7 +877,8 @@ fn download_hf_dataset(
     };
 
     if dry_run {
-        let bin = detect_hf_cli().unwrap_or_else(|_| "hf".to_string());
+        let bin =
+            crate::model::HfCli::detect().map_or_else(|_| "hf".to_string(), |c| c.to_string());
         let mut cmd = format!(
             "{bin} download {repo_id} --repo-type dataset --revision {effective_rev} --local-dir {}",
             target_dir.display()
@@ -905,11 +889,11 @@ fn download_hf_dataset(
         return Ok((Vec::new(), BTreeMap::new(), Some(cmd)));
     }
 
-    let bin = detect_hf_cli()?;
+    let cli = crate::model::HfCli::detect()?;
     std::fs::create_dir_all(&target_dir)?;
 
     let run_dl = |rev: &str, inc: Option<&str>| -> bool {
-        let mut cmd = Command::new(&bin);
+        let mut cmd = cli.command();
         cmd.args([
             "download",
             repo_id,
@@ -941,7 +925,7 @@ fn download_hf_dataset(
     };
 
     if !ok {
-        bail!("Failed to download Hugging Face dataset '{repo_id}' via `{bin} download`");
+        bail!("Failed to download Hugging Face dataset '{repo_id}' via `{cli} download`");
     }
 
     let class_labels = extract_hf_dataset_infos_labels(&target_dir);
