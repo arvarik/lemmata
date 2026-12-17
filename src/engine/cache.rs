@@ -146,12 +146,16 @@ pub fn cache_dir() -> PathBuf {
 
 /// A SHA-256 over everything that changes a decision: the lemmata version, the backend, the
 /// device, the model settings (saved calibration included), the probe, the base Safetensors
-/// header fingerprint, and any active PEFT adapter config + weights SHA-256.
+/// header fingerprint, any active PEFT adapter config + weights SHA-256, and any
+/// `--trajectory-format` / `--preprocessor` (the latter can change evidence units alone).
 pub fn fingerprint(classifier: &LayaClassifier) -> Result<String> {
     use crate::model::{native, safetensors_header_sha256, sha256_file};
     let cfg = classifier.config();
     let mut h = Sha256::new();
     h.update(env!("CARGO_PKG_VERSION"));
+    if let Some(record) = crate::datasource::trajectory::item_transform().record() {
+        h.update(serde_json::to_vec(&record)?);
+    }
     // CPU, Metal, and CUDA kernels round differently, so each device keeps its own entries.
     h.update(format!(
         "{:?}|device={}",

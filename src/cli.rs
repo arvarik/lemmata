@@ -42,6 +42,26 @@ pub struct Cli {
     )]
     pub gpu_batch: u32,
 
+    /// Render agent-trajectory states (`messages`, `turns`, `steps`, or `trajectory` arrays)
+    /// as indexed turns, `[T01 USER] ...`, wherever items load. Off by default
+    #[arg(long, global = true, value_enum, env = "LEMMATA_TRAJECTORY_FORMAT")]
+    pub trajectory_format: Option<crate::datasource::trajectory::TrajectoryFormat>,
+
+    /// Characters kept from each tool output with --trajectory-format, head and tail (0 keeps all)
+    #[arg(
+        long,
+        global = true,
+        env = "LEMMATA_MAX_TOOL_CHARS",
+        default_value_t = crate::datasource::trajectory::DEFAULT_MAX_TOOL_CHARS
+    )]
+    pub max_tool_chars: usize,
+
+    /// Shell command that rewrites items wherever they load, after --trajectory-format: DataItem
+    /// JSONL on stdin, the same items in the same order on stdout (only `state` and
+    /// `evidence_units` may change). Its SHA-256 goes into manifests and the cache fingerprint
+    #[arg(long, global = true, env = "LEMMATA_PREPROCESSOR")]
+    pub preprocessor: Option<String>,
+
     #[command(subcommand)]
     pub command: Commands,
 }

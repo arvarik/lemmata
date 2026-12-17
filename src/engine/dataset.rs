@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::datasource::DataItem;
+use crate::datasource::trajectory::{PreprocessorRecord, item_transform, prepare_items};
 use crate::engine::attest::to_hex;
 use crate::engine::cache::compute_schema_hash;
 use crate::engine::calibrate::DEFAULT_MIN_BUCKET_SAMPLES;
@@ -545,6 +546,8 @@ pub struct ImportReport {
     pub deduplicated_ids: usize,
     pub dry_run_command: Option<String>,
     pub warnings: Vec<String>,
+    /// `--trajectory-format` / `--preprocessor` applied to the items (`null` if neither).
+    pub preprocessor: Option<PreprocessorRecord>,
 }
 
 /// Parse repeatable `KEY=VALUE` CLI flags (e.g., `--label-map department=category`).
@@ -750,6 +753,9 @@ impl DatasetImporter {
             }
         }
 
+        // Every dataset read (`import`, `split`, `experiment`, `verify`) sees the served text.
+        let items = prepare_items(items)?;
+        report.preprocessor = item_transform().record();
         report.imported_items = items.len();
         report.item_set_digest = compute_item_set_digest(&items);
 
@@ -1933,6 +1939,7 @@ fn canonicalize_record(
     }
 
     // 4. Resolve model-visible `state`
+    let mut evidence_units: Vec<crate::datasource::EvidenceUnit> = Vec::new();
     let raw_state = if let Some(text_col) = &config.text_col {
         let v = lookup_nested(&map, text_col).cloned().ok_or_else(|| {
             anyhow!(
@@ -1960,6 +1967,10 @@ fn canonicalize_record(
         }
         serde_json::Value::Object(st_obj)
     } else if let Some(explicit_state) = map.remove("state") {
+        // Evidence spans index this state's text: they stay with the item, not in `metadata`.
+        if let Some(v) = map.remove("evidence_units") {
+            evidence_units = serde_json::from_value(v).unwrap_or_default();
+        }
         // Any remaining unconsumed columns when `state` was explicit go into `metadata` so they never vanish or leak
         for (k, v) in map {
             if !consumed_cols.contains(&k) && !v.is_null() {
@@ -1987,7 +1998,11 @@ fn canonicalize_record(
         }
     };
 
+    let unsanitized = (!evidence_units.is_empty()).then(|| raw_state.clone());
     let clean_state = sanitize_json_value(raw_state, config.normalize_nfc, config.clean_email);
+    if unsanitized.is_some_and(|s| s != clean_state) {
+        evidence_units.clear(); // their byte spans no longer point at the same text
+    }
     let is_blank = match &clean_state {
         serde_json::Value::String(s) => s.trim().is_empty(),
         serde_json::Value::Null => true,
@@ -2018,6 +2033,7 @@ fn canonicalize_record(
     if !metadata.is_empty() {
         item = item.with_metadata(metadata);
     }
+    item.evidence_units = evidence_units;
     Ok(Some(item))
 }
 
@@ -2201,6 +2217,9 @@ pub struct DatasetManifest {
     pub splits: BTreeMap<String, SplitFileMeta>,
     /// `question_id -> label -> split_name -> support_count`
     pub per_question_support: BTreeMap<String, BTreeMap<String, BTreeMap<String, usize>>>,
+    /// `--trajectory-format` / `--preprocessor` that produced the split files (`null` if neither).
+    #[serde(default)]
+    pub preprocessor: Option<PreprocessorRecord>,
 }
 
 /// In-memory result returned by `DatasetSplitter::split_items`.
@@ -2335,6 +2354,7 @@ impl DatasetSplitter {
         let items = read_dataset_items(input_path)?;
         let src_sha = file_sha256_hex(input_path).ok();
         let mut output = Self::split_items(config, &items, questions, src_sha)?;
+        output.manifest.preprocessor = item_transform().record();
         std::fs::create_dir_all(out_dir)
             .with_context(|| format!("Failed to create split dir {}", out_dir.display()))?;
 
@@ -2780,6 +2800,7 @@ impl DatasetSplitter {
             },
             splits: splits_meta,
             per_question_support,
+            preprocessor: None,
         };
 
         Ok(SplitOutput {

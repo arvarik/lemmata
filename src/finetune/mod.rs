@@ -13,6 +13,7 @@ use comfy_table::{Cell, Color, Table};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::datasource::trajectory::{PreprocessorRecord, item_transform, prepare_items};
 use crate::datasource::{DataItem, DataSource, FileSource};
 use crate::engine::compute_schema_hash;
 use crate::engine::metrics::resolve_ground_truth_for_question;
@@ -472,6 +473,9 @@ pub struct BundleManifest {
     pub expected_test_file_sha256: Option<String>,
     pub method: serde_json::Value,
     pub hyperparameters: serde_json::Value,
+    /// `--trajectory-format` / `--preprocessor` behind the split files (`null` if neither).
+    #[serde(default)]
+    pub preprocessor: Option<PreprocessorRecord>,
 }
 
 /// Summary returned by `prepare_bundle`.
@@ -523,10 +527,12 @@ fn write_canonical_jsonl(items: &[DataItem], dst: &Path) -> Result<()> {
 }
 
 fn copy_or_write_jsonl(src: &Path, items: &[DataItem], dst: &Path) -> Result<()> {
-    if src
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
+    // Transformed items differ from the source bytes: train.py must read the served text.
+    if !item_transform().is_active()
+        && src
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
     {
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
@@ -651,19 +657,29 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
             .forbid_test_file
             .clone()
             .or_else(|| Some(sdir.join("test.jsonl")).filter(|p| p.exists()));
-        let ds_manifest_id = std::fs::read_to_string(sdir.join("dataset_manifest.json"))
+        let ds_manifest = std::fs::read_to_string(sdir.join("dataset_manifest.json"))
             .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .and_then(|v| {
-                v.get("split_id")
-                    .and_then(|x| x.as_str())
-                    .map(String::from)
-                    .or_else(|| {
-                        v.get("source_sha256")
-                            .and_then(|x| x.as_str())
-                            .map(|s| s[..s.len().min(16)].to_string())
-                    })
-            });
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        if let Some(cmd) = ds_manifest
+            .as_ref()
+            .and_then(|v| v.pointer("/preprocessor/command")?.as_str())
+            && item_transform().preprocessor.is_some()
+        {
+            bail!(
+                "{} was split with --preprocessor `{cmd}`, so its files already hold its output: drop --preprocessor here, or split the raw data without it",
+                sdir.display()
+            );
+        }
+        let ds_manifest_id = ds_manifest.and_then(|v| {
+            v.get("split_id")
+                .and_then(|x| x.as_str())
+                .map(String::from)
+                .or_else(|| {
+                    v.get("source_sha256")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s[..s.len().min(16)].to_string())
+                })
+        });
         (tr, vl, cl, ts, ds_manifest_id)
     } else {
         let tr = opts.train_file.clone().ok_or_else(|| {
@@ -745,27 +761,50 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
     }
 
     // Build leakage filter across train ∪ val ∪ cal and check locked test split BEFORE bundling!
-    let mut filter = TrainedInputsFilter::from_items(&train_items);
-    filter.extend_from(&TrainedInputsFilter::from_items(&val_items));
-    if let Some(ref ci) = cal_items {
-        filter.extend_from(&TrainedInputsFilter::from_items(ci));
+    // With --trajectory-format / --preprocessor it hashes the text before and after the rewrite,
+    // so a nondeterministic preprocessor cannot hide a test row; the bundle holds the rewrite.
+    let filter_of = |sets: [Option<&[DataItem]>; 3]| {
+        let mut f = TrainedInputsFilter::default();
+        for set in sets.into_iter().flatten() {
+            f.extend_from(&TrainedInputsFilter::from_items(set));
+        }
+        f
+    };
+    let mut filter = filter_of([Some(&train_items), Some(&val_items), cal_items.as_deref()]);
+    let transformed = item_transform().is_active();
+    let train_items = prepare_items(train_items)?;
+    let val_items = prepare_items(val_items)?;
+    let cal_items = cal_items.map(prepare_items).transpose()?;
+    if transformed {
+        filter.extend_from(&filter_of([
+            Some(&train_items),
+            Some(&val_items),
+            cal_items.as_deref(),
+        ]));
     }
 
     let expected_test_file_sha256 = if let Some(ref ts) = test_src {
+        let check = |test_items: &[DataItem]| -> Result<()> {
+            let leak = filter.check_items(test_items);
+            if leak.has_leakage() {
+                bail!(
+                    "Preflight leakage check FAILED before bundle creation: {} exact and {} normalized state collisions found between train/val/cal and test split {} (e.g. {:?}). Re-run `lemmata dataset split`.",
+                    leak.exact_leaked_ids.len(),
+                    leak.normalized_leaked_ids.len(),
+                    ts.display(),
+                    leak.exact_leaked_ids
+                        .iter()
+                        .chain(&leak.normalized_leaked_ids)
+                        .take(5)
+                        .collect::<Vec<_>>()
+                );
+            }
+            Ok(())
+        };
         let test_items = FileSource::new(ts).read_items()?;
-        let leak = filter.check_items(&test_items);
-        if leak.has_leakage() {
-            bail!(
-                "Preflight leakage check FAILED before bundle creation: {} exact and {} normalized state collisions found between train/val/cal and test split {} (e.g. {:?}). Re-run `lemmata dataset split`.",
-                leak.exact_leaked_ids.len(),
-                leak.normalized_leaked_ids.len(),
-                ts.display(),
-                leak.exact_leaked_ids
-                    .iter()
-                    .chain(&leak.normalized_leaked_ids)
-                    .take(5)
-                    .collect::<Vec<_>>()
-            );
+        check(&test_items)?;
+        if transformed {
+            check(&prepare_items(test_items)?)?;
         }
         Some(sha256_file(ts)?)
     } else {
@@ -935,6 +974,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
             "multi_label": opts.multi_label,
             "cuda_wheel": opts.cuda.as_str(),
         }),
+        preprocessor: item_transform().record(),
     };
 
     std::fs::write(
@@ -1174,6 +1214,8 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
         None
     };
 
+    errors.extend(transform_mismatch(&adir));
+
     // Layer 4 & Layer 5: Split File Hash Guard + Row-Level Binary Search (`trained_inputs.sha256.bin`)
     let effective_test_file = opts.test_file.clone().or_else(|| {
         opts.split_dir
@@ -1199,7 +1241,8 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
             bail!("Test file does not exist: {}", test_path.display());
         }
         let test_sha = sha256_file(test_path)?;
-        let test_items = FileSource::new(test_path).read_items()?;
+        // train.py hashed the served text, so hash the test rows the same way.
+        let test_items = prepare_items(FileSource::new(test_path).read_items()?)?;
         let test_merkle = compute_state_merkle(&test_items);
         let dp = &manifest.dataset_provenance;
         let mut split_collision = false;
@@ -1279,6 +1322,26 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
         leaked_item_ids,
         errors,
         warnings,
+    })
+}
+
+/// An error when this run's `--trajectory-format` / `--preprocessor` differ from the ones
+/// `artifact_dir` was trained with (the `preprocessor` that train.py copies from the bundle into
+/// `training_manifest.json`). The leakage checks hash the served text, so they would miss every
+/// overlap. Artifacts without that field are not checked.
+pub fn transform_mismatch(artifact_dir: &Path) -> Option<String> {
+    let bytes = std::fs::read(artifact_dir.join("training_manifest.json")).ok()?;
+    let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let trained: Option<PreprocessorRecord> =
+        serde_json::from_value(manifest.get("preprocessor")?.clone()).ok()?;
+    let serving = item_transform().record();
+    let show = |r: &Option<PreprocessorRecord>| serde_json::to_string(r).unwrap_or_default();
+    (trained != serving).then(|| {
+        format!(
+            "Items were transformed with {} for training but with {} now: pass the same --trajectory-format, --max-tool-chars, and --preprocessor, or the leakage checks compare different text",
+            show(&trained),
+            show(&serving)
+        )
     })
 }
 
@@ -1810,5 +1873,26 @@ mod tests {
         let cpu = render_train_py(CudaBackend::Cpu);
         assert!(!cpu.contains(linux_cuda));
         assert!(cpu.contains(r#"{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }"#));
+    }
+
+    // The leakage hashes cover served text, so serving other text than training must be flagged.
+    // Unit tests never call `set_item_transform`, so this process serves raw items.
+    #[test]
+    fn transform_mismatch_flags_artifacts_trained_on_other_text() {
+        let dir = std::env::temp_dir().join(format!("lemmata_transform_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let check = |preprocessor: Option<serde_json::Value>| {
+            let mut manifest = serde_json::json!({ "run_id": "r" });
+            if let Some(p) = preprocessor {
+                manifest["preprocessor"] = p;
+            }
+            std::fs::write(dir.join("training_manifest.json"), manifest.to_string()).unwrap();
+            transform_mismatch(&dir)
+        };
+        assert_eq!(check(None), None);
+        assert_eq!(check(Some(serde_json::Value::Null)), None);
+        let turns = serde_json::json!({ "trajectory_format": "turns", "max_tool_chars": 2000 });
+        assert!(check(Some(turns)).unwrap().contains("--trajectory-format"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

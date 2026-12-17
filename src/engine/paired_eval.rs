@@ -402,6 +402,10 @@ pub fn verify_experiment_provenance_with_base_dir(
 
     // Check candidate `training_manifest.json` + `trained_inputs.sha256.bin`
     if let Some(art_dir) = candidate_artifact_dir {
+        if let Some(e) = crate::finetune::transform_mismatch(art_dir) {
+            report.leakage_detected = true;
+            hard_errors.push(e);
+        }
         let tm_path = art_dir.join("training_manifest.json");
         if tm_path.exists() {
             let tm: TrainingManifestSummary = serde_json::from_reader(

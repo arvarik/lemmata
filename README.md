@@ -331,7 +331,7 @@ lemmata classify \
 ```
 
 ### 13. Decision Cache (`lemmata cache`)
-`--cache` on `classify` or `taxonomy run` saves each decision on disk (`~/.cache/lemmata`, or `$LEMMATA_CACHE_DIR`) and reuses it in later runs. A decision is reused only for the exact same input text, the same questions, and the same model fingerprint. The fingerprint covers the lemmata version, the backend and device, the model settings (saved calibration included), the probe, and the weights file, so a change to any of them starts a fresh cache. Text is not normalized, because the models are case-sensitive.
+`--cache` on `classify` or `taxonomy run` saves each decision on disk (`~/.cache/lemmata`, or `$LEMMATA_CACHE_DIR`) and reuses it in later runs. A decision is reused only for the exact same input text, the same questions, and the same model fingerprint. The fingerprint covers the lemmata version, the backend and device, the model settings (saved calibration included), the probe, the weights file, and any `--trajectory-format` or `--preprocessor` (section 24), so a change to any of them starts a fresh cache. Text is not normalized, because the models are case-sensitive.
 
 ```bash
 # Second and later runs reuse the saved decisions
@@ -573,6 +573,27 @@ lemmata experiment \
 
 # Multi-checkpoint arena also accepts inline `base+adapter` and custom local checkpoint directories
 lemmata compare -c english,english+runs/ft_v1/artifacts --file splits/test.jsonl --schema schema/questions.json
+```
+
+### 24. Agent Trajectories & Preprocessors (`--trajectory-format`, `--preprocessor`)
+`--trajectory-format turns|compact|errors-focused` renders agent-trace states as numbered turns such as `[T03 TOOL:bash ERR] ...`. An agent-trace state holds a `messages`, `turns`, `steps`, or `trajectory` array: OpenAI `tool_calls` and `role: "tool"` messages, Anthropic `tool_use` / `tool_result` blocks, or plain `{role, content, error}` steps.
+- `turns` keeps the text as it is.
+- `compact` collapses whitespace and writes tool calls as `name(args)`.
+- `errors-focused` is like `compact`, but keeps error turns whole and cuts other tool output to a quarter of the budget.
+
+`--max-tool-chars` (default 2000, `0` keeps all) caps each tool output by keeping its head and tail. Each turn becomes an evidence unit (id, label, error flag, and byte span). Other states pass through unchanged.
+
+`--preprocessor "<cmd>"` runs after the serializer: `sh -c <cmd>` gets the items as DataItem JSONL on stdin and writes them back to stdout. It must keep the same ids in the same order and may change only `state` and `evidence_units`. Its SHA-256 covers the command, plus the script's bytes when the first word is a file. That hash and the format are recorded in `dataset_manifest.json`, `bundle_manifest.json`, and the decision-cache fingerprint.
+
+Both are global flags (`LEMMATA_TRAJECTORY_FORMAT`, `LEMMATA_MAX_TOOL_CHARS`, `LEMMATA_PREPROCESSOR`) and apply wherever lemmata loads items. Pass the same ones to `finetune prepare` and to every later command that reads raw items: the bundle holds the transformed text, and the leakage checks compare it with the test split's transformed text. A split written with `--preprocessor` already holds its output, so don't pass it again for that split.
+
+```bash
+lemmata classify --file runs.jsonl --schema schema/outcome.json --trajectory-format errors-focused --max-tool-chars 1000
+
+# Point the command at the script itself so its bytes are hashed
+lemmata finetune prepare --split-dir splits --schema schema/outcome.json --trajectory-format turns --preprocessor ./redact.py
+lemmata experiment --base english --candidate runs/ft_latest/artifacts --split-dir splits --schema schema/outcome.json \
+  --trajectory-format turns --preprocessor ./redact.py
 ```
 
 ## 📄 License

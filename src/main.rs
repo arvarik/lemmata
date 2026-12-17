@@ -37,6 +37,13 @@ fn main() -> Result<()> {
     lemmata::model::native::set_backend(cli.backend);
     lemmata::model::native::set_device(cli.device);
     lemmata::model::native::set_batch_size(cli.gpu_batch as usize);
+    lemmata::datasource::trajectory::set_item_transform(
+        lemmata::datasource::trajectory::ItemTransform {
+            format: cli.trajectory_format,
+            max_tool_chars: cli.max_tool_chars,
+            preprocessor: cli.preprocessor.clone().filter(|c| !c.trim().is_empty()),
+        },
+    );
     if let Err(e) = run(cli) {
         if let Some(io_err) = e.downcast_ref::<std::io::Error>()
             && io_err.kind() == std::io::ErrorKind::BrokenPipe
@@ -339,10 +346,12 @@ fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
     let inline_text = args.text.as_deref().or(args.positional_text.as_deref());
 
     let source: Box<dyn DataSource> = if let Some(url_str) = &args.url {
-        Box::new(lemmata::datasource::WebSource::new(
-            vec![url_str.clone()],
-            lemmata::datasource::ScrapeOptions::default(),
-        ))
+        Box::new(lemmata::datasource::trajectory::Prepared(Box::new(
+            lemmata::datasource::WebSource::new(
+                vec![url_str.clone()],
+                lemmata::datasource::ScrapeOptions::default(),
+            ),
+        )))
     } else {
         resolve_data_source_filtered(
             &args.data_dir,
@@ -1550,7 +1559,9 @@ fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
         engine = engine.with_weights(weights)?;
     }
     if let Some(path) = &args.fit_weights {
-        let labelled = lemmata::datasource::FileSource::new(path).read_items()?;
+        let labelled = lemmata::datasource::trajectory::prepare_items(
+            lemmata::datasource::FileSource::new(path).read_items()?,
+        )?;
         let members = engine.member_results(&labelled, &questions)?;
         let fit = engine.fit_weights(&labelled, &questions, &members)?;
         eprintln!(
@@ -1678,7 +1689,9 @@ fn handle_cache(args: CacheArgs) -> Result<()> {
 fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
     let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
     let questions = load_questions_from_file(&args.schema)?;
-    let items = lemmata::datasource::FileSource::new(&args.val_data).read_items()?;
+    let items = lemmata::datasource::trajectory::prepare_items(
+        lemmata::datasource::FileSource::new(&args.val_data).read_items()?,
+    )?;
     let classifier = LayaClassifier::with_model_spec(&spec);
     log_status(
         args.json,
@@ -2828,7 +2841,20 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs) -> Result<()> {
                     .or_else(|| prep.split_dir.as_ref().map(|d| d.join("val.jsonl")));
                 match val {
                     Some(val) => {
-                        let status = std::process::Command::new(std::env::current_exe()?)
+                        // The report scores the text the model trained on.
+                        let mut report = std::process::Command::new(std::env::current_exe()?);
+                        let t = lemmata::datasource::trajectory::item_transform();
+                        if let Some(f) = t
+                            .format
+                            .and_then(|f| clap::ValueEnum::to_possible_value(&f))
+                        {
+                            report.env("LEMMATA_TRAJECTORY_FORMAT", f.get_name());
+                        }
+                        report.env("LEMMATA_MAX_TOOL_CHARS", t.max_tool_chars.to_string());
+                        if let Some(cmd) = &t.preprocessor {
+                            report.env("LEMMATA_PREPROCESSOR", cmd);
+                        }
+                        let status = report
                             .args(["report", "-c", ckpt, "--adapter"])
                             .arg(&artifacts)
                             .arg("--file")
