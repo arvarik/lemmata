@@ -850,6 +850,8 @@ fn is_optional_unqueried_key(name: &str) -> bool {
 /// tensors into base Safetensors weights in `F32` at model load time.
 pub struct PeftBackend {
     base: MmapedSafetensors,
+    /// Prefix of the adapted model's tensors in the base file (see [`PeftBackend::open_under`]).
+    base_prefix: String,
     adapter: MmapedSafetensors,
     cfg: AdapterConfig,
     lora: HashMap<String, LoraEntry>,
@@ -862,6 +864,18 @@ pub struct PeftBackend {
 impl PeftBackend {
     /// Open `base_safetensors_path` and `adapter_dir`, indexing and validating all PEFT keys.
     pub fn open(base_safetensors_path: &Path, adapter_dir: &Path) -> Result<Self> {
+        Self::open_under(base_safetensors_path, adapter_dir, "")
+    }
+
+    /// [`Self::open`] for an adapter trained on a sub-model that the base file stores under
+    /// `base_prefix`. A direct classifier's adapter is trained on the bare encoder, so its keys
+    /// are `base_model.model.layers.0…` while the base file holds `model.layers.0…`. Callers ask
+    /// for the bare names, and base tensors are read from `<base_prefix><name>`.
+    pub fn open_under(
+        base_safetensors_path: &Path,
+        adapter_dir: &Path,
+        base_prefix: &str,
+    ) -> Result<Self> {
         let cfg = AdapterConfig::load(adapter_dir)?;
         let adapter_st_path = if adapter_dir.is_dir() {
             adapter_dir.join("adapter_model.safetensors")
@@ -985,6 +999,7 @@ impl PeftBackend {
 
         Ok(Self {
             base,
+            base_prefix: base_prefix.to_string(),
             adapter,
             cfg,
             lora,
@@ -1076,7 +1091,8 @@ impl PeftBackend {
             }
             self.adapter.load(raw_ov, dev)?
         } else {
-            self.base.load(name, dev)?
+            self.base
+                .load(&format!("{}{name}", self.base_prefix), dev)?
         };
 
         let Some(entry) = self.lora.get(name) else {
@@ -1203,7 +1219,10 @@ impl SimpleBackend for PeftBackend {
     fn contains_tensor(&self, name: &str) -> bool {
         self.overrides.contains_key(name)
             || self.base_layer_overrides.contains_key(name)
-            || self.base.get(name).is_ok()
+            || self
+                .base
+                .get(&format!("{}{name}", self.base_prefix))
+                .is_ok()
     }
 }
 

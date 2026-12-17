@@ -330,6 +330,75 @@ fn peft_verify_all_consumed_rejects_mismatched_architecture() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn peft_adapter_on_a_bare_encoder_folds_onto_prefixed_base_weights() {
+    // A direct classifier trains LoRA on `AutoModel` (the bare encoder), so its keys say
+    // `layers.0…` while the base checkpoint stores `model.layers.0…`.
+    let tmp = unique_temp_dir("peft_bare_encoder");
+    let base_dir = tmp.join("base");
+    let adapter_dir = tmp.join("adapter");
+    std::fs::create_dir_all(&base_dir).unwrap();
+    std::fs::create_dir_all(&adapter_dir).unwrap();
+
+    let dev = Device::Cpu;
+    let w: Vec<f32> = (0..8).map(|i| i as f32 * 0.5).collect();
+    let mut base_tensors = HashMap::new();
+    base_tensors.insert(
+        "model.layers.0.attn.Wo.weight".to_string(),
+        Tensor::from_vec(w.clone(), (2, 4), &dev).unwrap(),
+    );
+    base_tensors.insert(
+        "lm_head.weight".to_string(),
+        Tensor::ones((3, 2), DType::F32, &dev).unwrap(),
+    );
+    let base_st = base_dir.join("model.safetensors");
+    candle_core::safetensors::save(&base_tensors, &base_st).unwrap();
+
+    let a = [1.0f32, 0.0, 2.0, -1.0];
+    let b = [0.5f32, -2.0];
+    let mut ad_tensors = HashMap::new();
+    ad_tensors.insert(
+        "base_model.model.layers.0.attn.Wo.lora_A.weight".to_string(),
+        Tensor::from_vec(a.to_vec(), (1, 4), &dev).unwrap(),
+    );
+    ad_tensors.insert(
+        "base_model.model.layers.0.attn.Wo.lora_B.weight".to_string(),
+        Tensor::from_vec(b.to_vec(), (2, 1), &dev).unwrap(),
+    );
+    candle_core::safetensors::save(&ad_tensors, adapter_dir.join("adapter_model.safetensors"))
+        .unwrap();
+    std::fs::write(
+        adapter_dir.join("adapter_config.json"),
+        r#"{"peft_type": "LORA", "r": 1, "lora_alpha": 2.0}"#,
+    )
+    .unwrap();
+
+    let peft = Arc::new(PeftBackend::open_under(&base_st, &adapter_dir, "model.").unwrap());
+    let got = peft
+        .into_var_builder(DType::F32, &dev)
+        .get((2, 4), "layers.0.attn.Wo.weight")
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+    // scale = alpha / r = 2
+    let want: Vec<f32> = (0..8).map(|i| w[i] + 2.0 * b[i / 4] * a[i % 4]).collect();
+    assert_close(&got, &want, 1e-6);
+    peft.verify_all_consumed().unwrap();
+
+    // Without the prefix, the model asks for `model.layers.0…` and the LoRA never applies.
+    let plain = Arc::new(PeftBackend::open(&base_st, &adapter_dir).unwrap());
+    let _ = plain
+        .into_var_builder(DType::F32, &dev)
+        .get((2, 4), "model.layers.0.attn.Wo.weight")
+        .unwrap();
+    let err = plain.verify_all_consumed().unwrap_err().to_string();
+    assert!(err.contains("Adapter architecture mismatch"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// Build a tiny self-contained synthetic Laya (ModernBERT + Decision Head) checkpoint directory
 /// so we can test real end-to-end Candle inference, live `--adapter` folding, and `finetune merge`
 /// offline without downloading 800 MB weights.
