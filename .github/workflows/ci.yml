@@ -224,3 +224,9 @@ jobs:
             exit 1
           fi
           test ! -e "$RUNNER_TEMP/strict/lemmata"
+
+          # An NVIDIA host whose driver is too old gets the musl build, and is told why.
+          printf '#!/bin/sh\necho 550.54.15\n' > "$fake/nvidia-smi"
+          BIN_DIR="$RUNNER_TEMP/old-driver" sh install.sh 2>&1 | tee "$RUNNER_TEMP/old-driver.log"
+          grep -q "driver 550.54.15 is too old" "$RUNNER_TEMP/old-driver.log"
+          "$RUNNER_TEMP/old-driver/lemmata" --version | grep -q "^lemmata [0-9]"

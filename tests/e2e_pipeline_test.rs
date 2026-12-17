@@ -546,6 +546,60 @@ fn end_to_end_dataset_finetune_adapter_merge_and_paired_experiment_cli() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{stderr}");
         assert!(stderr.contains("train.py failed"), "{stderr}");
+
+        // On a new Spot instance, `--resume --s3-backup` first restores the checkpoints from S3
+        // (a fake `aws` here, which "restores" by creating checkpoints/last), then trains, then
+        // backs the new checkpoints up again.
+        let aws = fake.join("aws");
+        std::fs::write(
+            &aws,
+            "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/aws_log\"\ncase \"$4\" in s3://*) ;; ?*) mkdir -p \"$4/last\" ;; esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&aws, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let s3_out = tmp.join("ft_run_s3");
+        let resume = |s3: &str| {
+            Command::new(env!("CARGO_BIN_EXE_lemmata"))
+                .env("PATH", &path)
+                .env("FAKE_UV_EXIT", "75")
+                .env("LEMMATA_CACHE_DIR", &cache_dir)
+                .args(["finetune", "run", "--split-dir"])
+                .arg(&splits_dir)
+                .arg("--schema")
+                .arg(&schema_path)
+                .args([
+                    "-c",
+                    "english",
+                    "--cpu",
+                    "--resume",
+                    "--s3-backup",
+                    s3,
+                    "--out",
+                ])
+                .arg(&s3_out)
+                .output()
+                .unwrap()
+        };
+        let out = resume("s3://bucket/run/");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(75), "{stdout}");
+        let log = std::fs::read_to_string(fake.join("aws_log")).unwrap();
+        let syncs: Vec<&str> = log.lines().filter(|l| l.starts_with("s3 sync")).collect();
+        let local = s3_out.join("checkpoints");
+        assert_eq!(
+            syncs,
+            [
+                format!("s3 sync s3://bucket/run/checkpoints {}", local.display()),
+                format!("s3 sync {} s3://bucket/run/checkpoints", local.display()),
+            ],
+            "{stdout}"
+        );
+        assert!(stdout.contains("Restoring"), "{stdout}");
+        // A prefix without s3:// fails before anything is prepared or trained.
+        let out = resume("bucket/run");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("s3://"), "{stderr}");
     }
 
     // 5. Execute `python3 bundle/train.py --dry-validate` to emit real `trained_inputs.sha256.bin`,
