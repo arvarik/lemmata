@@ -899,13 +899,19 @@ fn check_answer(
             reasons.push(format!("missing_question:{qid}"));
             continue;
         };
+        // One label per question: a list makes the row multi-label, which probes refuse and
+        // Tier 2's single-label `finetune prepare` cannot take, so it would break later rounds.
+        if raw.is_array() {
+            reasons.push(format!("list_label:{qid}"));
+            continue;
+        }
         let Some(label) = canonical_label(q, raw) else {
             reasons.push(format!("label_out_of_domain:{qid}"));
             continue;
         };
         let p = match given(probs, qid) {
             None => None,
-            Some(v) => match check_probs(q, label.is_array(), v) {
+            Some(v) => match check_probs(q, v) {
                 Some(p) => Some(p),
                 None => {
                     reasons.push(format!("bad_probs:{qid}"));
@@ -913,10 +919,7 @@ fn check_answer(
                 }
             },
         };
-        let top = p
-            .as_ref()
-            .filter(|_| !label.is_array())
-            .map(|p| p.values().copied().fold(0.0, f64::max));
+        let top = p.as_ref().map(|p| p.values().copied().fold(0.0, f64::max));
         if let (Some(p), Some(top)) = (&p, top)
             && p.get(&label_key(&label))
                 .is_none_or(|&mine| mine < top - 1e-9)
@@ -1031,8 +1034,8 @@ fn label_key(label: &Value) -> String {
 }
 
 /// `teacher_probs` for one question, over all of its option keys (absent ones are 0): each in
-/// [0, 1], summing to 1 ± 1e-3 unless the label names several options (multi-label).
-fn check_probs(q: &Question, multi_label: bool, raw: &Value) -> Option<BTreeMap<String, f64>> {
+/// [0, 1], summing to 1 ± 1e-3.
+fn check_probs(q: &Question, raw: &Value) -> Option<BTreeMap<String, f64>> {
     let keys = option_keys(q);
     let mut probs: BTreeMap<String, f64> = keys.iter().map(|k| (k.clone(), 0.0)).collect();
     for (key, p) in raw.as_object()? {
@@ -1040,7 +1043,7 @@ fn check_probs(q: &Question, multi_label: bool, raw: &Value) -> Option<BTreeMap<
         probs.insert(key.clone(), p.as_f64().filter(|p| (0.0..=1.0).contains(p))?);
     }
     let sum: f64 = probs.values().sum();
-    (multi_label || (sum - 1.0).abs() <= 1e-3).then_some(probs)
+    ((sum - 1.0).abs() <= 1e-3).then_some(probs)
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@ All notable changes to lemmata are listed here. The format follows [Keep a Chang
 
   The Rust binary gains no dependencies.
 - **The bad-teacher gate.**
-  - Every answer is checked before it is written: a queued id answered once, labels among the options, valid probabilities, `--min-teacher-confidence`.
+  - Every answer is checked before it is written: a queued id answered once, one label among the options per question (a list is refused), valid probabilities, `--min-teacher-confidence`.
   - `--audit-val` scores the teacher on gold val rows sent without their labels, and stops below `--min-teacher-val-acc`.
   - `--max-teacher-usd` caps the spend.
   - Answers are saved as they arrive, so a rerun pays only for the rest.

@@ -515,6 +515,52 @@ print(json.dumps({"id": "ghost", "ground_truth": {"dept": "billing"}}), flush=Tr
 }
 
 #[test]
+fn label_gate_refuses_a_list_label() {
+    if !has_python() {
+        return;
+    }
+    let dir = label_fixture(
+        "label_list",
+        &[("list", "Refund the invoice"), ("one", "The app crashes")],
+    );
+    // A list label would make the row multi-label, which probes and Tier 2 refuse.
+    std::fs::write(
+        dir.join("list_teacher.py"),
+        r#"import json, sys
+answers = {
+    "list": {"ground_truth": {"dept": ["billing"]}, "teacher_probs": {"dept": {"billing": 0.7, "technical": 0.7}}},
+    "one": {"ground_truth": {"dept": "technical"}},
+}
+for line in sys.stdin:
+    q = json.loads(line)
+    print(json.dumps({"id": q["id"], **answers[q["id"]]}), flush=True)
+"#,
+    )
+    .unwrap();
+    ok(&lemmata(
+        &dir,
+        &[
+            "teacher",
+            "label",
+            "--queue",
+            "queue.jsonl",
+            "--schema",
+            "schema.json",
+            "--teacher-cmd",
+            "python3 list_teacher.py",
+            "--output",
+            "labeled.jsonl",
+        ],
+    ));
+    assert_eq!(ids(&read_jsonl(&dir.join("labeled.jsonl"))), ["one"]);
+    let rejected = read_jsonl(&dir.join("labeled.rejected.jsonl"));
+    assert_eq!(ids(&rejected), ["list"]);
+    assert_eq!(rejected[0]["reasons"], json!(["list_label:dept"]));
+    let summary = read_json(&dir.join("labeled.summary.json"));
+    assert_eq!(summary["rejected_by_reason"], json!({"list_label": 1}));
+}
+
+#[test]
 fn label_stops_feeding_the_teacher_at_the_budget() {
     if !has_python() {
         return;
