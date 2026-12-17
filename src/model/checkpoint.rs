@@ -110,6 +110,18 @@ impl Checkpoint {
         }
     }
 
+    /// `model_type` in the checkpoint's config.json (Laya's root config.json says `laya`). A
+    /// directory's family is detected from it, so the two agree for every model lemmata loads.
+    pub fn model_type(&self) -> &'static str {
+        match self {
+            Self::English | Self::Multilingual | Self::TypedDecisions | Self::AutoRoute => "laya",
+            Self::ModernBertZeroShot | Self::ModernBertNli => "modernbert",
+            Self::DebertaV3ZeroShot => "deberta-v2",
+            Self::EuroBert => "eurobert",
+            Self::NeoBert => "neobert",
+        }
+    }
+
     pub fn head_budget(&self) -> usize {
         match self {
             Self::English => 192,

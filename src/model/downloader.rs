@@ -4,6 +4,105 @@ use std::process::{Command, Stdio};
 
 use super::checkpoint::Checkpoint;
 
+/// A Hugging Face model repo named on the command line as `hf:<org>/<repo>`. lemmata keeps its
+/// download in `models/hf/<org>--<repo>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HfRepo {
+    pub org: String,
+    pub repo: String,
+}
+
+impl HfRepo {
+    /// `Ok(None)` when `spec` is not an `hf:` spec, and an error when it is one but its names
+    /// are not a safe `<org>/<repo>`: they become a directory, so `..`, extra slashes, and
+    /// characters Hugging Face does not allow are refused.
+    pub fn parse(spec: &str) -> Result<Option<Self>> {
+        let spec = spec.trim();
+        if !spec.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("hf:")) {
+            return Ok(None);
+        }
+        // Hugging Face's own rules: these characters, no `--` or `..`, at most 96 of them, and
+        // no `-` or `.` at either end. They also keep `<org>--<repo>` unambiguous.
+        let name_ok = |s: &str| {
+            let edge = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            s.len() <= 96
+                && s.chars().all(|c| edge(c) || c == '-' || c == '.')
+                && s.starts_with(edge)
+                && s.ends_with(edge)
+                && !s.contains("--")
+                && !s.contains("..")
+        };
+        match spec[3..].split_once('/') {
+            Some((org, repo)) if name_ok(org) && name_ok(repo) => Ok(Some(Self {
+                org: org.to_string(),
+                repo: repo.to_string(),
+            })),
+            _ => bail!(
+                "Invalid model spec '{spec}': expected hf:<org>/<repo>, two names of letters, digits, '-', '_' and '.' that start and end with a letter, digit or '_' and hold no '--' or '..'"
+            ),
+        }
+    }
+
+    /// `<org>/<repo>`, as the Hub names it.
+    pub fn repo_id(&self) -> String {
+        format!("{}/{}", self.org, self.repo)
+    }
+
+    /// Where the download lives under `models/`: `hf/<org>--<repo>`.
+    pub fn local_subdir(&self) -> String {
+        format!("hf/{}--{}", self.org, self.repo)
+    }
+
+    pub fn local_dir(&self) -> PathBuf {
+        Path::new("models").join(self.local_subdir())
+    }
+
+    /// Check that `dir` holds what lemmata's native loaders read from this repo: config.json,
+    /// tokenizer.json, and one model.safetensors.
+    pub fn verify_download(&self, dir: &Path) -> Result<()> {
+        if !dir.join("config.json").exists() {
+            bail!(
+                "{self} is not in {} (no config.json). Run `lemmata download -c {self}`.",
+                dir.display()
+            );
+        }
+        if !dir.join("model.safetensors").exists() {
+            if dir.join("model.safetensors.index.json").exists() {
+                bail!(
+                    "{self} ships sharded safetensors (model-0000N-of-0000M.safetensors), and lemmata's native loaders read one model.safetensors. Save the model as a single file (transformers: `save_pretrained(dir, max_shard_size=\"100GB\")`) and pass that directory with -c."
+                );
+            }
+            bail!(
+                "{self} has no model.safetensors (it may ship only PyTorch .bin weights), and lemmata's native loaders read model.safetensors only. Convert the weights to safetensors, or pick a repo that has them."
+            );
+        }
+        if !dir.join("tokenizer.json").exists() {
+            bail!(
+                "{self} has no tokenizer.json in {}, and lemmata's native loaders need a fast tokenizer file.",
+                dir.display()
+            );
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for HfRepo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "hf:{}/{}", self.org, self.repo)
+    }
+}
+
+/// What lemmata's native loaders read from a Hugging Face repo. The CLI fetches the ones the
+/// repo has; the index file only tells sharded weights apart from missing ones.
+const HF_FILES: [&str; 6] = [
+    "config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "model.safetensors",
+    "model.safetensors.index.json",
+];
+
 /// How lemmata runs the Hugging Face CLI: `hf`, else `huggingface-cli`, else
 /// `uvx --from huggingface_hub hf`, which needs no global install.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +289,55 @@ impl Downloader {
         Ok(())
     }
 
+    /// Download what the native loaders read from `hf` (see [`HF_FILES`]) into `dir`, then check
+    /// that the repo had a single `model.safetensors` and a backbone lemmata runs.
+    pub fn download_hf(&self, hf: &HfRepo, dir: &Path, dry_run: bool) -> Result<()> {
+        let mut cmd = self.cli.command();
+        // Two or more file names make the CLI skip the ones the repo does not have.
+        cmd.arg("download")
+            .arg(hf.repo_id())
+            .args(HF_FILES)
+            .arg("--local-dir")
+            .arg(dir);
+        let shown = format!(
+            "{} download {} {} --local-dir {}",
+            self.cli,
+            hf.repo_id(),
+            HF_FILES.join(" "),
+            dir.display()
+        );
+        if dry_run {
+            println!("[DRY RUN] Would execute command:\n   {shown}");
+            return Ok(());
+        }
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("Failed to create directory: {}", dir.display()))?;
+        println!("📥 Downloading {hf} into {}...\n   {shown}", dir.display());
+        let status = cmd
+            .status()
+            .with_context(|| format!("Failed to execute {} download", self.cli))?;
+        if !status.success() {
+            bail!(
+                "`{shown}` failed with exit code {:?}. Check the repo name and your network; a gated repo needs `{} auth login`.",
+                status.code(),
+                self.cli
+            );
+        }
+        hf.verify_download(dir)?;
+        let family = super::adapter::detect_checkpoint_family(dir)?;
+        println!(
+            "✅ {hf} is ready in {} ({}). Use it with `-c {hf}`.",
+            dir.display(),
+            family.model_type()
+        );
+        if super::adapter::is_base_encoder(dir) {
+            println!(
+                "   It is a base encoder without a task head: fine-tune it with `lemmata finetune run -c {hf} --split-dir <splits> --schema <schema.json>`, then pass `--adapter <run>/artifacts`."
+            );
+        }
+        Ok(())
+    }
+
     /// Verify that essential model files are present for a specific checkpoint under `target_dir`.
     pub fn verify_checkpoint(
         &self,
@@ -289,6 +437,87 @@ pub struct VerificationReport {
     pub is_valid: bool,
     pub found: Vec<(String, u64)>,
     pub missing: Vec<String>,
+}
+
+#[cfg(test)]
+mod hf_repo_tests {
+    use super::HfRepo;
+    use std::path::Path;
+
+    #[test]
+    fn hf_specs_name_a_repo_and_its_download_dir() {
+        let hf = HfRepo::parse("hf:jhu-clsp/ettin-encoder-17m")
+            .unwrap()
+            .unwrap();
+        assert_eq!(hf.repo_id(), "jhu-clsp/ettin-encoder-17m");
+        assert_eq!(hf.to_string(), "hf:jhu-clsp/ettin-encoder-17m");
+        assert_eq!(hf.local_subdir(), "hf/jhu-clsp--ettin-encoder-17m");
+        assert_eq!(
+            hf.local_dir(),
+            Path::new("models/hf/jhu-clsp--ettin-encoder-17m")
+        );
+        let upper = HfRepo::parse(" HF:answerdotai/ModernBERT-base ").unwrap();
+        assert_eq!(upper.unwrap().repo_id(), "answerdotai/ModernBERT-base");
+        for not_hf in ["english", "models/hf/a--b", "runs/x/artifacts", ""] {
+            assert!(HfRepo::parse(not_hf).unwrap().is_none(), "{not_hf}");
+        }
+    }
+
+    // The names become a directory under models/hf, so nothing may climb out of it, and
+    // `<org>--<repo>` must name one repo only (Hugging Face forbids `--` and `..` too).
+    #[test]
+    fn hf_specs_that_are_not_one_safe_org_and_repo_are_rejected() {
+        for bad in [
+            "hf:",
+            "hf:org",
+            "hf:org/",
+            "hf:/repo",
+            "hf:a/b/c",
+            "hf:../repo",
+            "hf:org/..",
+            "hf:org/.hidden",
+            "hf:org/repo.",
+            "hf:-org/repo",
+            "hf:a--b/c",
+            "hf:a/b..c",
+            "hf:org/re po",
+            "hf:org/re\\po",
+            "hf:org/répo",
+        ] {
+            let err = HfRepo::parse(bad).unwrap_err().to_string();
+            assert!(err.contains("hf:<org>/<repo>"), "{bad}: {err}");
+        }
+        assert!(HfRepo::parse(&format!("hf:org/{}", "r".repeat(97))).is_err());
+    }
+
+    #[test]
+    fn an_hf_download_needs_config_tokenizer_and_one_model_safetensors() {
+        let dir = std::env::temp_dir().join(format!("lemmata_hf_verify_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hf = HfRepo::parse("hf:acme/enc").unwrap().unwrap();
+        let check = || hf.verify_download(&dir).map_err(|e| e.to_string());
+        assert!(
+            check()
+                .unwrap_err()
+                .contains("Run `lemmata download -c hf:acme/enc`")
+        );
+        for f in ["config.json", "tokenizer.json"] {
+            std::fs::write(dir.join(f), "{}").unwrap();
+        }
+        let err = check().unwrap_err();
+        assert!(
+            err.contains("no model.safetensors") && err.contains(".bin"),
+            "{err}"
+        );
+        std::fs::write(dir.join("model.safetensors.index.json"), "{}").unwrap();
+        assert!(check().unwrap_err().contains("sharded"));
+        std::fs::write(dir.join("model.safetensors"), b"weights").unwrap();
+        check().unwrap();
+        std::fs::remove_file(dir.join("tokenizer.json")).unwrap();
+        assert!(check().unwrap_err().contains("tokenizer.json"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
