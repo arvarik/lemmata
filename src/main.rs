@@ -84,6 +84,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Finetune(args) => handle_finetune(args, cli.max_len),
         Commands::Gpu(args) => handle_gpu(args),
         Commands::Experiment(args) => handle_experiment(args),
+        Commands::Teacher(args) => handle_teacher(args),
         Commands::Learn(args) => handle_learn(args),
         Commands::Guide(args) => handle_guide(args),
         Commands::Completions(args) => handle_completions(args),
@@ -3275,6 +3276,41 @@ fn handle_experiment(args: ExperimentArgs) -> Result<()> {
             reg.base_label,
             reg.verdict_reasons.join("; ")
         );
+    }
+    Ok(())
+}
+
+fn handle_teacher(args: lemmata::cli::TeacherArgs) -> Result<()> {
+    use lemmata::cli::TeacherCommands;
+    match args.action {
+        TeacherCommands::Select(a) => {
+            let summary =
+                lemmata::teacher::select::run(&lemmata::teacher::select::SelectOptions {
+                    unlabeled: a.unlabeled,
+                    split_dir: a.split_dir,
+                    schema: a.schema,
+                    model: resolve_model_spec(&a.checkpoint, a.adapter.as_deref())?,
+                    policy: a.policy,
+                    conformal: a.conformal,
+                    ensemble: match &a.ensemble {
+                        Some(list) => ModelSpec::parse_list(list)?,
+                        None => Vec::new(),
+                    },
+                    ood: a.ood,
+                    max_queries: a.max_queries,
+                    near_dup_threshold: a.near_dup_threshold,
+                    output: a.output,
+                })?;
+            println!(
+                "🧑‍🏫 Queued {} of {} pool items in {} ({} already in a split, {} near-duplicates). Flagged: {:?}",
+                summary.queued,
+                summary.pool_rows,
+                summary.output.display(),
+                summary.excluded.values().sum::<usize>(),
+                summary.near_duplicates,
+                summary.flagged
+            );
+        }
     }
     Ok(())
 }

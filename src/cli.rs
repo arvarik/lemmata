@@ -204,6 +204,12 @@ pub enum Commands {
     )]
     Experiment(ExperimentArgs),
 
+    /// Pick the unlabeled items System 1 is least sure of, and label them with a teacher LLM
+    #[command(
+        after_help = "Examples:\n  lemmata teacher select --unlabeled pool.jsonl --split-dir splits --schema schema/questions.json -c english --max-queries 250 --output runs/teacher/r1_queue.jsonl\n  lemmata teacher label --queue runs/teacher/r1_queue.jsonl --schema schema/questions.json --teacher anthropic:claude-opus-5-5 --max-teacher-usd 5 --audit-val splits/val.jsonl --output runs/teacher/r1_labeled.jsonl\n  lemmata teacher label --queue runs/teacher/r1_queue.jsonl --schema schema/questions.json --teacher-cmd \"python3 my_teacher.py\" --output runs/teacher/r1_labeled.jsonl"
+    )]
+    Teacher(TeacherArgs),
+
     /// Interactive 5-phase System 1 mastery curriculum, live concept labs, glossary, and Socratic quizzes
     #[command(visible_alias = "educate", alias = "tutorial", alias = "course")]
     Learn(LearnArgs),
@@ -2194,4 +2200,81 @@ pub struct ExperimentArgs {
     /// Emit paired experiment report as JSON to stdout
     #[arg(long)]
     pub json: bool,
+}
+
+// ============================================================================
+// Teacher LLM loop (`lemmata teacher`)
+// ============================================================================
+
+#[derive(Args, Debug)]
+pub struct TeacherArgs {
+    #[command(subcommand)]
+    pub action: TeacherCommands,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TeacherCommands {
+    /// Rank unlabeled items by System 1 uncertainty and write the queue for `teacher label`
+    Select(TeacherSelectArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct TeacherSelectArgs {
+    /// Unlabeled items (JSONL, JSON, CSV, or Parquet)
+    #[arg(long)]
+    pub unlabeled: PathBuf,
+
+    /// Split directory of `lemmata dataset split`: rows already in train, val, cal, or test are
+    /// never queued
+    #[arg(long)]
+    pub split_dir: PathBuf,
+
+    /// Question schema
+    #[arg(short, long)]
+    pub schema: PathBuf,
+
+    /// System 1 checkpoint whose probabilities rank the items
+    #[arg(
+        short,
+        long,
+        short_alias = 'm',
+        visible_alias = "model",
+        default_value = "english"
+    )]
+    pub checkpoint: String,
+
+    /// Path to a fine-tuned PEFT adapter directory folded at load time
+    #[arg(long, value_name = "DIR")]
+    pub adapter: Option<PathBuf>,
+
+    /// Deferral policy from `defer fit --export-policy`: its threshold flags `defer_risk`
+    /// (default 0.45)
+    #[arg(long)]
+    pub policy: Option<PathBuf>,
+
+    /// `lemmata conformal --json` report (or `{question: report}`): flags items whose prediction
+    /// set holds more than one label, or none
+    #[arg(long)]
+    pub conformal: Option<PathBuf>,
+
+    /// Comma-separated models whose disagreement (mutual information) flags an item
+    #[arg(long)]
+    pub ensemble: Option<String>,
+
+    /// OOD profile JSON: flags out-of-distribution items
+    #[arg(long)]
+    pub ood: Option<PathBuf>,
+
+    /// Queue at most this many items
+    #[arg(long)]
+    pub max_queries: Option<usize>,
+
+    /// Estimated Jaccard similarity at or above which an item is a near-duplicate of a
+    /// higher-ranked one and is dropped
+    #[arg(long, default_value_t = 0.85)]
+    pub near_dup_threshold: f64,
+
+    /// Queue file (JSONL); its summary goes next to it as `<name>.summary.json`
+    #[arg(short, long)]
+    pub output: PathBuf,
 }

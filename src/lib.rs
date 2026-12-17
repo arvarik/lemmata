@@ -5,6 +5,7 @@ pub mod engine;
 pub mod finetune;
 pub mod gpu;
 pub mod model;
+pub mod teacher;
 
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
