@@ -54,6 +54,11 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+# transformers fetches precompiled kernels from the Hub and runs them, and lemmata runs no code
+# from the Hub (an hf: base whose config asks for some is refused: `refuse_hub_code`).
+# USE_HUB_KERNELS=YES turns the default ones back on.
+os.environ.setdefault("USE_HUB_KERNELS", "NO")
 from typing import Any
 
 MANIFEST_VERSION = "lemmata-ft-2026.1"
@@ -430,9 +435,10 @@ def distill_loss(task: Any, logits: Any, ex: dict[str, Any], alpha: float, temp:
         if ex["target_kind"] == "multi_label":
             soft = F.binary_cross_entropy_with_logits(z, p)
         else:
-            p_t = p.pow(1.0 / temp)  # softmax(log p / T), without log(0)
+            # softmax(log p / T) in log space: p ** (1/T) underflows to 0/0 at small T.
+            log_p_t = F.log_softmax(p.clamp_min(1e-12).log() / temp, dim=-1)
             soft = temp * temp * F.kl_div(
-                F.log_softmax(z / temp, dim=-1), p_t / p_t.sum(), reduction="sum"
+                F.log_softmax(z / temp, dim=-1), log_p_t, reduction="sum", log_target=True
             )
         task = alpha * task + (1.0 - alpha) * soft
     return task * ex["weight"]
@@ -630,6 +636,9 @@ def self_test_distill() -> int:
     p_t = torch.tensor([0.8, 0.2]) ** 0.5
     kl = (p_t / p_t.sum() * ((p_t / p_t.sum()).log() - F.log_softmax(z / 2.0, dim=-1))).sum()
     assert math.isclose(full.item(), 0.5 * task.item() + 0.5 * 4.0 * kl.item(), rel_tol=1e-6)
+    # A small temperature sharpens the teacher toward its top option, where p ** (1/T) is 0 for all.
+    sharp = distill_loss(task * 0, z, {**soft, "teacher_probs": [0.6, 0.4]}, 0.0, 0.001)
+    assert torch.isfinite(sharp), sharp
     multi = {"target_kind": "multi_label", "weight": 1.0, "teacher_probs": [0.9, 0.3]}
     bce = F.binary_cross_entropy_with_logits(z, torch.tensor([0.9, 0.3]))
     assert math.isclose(distill_loss(task * 0, z, multi, 0.0, 2.0).item(), bce.item(), rel_tol=1e-6)
@@ -1052,6 +1061,23 @@ def position_limit(model_dir: Path) -> int | None:
     )
 
 
+def refuse_hub_code(model_dir: Path) -> None:
+    """Refuse an `hf:` base whose config would have transformers fetch code from the Hub and run
+    it: a Hub kernel for attention or experts, `flash_attention_*` without flash-attn installed
+    (transformers falls back to a Hub kernel), or a quantization method. USE_HUB_KERNELS does not
+    cover these."""
+    for cfg in (model_dir / "config.json", model_dir / "encoder" / "config.json"):
+        if not cfg.exists():
+            continue
+        c = json.loads(cfg.read_text(encoding="utf-8"))
+        keys = ("attn_implementation", "_attn_implementation", "experts_implementation")
+        if any(c.get(k) not in (None, "eager", "sdpa") for k in keys) or c.get("quantization_config"):
+            raise SystemExit(
+                f"{cfg}: its attention, experts, or quantization settings would have transformers "
+                "fetch and run code from the Hub, and lemmata never runs code from an hf: base."
+            )
+
+
 def needs_remote_code(model_dir: Path, trusted: bool) -> bool:
     """Run a checkpoint's own modeling code only when transformers has no native class for it,
     and only for a trusted checkpoint.
@@ -1241,6 +1267,8 @@ def run_training(args: argparse.Namespace) -> int:
             )
         )
         base_dir = dl_root / sub_dir if sub_dir and (dl_root / sub_dir).exists() else dl_root
+    if not trust_code:
+        refuse_hub_code(base_dir)
 
     remote_hdr_sha = safetensors_header_sha256(base_dir / "model.safetensors")
     if bm.get("local_base_header_sha256") and bm["local_base_header_sha256"] != remote_hdr_sha:

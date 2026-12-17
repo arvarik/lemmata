@@ -588,7 +588,7 @@ lemmata finetune run --split-dir splits --schema schema/questions.json -c englis
 
 #### Any encoder, and long inputs
 
-`-c hf:<org>/<repo>` works wherever `-c` does once `lemmata download -c hf:<org>/<repo>` has fetched it. A base encoder without a task head (such as `answerdotai/ModernBERT-base`) gets one linear head per question on its pooled output (`--direct-head` asks for that on any non-Laya model). lemmata refuses to classify with a bare base encoder and prints the command that fine-tunes it. `train.py` never runs Python code from an `hf:` repository, and trains on the commit `lemmata download` fetched.
+`-c hf:<org>/<repo>` works wherever `-c` does once `lemmata download -c hf:<org>/<repo>` has fetched it. A base encoder without a task head (such as `answerdotai/ModernBERT-base`) gets one linear head per question on its pooled output (`--direct-head` asks for that on any non-Laya model). lemmata refuses to classify with a bare base encoder and prints the command that fine-tunes it. `train.py` never runs Python code from an `hf:` repository, and trains on the commit `lemmata download` fetched. It also keeps transformers from fetching precompiled kernels from the Hub (`USE_HUB_KERNELS=YES` allows them), and refuses an `hf:` base whose `config.json` asks for one, for `flash_attention_*`, or for a quantization method.
 
 `--max-len` (up to 8192 and the model's own limit) sets the tokens per window. For a longer text, `--chunk-strategy` picks what the model reads:
 - `truncate-prefix` reads the start.

@@ -619,6 +619,87 @@ fn write_tiny_laya_checkpoint(dir: &Path) {
 }
 
 #[test]
+fn retraining_a_model_folder_in_place_changes_the_cache_fingerprint() {
+    // A retrain keeps the weights' header, so the run's own files must move the fingerprint.
+    let dir = unique_temp_dir("retrain_fp");
+    write_tiny_laya_checkpoint(&dir);
+    let fp = || {
+        let spec = ModelSpec::resolve(dir.to_str().unwrap(), None).unwrap();
+        fingerprint(&LayaClassifier::with_model_spec(&spec)).unwrap()
+    };
+    let first = fp();
+    std::fs::write(dir.join("training_manifest.json"), r#"{"run_id":"a"}"#).unwrap();
+    let trained = fp();
+    std::fs::write(dir.join("training_manifest.json"), r#"{"run_id":"b"}"#).unwrap();
+    let retrained = fp();
+    assert_ne!(first, trained);
+    assert_ne!(trained, retrained);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn train_py_runs_no_hub_kernels_unless_asked() {
+    // transformers fetches precompiled kernels from the Hub and runs them; lemmata runs no Hub code.
+    let env_after_import = |value: Option<&str>| {
+        let mut cmd = Command::new("python3");
+        cmd.env_remove("USE_HUB_KERNELS");
+        if let Some(v) = value {
+            cmd.env("USE_HUB_KERNELS", v);
+        }
+        let code = "import os, runpy, sys; runpy.run_path(sys.argv[1]); print(os.environ['USE_HUB_KERNELS'])";
+        let train_py = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/finetune/templates/train.py"
+        );
+        let out = cmd.args(["-c", code, train_py]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert_eq!(env_after_import(None), "NO");
+    assert_eq!(env_after_import(Some("YES")), "YES");
+}
+
+#[test]
+fn train_py_refuses_an_hf_base_whose_config_would_load_hub_code() {
+    let code = r#"
+import json, runpy, sys, tempfile
+from pathlib import Path
+refuse = runpy.run_path(sys.argv[1])["refuse_hub_code"]
+def refused(cfg, sub=""):
+    d = Path(tempfile.mkdtemp())
+    (d / sub).mkdir(parents=True, exist_ok=True)
+    (d / sub / "config.json").write_text(json.dumps(cfg))
+    try:
+        refuse(d)
+    except SystemExit:
+        return True
+    return False
+assert not refused({"model_type": "modernbert", "attn_implementation": "sdpa"})
+assert refused({"model_type": "modernbert", "attn_implementation": "kernels-community/flash-attn3"})
+assert refused({"model_type": "modernbert", "attn_implementation": "flash_attention_2"})
+assert refused({"model_type": "modernbert", "quantization_config": {"quant_method": "bitsandbytes"}})
+assert refused({"attn_implementation": "kernels-community/flash-attn3"}, "encoder")
+"#;
+    let train_py = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/finetune/templates/train.py"
+    );
+    let out = Command::new("python3")
+        .args(["-c", code, train_py])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn laya_live_peft_adapter_matches_merged_checkpoint_and_resets_temperatures() {
     let tmp = unique_temp_dir("laya_merge_roundtrip");
     let base_dir = tmp.join("tiny_laya");

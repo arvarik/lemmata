@@ -510,7 +510,7 @@ fn end_to_end_dataset_finetune_adapter_merge_and_paired_experiment_cli() {
         let uv = fake.join("uv");
         std::fs::write(
             &uv,
-            "#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args\"\nexit \"$FAKE_UV_EXIT\"\n",
+            "#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args\"\n[ \"$FAKE_UV_EXIT\" = kill ] && kill -9 $$\nexit \"$FAKE_UV_EXIT\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -545,7 +545,14 @@ fn end_to_end_dataset_finetune_adapter_merge_and_paired_experiment_cli() {
         let out = run("3");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{stderr}");
-        assert!(stderr.contains("train.py failed"), "{stderr}");
+        assert!(
+            stderr.contains("train.py failed (exit status: 3)"),
+            "{stderr}"
+        );
+        // Killed by a signal (the out-of-memory killer sends SIGKILL), it says which.
+        let out = run("kill");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("train.py failed (signal: 9"), "{stderr}");
 
         // On a new Spot instance, `--resume --s3-backup` first restores the checkpoints from S3
         // (a fake `aws` here, which "restores" by creating checkpoints/last), then trains, then

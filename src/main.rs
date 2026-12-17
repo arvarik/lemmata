@@ -3218,6 +3218,9 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
                     }
                     rec.locked_test_verified_clean =
                         report.row_leakage_checked && report.leaked_item_ids.is_empty();
+                    if run.smoke_test {
+                        rec.config["smoke_test"] = serde_json::json!(true);
+                    }
                     match &val {
                         Some(val) => scored_on(rec, val),
                         None => Ok(rec),

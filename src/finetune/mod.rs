@@ -2022,11 +2022,7 @@ pub fn push_bundle(run_dir: &Path, remote: &str, dry_run: bool) -> Result<Transp
             .status()
             .with_context(|| format!("Failed to execute `{}`", plan.program))?;
         if !status.success() {
-            bail!(
-                "`{}` exited with status {:?}",
-                plan.command_line(),
-                status.code()
-            );
+            bail!("`{}` failed ({status})", plan.command_line());
         }
     }
 
@@ -2098,11 +2094,7 @@ pub fn pull_artifacts(run_dir: &Path, remote: &str, dry_run: bool) -> Result<Tra
             .status()
             .with_context(|| format!("Failed to execute `{}`", plan.program))?;
         if !status.success() {
-            bail!(
-                "`{}` exited with status {:?}",
-                plan.command_line(),
-                status.code()
-            );
+            bail!("`{}` failed ({status})", plan.command_line());
         }
     }
 
@@ -2261,7 +2253,7 @@ pub fn run(opts: &RunOptions) -> Result<RunOutcome> {
             }
             Ok(RunOutcome::Interrupted { checkpoints })
         }
-        code => bail!("train.py failed (exit {code:?}). Its output is above."),
+        _ => bail!("train.py failed ({status}). Its output is above."),
     }
 }
 

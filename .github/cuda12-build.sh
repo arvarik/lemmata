@@ -45,5 +45,9 @@ check() {
     exit 1
   fi
 }
-check GLIBC_ "$(newest GLIBC_)" 2.34
+glibc=$(newest GLIBC_)
+# A binary that links glibc always has GLIBC_ versions: none means readelf read nothing.
+[ -n "$glibc" ] || { echo "::error::readelf found no GLIBC_ symbol versions in $bin"; exit 1; }
+check GLIBC_ "$glibc" 2.34
+# Empty when the binary does not link libstdc++.
 check GLIBCXX_ "$(newest GLIBCXX_)" 3.4.29

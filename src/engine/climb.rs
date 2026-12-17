@@ -76,6 +76,25 @@ pub struct Stage {
     pub defer_targets: Vec<f64>,
 }
 
+impl Stage {
+    /// Refuse what would fail only when its step comes, after the stages before it have run.
+    fn check(&self) -> Result<()> {
+        if let Some(k) = self.ensemble_top_k
+            && !(2..=5).contains(&k)
+        {
+            bail!("ensemble_top_k pools 2 to 5 models, not {k}");
+        }
+        if let Some(t) = self
+            .defer_targets
+            .iter()
+            .find(|t| !(**t > 0.0 && **t < 1.0))
+        {
+            bail!("each of defer_targets must be strictly between 0 and 1, not {t}");
+        }
+        Ok(())
+    }
+}
+
 /// A model to score (`eval`: a `-c` spec) or to fine-tune (`finetune`: `finetune run` options by
 /// long name, e.g. `{"checkpoint": "eurobert", "max_len": 4096, "method": "dora"}`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -143,6 +162,9 @@ impl ClimbPlan {
                 .with_context(|| format!("Stage {}", stage.name))?;
         }
         for stage in &plan.stages {
+            stage
+                .check()
+                .with_context(|| format!("Stage {}", stage.name))?;
             for c in &stage.candidates {
                 match (&c.eval, &c.finetune) {
                     (Some(spec), None) => {
@@ -424,7 +446,7 @@ impl Bench {
         self.ranked(records).into_iter().next()
     }
 
-    /// The models scored on this val split, most accurate first.
+    /// The models scored on this val split, most accurate first, smoke tests left out.
     fn ranked(&self, records: &[LedgerRecord]) -> Vec<LedgerRecord> {
         let mut scored: Vec<LedgerRecord> = records
             .iter()
@@ -432,6 +454,8 @@ impl Bench {
                 r.split_sha256 == self.val_sha
                     && matches!(r.kind.as_str(), "climb" | "finetune")
                     && r.metrics.accuracy.is_some()
+                    // A smoke test trains a few steps: it only shows the run works.
+                    && r.config["smoke_test"] != json!(true)
             })
             .cloned()
             .collect();
@@ -1406,6 +1430,36 @@ mod tests {
         assert_eq!((max_len, a.prepare.direct_head), (Some(1024), true));
         assert_eq!(a.prepare.class_weights, r#"{"department":{"billing":2.0}}"#);
         assert_eq!((a.on_checkpoint_cmd, a.s3_backup), (None, None));
+    }
+
+    #[test]
+    fn a_smoke_test_never_becomes_the_champion() {
+        let b = Bench {
+            plan: ClimbPlan {
+                version: PLAN_VERSION,
+                split_dir: "splits".into(),
+                schema: "schema.json".into(),
+                ledger: default_ledger(),
+                rates: Rates::default(),
+                stages: Vec::new(),
+            },
+            questions: BTreeMap::new(),
+            val: Vec::new(),
+            val_sha: "val".into(),
+            cal: None,
+        };
+        let mut smoke = finetune("smoke", "r_smoke", 0.99, 60.0, json!({}));
+        smoke.config["smoke_test"] = json!(true);
+        let real = finetune("real", "r_real", 0.80, 600.0, json!({}));
+        let records: Vec<LedgerRecord> = [smoke, real]
+            .into_iter()
+            .map(|mut r| {
+                r.split_sha256 = "val".into();
+                r
+            })
+            .collect();
+        assert_eq!(b.champion(&records).unwrap().run_id, "r_real");
+        assert_eq!(b.ranked(&records).len(), 1);
     }
 
     #[test]
