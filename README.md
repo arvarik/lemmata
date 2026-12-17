@@ -310,6 +310,14 @@ lemmata ensemble \
   --fit-weights data/system1_golden_benchmark.jsonl
 ```
 
+`--export-ensemble FILE` saves the members, their weights, and the fit to a file, and `--ensemble FILE` then scores with the pooled ensemble wherever one model scores: `classify`, `test`, `report`, `defer fit`, and `defer run`. `experiment --candidate FILE` compares it against a base, checking each member for training on a test row. Scoring an ensemble on the file its weights were fit on is refused like scoring a model on its training rows (`--allow-leakage` to override). Each member's id includes a fingerprint of its weights and adapter, so lemmata refuses a file whose member has changed since it was written.
+
+```bash
+# Fit and save the weights; then score with --ensemble runs/ens.json
+lemmata ensemble -c english,deberta-v3 -s schema/questions.json \
+  --fit-weights data/system1_golden_benchmark.jsonl --export-ensemble runs/ens.json
+```
+
 ### 11. Automated Schema Induction & Criteria Synthesis (`lemmata schema infer`)
 Automatically derives typed Laya question schemas (`choice`, `score`, `noul`) and synthesizes discriminative criteria from raw CSV or JSON files, using knapsack optimization to guarantee candidate descriptions strictly respect ModernBERT (192) or mmBERT (256) head token budgets:
 
@@ -618,6 +626,36 @@ lemmata classify --file runs.jsonl --schema schema/outcome.json --trajectory-for
 lemmata finetune prepare --split-dir splits --schema schema/outcome.json --trajectory-format turns --preprocessor ./redact.py
 lemmata experiment --base english --candidate runs/ft_latest/artifacts --split-dir splits --schema schema/outcome.json \
   --trajectory-format turns --preprocessor ./redact.py
+```
+
+### 25. Hill-Climbing and the Run Ledger (`lemmata climb`)
+Each successful `finetune run`, `probe fit`, `ensemble --fit-weights`, `defer fit`, and `climb` candidate appends one JSON line to `runs/ledger.jsonl` (`--ledger <path>` for another file, `--no-ledger` for none). A record holds the run id, kind, model spec, settings, the split it was scored on and that file's SHA-256, val metrics (accuracy, macro-F1, NLL, ECE, AURC, p50/p95 latency), the cascade cost, and for a fine-tune the GPU, wall time, and training cost. Appends take a file lock, so parallel runs never interleave lines.
+
+Costs use `--gpu-hourly-usd` (env `LEMMATA_GPU_HOURLY_USD`, default $0.805, an AWS g6.xlarge on demand):
+- System 1 per 1k items: `avg_latency_secs * gpu_hourly / 3600 * 1000` (20 ms an item on the L4: $0.0045).
+- System 2 per 1k items: `deferral_rate * 1000 * cost_per_call` (`defer fit --system2-cost`).
+- Per 1k correct: `(S1 + S2) / (coverage * kept_accuracy + (1 - coverage) * system2_accuracy)`.
+- Training: `wall_secs / 3600 * gpu_hourly`.
+
+An ensemble's latency, and so its System 1 cost, is its members' together. `climb init` writes the rate into the plan, and `climb run --gpu-hourly-usd` (or the env) prices that run's training and `--budget-usd` at its own rate.
+
+The test split never steers a climb. Before anything runs, `climb init`, `run`, and `diff` refuse a train, val, or cal file that is the test split (by its resolved path, or its SHA-256 in `dataset_manifest.json`), rows that also occur in test, and a plan that names `test.jsonl`. Candidates are scored on val and calibrated on cal. The ledger takes test-split results only from `climb finalize`, which scores one climb or fine-tune run on a test split once: a second look at that split, at any run, needs `--force`, and the board lists finals oldest first, never ranked.
+
+A plan is a file people share, so climb runs one only as data. A fine-tune candidate sets training settings only (`checkpoint`, `max_len`, `chunk_strategy`, `max_windows`, `head_max_len`, `direct_head`, `multi_label`, `method`, `rank`, `alpha`, `no_rslora`, `lora_dropout`, `unfreeze_laya_head`, `epochs`, `lr`, `batch_size`, `grad_accum`, `class_weights` as `auto`, `none`, or an inline object, `focal_gamma`, `label_smoothing`, `neftune_alpha`, `rdrop_alpha`, `grad_checkpointing`, `seed`, `eval_steps`, `patience`); a plan that sets anything else, such as a checkpoint command, an S3 backup, or a data path, is refused. Its ledger is a `.jsonl` path inside the working directory, and fine-tunes are written beside it.
+
+```bash
+# A starter plan from the installed encoders (add others with --candidate hf:org/encoder),
+# sized to the p95 training text and the GPU
+lemmata climb init --split-dir splits --schema schema/questions.json
+# Baselines, fine-tunes, recipes on the best two, an ensemble of the best three (weights fit on
+# cal, written to runs/climb/<run id>.json), and deferral policies on the champion.
+# Stops cleanly before a fine-tune that would pass the budget (a failed fine-tune's GPU time
+# counts, kept in the ledger as climb_failed); a step that fails is reported and the climb goes
+# on; --resume skips what the ledger has and runs the failed steps again
+lemmata climb run --plan climb.json --budget-usd 10 --max-hours 2
+lemmata climb board --pareto --format md          # runs no other run beats on accuracy, $/1k correct, and p95, then the training spend
+lemmata climb diff <run_a> <run_b>                # paired flips, McNemar, and bootstrap CIs on val
+lemmata climb finalize --test splits/test.jsonl   # the champion on test, once, recorded as climb_final
 ```
 
 ## 📄 License

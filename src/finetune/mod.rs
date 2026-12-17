@@ -649,7 +649,7 @@ fn dir_files_bytes_recursive(dir: &Path) -> u64 {
 /// The longest input `dir`'s position table covers, read as train.py's `position_limit` reads
 /// it: the encoder's own config.json, `max_position_embeddings` or NeoBERT's `max_length`.
 /// `None` when the base is not on this machine.
-fn position_limit(dir: &Path) -> Option<usize> {
+pub(crate) fn position_limit(dir: &Path) -> Option<usize> {
     let encoder = dir.join("encoder/config.json");
     let cfg = if encoder.exists() {
         encoder
@@ -719,6 +719,53 @@ fn parse_class_weights(
         }
     }
     Ok(weights.into())
+}
+
+/// `finetune prepare` options from its arguments and the global `--max-len`, with the wheels
+/// already chosen.
+pub fn prepare_options(
+    prep: &crate::cli::FinetunePrepareArgs,
+    cuda: CudaBackend,
+    max_len: Option<u32>,
+) -> Result<PrepareOptions> {
+    let model = ModelSpec::locate(&prep.checkpoint, None)?;
+    let method = prep.method.parse::<FinetuneMethod>()?;
+    Ok(PrepareOptions {
+        split_dir: prep.split_dir.clone(),
+        train_file: prep.train.clone(),
+        val_file: prep.val.clone(),
+        cal_file: prep.cal.clone(),
+        forbid_test_file: prep.forbid_test.clone(),
+        schema_path: prep.schema.clone(),
+        model,
+        hf: HfRepo::parse(&prep.checkpoint)?,
+        direct_head: prep.direct_head,
+        method,
+        rank: prep.rank,
+        alpha: prep.alpha,
+        use_rslora: !prep.no_rslora,
+        lora_dropout: prep.lora_dropout,
+        unfreeze_laya_head: prep.unfreeze_laya_head,
+        epochs: prep.epochs,
+        lr: prep.lr,
+        batch_size: prep.batch_size,
+        grad_accum: prep.grad_accum,
+        label_smoothing: prep.label_smoothing,
+        neftune_alpha: prep.neftune_alpha,
+        rdrop_alpha: prep.rdrop_alpha,
+        multi_label: prep.multi_label,
+        max_len: max_len.map(|n| n as usize),
+        head_max_len: prep.head_max_len.map(|n| n as usize),
+        chunk_strategy: prep.chunk_strategy,
+        max_windows: prep.max_windows as usize,
+        class_weights: prep.class_weights.clone(),
+        focal_gamma: prep.focal_gamma,
+        grad_checkpointing: prep.grad_checkpointing.clone(),
+        cuda,
+        seed: prep.seed,
+        create_tar: prep.tar,
+        out_dir: prep.out.clone(),
+    })
 }
 
 /// Validate dataset splits, check zero train/test overlap, and generate a portable GPU bundle.
@@ -1080,13 +1127,58 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         .then(|| safetensors_header_sha256(&local_base_st))
         .transpose()?;
 
-    // Deterministic short hash over config + train sha for reproducible run IDs
+    let effective_lr = opts.lr.unwrap_or(match opts.method {
+        FinetuneMethod::Full => 2.0e-5,
+        FinetuneMethod::Lora | FinetuneMethod::Dora => defaults.default_lr_lora,
+    });
+    let method = serde_json::json!({
+        "mode": opts.method.as_str(),
+        "peft_type": match opts.method {
+            FinetuneMethod::Lora => Some("LORA"),
+            FinetuneMethod::Dora => Some("DORA"),
+            FinetuneMethod::Full => None,
+        },
+        "r": (opts.method != FinetuneMethod::Full).then_some(opts.rank),
+        "lora_alpha": (opts.method != FinetuneMethod::Full).then_some(opts.alpha),
+        "use_rslora": opts.use_rslora,
+        "use_dora": opts.method == FinetuneMethod::Dora,
+        "lora_dropout": opts.lora_dropout,
+        "target_modules": defaults.target_modules,
+        "modules_to_save": defaults.modules_to_save,
+    });
+    let hyperparameters = serde_json::json!({
+        "seed": opts.seed,
+        "epochs": opts.epochs,
+        "batch_size": opts.batch_size,
+        "grad_accum": opts.grad_accum,
+        "lr_lora": effective_lr,
+        "lr_head": defaults.default_lr_head,
+        "weight_decay": 0.01,
+        "warmup_ratio": 0.08,
+        "label_smoothing": opts.label_smoothing,
+        "neftune_alpha": opts.neftune_alpha,
+        "rdrop_alpha": opts.rdrop_alpha,
+        "multi_label": opts.multi_label,
+        "cuda_wheel": opts.cuda.as_str(),
+        "class_weights": class_weights,
+        "focal_gamma": opts.focal_gamma,
+        "grad_checkpointing": opts.grad_checkpointing,
+    });
+    let chunking = serde_json::json!({
+        "strategy": opts.chunk_strategy.as_str(),
+        "max_windows": opts.max_windows,
+    });
+
+    // Deterministic short hash over the base, train sha, and every training setting: two
+    // configurations on the same data never share a run id.
     let mut id_seed = format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{max_len}|{head_budget}|{}",
         repo_id,
-        opts.method.as_str(),
         splits_map["train"].file_sha256,
-        opts.seed
+        canonical_json_string(&method)?,
+        canonical_json_string(&hyperparameters)?,
+        canonical_json_string(&chunking)?,
+        canonical_json_string(&item_transform().record())?,
     );
     if direct {
         id_seed.push_str("|direct_classifier");
@@ -1105,11 +1197,6 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         name.replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
         id_hex
     );
-
-    let effective_lr = opts.lr.unwrap_or(match opts.method {
-        FinetuneMethod::Full => 2.0e-5,
-        FinetuneMethod::Lora | FinetuneMethod::Dora => defaults.default_lr_lora,
-    });
 
     let bundle_manifest = BundleManifest {
         manifest_version: TRAINING_MANIFEST_VERSION.to_string(),
@@ -1133,43 +1220,9 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         }),
         splits: splits_map,
         expected_test_file_sha256,
-        method: serde_json::json!({
-            "mode": opts.method.as_str(),
-            "peft_type": match opts.method {
-                FinetuneMethod::Lora => Some("LORA"),
-                FinetuneMethod::Dora => Some("DORA"),
-                FinetuneMethod::Full => None,
-            },
-            "r": (opts.method != FinetuneMethod::Full).then_some(opts.rank),
-            "lora_alpha": (opts.method != FinetuneMethod::Full).then_some(opts.alpha),
-            "use_rslora": opts.use_rslora,
-            "use_dora": opts.method == FinetuneMethod::Dora,
-            "lora_dropout": opts.lora_dropout,
-            "target_modules": defaults.target_modules,
-            "modules_to_save": defaults.modules_to_save,
-        }),
-        hyperparameters: serde_json::json!({
-            "seed": opts.seed,
-            "epochs": opts.epochs,
-            "batch_size": opts.batch_size,
-            "grad_accum": opts.grad_accum,
-            "lr_lora": effective_lr,
-            "lr_head": defaults.default_lr_head,
-            "weight_decay": 0.01,
-            "warmup_ratio": 0.08,
-            "label_smoothing": opts.label_smoothing,
-            "neftune_alpha": opts.neftune_alpha,
-            "rdrop_alpha": opts.rdrop_alpha,
-            "multi_label": opts.multi_label,
-            "cuda_wheel": opts.cuda.as_str(),
-            "class_weights": class_weights,
-            "focal_gamma": opts.focal_gamma,
-            "grad_checkpointing": opts.grad_checkpointing,
-        }),
-        chunking: serde_json::json!({
-            "strategy": opts.chunk_strategy.as_str(),
-            "max_windows": opts.max_windows,
-        }),
+        method,
+        hyperparameters,
+        chunking,
         preprocessor: item_transform().record(),
     };
 
@@ -2048,6 +2101,63 @@ pub fn run(opts: &RunOptions) -> Result<RunOutcome> {
         }
         code => bail!("train.py failed (exit {code:?}). Its output is above."),
     }
+}
+
+/// `finetune run`: choose the PyTorch wheels for this host's GPU, prepare the bundle, train it,
+/// and verify the artifact. An artifact that fails verification is an error.
+pub fn run_from_args(
+    run: &crate::cli::FinetuneRunArgs,
+    max_len: Option<u32>,
+) -> Result<RunOutcome> {
+    let prep = &run.prepare;
+    let cuda = match &prep.cuda {
+        Some(c) => c.parse::<CudaBackend>()?,
+        None => {
+            let gpus = crate::gpu::gpus();
+            let wheels = crate::gpu::wheels_for(&gpus);
+            match gpus.first() {
+                Some(g) => println!("==> {} found: {} PyTorch wheels", g.name, wheels.as_str()),
+                None => println!("==> No NVIDIA GPU found: CPU PyTorch wheels"),
+            }
+            wheels
+        }
+    };
+    let mut train_args = Vec::new();
+    for (on, flag) in [
+        (run.resume, "--resume"),
+        (run.smoke_test, "--smoke-test"),
+        (run.cpu, "--cpu"),
+        (run.merge_full, "--merge-full"),
+    ] {
+        if on {
+            train_args.push(flag.to_string());
+        }
+    }
+    if let Some(n) = run.eval_steps {
+        train_args.extend(["--eval-steps".into(), n.to_string()]);
+    }
+    if let Some(n) = run.patience {
+        train_args.extend(["--patience".into(), n.to_string()]);
+    }
+    if let Some(cmd) = &run.on_checkpoint_cmd {
+        train_args.extend(["--on-checkpoint-cmd".into(), cmd.clone()]);
+    }
+    let opts = RunOptions {
+        prepare: prepare_options(prep, cuda, max_len)?,
+        train_args,
+        s3_backup: run.s3_backup.clone(),
+    };
+    let outcome = self::run(&opts)?;
+    if let RunOutcome::Trained { report, .. } = &outcome {
+        print!("{}", format_verification_table(report));
+        if !report.valid {
+            bail!(
+                "Fine-tuning artifact verification failed: {}",
+                report.errors.join("; ")
+            );
+        }
+    }
+    Ok(outcome)
 }
 
 /// `aws s3 sync from to`. A failed copy warns and goes on: the source files are still there.

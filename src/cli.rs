@@ -204,6 +204,12 @@ pub enum Commands {
     )]
     Experiment(ExperimentArgs),
 
+    /// Hill-climb on the val split: run a plan of candidates, rank them, and score the winner on test once
+    #[command(
+        after_help = "Examples:\n  lemmata climb init --split-dir splits --schema schema/questions.json\n  lemmata climb run --plan climb.json --budget-usd 10 --max-hours 2\n  lemmata climb board --pareto --format md\n  lemmata climb diff <run_a> <run_b>\n  lemmata climb finalize --test splits/test.jsonl"
+    )]
+    Climb(ClimbArgs),
+
     /// Interactive 5-phase System 1 mastery curriculum, live concept labs, glossary, and Socratic quizzes
     #[command(visible_alias = "educate", alias = "tutorial", alias = "course")]
     Learn(LearnArgs),
@@ -225,6 +231,22 @@ pub struct CompletionsArgs {
     /// Target shell to generate completions for
     #[arg(value_enum)]
     pub shell: clap_complete::Shell,
+}
+
+/// Where a successful run is recorded (`runs/ledger.jsonl`), and the GPU price for its costs.
+#[derive(Args, Debug, Clone)]
+pub struct LedgerArgs {
+    /// Run ledger that a successful run appends one JSON line to
+    #[arg(long, default_value = crate::engine::ledger::LEDGER_FILE)]
+    pub ledger: PathBuf,
+
+    /// Do not record this run in the ledger
+    #[arg(long, conflicts_with = "ledger")]
+    pub no_ledger: bool,
+
+    /// GPU price in USD per hour, for the ledger's cost columns (default: AWS g6.xlarge on demand)
+    #[arg(long, env = "LEMMATA_GPU_HOURLY_USD", default_value_t = crate::engine::ledger::DEFAULT_GPU_HOURLY_USD)]
+    pub gpu_hourly_usd: f64,
 }
 
 #[derive(Args, Debug)]
@@ -315,6 +337,11 @@ pub struct ClassifyArgs {
     /// Path to a fine-tuned PEFT adapter directory (`adapter_config.json` + `adapter_model.safetensors`) folded at load time
     #[arg(long, value_name = "DIR")]
     pub adapter: Option<PathBuf>,
+
+    /// Score with an ensemble file from `lemmata ensemble --export-ensemble`, in place of -c and
+    /// --adapter. Its members are served as they were trained
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "taxonomy", "probe", "config", "temperature", "chunk_strategy", "hypothesis_template", "shortlist_k", "multi_label", "multi_label_threshold"])]
+    pub ensemble: Option<PathBuf>,
 
     /// Temperature scaling factor
     #[arg(long, default_value_t = 1.0)]
@@ -485,6 +512,11 @@ pub struct TestArgs {
     /// Path to a fine-tuned PEFT adapter directory (`adapter_config.json` + `adapter_model.safetensors`) folded at load time
     #[arg(long, value_name = "DIR")]
     pub adapter: Option<PathBuf>,
+
+    /// Score with an ensemble file from `lemmata ensemble --export-ensemble`, in place of -c and
+    /// --adapter. Its members are served as they were trained
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "probe", "config", "temperature", "chunk_strategy", "hypothesis_template", "shortlist_k"])]
+    pub ensemble: Option<PathBuf>,
 
     /// Temperature scaling factor during evaluation
     #[arg(long)]
@@ -820,6 +852,12 @@ pub struct EnsembleArgs {
     #[arg(long, value_name = "LABELLED_FILE")]
     pub fit_weights: Option<PathBuf>,
 
+    /// Write the members and their weights (fitted, given, or equal) to this ensemble file, which
+    /// `--ensemble` and `experiment --candidate` take. Without --file, --stdin, or --text, lemmata
+    /// writes it and stops
+    #[arg(long, value_name = "FILE")]
+    pub export_ensemble: Option<PathBuf>,
+
     /// Flag a question as disputed when the members' disagreement (mutual information, in nats) exceeds this value
     #[arg(long, default_value_t = 0.15)]
     pub disagreement_threshold: f64,
@@ -855,6 +893,9 @@ pub struct EnsembleArgs {
     /// Output report as JSON
     #[arg(long)]
     pub json: bool,
+
+    #[command(flatten)]
+    pub ledger: LedgerArgs,
 }
 
 #[derive(Args, Debug)]
@@ -934,6 +975,14 @@ pub struct DeferFitArgs {
     /// Path to a fine-tuned PEFT adapter directory folded at load time
     #[arg(long, value_name = "DIR")]
     pub adapter: Option<PathBuf>,
+
+    /// Score with an ensemble file from `lemmata ensemble --export-ensemble`, in place of -c and
+    /// --adapter. Its members are served as they were trained
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter"])]
+    pub ensemble: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub ledger: LedgerArgs,
 }
 
 #[derive(Args, Debug)]
@@ -983,6 +1032,11 @@ pub struct DeferRunArgs {
     /// Path to a fine-tuned PEFT adapter directory folded at load time
     #[arg(long, value_name = "DIR")]
     pub adapter: Option<PathBuf>,
+
+    /// Score with an ensemble file from `lemmata ensemble --export-ensemble`, in place of -c and
+    /// --adapter. Its members are served as they were trained
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter"])]
+    pub ensemble: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -1306,6 +1360,11 @@ pub struct ReportArgs {
     #[arg(long, value_name = "DIR")]
     pub adapter: Option<PathBuf>,
 
+    /// Score with an ensemble file from `lemmata ensemble --export-ensemble`, in place of -c and
+    /// --adapter. Its members are served as they were trained
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "probe", "config", "temperature", "chunk_strategy", "hypothesis_template", "shortlist_k"])]
+    pub ensemble: Option<PathBuf>,
+
     /// Temperature scaling factor
     #[arg(long)]
     pub temperature: Option<f64>,
@@ -1483,6 +1542,9 @@ pub struct ProbeFitArgs {
     /// Path to a fine-tuned PEFT adapter directory folded at load time
     #[arg(long, value_name = "DIR")]
     pub adapter: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub ledger: LedgerArgs,
 }
 
 // ============================================================================
@@ -1836,6 +1898,9 @@ pub struct FinetuneRunArgs {
     /// Copy checkpoints and artifacts to this S3 prefix with the AWS CLI (`s3://bucket/run`)
     #[arg(long)]
     pub s3_backup: Option<String>,
+
+    #[command(flatten)]
+    pub ledger: LedgerArgs,
 }
 
 #[derive(Args, Debug)]
@@ -2065,6 +2130,116 @@ pub struct FinetuneSyncArgs {
 // ============================================================================
 // Paired Model Experimentation (`lemmata experiment` / `lemmata ab`)
 // ============================================================================
+
+#[derive(Args, Debug)]
+pub struct ClimbArgs {
+    #[command(subcommand)]
+    pub action: ClimbCommands,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ClimbCommands {
+    /// Write a starter plan: the installed encoders, sized to the data's token lengths and the GPU
+    Init {
+        /// Split directory from `lemmata dataset split`
+        #[arg(long, visible_alias = "splits")]
+        split_dir: PathBuf,
+        /// Question schema
+        #[arg(short, long)]
+        schema: PathBuf,
+        /// Plan file to write
+        #[arg(long, default_value = "climb.json")]
+        out: PathBuf,
+        /// Another encoder to fine-tune: a checkpoint, `hf:<org>/<repo>`, or a model directory (repeatable)
+        #[arg(long = "candidate", value_name = "SPEC")]
+        candidates: Vec<String>,
+        /// Overwrite an existing plan
+        #[arg(long)]
+        force: bool,
+        /// GPU price in USD per hour that the plan prices training at (default: AWS g6.xlarge on demand)
+        #[arg(long, env = "LEMMATA_GPU_HOURLY_USD", value_name = "USD")]
+        gpu_hourly_usd: Option<f64>,
+    },
+    /// Run the plan's stages, recording each candidate in the ledger
+    Run {
+        /// Plan from `climb init`
+        #[arg(long, default_value = "climb.json")]
+        plan: PathBuf,
+        /// Stop before a fine-tune whose estimated cost would take the training spend past this
+        #[arg(long, value_name = "USD")]
+        budget_usd: Option<f64>,
+        /// Stop before a candidate that would run past this many hours
+        #[arg(long, value_name = "HOURS")]
+        max_hours: Option<f64>,
+        /// Skip the candidates already in the ledger, and continue interrupted training
+        #[arg(long)]
+        resume: bool,
+        /// Train on the CPU (train.py `--cpu`)
+        #[arg(long)]
+        cpu: bool,
+        /// A few training steps per fine-tune, to check the pipeline (train.py `--smoke-test`)
+        #[arg(long)]
+        smoke_test: bool,
+        /// GPU price in USD per hour, in place of the plan's, for costs and --budget-usd
+        #[arg(long, env = "LEMMATA_GPU_HOURLY_USD", value_name = "USD")]
+        gpu_hourly_usd: Option<f64>,
+    },
+    /// Leaderboard of the ledger's runs
+    Board {
+        /// Run ledger
+        #[arg(long, default_value = crate::engine::ledger::LEDGER_FILE)]
+        ledger: PathBuf,
+        /// Order by this metric, best first
+        #[arg(long, value_enum, default_value = "accuracy")]
+        sort: crate::engine::ledger::BoardSort,
+        /// Only runs that no other run beats on accuracy, cost per 1k correct, and p95 latency at once
+        #[arg(long)]
+        pareto: bool,
+        /// Output format
+        #[arg(long, value_enum, default_value = "table")]
+        format: ExperimentFormat,
+        /// Also break the val champion's results down by this (`auto`, `script`, `length`, or an item field)
+        #[arg(long, value_name = "FIELD")]
+        slice_by: Option<String>,
+        /// Plan whose val split `--slice-by` uses
+        #[arg(long, default_value = "climb.json")]
+        plan: PathBuf,
+    },
+    /// Paired comparison of two runs on the val split: flips, McNemar, bootstrap CIs
+    Diff {
+        /// Base run id from the ledger
+        run_a: String,
+        /// Candidate run id from the ledger
+        run_b: String,
+        /// Plan whose splits and ledger to use
+        #[arg(long, default_value = "climb.json")]
+        plan: PathBuf,
+        /// Output format
+        #[arg(long, value_enum, default_value = "table")]
+        format: ExperimentFormat,
+    },
+    /// Score the champion (or `--run`) on the test split, once, and record it
+    Finalize {
+        /// The locked test split
+        #[arg(long)]
+        test: PathBuf,
+        /// Run id to score instead of the val champion
+        #[arg(long, conflicts_with = "champion")]
+        run: Option<String>,
+        /// Score the run with the best val accuracy (the default)
+        #[arg(long)]
+        champion: bool,
+        /// Plan whose splits and ledger to use
+        #[arg(long, default_value = "climb.json")]
+        plan: PathBuf,
+        /// Score test again for a run already finalized on it
+        #[arg(long)]
+        force: bool,
+        /// Output format
+        #[arg(long, value_enum, default_value = "table")]
+        format: ExperimentFormat,
+    },
+}
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExperimentFormat {

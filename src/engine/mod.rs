@@ -3,6 +3,7 @@ pub mod cache;
 pub mod calibrate;
 pub mod cascade;
 pub mod classifier;
+pub mod climb;
 pub mod conformal;
 pub mod consensus;
 pub mod dataset;
@@ -14,6 +15,7 @@ pub mod guardrail;
 pub mod hierarchical;
 pub mod learn;
 pub mod learn_visuals;
+pub mod ledger;
 pub mod metrics;
 pub mod model_calibration;
 pub mod ood;
@@ -43,7 +45,7 @@ pub use cascade::{
 };
 pub use classifier::{ClassifierConfig, LayaClassifier};
 pub use conformal::{ConformalEngine, ConformalReport};
-pub use consensus::{ConsensusEngine, ConsensusResult, ConsensusStatus};
+pub use consensus::{ConsensusEngine, ConsensusResult, ConsensusStatus, EnsembleFile, EnsembleFit};
 pub use dataset::{
     CheckSeverity, DATASET_MANIFEST_VERSION, DatasetImporter, DatasetManifest, DatasetSplitter,
     DatasetVerifier, DatasetVerifyConfig, DatasetVerifyReport, DedupAction, DedupSummary,

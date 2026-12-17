@@ -2,6 +2,30 @@
 
 All notable changes to lemmata are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.4] - 2026-12-17
+
+### Added
+- **Ensemble files.** `lemmata ensemble -c a,b --export-ensemble ens.json` writes the members, their ids, the weights in effect (fitted with `--fit-weights`, else `-w`, else equal), and the fit. `--ensemble ens.json` scores with the pooled ensemble in `classify`, `test`, `report`, `defer fit`, and `defer run`, and `experiment --candidate ens.json` compares it, checking every member's provenance and leakage. Loading refuses a member whose weights or adapter changed since the file was written, and scoring on the file the weights were fit on is refused as leakage (`--allow-leakage` to override). The pool's latency, and its System 1 cost, is its members' together.
+- **Run ledger.** `finetune run`, `probe fit`, `ensemble --fit-weights`, `defer fit`, and every `climb` step append one JSON line to `runs/ledger.jsonl`: the model, its settings, the split it was scored on and that file's SHA-256, val metrics, latency, the cascade's cost, and for a fine-tune the GPU, wall time, and training cost. Appends take a file lock. `--ledger`, `--no-ledger`, and `--gpu-hourly-usd` (env `LEMMATA_GPU_HOURLY_USD`, default $0.805, an on-demand g6.xlarge), which `climb init` writes into a plan and `climb run` takes in place of the plan's.
+- **Cost model.** System 1 and System 2 cost per 1,000 items, cost per 1,000 correct labels, and training cost, with the formulas in the README.
+- **`lemmata climb`.**
+  - `init` writes a starter plan sized from the training texts and the GPU.
+  - `run` works through its stages: baselines, fine-tunes, recipes on the best two, an ensemble of the best three, and deferral policies on the champion. `--budget-usd` and `--max-hours` stop it cleanly before a step that would pass them. A step that fails is reported and the climb goes on, then the run fails listing it; a failed fine-tune's GPU time still counts against the budget (a `climb_failed` record). `--resume` skips what the ledger already has and runs failed steps again, and also reruns a result that another item transform or `--max-len` would change.
+  - `board` ranks runs, and `--pareto` keeps those no other run beats on accuracy, $/1k correct, and p95 latency, as a table, Markdown, or JSON. The table and Markdown end with the ledger's training spend.
+  - `diff` compares two runs on val, paired (McNemar, bootstrap CIs, fixed and regressed items).
+  - `finalize` scores the champion (or `--run`, a climb or fine-tune run) on test, once per test split.
+
+### Changed
+- A fine-tune's run id covers every setting of its training bundle: method, hyperparameters, chunking, `max_len`, head budget, and the item transform. Two bundles that differ never share an id; a v0.1.3 run gets a new id for the same settings.
+- `finetune run --auto-eval` also writes `val_report.json` beside the artifacts, and `lemmata report` JSON gains each question's NLL.
+
+### Security
+- A climb plan is treated as untrusted input. Its models, and rates that can trip a budget, are checked before anything runs.
+  - A candidate may set training settings only, from an allowlist: no hooks, uploads, file paths, or wheel choice.
+  - Each value is passed as one `--key=value` argument.
+  - The ledger must stay inside the working directory, and a candidate id can't name a path.
+- `climb` refuses a train, val, or cal file that is, links to, or shares rows with the test split. `finalize` is the only climb command that reads test; it records one `climb_final` per test file (another needs `--force`), and refuses splits that share rows with that test file. The board lists finals oldest first, never ranked.
+
 ## [0.1.3] - 2026-12-16
 
 ### Added
@@ -85,6 +109,7 @@ The first release.
 - `learn` runs every lesson without model downloads, and `guide --samples` writes the sample data and schemas that the recipes use.
 - Prebuilt binaries for Linux (x86_64 glibc and musl, ARM64) and macOS (Intel and Apple Silicon) with build provenance attestations, and a container image on GHCR.
 
+[0.1.4]: https://github.com/arvarik/lemmata/releases/tag/v0.1.4
 [0.1.3]: https://github.com/arvarik/lemmata/releases/tag/v0.1.3
 [0.1.2]: https://github.com/arvarik/lemmata/releases/tag/v0.1.2
 [0.1.1]: https://github.com/arvarik/lemmata/releases/tag/v0.1.1

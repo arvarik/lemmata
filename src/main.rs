@@ -7,6 +7,7 @@ use std::io::Write;
 use std::str::FromStr;
 
 use lemmata::benchmark::BenchmarkRunner;
+use lemmata::cli::LedgerArgs;
 use lemmata::cli::{
     AttestArgs, AttestCommands, BenchArgs, CacheArgs, CacheCommands, CalibrateArgs, Cli, Commands,
     CompareArgs, CompletionsArgs, ConformalArgs, DatasetArgs, DatasetCommands, DeferArgs,
@@ -16,6 +17,8 @@ use lemmata::cli::{
     SchemaOptimizeArgs, SchemaValidateArgs, TaxonomyCommands, TestArgs,
 };
 use lemmata::datasource::{DataItem, DataSource};
+use lemmata::engine::SystemStatsReport;
+use lemmata::engine::ledger::{LedgerRecord, Rates};
 use lemmata::engine::{
     AttestationEngine, AttributionEngine, CalibrationLoss, CalibrationMode, CalibrationTuner,
     CascadeConfig, CascadeRouter, ClassifierConfig, ConformalEngine, ConsensusEngine,
@@ -84,6 +87,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Finetune(args) => handle_finetune(args, cli.max_len),
         Commands::Gpu(args) => handle_gpu(args),
         Commands::Experiment(args) => handle_experiment(args),
+        Commands::Climb(args) => handle_climb(args),
         Commands::Learn(args) => handle_learn(args),
         Commands::Guide(args) => handle_guide(args),
         Commands::Completions(args) => handle_completions(args),
@@ -138,6 +142,89 @@ fn chunk_strategy_arg(arg: &str) -> Result<Option<lemmata::model::ChunkStrategy>
 
 fn resolve_model_spec(checkpoint: &str, adapter: Option<&std::path::Path>) -> Result<ModelSpec> {
     ModelSpec::resolve(checkpoint, adapter)
+}
+
+/// What a command scores with: the pooled ensemble of `--ensemble FILE`, else the one model of
+/// `-c`/`--adapter`. The specs are the models whose artifacts the leakage checks cover.
+fn scoring_model(
+    checkpoint: &str,
+    adapter: Option<&std::path::Path>,
+    ensemble: Option<&std::path::Path>,
+) -> Result<(Vec<ModelSpec>, ClassifierConfig)> {
+    Ok(match ensemble {
+        Some(path) => {
+            let engine = ConsensusEngine::load(path)?;
+            (engine.members().to_vec(), engine.into_config())
+        }
+        None => {
+            let spec = resolve_model_spec(checkpoint, adapter)?;
+            let config = ClassifierConfig::with_model_spec(&spec);
+            (vec![spec], config)
+        }
+    })
+}
+
+/// The model name decisions carry: an ensemble's id, a fine-tune's id with its fingerprint, or a
+/// checkpoint's repo id.
+fn model_name(config: &ClassifierConfig) -> String {
+    config
+        .model_id_override
+        .clone()
+        .unwrap_or_else(|| config.checkpoint.repo_id().to_string())
+}
+
+/// `-c` and `--adapter` as one spec string, the form the ledger records.
+/// The leakage guard over what a command scores with: each model's training inputs, and an
+/// ensemble's weight fit.
+fn guard_leakage(
+    members: &[ModelSpec],
+    cfg: &ClassifierConfig,
+    file: Option<&std::path::Path>,
+    items: &[DataItem],
+    questions: &std::collections::BTreeMap<String, lemmata::model::Question>,
+    allow_leakage: bool,
+) -> Result<()> {
+    for spec in members {
+        lemmata::finetune::guard_eval_against_training_leakage(
+            spec,
+            file,
+            items,
+            questions,
+            allow_leakage,
+        )?;
+    }
+    if let (Some(ensemble), Some(file)) = (cfg.ensemble.as_deref(), file)
+        && let Some(why) =
+            ensemble.fit_leakage(&lemmata::engine::file_sha256_hex(file)?, allow_leakage)?
+    {
+        eprintln!("⚠️  LEAKAGE OVERRIDDEN: {why}");
+    }
+    Ok(())
+}
+
+fn spec_arg(checkpoint: &str, adapter: Option<&std::path::Path>) -> String {
+    match adapter {
+        Some(dir) => format!("{checkpoint}+{}", dir.display()),
+        None => checkpoint.to_string(),
+    }
+}
+
+/// Append `rec` to the run ledger unless `--no-ledger`. The run itself succeeded, so a failure
+/// here only warns.
+fn record_run(args: &LedgerArgs, rec: &LedgerRecord) {
+    if args.no_ledger {
+        return;
+    }
+    match lemmata::engine::ledger::append(&args.ledger, rec) {
+        Ok(()) => eprintln!("📒 Recorded {} in {}", rec.run_id, args.ledger.display()),
+        Err(e) => eprintln!("⚠️  Not recorded in {}: {e}", args.ledger.display()),
+    }
+}
+
+/// `rec`, scored on `path`'s split.
+fn scored_on(mut rec: LedgerRecord, path: &std::path::Path) -> Result<LedgerRecord> {
+    (rec.split_eval, rec.split_sha256) = lemmata::engine::ledger::split_of(path)?;
+    Ok(rec)
 }
 
 fn ensure_parent_dir(path: &std::path::Path) -> Result<()> {
@@ -364,7 +451,6 @@ fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
     if args.receipts.is_some() && args.attest_key.as_deref().unwrap_or_default().is_empty() {
         bail!("--receipts needs a signing key. Set LEMMATA_ATTEST_KEY.");
     }
-    let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
     let inline_text = args.text.as_deref().or(args.positional_text.as_deref());
 
     let source: Box<dyn DataSource> = if let Some(url_str) = &args.url {
@@ -386,6 +472,7 @@ fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
     };
 
     if let Some(hier_path) = &args.taxonomy {
+        let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
         return run_taxonomy_classification(
             hier_path,
             source,
@@ -400,6 +487,11 @@ fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
         );
     }
 
+    let (_, mut config) = scoring_model(
+        &args.checkpoint,
+        args.adapter.as_deref(),
+        args.ensemble.as_deref(),
+    )?;
     let questions = match &args.schema {
         Some(p) => load_questions_from_file(p)?,
         None => create_inline_question(&args.qtype, &args.instruction, &args.labels)?,
@@ -415,7 +507,6 @@ fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
     }
 
     let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
-    let mut config = ClassifierConfig::with_model_spec(&spec);
     config.multi_label |= args.multi_label;
     config.multi_label_threshold = args.multi_label_threshold;
     config.escalate_threshold = args.escalate_threshold;
@@ -635,7 +726,7 @@ fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
                 "\n{table}\n\nClassified {} items across {} questions using {} checkpoint.\n",
                 results.len(),
                 questions.len(),
-                spec.display_model_id()
+                model_name(classifier.config())
             )?;
         }
     }
@@ -725,7 +816,11 @@ fn handle_compare(args: CompareArgs) -> Result<()> {
 }
 
 fn handle_test(args: TestArgs) -> Result<()> {
-    let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
+    let (members, mut cfg) = scoring_model(
+        &args.checkpoint,
+        args.adapter.as_deref(),
+        args.ensemble.as_deref(),
+    )?;
     let questions = load_questions_or_inline(args.schema.as_deref(), "Classify topic")?;
     let items = resolve_data_source_filtered(
         &args.data_dir,
@@ -742,8 +837,9 @@ fn handle_test(args: TestArgs) -> Result<()> {
         return Ok(());
     }
 
-    lemmata::finetune::guard_eval_against_training_leakage(
-        &spec,
+    guard_leakage(
+        &members,
+        &cfg,
         args.file.as_deref(),
         &items,
         &questions,
@@ -751,7 +847,6 @@ fn handle_test(args: TestArgs) -> Result<()> {
     )?;
 
     let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
-    let mut cfg = ClassifierConfig::with_model_spec(&spec);
     cfg.hypothesis_template = args.hypothesis_template.clone();
     if let Some(s) = chunk_strategy {
         cfg.chunk_strategy = s;
@@ -774,7 +869,7 @@ fn handle_test(args: TestArgs) -> Result<()> {
         format!(
             "🔬 Evaluating {} items against ground truth with checkpoint {}...",
             items.len(),
-            spec.display_model_id()
+            model_name(&cfg)
         ),
     );
     let classifier = LayaClassifier::new(cfg.clone());
@@ -1536,6 +1631,11 @@ fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
         }
     };
     let engine = ConsensusEngine::new(members.clone());
+    // What `--checkpoints` takes to rebuild this ensemble, for the run ledger.
+    let member_specs = args.checkpoints.clone().unwrap_or_else(|| {
+        let ids: Vec<&str> = members.iter().map(|m| m.family.repo_id()).collect();
+        ids.join(",")
+    });
     if backend() != Backend::Mock {
         for (spec, name) in members.iter().zip(engine.member_names()) {
             if lemmata::engine::load_checkpoint_calibration_from(&spec.active_config_dir())
@@ -1550,19 +1650,6 @@ fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
     let ckpt_list = engine.member_names().join(", ");
 
     let questions = load_questions_or_inline(args.schema.as_deref(), "Classify topic")?;
-    let items = resolve_data_source(
-        &args.data_dir,
-        args.file.as_deref(),
-        args.stdin,
-        args.text.as_deref(),
-    )?
-    .read_items()?;
-
-    if items.is_empty() {
-        eprintln!("⚠️  No data items found for the ensemble.");
-        return Ok(());
-    }
-
     let mut engine = engine.with_threshold(args.disagreement_threshold);
     if let Some(w_str) = &args.weights {
         let weights: Vec<f64> = w_str
@@ -1571,6 +1658,7 @@ fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
             .collect();
         engine = engine.with_weights(weights)?;
     }
+    let mut fit_record = None;
     if let Some(path) = &args.fit_weights {
         let labelled = lemmata::datasource::trajectory::prepare_items(
             lemmata::datasource::FileSource::new(path).read_items()?,
@@ -1594,10 +1682,67 @@ fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
                 .collect::<Vec<_>>()
                 .join(",")
         );
+        fit_record = Some(lemmata::engine::EnsembleFit {
+            file_sha256: lemmata::engine::file_sha256_hex(path)?,
+            labelled_decisions: fit.labelled_decisions,
+            log_loss: fit.log_loss,
+            equal_weights_log_loss: fit.equal_weights_log_loss,
+        });
+        let config = serde_json::json!({
+            "weights": fit.weights,
+            "equal_weights_log_loss": fit.equal_weights_log_loss,
+            "labelled_decisions": fit.labelled_decisions,
+            "disagreement_threshold": args.disagreement_threshold,
+        });
+        let mut rec = LedgerRecord::new(
+            "ensemble",
+            lemmata::engine::ledger::content_id("ensemble", &(&member_specs, &config)),
+            member_specs.clone(),
+        );
+        rec.config = config;
+        rec.metrics.nll = Some(fit.log_loss);
+        record_run(&args.ledger, &scored_on(rec, path)?);
         engine = engine.with_weights(fit.weights)?;
     }
 
     let quiet_stdout = args.json || is_machine_format(args.format);
+    if let Some(path) = &args.export_ensemble {
+        // The members as -c took them, so the file resolves them the same way.
+        let member_args = match &args.checkpoints {
+            Some(list) => list
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect(),
+            None => members.iter().map(|m| m.family.repo_id().into()).collect(),
+        };
+        write_json_file(path, &engine.to_file(member_args, fit_record))?;
+        log_status(
+            quiet_stdout,
+            format!(
+                "💾 Ensemble {} written to {}. Score with it: --ensemble {}",
+                engine.id(),
+                path.display(),
+                path.display()
+            ),
+        );
+        if args.file.is_none() && !args.stdin && args.text.is_none() {
+            return Ok(());
+        }
+    }
+
+    let items = resolve_data_source(
+        &args.data_dir,
+        args.file.as_deref(),
+        args.stdin,
+        args.text.as_deref(),
+    )?
+    .read_items()?;
+    if items.is_empty() {
+        eprintln!("⚠️  No data items found for the ensemble.");
+        return Ok(());
+    }
     log_status(
         quiet_stdout,
         format!("🏛️  Pooling {} items across {}...", items.len(), ckpt_list),
@@ -1700,12 +1845,16 @@ fn handle_cache(args: CacheArgs) -> Result<()> {
 }
 
 fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
-    let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
+    let (_, config) = scoring_model(
+        &args.checkpoint,
+        args.adapter.as_deref(),
+        args.ensemble.as_deref(),
+    )?;
     let questions = load_questions_from_file(&args.schema)?;
     let items = lemmata::datasource::trajectory::prepare_items(
         lemmata::datasource::FileSource::new(&args.val_data).read_items()?,
     )?;
-    let classifier = LayaClassifier::with_model_spec(&spec);
+    let classifier = LayaClassifier::new(config);
     log_status(
         args.json,
         format!(
@@ -1779,6 +1928,18 @@ fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
             );
         }
     }
+    let rates = Rates {
+        gpu_hourly_usd: args.ledger.gpu_hourly_usd,
+        system2_cost_per_call_usd: args.system2_cost,
+        ..Rates::default()
+    };
+    let spec_str = match &args.ensemble {
+        Some(file) => file.display().to_string(),
+        None => spec_arg(&args.checkpoint, args.adapter.as_deref()),
+    };
+    if let Some(rec) = LedgerRecord::from_defer(&fit, &spec_str, &rates) {
+        record_run(&args.ledger, &scored_on(rec, &args.val_data)?);
+    }
     if fit.policy.is_none() {
         bail!(
             "No threshold reaches {:.1}% accuracy at {:.0}% confidence on {} labelled items. Even with every kept item correct, that needs at least {} kept items. Add labelled data, or lower --target-accuracy or --confidence.",
@@ -1795,18 +1956,22 @@ fn handle_defer(args: DeferArgs) -> Result<()> {
     match args.action {
         DeferCommands::Fit(fit_args) => handle_defer_fit(fit_args)?,
         DeferCommands::Run(run_args) => {
-            let spec = resolve_model_spec(&run_args.checkpoint, run_args.adapter.as_deref())?;
+            let (_, config) = scoring_model(
+                &run_args.checkpoint,
+                run_args.adapter.as_deref(),
+                run_args.ensemble.as_deref(),
+            )?;
+            let name = model_name(&config);
             let risk_threshold = match (&run_args.policy, run_args.risk_threshold) {
                 (Some(path), _) => {
                     let policy: lemmata::engine::DeferPolicy =
                         serde_json::from_reader(std::fs::File::open(path)?)?;
-                    if policy.checkpoint != spec.family.repo_id()
-                        && policy.checkpoint != spec.display_model_id()
-                    {
+                    let same_checkpoint = config.ensemble.is_none()
+                        && policy.checkpoint == config.checkpoint.repo_id();
+                    if policy.checkpoint != name && !same_checkpoint {
                         eprintln!(
-                            "⚠️  The policy was fitted for {}, not {}. Its accuracy bound does not carry over.",
-                            policy.checkpoint,
-                            spec.display_model_id()
+                            "⚠️  The policy was fitted for {}, not {name}. Its accuracy bound does not carry over.",
+                            policy.checkpoint
                         );
                     }
                     policy.threshold
@@ -1829,7 +1994,7 @@ fn handle_defer(args: DeferArgs) -> Result<()> {
                 bail!("No items found to route");
             }
 
-            let classifier = LayaClassifier::with_model_spec(&spec);
+            let classifier = LayaClassifier::new(config);
             let router = CascadeRouter::new(CascadeConfig {
                 risk_threshold,
                 system2_cost_per_call: run_args.system2_cost,
@@ -2204,6 +2369,29 @@ fn handle_probe_fit(args: lemmata::cli::ProbeFitArgs) -> Result<()> {
             "⚠️  The probe is less accurate than zero-shot scoring here. Fine-tuned checkpoints (Laya, NLI) usually do better with `lemmata calibrate --fit-label-bias`."
         );
     }
+    // Scored on the held-out fifth of --data: a validation split, unless --data is the test split.
+    let (split, sha) = lemmata::engine::ledger::split_of(&args.data)?;
+    let spec_str = spec_arg(&args.checkpoint, args.adapter.as_deref());
+    let config = serde_json::json!({
+        "question": qid,
+        "chunk_strategy": args.chunk_strategy,
+        "mode": probe.mode(),
+        "l2": probe.l2,
+        "train_samples": probe.train_samples,
+        "zero_shot_validation_accuracy": probe.zero_shot_validation_accuracy,
+        "data_sha256": sha,
+    });
+    let mut rec = LedgerRecord::new(
+        "probe",
+        lemmata::engine::ledger::content_id("probe", &(&spec_str, &config)),
+        spec_str,
+    );
+    rec.split_eval = if split == "test" { split } else { "val".into() };
+    rec.split_sha256 = sha;
+    rec.config = config;
+    rec.metrics.accuracy = Some(probe.validation_accuracy);
+    rec.artifact_dir = Some(args.output.clone());
+    record_run(&args.ledger, &rec);
     Ok(())
 }
 
@@ -2333,7 +2521,11 @@ fn handle_calibrate(args: CalibrateArgs) -> Result<()> {
 }
 
 fn handle_report(args: ReportArgs) -> Result<()> {
-    let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
+    let (members, mut cfg) = scoring_model(
+        &args.checkpoint,
+        args.adapter.as_deref(),
+        args.ensemble.as_deref(),
+    )?;
     let questions = load_questions_from_file(&args.schema)?;
     let items = resolve_data_source_filtered(
         &args.data_dir,
@@ -2349,8 +2541,9 @@ fn handle_report(args: ReportArgs) -> Result<()> {
         return Ok(());
     }
 
-    lemmata::finetune::guard_eval_against_training_leakage(
-        &spec,
+    guard_leakage(
+        &members,
+        &cfg,
         args.file.as_deref(),
         &items,
         &questions,
@@ -2358,7 +2551,6 @@ fn handle_report(args: ReportArgs) -> Result<()> {
     )?;
 
     let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
-    let mut cfg = ClassifierConfig::with_model_spec(&spec);
     cfg.escalate_threshold = args.escalate_threshold;
     cfg.hypothesis_template = args.hypothesis_template.clone();
     if let Some(s) = chunk_strategy {
@@ -2753,110 +2945,20 @@ fn handle_gpu(args: GpuArgs) -> Result<()> {
     }
 }
 
-/// `finetune prepare` options from its arguments and the global `--max-len`, with the wheels
-/// already chosen.
-fn prepare_options(
-    prep: &lemmata::cli::FinetunePrepareArgs,
-    cuda: lemmata::finetune::CudaBackend,
-    max_len: Option<u32>,
-) -> Result<lemmata::finetune::PrepareOptions> {
-    let model = ModelSpec::locate(&prep.checkpoint, None)?;
-    let method = prep.method.parse::<lemmata::finetune::FinetuneMethod>()?;
-    Ok(lemmata::finetune::PrepareOptions {
-        split_dir: prep.split_dir.clone(),
-        train_file: prep.train.clone(),
-        val_file: prep.val.clone(),
-        cal_file: prep.cal.clone(),
-        forbid_test_file: prep.forbid_test.clone(),
-        schema_path: prep.schema.clone(),
-        model,
-        hf: HfRepo::parse(&prep.checkpoint)?,
-        direct_head: prep.direct_head,
-        method,
-        rank: prep.rank,
-        alpha: prep.alpha,
-        use_rslora: !prep.no_rslora,
-        lora_dropout: prep.lora_dropout,
-        unfreeze_laya_head: prep.unfreeze_laya_head,
-        epochs: prep.epochs,
-        lr: prep.lr,
-        batch_size: prep.batch_size,
-        grad_accum: prep.grad_accum,
-        label_smoothing: prep.label_smoothing,
-        neftune_alpha: prep.neftune_alpha,
-        rdrop_alpha: prep.rdrop_alpha,
-        multi_label: prep.multi_label,
-        max_len: max_len.map(|n| n as usize),
-        head_max_len: prep.head_max_len.map(|n| n as usize),
-        chunk_strategy: prep.chunk_strategy,
-        max_windows: prep.max_windows as usize,
-        class_weights: prep.class_weights.clone(),
-        focal_gamma: prep.focal_gamma,
-        grad_checkpointing: prep.grad_checkpointing.clone(),
-        cuda,
-        seed: prep.seed,
-        create_tar: prep.tar,
-        out_dir: prep.out.clone(),
-    })
-}
-
 /// `finetune run`: train on this host, then verify, and print what to run next.
 fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>) -> Result<()> {
     let prep = &run.prepare;
-    let cuda = match &prep.cuda {
-        Some(c) => c.parse::<lemmata::finetune::CudaBackend>()?,
-        None => {
-            let gpus = lemmata::gpu::gpus();
-            let wheels = lemmata::gpu::wheels_for(&gpus);
-            match gpus.first() {
-                Some(g) => println!("==> {} found: {} PyTorch wheels", g.name, wheels.as_str()),
-                None => println!("==> No NVIDIA GPU found: CPU PyTorch wheels"),
-            }
-            wheels
-        }
-    };
-    let mut train_args = Vec::new();
-    for (on, flag) in [
-        (run.resume, "--resume"),
-        (run.smoke_test, "--smoke-test"),
-        (run.cpu, "--cpu"),
-        (run.merge_full, "--merge-full"),
-    ] {
-        if on {
-            train_args.push(flag.to_string());
-        }
-    }
-    if let Some(n) = run.eval_steps {
-        train_args.extend(["--eval-steps".into(), n.to_string()]);
-    }
-    if let Some(n) = run.patience {
-        train_args.extend(["--patience".into(), n.to_string()]);
-    }
-    if let Some(cmd) = &run.on_checkpoint_cmd {
-        train_args.extend(["--on-checkpoint-cmd".into(), cmd.clone()]);
-    }
-    let opts = lemmata::finetune::RunOptions {
-        prepare: prepare_options(prep, cuda, max_len)?,
-        train_args,
-        s3_backup: run.s3_backup.clone(),
-    };
-    match lemmata::finetune::run(&opts)? {
+    match lemmata::finetune::run_from_args(&run, max_len)? {
         lemmata::finetune::RunOutcome::Trained { artifacts, report } => {
-            print!("{}", lemmata::finetune::format_verification_table(&report));
-            if !report.valid {
-                bail!(
-                    "Fine-tuning artifact verification failed: {}",
-                    report.errors.join("; ")
-                );
-            }
             let ckpt = prep.checkpoint.trim();
             let (art, schema) = (artifacts.display(), prep.schema.display());
+            let val = prep
+                .val
+                .clone()
+                .or_else(|| prep.split_dir.as_ref().map(|d| d.join("val.jsonl")));
+            let mut val_report = None;
             if run.auto_eval {
-                let val = prep
-                    .val
-                    .clone()
-                    .or_else(|| prep.split_dir.as_ref().map(|d| d.join("val.jsonl")));
-                match val {
+                match &val {
                     Some(val) => {
                         // Training picked its best step on val, so its rows are in the
                         // trained-inputs filter that `report` refuses by default.
@@ -2877,20 +2979,48 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
                         if let Some(cmd) = &t.preprocessor {
                             report.env("LEMMATA_PREPROCESSOR", cmd);
                         }
+                        // Its numbers also go into the run ledger.
+                        let json = prep.out.join("val_report.json");
                         let status = report
                             .args(["report", "-c", ckpt, "--allow-leakage", "--adapter"])
                             .arg(&artifacts)
                             .arg("--file")
-                            .arg(&val)
+                            .arg(val)
                             .arg("--schema")
                             .arg(&prep.schema)
+                            .arg("--output")
+                            .arg(&json)
                             .status()?;
                         if !status.success() {
                             bail!("`lemmata report` on {} failed", val.display());
                         }
+                        val_report = std::fs::read_to_string(&json)
+                            .ok()
+                            .and_then(|t| serde_json::from_str::<SystemStatsReport>(&t).ok());
                     }
                     None => eprintln!("⚠️  --auto-eval needs --split-dir or --val"),
                 }
+            }
+            let rates = Rates {
+                gpu_hourly_usd: run.ledger.gpu_hourly_usd,
+                ..Rates::default()
+            };
+            let spec_str = spec_arg(ckpt, Some(&artifacts));
+            let rec = LedgerRecord::from_finetune(&report.run_id, &spec_str, &artifacts, &rates)
+                .and_then(|mut rec| {
+                    if let Some(r) = &val_report {
+                        rec = rec.with_report(r, &rates);
+                    }
+                    rec.locked_test_verified_clean =
+                        report.row_leakage_checked && report.leaked_item_ids.is_empty();
+                    match &val {
+                        Some(val) => scored_on(rec, val),
+                        None => Ok(rec),
+                    }
+                });
+            match rec {
+                Ok(rec) => record_run(&run.ledger, &rec),
+                Err(e) => eprintln!("⚠️  Not recorded in the run ledger: {e}"),
             }
             println!(
                 "\n✅ {}: {art}\nNext:",
@@ -2909,35 +3039,180 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
             Ok(())
         }
         lemmata::finetune::RunOutcome::Interrupted { checkpoints } => {
-            let mut argv: Vec<String> = std::env::args().collect();
-            if !argv.iter().any(|a| a == "--resume") {
-                argv.push("--resume".into());
-            }
-            let quoted: Vec<String> = argv
-                .iter()
-                .map(|a| {
-                    if a.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "-_./=:@,+".contains(c))
-                    {
-                        a.clone()
-                    } else {
-                        format!("'{}'", a.replace('\'', "'\\''"))
-                    }
-                })
-                .collect();
-            println!(
-                "\n⏸  Training stopped at a checkpoint in {} (Spot interruption or a signal).\nResume with:\n  {}",
-                checkpoints.display(),
-                quoted.join(" ")
-            );
-            if run.s3_backup.is_some() {
-                println!(
-                    "On a new instance, the same command first restores the checkpoints from S3."
-                );
-            }
-            std::process::exit(lemmata::finetune::EXIT_INTERRUPTED);
+            exit_interrupted(&checkpoints, run.s3_backup.is_some())
         }
     }
+}
+
+/// Training stopped at a checkpoint: print this command with `--resume`, and exit 75.
+fn exit_interrupted(checkpoints: &std::path::Path, s3_backup: bool) -> ! {
+    let mut argv: Vec<String> = std::env::args().collect();
+    if !argv.iter().any(|a| a == "--resume") {
+        argv.push("--resume".into());
+    }
+    let quoted: Vec<String> = argv
+        .iter()
+        .map(|a| {
+            if a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./=:@,+".contains(c))
+            {
+                a.clone()
+            } else {
+                format!("'{}'", a.replace('\'', "'\\''"))
+            }
+        })
+        .collect();
+    println!(
+        "\n⏸  Training stopped at a checkpoint in {} (Spot interruption or a signal).\nResume with:\n  {}",
+        checkpoints.display(),
+        quoted.join(" ")
+    );
+    if s3_backup {
+        println!("On a new instance, the same command first restores the checkpoints from S3.");
+    }
+    std::process::exit(lemmata::finetune::EXIT_INTERRUPTED);
+}
+
+fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
+    use lemmata::cli::ClimbCommands as C;
+    use lemmata::engine::climb;
+    match args.action {
+        C::Init {
+            split_dir,
+            schema,
+            out,
+            candidates,
+            force,
+            gpu_hourly_usd,
+        } => {
+            let opts = climb::InitOptions {
+                split_dir,
+                schema,
+                out,
+                candidates,
+                force,
+                gpu_hourly_usd,
+            };
+            println!("{}", climb::init(&opts)?);
+            println!(
+                "Edit it, then: lemmata climb run --plan {} --budget-usd 10",
+                opts.out.display()
+            );
+        }
+        C::Run {
+            plan,
+            budget_usd,
+            max_hours,
+            resume,
+            cpu,
+            smoke_test,
+            gpu_hourly_usd,
+        } => {
+            let opts = climb::RunOptions {
+                plan,
+                budget_usd,
+                max_hours,
+                resume,
+                cpu,
+                smoke_test,
+                gpu_hourly_usd,
+            };
+            match climb::run(&opts)? {
+                climb::ClimbOutcome::Done => println!(
+                    "\n✅ Every stage ran. Next: lemmata climb board --pareto, then lemmata climb finalize --test <split-dir>/test.jsonl"
+                ),
+                climb::ClimbOutcome::Stopped(why) => {
+                    println!("\n⏹  {why} Raise the cap and run again with --resume to go on.")
+                }
+                climb::ClimbOutcome::Interrupted { checkpoints } => {
+                    exit_interrupted(&checkpoints, false)
+                }
+            }
+        }
+        C::Board {
+            ledger,
+            sort,
+            pareto,
+            format,
+            slice_by,
+            plan,
+        } => {
+            use lemmata::engine::ledger as l;
+            let all = l::read(&ledger)?;
+            let spend = l::training_spend(&all);
+            let records = l::board_rows(all, sort, pareto);
+            match format {
+                ExperimentFormat::Json => println!("{}", serde_json::to_string_pretty(&records)?),
+                ExperimentFormat::Md => print!("{}\n{spend}\n", l::board_markdown(&records)),
+                ExperimentFormat::Table => println!("{}\n{spend}", l::board_table(&records)),
+            }
+            if let Some(by) = slice_by {
+                let by = by
+                    .parse::<lemmata::engine::SliceBy>()
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                climb::slice_champion(&plan, &by)?;
+            }
+        }
+        C::Diff {
+            run_a,
+            run_b,
+            plan,
+            format,
+        } => {
+            let (report, fixed) = climb::diff(&plan, &run_a, &run_b)?;
+            match format {
+                ExperimentFormat::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({"diff": report, "newly_fixed": fixed})
+                    )?
+                ),
+                ExperimentFormat::Md => {
+                    print!("{}", PairedExperimentRunner::format_markdown(&report))
+                }
+                ExperimentFormat::Table => {
+                    print!("{}", PairedExperimentRunner::format_table(&report))
+                }
+            }
+            if format != ExperimentFormat::Json && !fixed.is_empty() {
+                println!("\n✅ Newly right with {run_b} (wrong with {run_a}):");
+                for c in &fixed {
+                    println!(
+                        "  {} {}: {} (was {}) {}",
+                        c.item_id, c.question_id, c.truth, c.candidate_pred, c.snippet
+                    );
+                }
+            }
+        }
+        C::Finalize {
+            test,
+            run,
+            champion: _,
+            plan,
+            force,
+            format,
+        } => {
+            let (report, rec) = climb::finalize(&plan, &test, run.as_deref(), force)?;
+            match format {
+                ExperimentFormat::Json => {
+                    println!("{}", PairedExperimentRunner::format_json(&report)?)
+                }
+                ExperimentFormat::Md => {
+                    print!("{}", PairedExperimentRunner::format_markdown(&report))
+                }
+                ExperimentFormat::Table => {
+                    print!("{}", PairedExperimentRunner::format_table(&report))
+                }
+            }
+            eprintln!(
+                "📒 Recorded {} for {} on {}: the test split is spent for this run",
+                rec.run_id,
+                rec.parent_run_id.as_deref().unwrap_or_default(),
+                test.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn handle_finetune(args: FinetuneArgs, max_len: Option<u32>) -> Result<()> {
@@ -2948,7 +3223,7 @@ fn handle_finetune(args: FinetuneArgs, max_len: Option<u32>) -> Result<()> {
                 .as_deref()
                 .unwrap_or("cu126")
                 .parse::<lemmata::finetune::CudaBackend>()?;
-            let opts = prepare_options(&prep, cuda, max_len)?;
+            let opts = lemmata::finetune::prepare_options(&prep, cuda, max_len)?;
             let report = lemmata::finetune::prepare_bundle(&opts)?;
             if prep.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -3063,12 +3338,27 @@ fn normalize_candidate_arg(raw: &str) -> String {
     raw.trim().to_string()
 }
 
+/// A candidate's model, its artifact directory, and the ensemble it is when it names an ensemble
+/// file. An ensemble's first member stands in for it when the base and schema are inferred.
 fn resolve_experiment_candidate(
     raw: &str,
     explicit_base: Option<&str>,
-) -> Result<(ModelSpec, Option<std::path::PathBuf>)> {
+) -> Result<(
+    ModelSpec,
+    Option<std::path::PathBuf>,
+    Option<ConsensusEngine>,
+)> {
     let norm = normalize_candidate_arg(raw);
     let p = std::path::Path::new(&norm);
+    if ConsensusEngine::is_ensemble_file(p) {
+        let engine = ConsensusEngine::load(p)?;
+        let first = engine.members()[0].clone();
+        let artifact_dir = first
+            .adapter_dir
+            .clone()
+            .or_else(|| first.model_dir.clone());
+        return Ok((first, artifact_dir, Some(engine)));
+    }
     let spec = if p.is_dir()
         && p.join("adapter_config.json").exists()
         && !p.join("model.safetensors").exists()
@@ -3082,7 +3372,7 @@ fn resolve_experiment_candidate(
         ModelSpec::resolve(&norm, None)?
     };
     let artifact_dir = spec.adapter_dir.clone().or_else(|| spec.model_dir.clone());
-    Ok((spec, artifact_dir))
+    Ok((spec, artifact_dir, None))
 }
 
 fn handle_experiment(args: ExperimentArgs) -> Result<()> {
@@ -3122,7 +3412,7 @@ fn handle_experiment(args: ExperimentArgs) -> Result<()> {
 
     let base_spec = if let Some(base_str) = &args.base {
         ModelSpec::resolve(base_str, None)?
-    } else if let Some((_, Some(art_dir))) = resolved_candidates.first()
+    } else if let Some((_, Some(art_dir), _)) = resolved_candidates.first()
         && let Some(inferred) = infer_base_checkpoint_from_artifact(art_dir)
     {
         ModelSpec::resolve(&inferred, None)?
@@ -3133,7 +3423,7 @@ fn handle_experiment(args: ExperimentArgs) -> Result<()> {
     // Resolve schema from `--schema`, candidate run's `bundle/schema.json`, or `schema/questions.json`.
     let inferred_bundle_schema = resolved_candidates
         .first()
-        .and_then(|(_, art)| art.as_ref())
+        .and_then(|(_, art, _)| art.as_ref())
         .and_then(|art| art.parent())
         .map(|run_dir| run_dir.join("bundle/schema.json"))
         .filter(|p| p.exists());
@@ -3161,6 +3451,16 @@ fn handle_experiment(args: ExperimentArgs) -> Result<()> {
         None => None,
     };
 
+    let overrides = chunk_strategy.is_some()
+        || args.hypothesis_template.is_some()
+        || args.shortlist_k != 0
+        || args.multi_label
+        || args.multi_label_threshold != 0.40;
+    if overrides && resolved_candidates.iter().any(|c| c.2.is_some()) {
+        bail!(
+            "An ensemble file's members are served as they were trained, so --chunk-strategy, --hypothesis-template, --shortlist-k, --multi-label, and --multi-label-threshold cannot apply to it. Leave them out."
+        );
+    }
     let configure_cls = |spec: &ModelSpec| -> LayaClassifier {
         let mut cfg = ClassifierConfig::with_model_spec(spec);
         if let Some(s) = chunk_strategy {
@@ -3193,12 +3493,23 @@ fn handle_experiment(args: ExperimentArgs) -> Result<()> {
     };
 
     let mut reports = Vec::with_capacity(resolved_candidates.len());
-    for (cand_spec, art_dir) in &resolved_candidates {
-        let mut cand_participant =
-            ExperimentParticipant::new(cand_spec.display_model_id(), configure_cls(cand_spec));
-        if let Some(dir) = art_dir {
-            cand_participant = cand_participant.with_artifact_dir(dir);
-        }
+    for (cand_spec, art_dir, ensemble) in resolved_candidates {
+        let cand_participant = match ensemble {
+            // run_paired checks each member's artifacts.
+            Some(engine) => {
+                ExperimentParticipant::new(engine.id(), LayaClassifier::new(engine.into_config()))
+            }
+            None => {
+                let participant = ExperimentParticipant::new(
+                    cand_spec.display_model_id(),
+                    configure_cls(&cand_spec),
+                );
+                match art_dir {
+                    Some(dir) => participant.with_artifact_dir(dir),
+                    None => participant,
+                }
+            }
+        };
         let report = PairedExperimentRunner::run_paired(
             &exp_cfg,
             &base_participant,

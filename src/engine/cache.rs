@@ -183,6 +183,12 @@ pub fn fingerprint(classifier: &LayaClassifier) -> Result<String> {
         native::max_len_override()
     ));
     h.update(serde_json::to_vec(cfg)?);
+    // A pool's decisions change with any member's settings or calibration, and with its weights.
+    if let Some(ensemble) = &cfg.ensemble {
+        for (member, w) in ensemble.member_classifiers().iter().zip(ensemble.weights()) {
+            h.update(format!("|member:{}|w={w}", fingerprint(member)?));
+        }
+    }
     if let Some(probe) = &cfg.probe {
         h.update(serde_json::to_vec(probe.as_ref())?);
     }
