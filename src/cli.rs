@@ -2216,6 +2216,8 @@ pub struct TeacherArgs {
 pub enum TeacherCommands {
     /// Rank unlabeled items by System 1 uncertainty and write the queue for `teacher label`
     Select(TeacherSelectArgs),
+    /// Label a queue with a teacher LLM or command, and keep only the answers that pass the gate
+    Label(TeacherLabelArgs),
 }
 
 #[derive(Args, Debug)]
@@ -2275,6 +2277,70 @@ pub struct TeacherSelectArgs {
     pub near_dup_threshold: f64,
 
     /// Queue file (JSONL); its summary goes next to it as `<name>.summary.json`
+    #[arg(short, long)]
+    pub output: PathBuf,
+}
+
+#[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("who").required(true).args(["teacher", "teacher_cmd"])))]
+pub struct TeacherLabelArgs {
+    /// Queue from `teacher select`
+    #[arg(long)]
+    pub queue: PathBuf,
+
+    /// Question schema the answers are checked against
+    #[arg(short, long)]
+    pub schema: PathBuf,
+
+    /// `<provider>:<model>` run by the embedded teacher.py: bedrock:<model-id>,
+    /// anthropic:<model>, openai:<model>, gemini:<model>, vllm:<base-url>|<model>,
+    /// openai-compat:<base-url>|<model>, or mock:<first|last|keyword>[,p=P][,cost=USD]
+    #[arg(long)]
+    pub teacher: Option<String>,
+
+    /// Any command that reads queue lines on stdin and writes answer lines on stdout (run with
+    /// `sh -c`)
+    #[arg(long, value_name = "CMD")]
+    pub teacher_cmd: Option<String>,
+
+    /// Stop sending items once the teacher's reported cost passes this many US dollars
+    #[arg(long, value_name = "USD")]
+    pub max_teacher_usd: Option<f64>,
+
+    /// Reject answers below this confidence (`teacher_confidence`, or the top of `teacher_probs`)
+    #[arg(long, default_value_t = 0.0)]
+    pub min_teacher_confidence: f64,
+
+    /// Ask the teacher this many times per item: the votes become `teacher_probs`
+    #[arg(long, default_value_t = 1, requires = "teacher")]
+    pub teacher_samples: u32,
+
+    /// Price override: USD per million input tokens
+    #[arg(long, requires = "teacher")]
+    pub price_in_per_mtok: Option<f64>,
+
+    /// Price override: USD per million output tokens
+    #[arg(long, requires = "teacher")]
+    pub price_out_per_mtok: Option<f64>,
+
+    /// Gold val rows: the teacher labels a stratified sample of them first, for accuracy and
+    /// Cohen's kappa, and queue items that repeat a val row are never sent
+    #[arg(long, value_name = "FILE")]
+    pub audit_val: Option<PathBuf>,
+
+    /// Rows in the val audit sample
+    #[arg(long, default_value_t = 30)]
+    pub audit_val_sample: usize,
+
+    /// Stop before labelling when the teacher's val accuracy is below this
+    #[arg(long, requires = "audit_val")]
+    pub min_teacher_val_acc: Option<f64>,
+
+    /// Round number written to each row's `metadata.teacher_round`
+    #[arg(long, default_value_t = 1)]
+    pub round: u32,
+
+    /// Labelled rows (JSONL). `<name>.rejected.jsonl` and `<name>.summary.json` go next to it
     #[arg(short, long)]
     pub output: PathBuf,
 }

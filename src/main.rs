@@ -3311,6 +3311,49 @@ fn handle_teacher(args: lemmata::cli::TeacherArgs) -> Result<()> {
                 summary.flagged
             );
         }
+        TeacherCommands::Label(a) => {
+            use lemmata::teacher::label::{LabelOptions, Teacher, run};
+            let teacher = match (a.teacher, a.teacher_cmd) {
+                (Some(spec), _) => Teacher::Provider {
+                    spec,
+                    samples: a.teacher_samples,
+                    price_in_per_mtok: a.price_in_per_mtok,
+                    price_out_per_mtok: a.price_out_per_mtok,
+                },
+                (None, Some(cmd)) => Teacher::Cmd(cmd),
+                (None, None) => unreachable!("clap requires --teacher or --teacher-cmd"),
+            };
+            let summary = run(&LabelOptions {
+                queue: a.queue,
+                schema: a.schema,
+                teacher,
+                max_teacher_usd: a.max_teacher_usd,
+                min_teacher_confidence: a.min_teacher_confidence,
+                audit_val: a.audit_val,
+                audit_val_sample: a.audit_val_sample,
+                min_teacher_val_acc: a.min_teacher_val_acc,
+                round: a.round,
+                output: a.output.clone(),
+                audit_cache_dir: std::path::PathBuf::from("runs/teacher/audit"),
+            })?;
+            if let Some(audit) = &summary.audit {
+                println!(
+                    "🔎 Val audit{}: accuracy {:.3} on {} rows, kappa {:?}",
+                    if audit.cached { " (cached)" } else { "" },
+                    audit.accuracy,
+                    audit.sample,
+                    audit.kappa
+                );
+            }
+            println!(
+                "🧑‍🏫 {} of {} items sent passed the gate and are in {} (${:.4} spent). Rejected: {:?}",
+                summary.accepted,
+                summary.items_sent,
+                a.output.display(),
+                summary.cost_usd,
+                summary.rejected_by_reason
+            );
+        }
     }
     Ok(())
 }

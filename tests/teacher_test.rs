@@ -291,3 +291,377 @@ fn select_refuses_a_test_pool_and_teacher_rows_in_held_out_splits() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+fn has_python() -> bool {
+    let found = Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !found {
+        eprintln!("python3 not found: skipping");
+    }
+    found
+}
+
+fn label_fixture(tag: &str, queue: &[(&str, &str)]) -> PathBuf {
+    let dir = unique_temp_dir(tag);
+    std::fs::write(dir.join("schema.json"), SCHEMA).unwrap();
+    let schema: Value = serde_json::from_str(SCHEMA).unwrap();
+    let lines: Vec<Value> = queue
+        .iter()
+        .map(|(id, text)| {
+            json!({"id": id, "state": {"text": text}, "schema": schema,
+                   "system1_priors": {"dept": {"billing": 0.5, "technical": 0.5}},
+                   "escalation_reasons": ["defer_risk=0.5000"]})
+        })
+        .collect();
+    write_jsonl(&dir.join("queue.jsonl"), &lines);
+    dir
+}
+
+fn by_id(rows: &[Value]) -> std::collections::BTreeMap<String, Value> {
+    rows.iter()
+        .map(|r| (r["id"].as_str().unwrap_or("").to_string(), r.clone()))
+        .collect()
+}
+
+#[test]
+fn label_gate_rejects_bad_answers_and_tags_provenance() {
+    if !has_python() {
+        return;
+    }
+    let dir = label_fixture(
+        "label_gate",
+        &[
+            ("good", "Refund the invoice"),
+            ("hard", "The app crashes"),
+            ("ood", "Upgrade my plan"),
+            ("missing", "Hello"),
+            ("badprobs", "Charged twice"),
+            ("lowconf", "Something odd"),
+        ],
+    );
+    std::fs::write(
+        dir.join("gate_teacher.py"),
+        r#"import json, sys
+answers = {
+    "good": {"ground_truth": {"dept": "Billing"}, "teacher_probs": {"dept": {"billing": 0.9, "technical": 0.1}}, "teacher_confidence": {"dept": 0.9}, "rationale": "invoice"},
+    "hard": {"ground_truth": {"dept": "technical"}, "teacher_confidence": {"dept": 0.8}},
+    "ood": {"ground_truth": {"dept": "sales"}, "teacher_confidence": {"dept": 0.9}},
+    "missing": {"ground_truth": {}},
+    "badprobs": {"ground_truth": {"dept": "billing"}, "teacher_probs": {"dept": {"billing": 0.7, "technical": 0.7}}},
+    "lowconf": {"ground_truth": {"dept": "billing"}, "teacher_confidence": {"dept": 0.3}},
+}
+for line in sys.stdin:
+    q = json.loads(line)
+    assert q["schema"]["dept"]["type"] == "choice" and "text" in q["state"]
+    out = {"id": q["id"], "cost_usd": 0.01, "input_tokens": 100, "output_tokens": 10}
+    out.update(answers[q["id"]])
+    print(json.dumps(out), flush=True)
+print(json.dumps({"id": "ghost", "ground_truth": {"dept": "billing"}}), flush=True)
+"#,
+    )
+    .unwrap();
+    let cmd = "python3 gate_teacher.py";
+    let out = lemmata(
+        &dir,
+        &[
+            "teacher",
+            "label",
+            "--queue",
+            "queue.jsonl",
+            "--schema",
+            "schema.json",
+            "--teacher-cmd",
+            cmd,
+            "--min-teacher-confidence",
+            "0.5",
+            "--round",
+            "3",
+            "--output",
+            "out/labeled.jsonl",
+        ],
+    );
+    ok(&out);
+    let source = format!(
+        "teacher:cmd:{}",
+        &lemmata::engine::sha256_hex(cmd.as_bytes())[..12]
+    );
+
+    let rows = read_jsonl(&dir.join("out/labeled.jsonl"));
+    assert_eq!(ids(&rows), ["good", "hard"]);
+    let good = &rows[0];
+    assert_eq!(good["ground_truth"], json!({"dept": "billing"}));
+    assert_eq!(good["state"], json!({"text": "Refund the invoice"}));
+    assert_eq!(good["metadata"]["label_source"], json!(source));
+    assert_eq!(good["metadata"]["teacher_round"], 3);
+    assert_eq!(
+        good["metadata"]["teacher_probs"],
+        json!({"dept": {"billing": 0.9, "technical": 0.1}})
+    );
+    assert_eq!(good["metadata"]["teacher_confidence"], json!({"dept": 0.9}));
+    assert!(good.get("teacher_probs").is_none() && good.get("teacher_confidence").is_none());
+    let hard = &rows[1];
+    assert_eq!(hard["ground_truth"], json!({"dept": "technical"}));
+    assert!(hard["metadata"].get("teacher_probs").is_none());
+
+    let rejected = by_id(&read_jsonl(&dir.join("out/labeled.rejected.jsonl")));
+    let reasons = |id: &str| rejected[id]["reasons"].clone();
+    assert_eq!(reasons("ood"), json!(["label_out_of_domain:dept"]));
+    assert_eq!(reasons("missing"), json!(["missing_question:dept"]));
+    assert_eq!(reasons("badprobs"), json!(["bad_probs:dept"]));
+    assert_eq!(reasons("lowconf"), json!(["low_confidence:dept"]));
+    assert_eq!(reasons("ghost"), json!(["unknown_id"]));
+
+    let summary = read_json(&dir.join("out/labeled.summary.json"));
+    assert_eq!(summary["teacher"], json!(source));
+    assert_eq!(summary["items_sent"], 6);
+    assert_eq!(summary["accepted"], 2);
+    assert_eq!(
+        summary["rejected_by_reason"],
+        json!({"bad_probs": 1, "label_out_of_domain": 1, "low_confidence": 1,
+               "missing_question": 1, "unknown_id": 1})
+    );
+    assert!((summary["cost_usd"].as_f64().unwrap() - 0.06).abs() < 1e-9);
+    assert_eq!(summary["input_tokens"], 600);
+    assert_eq!(summary["output_tokens"], 60);
+    assert_eq!(summary["audit"], Value::Null);
+}
+
+#[test]
+fn label_stops_feeding_the_teacher_at_the_budget() {
+    if !has_python() {
+        return;
+    }
+    let queue: Vec<(String, String)> = (0..10)
+        .map(|i| (format!("q{i}"), format!("ticket number {i}")))
+        .collect();
+    let queue: Vec<(&str, &str)> = queue
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let dir = label_fixture("label_budget", &queue);
+    std::fs::write(
+        dir.join("dollar_teacher.py"),
+        r#"import json, sys
+for line in sys.stdin:
+    q = json.loads(line)
+    print(json.dumps({"id": q["id"], "ground_truth": {"dept": "billing"}, "cost_usd": 1.0}), flush=True)
+"#,
+    )
+    .unwrap();
+    let out = lemmata(
+        &dir,
+        &[
+            "teacher",
+            "label",
+            "--queue",
+            "queue.jsonl",
+            "--schema",
+            "schema.json",
+            "--teacher-cmd",
+            "python3 dollar_teacher.py",
+            "--max-teacher-usd",
+            "2.5",
+            "--output",
+            "labeled.jsonl",
+        ],
+    );
+    ok(&out);
+    // The third answer passes $2.50: lemmata keeps it, stops feeding, and kills the teacher.
+    assert_eq!(
+        ids(&read_jsonl(&dir.join("labeled.jsonl"))),
+        ["q0", "q1", "q2"]
+    );
+    let summary = read_json(&dir.join("labeled.summary.json"));
+    assert_eq!(summary["accepted"], 3);
+    assert!((summary["cost_usd"].as_f64().unwrap() - 3.0).abs() < 1e-9);
+    // Every queue item is accounted for: the 7 the budget did not cover are listed.
+    assert_eq!(summary["rejected_by_reason"], json!({"over_budget": 7}));
+    let rejected = read_jsonl(&dir.join("labeled.rejected.jsonl"));
+    assert_eq!(ids(&rejected), ["q3", "q4", "q5", "q6", "q7", "q8", "q9"]);
+}
+
+#[test]
+fn label_runs_the_embedded_teacher_py_with_the_mock_provider() {
+    if !has_python() {
+        return;
+    }
+    let dir = label_fixture(
+        "label_teacher_py",
+        &[
+            ("q1", "A billing question about my invoice"),
+            ("q2", "A technical crash in the app"),
+        ],
+    );
+    let label = |teacher: &str, samples: &str, output: &str| {
+        lemmata(
+            &dir,
+            &[
+                "teacher",
+                "label",
+                "--queue",
+                "queue.jsonl",
+                "--schema",
+                "schema.json",
+                "--teacher",
+                teacher,
+                "--teacher-samples",
+                samples,
+                "--output",
+                output,
+            ],
+        )
+    };
+    let out = label("mock:keyword,p=0.8,cost=0.002", "1", "one.jsonl");
+    ok(&out);
+    let rows = read_jsonl(&dir.join("one.jsonl"));
+    assert_eq!(ids(&rows), ["q1", "q2"]);
+    assert_eq!(rows[0]["ground_truth"], json!({"dept": "billing"}));
+    assert_eq!(rows[1]["ground_truth"], json!({"dept": "technical"}));
+    assert_eq!(
+        rows[0]["metadata"]["label_source"],
+        "teacher:mock:keyword,p=0.8,cost=0.002"
+    );
+    assert_eq!(
+        rows[0]["metadata"]["teacher_probs"],
+        json!({"dept": {"billing": 0.8, "technical": 0.2}})
+    );
+    assert_eq!(
+        rows[0]["metadata"]["teacher_confidence"],
+        json!({"dept": 0.8})
+    );
+    let summary = read_json(&dir.join("one.summary.json"));
+    assert!((summary["cost_usd"].as_f64().unwrap() - 0.004).abs() < 1e-9);
+
+    // Self-consistency: three votes give the vote shares as probabilities, and cost three calls.
+    let out = label("mock:keyword,cost=0.002", "3", "three.jsonl");
+    ok(&out);
+    let rows = read_jsonl(&dir.join("three.jsonl"));
+    assert_eq!(
+        rows[1]["metadata"]["teacher_probs"],
+        json!({"dept": {"billing": 0.0, "technical": 1.0}})
+    );
+    let summary = read_json(&dir.join("three.summary.json"));
+    assert!((summary["cost_usd"].as_f64().unwrap() - 0.012).abs() < 1e-9);
+
+    // An unknown provider is refused before anything runs.
+    let out = label("bogus:model", "1", "bogus.jsonl");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("provider"));
+    assert!(!dir.join("bogus.jsonl").exists());
+
+    // teacher.py's offline checks of its JSON, logprob, and vote parsing.
+    let script = dir.join("teacher.py");
+    std::fs::write(&script, lemmata::teacher::label::TEACHER_PY).unwrap();
+    let out = Command::new("python3")
+        .arg(&script)
+        .arg("--self-test")
+        .output()
+        .unwrap();
+    ok(&out);
+}
+
+#[test]
+fn label_val_audit_gates_the_teacher_and_keeps_val_rows_out() {
+    if !has_python() {
+        return;
+    }
+    let dir = label_fixture(
+        "label_audit",
+        &[
+            ("q1", "billing for my second invoice"),
+            ("q2", "technical issue with login"),
+            ("q_leak", "technical crash in the app"),
+        ],
+    );
+    write_jsonl(
+        &dir.join("val.jsonl"),
+        &[
+            gold("v1", "billing invoice refund please", "billing"),
+            gold("v2", "invoice billing charge question", "billing"),
+            gold("v3", "technical crash in the app", "technical"),
+            gold("v4", "the app has a technical outage", "technical"),
+        ],
+    );
+    // Labels by keyword, and logs every line it is sent.
+    std::fs::write(
+        dir.join("keyword_teacher.py"),
+        r#"import json, sys
+always = sys.argv[1] if len(sys.argv) > 1 else None
+with open("seen.jsonl", "a") as log:
+    for line in sys.stdin:
+        log.write(line)
+        q = json.loads(line)
+        text = q["state"]["text"]
+        label = always or ("technical" if "technical" in text else "billing")
+        print(json.dumps({"id": q["id"], "ground_truth": {"dept": label}, "cost_usd": 0.5}), flush=True)
+"#,
+    )
+    .unwrap();
+    let label = |cmd: &str, output: &str| {
+        lemmata(
+            &dir,
+            &[
+                "teacher",
+                "label",
+                "--queue",
+                "queue.jsonl",
+                "--schema",
+                "schema.json",
+                "--teacher-cmd",
+                cmd,
+                "--audit-val",
+                "val.jsonl",
+                "--audit-val-sample",
+                "4",
+                "--min-teacher-val-acc",
+                "0.75",
+                "--output",
+                output,
+            ],
+        )
+    };
+
+    let out = label("python3 keyword_teacher.py", "good.jsonl");
+    ok(&out);
+    let rows = read_jsonl(&dir.join("good.jsonl"));
+    // q_leak repeats a val row: it is never sent, and no val row reaches the output.
+    assert_eq!(ids(&rows), ["q1", "q2"]);
+    let rejected = by_id(&read_jsonl(&dir.join("good.rejected.jsonl")));
+    assert_eq!(rejected["q_leak"]["reasons"], json!(["in_val"]));
+    let summary = read_json(&dir.join("good.summary.json"));
+    assert_eq!(summary["items_sent"], 2);
+    let audit = &summary["audit"];
+    assert_eq!(audit["sample"], 4);
+    assert_eq!(audit["accuracy"], 1.0);
+    assert_eq!(audit["kappa"], json!({"dept": 1.0}));
+    assert_eq!(audit["cost_usd"], 2.0);
+    assert_eq!(audit["cached"], false);
+    // The audit and the labelling: 4 + 2 calls at $0.50.
+    assert!((summary["cost_usd"].as_f64().unwrap() - 3.0).abs() < 1e-9);
+    // The teacher never sees a gold label.
+    let seen = std::fs::read_to_string(dir.join("seen.jsonl")).unwrap();
+    assert_eq!(seen.lines().count(), 6);
+    assert!(!seen.contains("ground_truth"));
+
+    // Same teacher, prompt, and sample: the audit comes from runs/teacher/audit/.
+    let out = label("python3 keyword_teacher.py", "again.jsonl");
+    ok(&out);
+    let summary = read_json(&dir.join("again.summary.json"));
+    assert_eq!(summary["audit"]["cached"], true);
+    assert!((summary["cost_usd"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    assert!(
+        std::fs::read_dir(dir.join("runs/teacher/audit"))
+            .unwrap()
+            .count()
+            >= 1
+    );
+
+    // A teacher that always answers billing gets half the sample right and is refused.
+    let out = label("python3 keyword_teacher.py billing", "bad.jsonl");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("0.50") || stderr.contains("50"), "{stderr}");
+    assert!(!dir.join("bad.jsonl").exists());
+}
