@@ -336,7 +336,8 @@ pub struct ClassifyArgs {
     #[arg(short = 'n', long)]
     pub limit: Option<usize>,
 
-    /// Enable multi-label classification using independent sigmoid scoring
+    /// Enable multi-label classification using independent sigmoid scoring (on by itself for a
+    /// model fine-tuned multi-label)
     #[arg(long)]
     pub multi_label: bool,
 

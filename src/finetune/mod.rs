@@ -1148,18 +1148,30 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
         }
     }
 
-    if let Some(expected_cal_sha) = &manifest.artifacts.calibration_sha256 {
-        let cal_path = adir.join("lemmata_calibration.json");
-        if !cal_path.exists() {
+    for (key, file, expected) in [
+        (
+            "calibration_sha256",
+            "lemmata_calibration.json",
+            &manifest.artifacts.calibration_sha256,
+        ),
+        (
+            "direct_head_sha256",
+            "direct_head.safetensors",
+            &manifest.artifacts.direct_head_sha256,
+        ),
+    ] {
+        let Some(expected) = expected else { continue };
+        let path = adir.join(file);
+        if !path.exists() {
             errors.push(format!(
-                "Manifest records calibration_sha256, but {} is missing",
-                cal_path.display()
+                "Manifest records {key}, but {} is missing",
+                path.display()
             ));
         } else {
-            let actual_cal_sha = sha256_file(&cal_path)?;
-            if &actual_cal_sha != expected_cal_sha {
+            let actual = sha256_file(&path)?;
+            if &actual != expected {
                 errors.push(format!(
-                    "lemmata_calibration.json SHA-256 mismatch: expected {expected_cal_sha}, got {actual_cal_sha}"
+                    "{file} SHA-256 mismatch: expected {expected}, got {actual}"
                 ));
             }
         }

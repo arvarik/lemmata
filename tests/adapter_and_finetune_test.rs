@@ -1108,6 +1108,39 @@ fn finetune_prepare_train_py_validation_and_five_layer_verify_leakage_guards() {
         .is_ok()
     );
 
+    // 4b. A direct classifier's head is held to its recorded digest too.
+    std::fs::write(artifacts_dir.join("direct_head.safetensors"), b"head v1").unwrap();
+    let mut tampered = manifest.clone();
+    tampered["artifacts"]["direct_head_sha256"] = json!("0".repeat(64));
+    std::fs::write(
+        artifacts_dir.join("training_manifest.json"),
+        serde_json::to_string_pretty(&tampered).unwrap(),
+    )
+    .unwrap();
+    let head_rep = verify_artifact(&VerifyArtifactOptions {
+        artifact_dir: artifacts_dir.clone(),
+        split_dir: Some(splits_dir.clone()),
+        test_file: None,
+        schema_path: Some(schema_path.clone()),
+        base_dir: Some(base_dir.clone()),
+    })
+    .unwrap();
+    assert!(!head_rep.valid);
+    assert!(
+        head_rep
+            .errors
+            .iter()
+            .any(|e| e.contains("direct_head.safetensors")),
+        "{:?}",
+        head_rep.errors
+    );
+    std::fs::write(
+        artifacts_dir.join("training_manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::remove_file(artifacts_dir.join("direct_head.safetensors")).unwrap();
+
     // 5. `push` & `pull --dry-run` checks (SSH rsync + S3)
     let push_ssh = push_bundle(&out_dir, "ubuntu@gpu-box:~/runs/r1", true).unwrap();
     assert_eq!(push_ssh.program, "rsync");

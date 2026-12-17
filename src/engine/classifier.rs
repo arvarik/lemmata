@@ -134,13 +134,17 @@ impl ClassifierConfig {
 
         let base_st = spec.base_weights_dir().join("model.safetensors");
         let local_weights_path = Some(base_st);
+        // Serve a fine-tuned model the way it was trained: its slicing and its label mode.
+        let trained = crate::model::adapter::TrainingManifest::load_opt(&active_dir);
 
         let mut cfg = Self {
             checkpoint: spec.family,
             temperature: 1.0,
             temperature_by_options: temp_map,
             escalate_threshold: 0.5,
-            multi_label: false,
+            multi_label: trained.as_ref().is_some_and(|m| {
+                m.hyperparameters.get("multi_label") == Some(&serde_json::Value::Bool(true))
+            }),
             multi_label_threshold: 0.40,
             local_weights_path,
             adapter_path: spec.adapter_dir.clone(),
@@ -149,8 +153,7 @@ impl ClassifierConfig {
             qats_profile: None,
             cost_weights: BTreeMap::new(),
             hypothesis_template: None,
-            // Slice long text the way the model was fine-tuned.
-            chunk_strategy: crate::model::adapter::TrainingManifest::load_opt(&active_dir)
+            chunk_strategy: trained
                 .and_then(|m| m.chunking)
                 .map(|c| c.strategy)
                 .unwrap_or_default(),
@@ -2308,14 +2311,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_fine_tuned_model_slices_long_text_the_way_it_was_trained() {
+    fn a_fine_tuned_model_is_served_the_way_it_was_trained() {
         let dir =
             std::env::temp_dir().join(format!("lemmata-trained-chunking-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("training_manifest.json"),
             r#"{"manifest_version": "1", "run_id": "t", "status": "completed",
-                "chunking": {"strategy": "sliding-window", "max_windows": 4}}"#,
+                "chunking": {"strategy": "sliding-window", "max_windows": 4},
+                "hyperparameters": {"multi_label": true}}"#,
         )
         .unwrap();
         let spec = crate::model::ModelSpec {
@@ -2323,8 +2327,12 @@ mod tests {
             model_dir: Some(dir.clone()),
             adapter_dir: None,
         };
-        let strategy = ClassifierConfig::with_model_spec(&spec).chunk_strategy;
+        let cfg = ClassifierConfig::with_model_spec(&spec);
         std::fs::remove_dir_all(&dir).ok();
-        assert_eq!(strategy, crate::model::ChunkStrategy::SlidingWindow);
+        assert_eq!(
+            cfg.chunk_strategy,
+            crate::model::ChunkStrategy::SlidingWindow
+        );
+        assert!(cfg.multi_label);
     }
 }

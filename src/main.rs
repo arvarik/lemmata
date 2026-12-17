@@ -405,7 +405,7 @@ fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
 
     let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
     let mut config = ClassifierConfig::with_model_spec(&spec);
-    config.multi_label = args.multi_label;
+    config.multi_label |= args.multi_label;
     config.multi_label_threshold = args.multi_label_threshold;
     config.escalate_threshold = args.escalate_threshold;
     config.hypothesis_template = args.hypothesis_template.clone();
@@ -3147,7 +3147,7 @@ fn handle_experiment(args: ExperimentArgs) -> Result<()> {
         }
         cfg.hypothesis_template = args.hypothesis_template.clone();
         cfg.shortlist_k = args.shortlist_k;
-        cfg.multi_label = args.multi_label;
+        cfg.multi_label |= args.multi_label;
         cfg.multi_label_threshold = args.multi_label_threshold;
         LayaClassifier::new(cfg)
     };

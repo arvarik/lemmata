@@ -244,6 +244,9 @@ pub struct ArtifactDigests {
     pub adapter_bytes: Option<u64>,
     #[serde(default)]
     pub calibration_sha256: Option<String>,
+    /// A direct classifier's `direct_head.safetensors`.
+    #[serde(default)]
+    pub direct_head_sha256: Option<String>,
 }
 
 /// `chunking` in `training_manifest.json`.

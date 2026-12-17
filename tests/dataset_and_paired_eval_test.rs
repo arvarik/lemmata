@@ -1552,5 +1552,29 @@ fn regression_paired_eval_custom_temperature_score_pwin_and_layer4_base_header()
         .is_err()
     );
 
+    // Case E: a direct classifier's head that does not match its digest -> error
+    write_min_st(&art_dir.join("adapter_model.safetensors"), b"{}");
+    std::fs::write(art_dir.join("direct_head.safetensors"), b"head v1").unwrap();
+    write_tm("completed", &real_base_hdr, &cal_sha);
+    let mut tm: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(art_dir.join("training_manifest.json")).unwrap(),
+    )
+    .unwrap();
+    tm["artifacts"]["direct_head_sha256"] = json!("0".repeat(64));
+    std::fs::write(art_dir.join("training_manifest.json"), tm.to_string()).unwrap();
+    let head_err = lemmata::engine::verify_experiment_provenance_with_base_dir(
+        &items,
+        None,
+        &schema,
+        Some("convaiinnovations/laya"),
+        None,
+        Some(&art_dir),
+        Some(&base_dir),
+        false,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(head_err.contains("direct_head.safetensors"), "{head_err}");
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
