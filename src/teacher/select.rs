@@ -1,0 +1,299 @@
+//! `lemmata teacher select`: rank unlabeled pool rows by what a teacher label would teach System 1,
+//! drop near-duplicates and rows already in a split, and write the queue that `teacher label`
+//! sends (one spec §3 input line per row).
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use crate::engine::{
+    CascadeConfig, CascadeRouter, ConformalReport, ConsensusEngine, ConsensusStatus, DeferPolicy,
+    LayaClassifier, MinHashIndex, OodDetector, OodProfile, TrainedInputsFilter, file_sha256_hex,
+    normalize_state_for_leakage, read_dataset_items,
+};
+use crate::model::{ModelSpec, Question};
+
+/// How rows are ranked, as the summary records it.
+pub const RANKING: &str = "rows flagged by more signals first (defer_risk, conformal_set_size, ensemble_mi, ood_anomaly); equal counts by higher deferral risk; then pool order";
+
+/// Options of [`run`].
+#[derive(Debug, Clone)]
+pub struct SelectOptions {
+    pub unlabeled: PathBuf,
+    /// Holds `train.jsonl`, `val.jsonl`, `cal.jsonl`, and `test.jsonl` (any that exist).
+    pub split_dir: PathBuf,
+    pub schema: PathBuf,
+    /// System 1: the model whose priors and deferral risk rank the rows.
+    pub model: ModelSpec,
+    /// A `defer fit --export-policy` file. Its threshold decides when `defer_risk` flags a row
+    /// (default 0.45).
+    pub policy: Option<PathBuf>,
+    /// A `lemmata conformal --json` report, applied to every question, or `{qid: report}`.
+    pub conformal: Option<PathBuf>,
+    /// Ensemble members for the mutual-information signal (empty: off).
+    pub ensemble: Vec<ModelSpec>,
+    /// An [`OodProfile`] JSON file.
+    pub ood: Option<PathBuf>,
+    pub max_queries: Option<usize>,
+    /// Estimated 5-gram Jaccard at or above which a row is a near-duplicate of a higher one.
+    pub near_dup_threshold: f64,
+    pub output: PathBuf,
+}
+
+/// What [`run`] did; also written to `<output stem>.summary.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectSummary {
+    pub pool_rows: usize,
+    /// Pool rows whose state (exact or normalized) is already in a split: `in_val`, `in_train`, ...
+    pub excluded: BTreeMap<String, usize>,
+    /// Rows dropped as near-duplicates of a higher-ranked row while the queue filled.
+    pub near_duplicates: usize,
+    pub queued: usize,
+    /// How many queued rows each signal flagged.
+    pub flagged: BTreeMap<String, usize>,
+    /// The deferral risk above which `defer_risk` flags a row.
+    pub defer_threshold: f64,
+    pub ranking: String,
+    pub output: PathBuf,
+}
+
+/// Rank the pool and write the queue and its summary.
+pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
+    if !(0.0..=1.0).contains(&opts.near_dup_threshold) {
+        bail!("--near-dup-threshold must be between 0 and 1");
+    }
+    let questions = crate::load_questions_from_file(&opts.schema)?;
+
+    // 1. The splits. A pool that is a split file is refused outright.
+    let pool_sha = file_sha256_hex(&opts.unlabeled)?;
+    let mut splits = Vec::new();
+    for name in ["val", "cal", "test", "train"] {
+        let path = opts.split_dir.join(format!("{name}.jsonl"));
+        if !path.exists() {
+            continue;
+        }
+        if file_sha256_hex(&path)? == pool_sha {
+            bail!(
+                "The pool {} is {} byte for byte. Select from unlabeled data, never from a split",
+                opts.unlabeled.display(),
+                path.display()
+            );
+        }
+        let items = read_dataset_items(&path, &questions)?;
+        if name != "train" {
+            super::ensure_gold_only(&items, &path)?;
+        }
+        splits.push((name, TrainedInputsFilter::from_items(&items)));
+    }
+    if splits.is_empty() {
+        bail!(
+            "{} holds none of train.jsonl, val.jsonl, cal.jsonl, test.jsonl. Pass the --split-dir of `lemmata dataset split`, so their rows stay out of the queue",
+            opts.split_dir.display()
+        );
+    }
+
+    // 2. The pool, without rows already in a split.
+    let pool = read_dataset_items(&opts.unlabeled, &questions)?;
+    let pool_rows = pool.len();
+    let mut excluded = BTreeMap::new();
+    let pool: Vec<_> = pool
+        .into_iter()
+        .filter(|item| {
+            let hit = splits.iter().find(|(_, filter)| {
+                filter
+                    .check_overlap(std::slice::from_ref(item))
+                    .has_overlap()
+            });
+            if let Some((name, _)) = hit {
+                *excluded.entry(format!("in_{name}")).or_insert(0) += 1;
+            }
+            hit.is_none()
+        })
+        .collect();
+
+    // 3. The signals.
+    let results = LayaClassifier::with_model_spec(&opts.model).classify_batch(&pool, &questions)?;
+    let defer_threshold = match &opts.policy {
+        Some(path) => {
+            let policy: DeferPolicy = serde_json::from_str(&std::fs::read_to_string(path)?)
+                .with_context(|| format!("{} is not a `defer fit` policy", path.display()))?;
+            policy.threshold
+        }
+        None => CascadeConfig::default().risk_threshold,
+    };
+    let q_hats = match &opts.conformal {
+        Some(path) => Some(load_conformal(path, &questions)?),
+        None => None,
+    };
+    let ensemble = match opts.ensemble.as_slice() {
+        [] => None,
+        members => Some(ConsensusEngine::new(members.to_vec()).evaluate_batch(&pool, &questions)?),
+    };
+    let ood = match &opts.ood {
+        Some(path) => {
+            let profile: OodProfile = serde_json::from_str(&std::fs::read_to_string(path)?)
+                .with_context(|| format!("{} is not an OOD profile", path.display()))?;
+            Some(OodDetector::new(profile)?)
+        }
+        None => None,
+    };
+
+    let mut ranked = Vec::with_capacity(pool.len());
+    for (i, (item, (_, res))) in pool.iter().zip(&results).enumerate() {
+        let risk = CascadeRouter::risk(res);
+        let mut reasons = Vec::new();
+        if risk > defer_threshold {
+            reasons.push(format!("defer_risk={risk:.4}"));
+        }
+        if let Some(q_hats) = &q_hats {
+            let sizes = q_hats.iter().filter_map(|(qid, &q_hat)| {
+                res.answers
+                    .get(qid)
+                    .map(|a| conformal_set_size(&a.probabilities, q_hat))
+            });
+            if let Some(k) = sizes.filter(|&k| k != 1).max_by_key(|k| k.abs_diff(1)) {
+                reasons.push(format!("conformal_set_size={k}"));
+            }
+        }
+        if let Some(consensus) = &ensemble
+            && consensus[i].overall_status == ConsensusStatus::Disputed
+        {
+            let mi = consensus[i]
+                .questions
+                .values()
+                .map(|q| q.disagreement)
+                .fold(0.0, f64::max);
+            reasons.push(format!("ensemble_mi={mi:.4}"));
+        }
+        if let Some(detector) = &ood {
+            let eval = detector.evaluate_with_decision(&item.id, &item.state_text(), res)?;
+            if eval.is_ood {
+                reasons.push(format!("ood_anomaly={:.4}", eval.anomaly_score));
+            }
+        }
+        ranked.push((i, reasons.len() as f64 + risk, reasons));
+    }
+    // A stable sort: equal priorities keep pool order.
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    // 4. Walk the ranking: drop (near-)duplicates of kept rows, stop at --max-queries.
+    // ponytail: each row is compared with every kept row, O(pool x queue); band the signatures
+    // as DatasetSplitter does if queues grow past ~10k rows.
+    let minhash = MinHashIndex::new(42);
+    let (mut kept, mut kept_sigs, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
+    let mut near_duplicates = 0;
+    for (i, _, reasons) in ranked {
+        if opts.max_queries.is_some_and(|m| kept.len() >= m) {
+            break;
+        }
+        let norm = normalize_state_for_leakage(&pool[i].state_text());
+        let sig = minhash.signature(&norm);
+        let near = sig.as_ref().is_some_and(|s| {
+            kept_sigs
+                .iter()
+                .any(|k| MinHashIndex::jaccard_estimate(s, k) >= opts.near_dup_threshold)
+        });
+        if near || !seen.insert(norm) {
+            near_duplicates += 1;
+            continue;
+        }
+        kept_sigs.extend(sig);
+        kept.push((i, reasons));
+    }
+
+    // 5. The queue and its summary.
+    let schema = serde_json::to_value(&questions)?;
+    let mut lines = String::new();
+    let mut flagged = BTreeMap::new();
+    for (i, reasons) in &kept {
+        for reason in reasons {
+            let signal = reason.split('=').next().unwrap_or(reason);
+            *flagged.entry(signal.to_string()).or_insert(0) += 1;
+        }
+        let priors: BTreeMap<_, _> = results[*i]
+            .1
+            .answers
+            .iter()
+            .map(|(qid, a)| (qid, &a.probabilities))
+            .collect();
+        let line = json!({
+            "id": pool[*i].id,
+            "state": pool[*i].state,
+            "schema": schema,
+            "system1_priors": priors,
+            "escalation_reasons": reasons,
+        });
+        lines.push_str(&line.to_string());
+        lines.push('\n');
+    }
+    if let Some(parent) = opts.output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&opts.output, lines)
+        .with_context(|| format!("Cannot write {}", opts.output.display()))?;
+    let summary = SelectSummary {
+        pool_rows,
+        excluded,
+        near_duplicates,
+        queued: kept.len(),
+        flagged,
+        defer_threshold,
+        ranking: RANKING.to_string(),
+        output: opts.output.clone(),
+    };
+    std::fs::write(
+        opts.output.with_extension("summary.json"),
+        serde_json::to_string_pretty(&summary)?,
+    )?;
+    Ok(summary)
+}
+
+/// q̂ per question from a `lemmata conformal --json` report (every question) or `{qid: report}`.
+fn load_conformal(
+    path: &Path,
+    questions: &BTreeMap<String, Question>,
+) -> Result<BTreeMap<String, f64>> {
+    let text = std::fs::read_to_string(path)?;
+    if let Ok(report) = serde_json::from_str::<ConformalReport>(&text) {
+        return Ok(questions
+            .keys()
+            .map(|qid| (qid.clone(), report.quantile_threshold))
+            .collect());
+    }
+    let per_question: BTreeMap<String, ConformalReport> = serde_json::from_str(&text)
+        .with_context(|| {
+            format!(
+                "{} is neither a `lemmata conformal --json` report nor {{question: report}}",
+                path.display()
+            )
+        })?;
+    Ok(per_question
+        .into_iter()
+        .map(|(qid, r)| (qid, r.quantile_threshold))
+        .collect())
+}
+
+/// |C(x)| as `ConformalEngine::evaluate` builds the set: options by falling probability, each
+/// kept while the probability mass before it is at most q̂.
+fn conformal_set_size(probs: &BTreeMap<String, f64>, q_hat: f64) -> usize {
+    if q_hat < 0.0 {
+        return 0;
+    }
+    let sum: f64 = probs.values().sum();
+    let norm = if sum > 1e-12 { sum } else { 1.0 };
+    let mut sorted: Vec<f64> = probs.values().map(|p| (p / norm).clamp(0.0, 1.0)).collect();
+    sorted.sort_by(|a, b| b.total_cmp(a));
+    let (mut size, mut before) = (0, 0.0);
+    for p in sorted {
+        if before > q_hat + 1e-12 {
+            break;
+        }
+        size += 1;
+        before += p;
+    }
+    size
+}

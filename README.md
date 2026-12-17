@@ -635,6 +635,36 @@ lemmata experiment --base english --candidate runs/ft_latest/artifacts --split-d
   --trajectory-format turns --preprocessor ./redact.py
 ```
 
+### 25. Teacher LLM Labelling (`lemmata teacher`)
+`teacher select` queues the unlabeled items System 1 is least sure of. An item is flagged when its deferral risk `1 − min_q max_c p_c` passes the `--policy` threshold (0.45 without one), its `--conformal` prediction set holds more than one label or none, the `--ensemble` models disagree (mutual information above 0.15 nats), or the `--ood` profile calls it out of distribution. Items with more flags come first, then higher risk, then pool order. A near-duplicate (MinHash Jaccard at or above `--near-dup-threshold`, 0.85) of a higher-ranked item is dropped, and `--max-queries` caps the queue. Each queue line carries `system1_priors` and `escalation_reasons`.
+
+`teacher label` speaks one JSONL protocol: queue lines `{"id", "state", "schema", "system1_priors", "escalation_reasons"}` go to the teacher's stdin, and answer lines `{"id", "ground_truth": {question: option}, "teacher_probs"?: {question: {option: p}}, "teacher_confidence"?: {question: c}, "rationale"?, "cost_usd", "input_tokens"?, "output_tokens"?, "latency_ms"?}` come back on its stdout.
+- `--teacher-cmd "<cmd>"` runs any program with `sh -c`.
+- `--teacher <provider>:<model>` runs the embedded PEP 723 `teacher.py` with `uv run`: `bedrock:<model-id>` (the default AWS credential chain), `anthropic:<model>` (`ant auth login`, or `ANTHROPIC_API_KEY`), `openai:<model>` (`OPENAI_API_KEY`), `gemini:<model>` (`GEMINI_API_KEY`), `vllm:<base-url>|<model>` and `openai-compat:<base-url>|<model>` (the top-20 logprobs of the answer letter become `teacher_probs`; `TEACHER_API_KEY` if the server wants a key), or `mock:<first|last|keyword>[,p=P][,cost=USD]` (no network, plain `python3`). `--teacher-samples N` asks N times and turns the votes into `teacher_probs`. Cost comes from token usage and a list-price table; `--price-in-per-mtok` and `--price-out-per-mtok` override it, and a model without a price counts 0, with a warning.
+
+Credentials come from the environment only, and are never printed or stored. A `--teacher-cmd` is recorded as `teacher:cmd:<12 hex of its SHA-256>`, so a key on the command line never reaches the output. A vLLM or OpenAI-compatible base URL is recorded the same way (`teacher:vllm:<12 hex>|<model>`), and one with a user, password, query, or fragment is refused: put the key in `TEACHER_API_KEY`.
+
+The gate checks every answer before it is written. Its id must be a queue item answered once. Every question needs a label among its options (a score level in range, `true` or `false` for noul). `teacher_probs` must lie in [0, 1], sum to 1 ± 1e-3, and put the label on top. `teacher_confidence` (or, without it, the top probability) must lie in [0, 1] and reach `--min-teacher-confidence`. Accepted rows go to `--output` with the hard labels in `ground_truth` and `metadata.label_source`, `teacher_round` (`--round`), `teacher_probs`, and `teacher_confidence`. Rejected answers go to `<name>.rejected.jsonl` with their reasons, and `<name>.summary.json` counts them with the cost and tokens. `--max-teacher-usd` stops feeding the teacher once its reported cost passes the budget, kills it, and keeps the answers that arrived; items already in flight can overshoot the budget.
+
+`--audit-val splits/val.jsonl` first sends a stratified sample of gold val rows (`--audit-val-sample`, 30), without their labels, and reports accuracy and Cohen's kappa per question. `--min-teacher-val-acc` stops before any labelling when the accuracy falls short. The audit is cached in `runs/teacher/audit/` per teacher, prompt hash, and sample, so a rerun pays nothing for it.
+
+Anti-leakage:
+- `select` refuses a pool that is byte for byte a split file, and drops pool items whose state, exact or normalized, is already in val, cal, test, or train.
+- `label --audit-val` never sends a queue item that repeats a val row, and never writes a val row.
+- Val, cal, and test hold gold rows only: `select` and `label` refuse one that holds a teacher row (`metadata.label_source = "teacher:..."`).
+
+```bash
+lemmata teacher select --unlabeled pool.jsonl --split-dir splits --schema schema/questions.json -c english \
+  --policy runs/ft_v1/defer_policy.json --ensemble english,typed-decisions --max-queries 250 --output runs/teacher/r1_queue.jsonl
+lemmata teacher label --queue runs/teacher/r1_queue.jsonl --schema schema/questions.json \
+  --teacher anthropic:claude-opus-5-5 --max-teacher-usd 5 --min-teacher-confidence 0.7 \
+  --audit-val splits/val.jsonl --min-teacher-val-acc 0.8 --output runs/teacher/r1_labeled.jsonl
+
+# Quote a vLLM spec: `|` is a shell pipe
+lemmata teacher label --queue runs/teacher/r1_queue.jsonl --schema schema/questions.json \
+  --teacher 'vllm:http://localhost:8000/v1|Qwen/Qwen3-32B' --output runs/teacher/r1_labeled.jsonl
+```
+
 ## 📄 License
 
 Apache License 2.0.

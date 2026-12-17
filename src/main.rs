@@ -84,6 +84,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Finetune(args) => handle_finetune(args, cli.max_len),
         Commands::Gpu(args) => handle_gpu(args),
         Commands::Experiment(args) => handle_experiment(args),
+        Commands::Teacher(args) => handle_teacher(args),
         Commands::Learn(args) => handle_learn(args),
         Commands::Guide(args) => handle_guide(args),
         Commands::Completions(args) => handle_completions(args),
@@ -3278,6 +3279,84 @@ fn handle_experiment(args: ExperimentArgs) -> Result<()> {
             reg.base_label,
             reg.verdict_reasons.join("; ")
         );
+    }
+    Ok(())
+}
+
+fn handle_teacher(args: lemmata::cli::TeacherArgs) -> Result<()> {
+    use lemmata::cli::TeacherCommands;
+    match args.action {
+        TeacherCommands::Select(a) => {
+            let summary =
+                lemmata::teacher::select::run(&lemmata::teacher::select::SelectOptions {
+                    unlabeled: a.unlabeled,
+                    split_dir: a.split_dir,
+                    schema: a.schema,
+                    model: resolve_model_spec(&a.checkpoint, a.adapter.as_deref())?,
+                    policy: a.policy,
+                    conformal: a.conformal,
+                    ensemble: match &a.ensemble {
+                        Some(list) => ModelSpec::parse_list(list)?,
+                        None => Vec::new(),
+                    },
+                    ood: a.ood,
+                    max_queries: a.max_queries,
+                    near_dup_threshold: a.near_dup_threshold,
+                    output: a.output,
+                })?;
+            println!(
+                "🧑‍🏫 Queued {} of {} pool items in {} ({} already in a split, {} near-duplicates). Flagged: {:?}",
+                summary.queued,
+                summary.pool_rows,
+                summary.output.display(),
+                summary.excluded.values().sum::<usize>(),
+                summary.near_duplicates,
+                summary.flagged
+            );
+        }
+        TeacherCommands::Label(a) => {
+            use lemmata::teacher::label::{LabelOptions, Teacher, run};
+            let teacher = match (a.teacher, a.teacher_cmd) {
+                (Some(spec), _) => Teacher::Provider {
+                    spec,
+                    samples: a.teacher_samples,
+                    price_in_per_mtok: a.price_in_per_mtok,
+                    price_out_per_mtok: a.price_out_per_mtok,
+                },
+                (None, Some(cmd)) => Teacher::Cmd(cmd),
+                (None, None) => unreachable!("clap requires --teacher or --teacher-cmd"),
+            };
+            let summary = run(&LabelOptions {
+                queue: a.queue,
+                schema: a.schema,
+                teacher,
+                max_teacher_usd: a.max_teacher_usd,
+                min_teacher_confidence: a.min_teacher_confidence,
+                audit_val: a.audit_val,
+                audit_val_sample: a.audit_val_sample,
+                min_teacher_val_acc: a.min_teacher_val_acc,
+                round: a.round,
+                output: a.output.clone(),
+                audit_cache_dir: std::path::PathBuf::from("runs/teacher/audit"),
+            })?;
+            if let Some(audit) = &summary.audit {
+                println!(
+                    "🔎 Val audit{}: accuracy {:.3} on {} rows, kappa {:?}",
+                    if audit.cached { " (cached)" } else { "" },
+                    audit.accuracy,
+                    audit.sample,
+                    audit.kappa
+                );
+            }
+            println!(
+                "🧑‍🏫 {} of {} items sent passed the gate and are in {} (${:.4} spent). Rejected: {:?}",
+                summary.accepted,
+                summary.items_sent,
+                a.output.display(),
+                summary.cost_usd,
+                summary.rejected_by_reason
+            );
+        }
     }
     Ok(())
 }

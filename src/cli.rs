@@ -204,6 +204,12 @@ pub enum Commands {
     )]
     Experiment(ExperimentArgs),
 
+    /// Pick the unlabeled items System 1 is least sure of, and label them with a teacher LLM
+    #[command(
+        after_help = "Examples:\n  lemmata teacher select --unlabeled pool.jsonl --split-dir splits --schema schema/questions.json -c english --max-queries 250 --output runs/teacher/r1_queue.jsonl\n  lemmata teacher label --queue runs/teacher/r1_queue.jsonl --schema schema/questions.json --teacher anthropic:claude-opus-5-5 --max-teacher-usd 5 --audit-val splits/val.jsonl --output runs/teacher/r1_labeled.jsonl\n  lemmata teacher label --queue runs/teacher/r1_queue.jsonl --schema schema/questions.json --teacher-cmd \"python3 my_teacher.py\" --output runs/teacher/r1_labeled.jsonl"
+    )]
+    Teacher(TeacherArgs),
+
     /// Interactive 5-phase System 1 mastery curriculum, live concept labs, glossary, and Socratic quizzes
     #[command(visible_alias = "educate", alias = "tutorial", alias = "course")]
     Learn(LearnArgs),
@@ -2207,4 +2213,147 @@ pub struct ExperimentArgs {
     /// Emit paired experiment report as JSON to stdout
     #[arg(long)]
     pub json: bool,
+}
+
+// ============================================================================
+// Teacher LLM loop (`lemmata teacher`)
+// ============================================================================
+
+#[derive(Args, Debug)]
+pub struct TeacherArgs {
+    #[command(subcommand)]
+    pub action: TeacherCommands,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TeacherCommands {
+    /// Rank unlabeled items by System 1 uncertainty and write the queue for `teacher label`
+    Select(TeacherSelectArgs),
+    /// Label a queue with a teacher LLM or command, and keep only the answers that pass the gate
+    Label(TeacherLabelArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct TeacherSelectArgs {
+    /// Unlabeled items (JSONL, JSON, CSV, or Parquet)
+    #[arg(long)]
+    pub unlabeled: PathBuf,
+
+    /// Split directory of `lemmata dataset split`: rows already in train, val, cal, or test are
+    /// never queued
+    #[arg(long)]
+    pub split_dir: PathBuf,
+
+    /// Question schema
+    #[arg(short, long)]
+    pub schema: PathBuf,
+
+    /// System 1 checkpoint whose probabilities rank the items
+    #[arg(
+        short,
+        long,
+        short_alias = 'm',
+        visible_alias = "model",
+        default_value = "english"
+    )]
+    pub checkpoint: String,
+
+    /// Path to a fine-tuned PEFT adapter directory folded at load time
+    #[arg(long, value_name = "DIR")]
+    pub adapter: Option<PathBuf>,
+
+    /// Deferral policy from `defer fit --export-policy`: its threshold flags `defer_risk`
+    /// (default 0.45)
+    #[arg(long)]
+    pub policy: Option<PathBuf>,
+
+    /// `lemmata conformal --json` report (or `{question: report}`): flags items whose prediction
+    /// set holds more than one label, or none
+    #[arg(long)]
+    pub conformal: Option<PathBuf>,
+
+    /// Comma-separated models whose disagreement (mutual information) flags an item
+    #[arg(long)]
+    pub ensemble: Option<String>,
+
+    /// OOD profile JSON: flags out-of-distribution items
+    #[arg(long)]
+    pub ood: Option<PathBuf>,
+
+    /// Queue at most this many items
+    #[arg(long)]
+    pub max_queries: Option<usize>,
+
+    /// Estimated Jaccard similarity at or above which an item is a near-duplicate of a
+    /// higher-ranked one and is dropped
+    #[arg(long, default_value_t = 0.85)]
+    pub near_dup_threshold: f64,
+
+    /// Queue file (JSONL); its summary goes next to it as `<name>.summary.json`
+    #[arg(short, long)]
+    pub output: PathBuf,
+}
+
+#[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("who").required(true).args(["teacher", "teacher_cmd"])))]
+pub struct TeacherLabelArgs {
+    /// Queue from `teacher select`
+    #[arg(long)]
+    pub queue: PathBuf,
+
+    /// Question schema the answers are checked against
+    #[arg(short, long)]
+    pub schema: PathBuf,
+
+    /// `<provider>:<model>` run by the embedded teacher.py: `bedrock:<model-id>`,
+    /// `anthropic:<model>`, `openai:<model>`, `gemini:<model>`, `vllm:<base-url>|<model>`,
+    /// `openai-compat:<base-url>|<model>`, or `mock:<first|last|keyword>[,p=P][,cost=USD]`
+    #[arg(long)]
+    pub teacher: Option<String>,
+
+    /// Any command that reads queue lines on stdin and writes answer lines on stdout (run with
+    /// `sh -c`)
+    #[arg(long, value_name = "CMD")]
+    pub teacher_cmd: Option<String>,
+
+    /// Stop sending items once the teacher's reported cost passes this many US dollars
+    #[arg(long, value_name = "USD")]
+    pub max_teacher_usd: Option<f64>,
+
+    /// Reject answers below this confidence (`teacher_confidence`, or the top of `teacher_probs`)
+    #[arg(long, default_value_t = 0.0)]
+    pub min_teacher_confidence: f64,
+
+    /// Ask the teacher this many times per item: the votes become `teacher_probs`
+    #[arg(long, default_value_t = 1, requires = "teacher")]
+    pub teacher_samples: u32,
+
+    /// Price override: USD per million input tokens
+    #[arg(long, requires = "teacher")]
+    pub price_in_per_mtok: Option<f64>,
+
+    /// Price override: USD per million output tokens
+    #[arg(long, requires = "teacher")]
+    pub price_out_per_mtok: Option<f64>,
+
+    /// Gold val rows: the teacher labels a stratified sample of them first, for accuracy and
+    /// Cohen's kappa, and queue items that repeat a val row are never sent
+    #[arg(long, value_name = "FILE")]
+    pub audit_val: Option<PathBuf>,
+
+    /// Rows in the val audit sample
+    #[arg(long, default_value_t = 30)]
+    pub audit_val_sample: usize,
+
+    /// Stop before labelling when the teacher's val accuracy is below this
+    #[arg(long, requires = "audit_val")]
+    pub min_teacher_val_acc: Option<f64>,
+
+    /// Round number written to each row's `metadata.teacher_round`
+    #[arg(long, default_value_t = 1)]
+    pub round: u32,
+
+    /// Labelled rows (JSONL). `<name>.rejected.jsonl` and `<name>.summary.json` go next to it
+    #[arg(short, long)]
+    pub output: PathBuf,
 }
