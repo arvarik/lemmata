@@ -425,7 +425,9 @@ fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
     }
     config.shortlist_k = args.shortlist_k;
     if let Some(path) = &args.probe {
-        config.probe = Some(std::sync::Arc::new(lemmata::engine::Probe::load(path)?));
+        config.probe = Some(std::sync::Arc::new(lemmata::engine::ProbeBundle::load(
+            path,
+        )?));
     }
     if (args.temperature - 1.0).abs() > 1e-6 {
         config.temperature = args.temperature;
@@ -758,7 +760,9 @@ fn handle_test(args: TestArgs) -> Result<()> {
     }
     cfg.shortlist_k = args.shortlist_k;
     if let Some(path) = &args.probe {
-        cfg.probe = Some(std::sync::Arc::new(lemmata::engine::Probe::load(path)?));
+        cfg.probe = Some(std::sync::Arc::new(lemmata::engine::ProbeBundle::load(
+            path,
+        )?));
     }
     if let Some(config_path) = &args.config {
         apply_calibrated_config(&mut cfg, config_path, args.temperature.is_none())?;
@@ -2366,7 +2370,9 @@ fn handle_report(args: ReportArgs) -> Result<()> {
     }
     cfg.shortlist_k = args.shortlist_k;
     if let Some(path) = &args.probe {
-        cfg.probe = Some(std::sync::Arc::new(lemmata::engine::Probe::load(path)?));
+        cfg.probe = Some(std::sync::Arc::new(lemmata::engine::ProbeBundle::load(
+            path,
+        )?));
     }
     if let Some(config_path) = &args.config {
         apply_calibrated_config(&mut cfg, config_path, args.temperature.is_none())?;

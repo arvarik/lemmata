@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use lemmata::engine::{ClassifierConfig, LayaClassifier, Probe, fit_probe};
+use lemmata::engine::{ClassifierConfig, LayaClassifier, Probe, ProbeBundle, fit_probe};
 use lemmata::model::native::{Backend, native_available, set_backend};
 use lemmata::model::{Checkpoint, ChunkStrategy};
 
@@ -41,7 +41,12 @@ fn probe_fits_and_replaces_zero_shot_scoring() {
     // Round-trip through JSON, as `lemmata probe fit` and `--probe` do.
     let path = std::env::temp_dir().join(format!("lemmata_probe_{}.json", std::process::id()));
     std::fs::write(&path, serde_json::to_string(&probe).unwrap()).unwrap();
-    let loaded = Probe::load(&path).unwrap();
+    // `--probe` reads a single-probe file as a bundle of one.
+    let loaded = ProbeBundle::load(&path).unwrap();
+    assert_eq!(
+        Probe::load(&path).unwrap().labels,
+        loaded.probes["department"].labels
+    );
 
     let mut cfg = ClassifierConfig::with_checkpoint(ckpt);
     cfg.probe = Some(Arc::new(loaded));

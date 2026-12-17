@@ -498,6 +498,16 @@ impl NativeModel {
         Ok(mean)
     }
 
+    /// Tokens per window: `--max-len`, else the fine-tuned length, else the model's default.
+    pub fn max_len(&self) -> usize {
+        match self {
+            Self::Laya(m) => m.max_len,
+            Self::Nli(m) => m.max_len,
+            Self::Mlm(m) => m.max_len,
+            Self::Direct(m) => m.max_len(),
+        }
+    }
+
     /// Score several questions about the same text. Laya runs them all in one forward pass.
     pub fn score_batch(&self, reqs: &[ScoreRequest]) -> Result<Vec<Scored>> {
         match self {
