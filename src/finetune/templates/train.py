@@ -2045,11 +2045,14 @@ def run_training(args: argparse.Namespace) -> int:
     bad_evals = 0
     history_path = artifacts_dir / "metrics_history.jsonl"
 
+    # `state_dict()` tensors are detached (never `requires_grad`): select by parameter name.
+    trainable_names = {n for n, p in model.named_parameters() if p.requires_grad}
+
     def snapshot_trainable_cpu() -> dict[str, torch.Tensor]:
         return {
             k: v.detach().cpu().clone()
             for k, v in model.state_dict().items()
-            if v.requires_grad or any(ms in k for ms in modules_to_save) or mode == "full"
+            if k in trainable_names or mode == "full"
         }
 
     best_state_cpu = snapshot_trainable_cpu()
