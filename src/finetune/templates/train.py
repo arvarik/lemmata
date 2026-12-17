@@ -54,6 +54,10 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+# transformers would fetch precompiled kernels from the Hub and run them, and lemmata runs no code
+# from the Hub. USE_HUB_KERNELS=YES turns them back on.
+os.environ.setdefault("USE_HUB_KERNELS", "NO")
 from typing import Any
 
 MANIFEST_VERSION = "lemmata-ft-2026.1"

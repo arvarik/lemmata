@@ -638,6 +638,25 @@ fn retraining_a_model_folder_in_place_changes_the_cache_fingerprint() {
 }
 
 #[test]
+fn train_py_runs_no_hub_kernels_unless_asked() {
+    // transformers fetches precompiled kernels from the Hub and runs them; lemmata runs no Hub code.
+    let env_after_import = |value: Option<&str>| {
+        let mut cmd = Command::new("python3");
+        cmd.env_remove("USE_HUB_KERNELS");
+        if let Some(v) = value {
+            cmd.env("USE_HUB_KERNELS", v);
+        }
+        let code = "import os, runpy, sys; runpy.run_path(sys.argv[1]); print(os.environ['USE_HUB_KERNELS'])";
+        let train_py = concat!(env!("CARGO_MANIFEST_DIR"), "/src/finetune/templates/train.py");
+        let out = cmd.args(["-c", code, train_py]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert_eq!(env_after_import(None), "NO");
+    assert_eq!(env_after_import(Some("YES")), "YES");
+}
+
+#[test]
 fn laya_live_peft_adapter_matches_merged_checkpoint_and_resets_temperatures() {
     let tmp = unique_temp_dir("laya_merge_roundtrip");
     let base_dir = tmp.join("tiny_laya");
