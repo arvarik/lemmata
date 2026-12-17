@@ -167,9 +167,8 @@ fn trained_max_windows(manifest: Option<&super::adapter::TrainingManifest>) -> u
 }
 
 pub(super) fn position_limit(cfg: &serde_json::Value) -> Option<usize> {
-    if cfg.get("position_biased_input").and_then(|v| v.as_bool()) == Some(false) {
-        return Some(4096);
-    }
+    // DeBERTa without absolute positions could read further, but candle's DeBERTa cuts its
+    // position-id table, which holds `max_position_embeddings` entries, to the input length.
     ["max_position_embeddings", "max_length"]
         .iter()
         .find_map(|k| cfg.get(*k)?.as_u64())
@@ -1505,7 +1504,9 @@ impl NliModel {
             for window in &windows {
                 pairs.extend(hyp_ids.iter().map(|h| self.join(window, h)));
             }
-            shapes.push((windows.len(), hyp_ids.len(), single, req.multi_label, spans));
+            // train.py fine-tunes only choice questions as multi-label.
+            let multi_label = req.multi_label && q.qtype == QuestionType::Choice;
+            shapes.push((windows.len(), hyp_ids.len(), single, multi_label, spans));
         }
         let wh: Vec<(usize, usize)> = shapes.iter().map(|&(w, h, ..)| (w, h)).collect();
         let mut rows = Vec::with_capacity(pairs.len());
@@ -1942,10 +1943,10 @@ mod tests {
     }
 
     #[test]
-    fn deberta_without_absolute_positions_reads_past_its_position_table() {
+    fn a_model_reads_at_most_its_position_table() {
         let deberta =
             serde_json::json!({"max_position_embeddings": 512, "position_biased_input": false});
-        assert_eq!(position_limit(&deberta), Some(4096));
+        assert_eq!(position_limit(&deberta), Some(512));
         assert_eq!(
             position_limit(&serde_json::json!({"max_position_embeddings": 8192})),
             Some(8192)
