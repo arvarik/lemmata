@@ -474,8 +474,16 @@ pub fn write_dataset_jsonl(path: &Path, items: &[DataItem]) -> Result<()> {
 }
 
 /// Read canonical or raw `DataItem` records from `.jsonl`, `.json`, `.csv`, `.tsv`, or `.parquet`.
-pub fn read_dataset_items(path: &Path) -> Result<Vec<DataItem>> {
-    let cfg = ImportConfig::default();
+/// Read a canonical dataset file. `questions` tells a label named like a missing value ("none")
+/// apart from a missing label.
+pub fn read_dataset_items(
+    path: &Path,
+    questions: &BTreeMap<String, Question>,
+) -> Result<Vec<DataItem>> {
+    let cfg = ImportConfig {
+        schema: (!questions.is_empty()).then(|| questions.clone()),
+        ..ImportConfig::default()
+    };
     let (items, _) = DatasetImporter::import(&cfg, &ImportSource::File(path.to_path_buf()), None)?;
     Ok(items)
 }
@@ -2357,7 +2365,7 @@ impl DatasetSplitter {
         questions: &BTreeMap<String, Question>,
         out_dir: &Path,
     ) -> Result<DatasetManifest> {
-        let items = read_dataset_items(input_path)?;
+        let items = read_dataset_items(input_path, questions)?;
         let src_sha = file_sha256_hex(input_path).ok();
         let mut output = Self::split_items(config, &items, questions, src_sha)?;
         output.manifest.preprocessor = item_transform().record();
@@ -3125,7 +3133,7 @@ impl DatasetVerifier {
         for name in ["train", "val", "cal", "test"] {
             let p = split_dir.join(format!("{name}.jsonl"));
             if p.exists() {
-                splits.insert(name.to_string(), read_dataset_items(&p)?);
+                splits.insert(name.to_string(), read_dataset_items(&p, questions)?);
             }
         }
         if splits.is_empty() {
@@ -3149,7 +3157,7 @@ impl DatasetVerifier {
         file_path: &Path,
         questions: &BTreeMap<String, Question>,
     ) -> Result<DatasetVerifyReport> {
-        let items = read_dataset_items(file_path)?;
+        let items = read_dataset_items(file_path, questions)?;
         let mut splits = BTreeMap::new();
         splits.insert("dataset".to_string(), items);
         Self::verify_splits(config, &splits, questions, None, None)

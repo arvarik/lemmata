@@ -873,7 +873,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lemmata_traj_rt_{}", std::process::id()));
         let path = dir.join("items.jsonl");
         crate::engine::dataset::write_dataset_jsonl(&path, &out).unwrap();
-        let back = crate::engine::dataset::read_dataset_items(&path).unwrap();
+        let back = crate::engine::dataset::read_dataset_items(&path, &Default::default()).unwrap();
         let file = crate::datasource::FileSource::new(&path)
             .read_items()
             .unwrap();

@@ -376,7 +376,7 @@ pub fn verify_experiment_provenance_with_base_dir(
                 let fp = split_dir.join(format!("{forbidden}.jsonl"));
                 if fp.exists()
                     && test_path.is_none_or(|tp| tp != fp)
-                    && let Ok(its) = crate::engine::dataset::read_dataset_items(&fp)
+                    && let Ok(its) = crate::engine::dataset::read_dataset_items(&fp, questions)
                 {
                     non_test_items.extend(its);
                 }

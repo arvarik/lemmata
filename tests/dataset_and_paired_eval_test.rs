@@ -1611,9 +1611,14 @@ fn a_label_named_none_is_kept_when_the_schema_has_that_option() {
         drop_empty: true,
         strict: false,
     };
-    let (items, _) = DatasetImporter::import(&cfg, &ImportSource::File(src), None).unwrap();
-    let gt = items[0].ground_truth.as_ref().unwrap();
-    // "none" is an option of `cause`, so it is a label; for `dept` it still means "no label".
-    assert_eq!(gt.get("cause"), Some(&serde_json::json!("none")), "{gt:?}");
-    assert_eq!(gt.get("dept"), None, "{gt:?}");
+    let schema = cfg.schema.clone().unwrap();
+    let (items, _) = DatasetImporter::import(&cfg, &ImportSource::File(src.clone()), None).unwrap();
+    // Split, verify, and experiment read their files with the schema too.
+    let read = lemmata::engine::dataset::read_dataset_items(&src, &schema).unwrap();
+    for item in [&items[0], &read[0]] {
+        let gt = item.ground_truth.as_ref().unwrap();
+        // "none" is an option of `cause`, so it is a label; for `dept` it still means "no label".
+        assert_eq!(gt.get("cause"), Some(&serde_json::json!("none")), "{gt:?}");
+        assert_eq!(gt.get("dept"), None, "{gt:?}");
+    }
 }

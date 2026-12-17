@@ -3145,9 +3145,9 @@ fn handle_experiment(args: ExperimentArgs) -> Result<()> {
         load_schema_or_default(None)?
     };
 
-    let test_items = read_dataset_items(&test_path)?;
+    let test_items = read_dataset_items(&test_path, &questions)?;
     let cal_items = match &cal_path {
-        Some(cp) => Some(read_dataset_items(cp)?),
+        Some(cp) => Some(read_dataset_items(cp, &questions)?),
         None => None,
     };
 
