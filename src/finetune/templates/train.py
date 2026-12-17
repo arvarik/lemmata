@@ -374,6 +374,70 @@ def parse_target_for_question(
     return None
 
 
+# ---------------------------------------------------------------------------
+# Teacher rows (Interface 1): `metadata.label_source`, `teacher_confidence`, `teacher_probs`
+# ---------------------------------------------------------------------------
+
+
+def row_metadata(row: dict[str, Any]) -> dict[str, Any]:
+    meta = row.get("metadata")
+    return meta if isinstance(meta, dict) else {}
+
+
+def is_teacher_row(row: dict[str, Any]) -> bool:
+    """`metadata.label_source` is `teacher:<provider>:<model>`; absent or "gold" is a human label."""
+    return str(row_metadata(row).get("label_source") or "").split(":", 1)[0] == "teacher"
+
+
+def sample_weight(row: dict[str, Any], qid: str, teacher_weight: float) -> float:
+    """A row's loss weight on question `qid`: 1.0 for gold, teacher_weight x teacher_confidence[qid]
+    for a teacher row (a missing confidence counts as 1.0)."""
+    if not is_teacher_row(row):
+        return 1.0
+    conf = row_metadata(row).get("teacher_confidence")
+    return teacher_weight * float(conf.get(qid, 1.0) if isinstance(conf, dict) else 1.0)
+
+
+def teacher_probs_vector(
+    row: dict[str, Any], qid: str, q: dict[str, Any], options: list[str]
+) -> list[float] | None:
+    """`metadata.teacher_probs[qid]` in the order of `options`, or None when the row has none. Keys
+    name options as ground truth does: a choice's key or text, a score level, a noul's true/false."""
+    probs = row_metadata(row).get("teacher_probs")
+    dist = probs.get(qid) if isinstance(probs, dict) else None
+    if not isinstance(dist, dict) or not dist:
+        return None
+    vec = [0.0] * len(options)
+    for name, p in dist.items():
+        parsed = parse_target_for_question(name, q, options)
+        if parsed is None:
+            raise ValueError(f"teacher_probs.{qid}: '{name}' is not an option of '{qid}'")
+        vec[parsed[1]] = float(p)
+    return vec
+
+
+def distill_loss(task: Any, logits: Any, ex: dict[str, Any], alpha: float, temp: float) -> Any:
+    """Interface 3: w * [alpha * L_task + (1 - alpha) * T^2 * KL(p_teacher^T || p_student^T)] for an
+    example with teacher probabilities, w * L_task without. A multi-label example uses BCE against
+    the teacher's per-option probabilities in place of the KL term, without a temperature."""
+    probs = ex.get("teacher_probs")
+    if probs is not None and alpha < 1.0:
+        import torch
+        import torch.nn.functional as F
+
+        z = logits.float()
+        p = torch.tensor(probs, dtype=torch.float32, device=z.device)
+        if ex["target_kind"] == "multi_label":
+            soft = F.binary_cross_entropy_with_logits(z, p)
+        else:
+            p_t = p.pow(1.0 / temp)  # softmax(log p / T), without log(0)
+            soft = temp * temp * F.kl_div(
+                F.log_softmax(z / temp, dim=-1), p_t / p_t.sum(), reduction="sum"
+            )
+        task = alpha * task + (1.0 - alpha) * soft
+    return task * ex["weight"]
+
+
 def get_temperature_bucket(qtype: str, k: int) -> str:
     qt = qtype.lower()
     if k <= 2:
@@ -503,6 +567,75 @@ def self_test_chunking(fixture_arg: str) -> int:
         f"Chunking parity OK: {len(data['windows'])} window cases and {len(data['pooling'])} "
         f"pooling cases ({' + '.join(impls)}) match {fixture}"
     )
+    return 0
+
+
+def self_test_distill() -> int:
+    """Check the teacher-row weights and option alignment, and the distillation loss with torch."""
+    q = {"type": "choice", "instructions": "Team?", "criteria": {"billing": "money", "technical": "bugs"}}
+    noul = {"type": "noul", "instructions": "Asks for a refund"}
+    score = {"type": "score", "instructions": "Urgency", "criteria": ["low", "mid", "high"]}
+    teacher = {
+        "state": "s",
+        "metadata": {
+            "label_source": "teacher:openai:gpt-5",
+            "teacher_confidence": {"dept": 0.5},
+            "teacher_probs": {"dept": {"technical": 0.2, "Billing": 0.8}, "refund": {"yes": 0.9, "no": 0.1}},
+        },
+    }
+    hard = {"state": "s", "metadata": {"label_source": "teacher:cmd:0123456789ab", "teacher_round": 2}}
+    gold = {"state": "s", "metadata": {"label_source": "gold", "teacher_probs": {"urgency": {"2": 1.0}}}}
+    assert sample_weight({"state": "s"}, "dept", 0.7) == 1.0
+    assert sample_weight(gold, "dept", 0.7) == 1.0
+    assert math.isclose(sample_weight(teacher, "dept", 0.7), 0.35)
+    assert sample_weight(teacher, "refund", 0.7) == 0.7  # no confidence for this question
+    assert sample_weight(hard, "dept", 0.7) == 0.7
+    assert teacher_probs_vector(teacher, "dept", q, render_options(q)) == [0.8, 0.2]
+    assert teacher_probs_vector(teacher, "refund", noul, render_options(noul)) == [0.1, 0.9]
+    assert teacher_probs_vector(gold, "urgency", score, render_options(score)) == [0.0, 0.0, 1.0]
+    assert teacher_probs_vector(hard, "dept", q, render_options(q)) is None
+    assert [is_teacher_row(r) for r in (teacher, hard, gold, {"state": "s"})] == [True, True, False, False]
+    # train.py flags override the bundle's hyperparameters, which override the defaults.
+    parse = build_arg_parser().parse_args
+    bundle = {"hyperparameters": {"distill_alpha": 0.3, "teacher_weight": 0.6}}
+    distill = resolve_settings(bundle, {}, parse([]))["distill"]
+    assert distill == {"alpha": 0.3, "temp": 2.0, "teacher_weight": 0.6}, distill
+    assert resolve_settings(bundle, {}, parse(["--distill-alpha", "0"]))["distill"]["alpha"] == 0.0
+    for bad in (["--distill-alpha", "1.5"], ["--distill-temp", "0"], ["--teacher-weight=-0.1"]):
+        try:
+            resolve_settings(bundle, {}, parse(bad))
+        except ValueError:
+            continue
+        raise AssertionError(f"{bad} was accepted")
+    try:
+        import torch
+        import torch.nn.functional as F
+    except ImportError:
+        print("Distillation self-test OK: weights and option order (loss checks skipped: no torch)")
+        return 0
+
+    z = torch.tensor([0.3, -1.2], requires_grad=True)
+    task = F.cross_entropy(z, torch.tensor(0))
+    soft = {"target_kind": "index", "weight": 1.0, "teacher_probs": [0.8, 0.2]}
+    # alpha = 1 is the task loss exactly.
+    assert torch.equal(distill_loss(task, z, soft, 1.0, 2.0), task)
+    # alpha = 0, T = 1, teacher one-hot on the target: the task cross-entropy.
+    one_hot = {**soft, "teacher_probs": [1.0, 0.0]}
+    assert math.isclose(distill_loss(task * 0, z, one_hot, 0.0, 1.0).item(), task.item(), rel_tol=1e-6)
+    # A teacher row at teacher_weight 0.7 with confidence 0.5 weighs 0.35.
+    full = distill_loss(task, z, soft, 0.5, 2.0)
+    scaled = distill_loss(task, z, {**soft, "weight": sample_weight(teacher, "dept", 0.7)}, 0.5, 2.0)
+    assert math.isclose(scaled.item(), 0.35 * full.item(), rel_tol=1e-6)
+    # The soft term is T^2 KL(p_teacher^T || p_student^T); multi-label: BCE against the teacher.
+    p_t = torch.tensor([0.8, 0.2]) ** 0.5
+    kl = (p_t / p_t.sum() * ((p_t / p_t.sum()).log() - F.log_softmax(z / 2.0, dim=-1))).sum()
+    assert math.isclose(full.item(), 0.5 * task.item() + 0.5 * 4.0 * kl.item(), rel_tol=1e-6)
+    multi = {"target_kind": "multi_label", "weight": 1.0, "teacher_probs": [0.9, 0.3]}
+    bce = F.binary_cross_entropy_with_logits(z, torch.tensor([0.9, 0.3]))
+    assert math.isclose(distill_loss(task * 0, z, multi, 0.0, 2.0).item(), bce.item(), rel_tol=1e-6)
+    full.backward()
+    assert z.grad is not None and bool(torch.isfinite(z.grad).all())
+    print("Distillation self-test OK: weights, option order, and loss (torch)")
     return 0
 
 
@@ -815,12 +948,26 @@ def resolve_settings(
     if not focal_gamma >= 0.0:
         raise ValueError(f"focal_gamma must be >= 0, not {focal_gamma}")
     cw_spec = args.class_weights if args.class_weights is not None else hp.get("class_weights") or "none"
+    distill = {
+        "alpha": float(args.distill_alpha if args.distill_alpha is not None else hp.get("distill_alpha", 0.5)),
+        "temp": float(args.distill_temp if args.distill_temp is not None else hp.get("distill_temp", 2.0)),
+        "teacher_weight": float(
+            args.teacher_weight if args.teacher_weight is not None else hp.get("teacher_weight", 0.7)
+        ),
+    }
+    if not 0.0 <= distill["alpha"] <= 1.0:
+        raise ValueError(f"distill_alpha must be 0 to 1, not {distill['alpha']}")
+    if not 0.0 < distill["temp"] < math.inf:
+        raise ValueError(f"distill_temp must be > 0, not {distill['temp']}")
+    if not 0.0 <= distill["teacher_weight"] <= 1.0:
+        raise ValueError(f"teacher_weight must be 0 to 1, not {distill['teacher_weight']}")
     return {
         "chunking": {"strategy": strategy, "max_windows": max_windows},
         "grad_checkpointing": gc_mode,
         "class_weights_spec": cw_spec,
         "class_weights": parse_class_weights(cw_spec, schema),
         "focal_gamma": focal_gamma,
+        "distill": distill,
     }
 
 
@@ -1016,6 +1163,7 @@ def run_training(args: argparse.Namespace) -> int:
     settings = resolve_settings(bundle, schema, args)
     chunk_strategy = settings["chunking"]["strategy"]
     max_windows = settings["chunking"]["max_windows"]
+    distill = settings["distill"]
 
     seed = int(bundle["hyperparameters"].get("seed", 42))
     random.seed(seed)
@@ -1538,6 +1686,10 @@ def run_training(args: argparse.Namespace) -> int:
                 target_kind, target_val = parsed
                 qtype = q["type"].lower()
                 bucket = get_temperature_bucket(qtype, max(len(options), 2))
+                teacher = {
+                    "weight": sample_weight(row, qid, distill["teacher_weight"]),
+                    "teacher_probs": teacher_probs_vector(row, qid, q, options),
+                }
 
                 if paradigm == "laya_joint_decision":
                     seqs, markers, qt_idx = build_laya_example(st_text, q, options)
@@ -1557,6 +1709,7 @@ def run_training(args: argparse.Namespace) -> int:
                             "target_kind": target_kind,
                             "target": target_val,
                             "approx_len": sum(len(s) for s in seqs),
+                            **teacher,
                         }
                     )
                 elif paradigm == "nli_cross_encoder":
@@ -1593,6 +1746,7 @@ def run_training(args: argparse.Namespace) -> int:
                             "target_kind": target_kind,
                             "target": target_val,
                             "approx_len": sum(len(p) for p in pairs),
+                            **teacher,
                         }
                     )
                 elif paradigm == "mlm_cloze":
@@ -1647,6 +1801,7 @@ def run_training(args: argparse.Namespace) -> int:
                             "target_kind": target_kind,
                             "target": target_val,
                             "approx_len": sum(len(w) + overhead for w in windows),
+                            **teacher,
                         }
                     )
                 elif paradigm == "direct_classifier":
@@ -1664,14 +1819,22 @@ def run_training(args: argparse.Namespace) -> int:
                             "target_kind": target_kind,
                             "target": target_val,
                             "approx_len": sum(len(w) for w in direct_windows),
+                            **teacher,
                         }
                     )
         return compiled
 
     train_examples = build_examples(split_rows["train"])
-    val_examples = build_examples(split_rows.get("val") or split_rows["train"][:32])
+    # Validation and calibration read gold labels only.
+    val_examples = build_examples(
+        [r for r in split_rows.get("val") or split_rows["train"][:32] if not is_teacher_row(r)]
+    )
     cal_examples = build_examples(
-        split_rows.get("cal") or split_rows.get("val") or split_rows["train"][:32]
+        [
+            r
+            for r in split_rows.get("cal") or split_rows.get("val") or split_rows["train"][:32]
+            if not is_teacher_row(r)
+        ]
     )
     class_weights = settings["class_weights"]
     if class_weights == "auto":  # from the whole train split, never val/cal/test
@@ -1729,6 +1892,10 @@ def run_training(args: argparse.Namespace) -> int:
     focal_gamma = settings["focal_gamma"]
 
     def training_loss(logits: torch.Tensor, ex: dict[str, Any]) -> torch.Tensor:
+        """The row-weighted task loss, mixed with distillation on rows with teacher probabilities."""
+        return distill_loss(task_loss(logits, ex), logits, ex, distill["alpha"], distill["temp"])
+
+    def task_loss(logits: torch.Tensor, ex: dict[str, Any]) -> torch.Tensor:
         """The task loss times the target's class weight and the focal factor (1 - p_t)**gamma.
         Validation NLL stays unweighted. Multi-label weights are BCE positive-class weights."""
         weights = class_weights.get(ex["qid"]) if class_weights else None
@@ -2050,7 +2217,15 @@ def run_training(args: argparse.Namespace) -> int:
     last_ckpt = checkpoints_dir / "last"
 
     if args.resume and (last_ckpt / "trainer_state.pt").exists():
-        st = torch.load(str(last_ckpt / "trainer_state.pt"), map_location="cpu", weights_only=False)
+        # Tensors and plain values only: unpickling anything else could run code planted there.
+        state_path = last_ckpt / "trainer_state.pt"
+        try:
+            st = torch.load(str(state_path), map_location="cpu", weights_only=True)
+        except Exception as e:
+            raise SystemExit(
+                f"Refusing {state_path}: it does not load as tensors and plain values ({e}). "
+                f"Delete {last_ckpt} to train from the start."
+            ) from None
         if mode in ("lora", "dora"):
             from peft import set_peft_model_state_dict
 
@@ -2299,6 +2474,7 @@ def run_training(args: argparse.Namespace) -> int:
         )
 
     wall_secs = round(time.monotonic() - t0, 2)
+    teacher_rows = [r for r in split_rows["train"] if is_teacher_row(r)]
     final_manifest = {
         "manifest_version": MANIFEST_VERSION,
         "run_id": bundle["run_id"],
@@ -2336,6 +2512,9 @@ def run_training(args: argparse.Namespace) -> int:
             "grad_checkpointing": gc_mode,
             "class_weights": settings["class_weights_spec"],
             "focal_gamma": focal_gamma,
+            "distill_alpha": distill["alpha"],
+            "distill_temp": distill["temp"],
+            "teacher_weight": distill["teacher_weight"],
             "effective_batch_size": batch_size * grad_accum,
             "precision": precision,
             "attn_implementation": getattr(hf_encoder.config, "_attn_implementation", None)
@@ -2349,6 +2528,12 @@ def run_training(args: argparse.Namespace) -> int:
         }
         or None,
         "focal_gamma": focal_gamma,
+        "distillation": {
+            **distill,
+            "gold_rows": len(split_rows["train"]) - len(teacher_rows),
+            "teacher_rows": len(teacher_rows),
+            "teacher_soft_rows": sum(1 for r in teacher_rows if row_metadata(r).get("teacher_probs")),
+        },
         "grad_checkpointing": grad_checkpointing,
         "preprocessor": bundle.get("preprocessor"),
         "results": {
@@ -2445,6 +2630,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Focal loss gamma; 0 turns it off (default: the bundle's, else 0)",
     )
     p.add_argument(
+        "--distill-alpha",
+        type=float,
+        default=None,
+        help="Weight of the task loss against the teacher's soft targets on rows with teacher "
+        "probabilities, 0 to 1 (default: the bundle's, else 0.5)",
+    )
+    p.add_argument(
+        "--distill-temp",
+        type=float,
+        default=None,
+        help="Distillation temperature, > 0 (default: the bundle's, else 2.0)",
+    )
+    p.add_argument(
+        "--teacher-weight",
+        type=float,
+        default=None,
+        help="Loss weight of a teacher-labelled row, times its teacher confidence, 0 to 1 "
+        "(default: the bundle's, else 0.7)",
+    )
+    p.add_argument(
         "--grad-checkpointing",
         choices=("auto", "on", "off"),
         default=None,
@@ -2470,6 +2675,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="FIXTURE",
         help="Check the chunking rules against tests/fixtures/chunking_parity.json (or FIXTURE), then exit",
+    )
+    p.add_argument(
+        "--self-test-distill",
+        action="store_true",
+        help="Check the teacher-row weights and the distillation loss, then exit",
     )
     return p
 
@@ -2509,6 +2719,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.self_test_chunking is not None:
         return self_test_chunking(args.self_test_chunking)
+    if args.self_test_distill:
+        return self_test_distill()
     if args.check_cuda:
         return check_cuda()
     if args.dry_validate:

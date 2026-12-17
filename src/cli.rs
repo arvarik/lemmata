@@ -160,9 +160,15 @@ pub enum Commands {
 
     /// Fit supervised linear probes on labelled data
     #[command(
-        after_help = "Examples:\n  lemmata probe fit -c eurobert --data data/train.jsonl --schema schema/topics.json --output probes/eurobert-topics.json\n  lemmata classify -c eurobert --probe probes/eurobert-topics.json --file data/test.jsonl --schema schema/topics.json"
+        after_help = "Examples:\n  lemmata probe fit -c eurobert --data data/train.jsonl --schema schema/topics.json --output probes/eurobert-topics.json\n  lemmata classify -c eurobert --probe probes/eurobert-topics.json --file data/test.jsonl --schema schema/topics.json\n  lemmata probe refresh --split-dir splits/ --schema schema/topics.json --teacher-data teacher/round1.jsonl --embedding-cache runs/embeddings.safetensors --out runs/tier1"
     )]
     Probe(ProbeArgs),
+
+    /// Flag items unlike the data a model was checked on (out-of-distribution detection)
+    #[command(
+        after_help = "Examples:\n  lemmata ood fit -f data/system1_golden_benchmark.jsonl -s schema/system1_benchmark_questions.json --question department -o runs/ood.json\n  lemmata ood score --profile runs/ood.json -f data/customer_support.jsonl"
+    )]
+    Ood(OodArgs),
 
     /// Full evaluation report for one checkpoint: accuracy, calibration, speed, and escalation
     #[command(
@@ -204,6 +210,11 @@ pub enum Commands {
     )]
     Experiment(ExperimentArgs),
 
+    /// Pick the unlabeled items System 1 is least sure of, and label them with a teacher LLM
+    #[command(
+        after_help = "Examples:\n  lemmata teacher select --unlabeled pool.jsonl --split-dir splits --schema schema/questions.json -c english --max-queries 250 --output runs/teacher/r1_queue.jsonl\n  lemmata teacher label --queue runs/teacher/r1_queue.jsonl --schema schema/questions.json --teacher anthropic:claude-opus-5-5 --max-teacher-usd 5 --audit-val splits/val.jsonl --output runs/teacher/r1_labeled.jsonl\n  lemmata teacher label --queue runs/teacher/r1_queue.jsonl --schema schema/questions.json --teacher-cmd \"python3 my_teacher.py\" --output runs/teacher/r1_labeled.jsonl"
+    )]
+    Teacher(TeacherArgs),
     /// Hill-climb on the val split: run a plan of candidates, rank them, and score the winner on test once
     #[command(
         after_help = "Examples:\n  lemmata climb init --split-dir splits --schema schema/questions.json\n  lemmata climb run --plan climb.json --budget-usd 10 --max-hours 2\n  lemmata climb board --pareto --format md\n  lemmata climb diff <run_a> <run_b>\n  lemmata climb finalize --test splits/test.jsonl"
@@ -429,7 +440,8 @@ pub struct ClassifyArgs {
     #[arg(long, default_value_t = 0)]
     pub shortlist_k: usize,
 
-    /// Supervised probe from `lemmata probe fit`. It replaces zero-shot scoring for its question
+    /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
+    /// zero-shot scoring for its question
     #[arg(long)]
     pub probe: Option<PathBuf>,
 }
@@ -575,7 +587,8 @@ pub struct TestArgs {
     #[arg(long, default_value_t = 0)]
     pub shortlist_k: usize,
 
-    /// Supervised probe from `lemmata probe fit`. It replaces zero-shot scoring for its question
+    /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
+    /// zero-shot scoring for its question
     #[arg(long)]
     pub probe: Option<PathBuf>,
 
@@ -968,6 +981,11 @@ pub struct DeferFitArgs {
     #[arg(long)]
     pub export_policy: Option<PathBuf>,
 
+    /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
+    /// zero-shot scoring for its question
+    #[arg(long, conflicts_with = "ensemble")]
+    pub probe: Option<PathBuf>,
+
     /// Output the fit as JSON
     #[arg(long)]
     pub json: bool,
@@ -1016,6 +1034,11 @@ pub struct DeferRunArgs {
     /// A policy file from `defer fit --export-policy`, instead of --risk-threshold
     #[arg(long)]
     pub policy: Option<PathBuf>,
+
+    /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
+    /// zero-shot scoring for its question
+    #[arg(long, conflicts_with = "ensemble")]
+    pub probe: Option<PathBuf>,
 
     /// System 2 cost per deferred item in USD
     #[arg(long, default_value_t = 0.005)]
@@ -1386,7 +1409,8 @@ pub struct ReportArgs {
     #[arg(long, default_value_t = 0)]
     pub shortlist_k: usize,
 
-    /// Supervised probe from `lemmata probe fit`. It replaces zero-shot scoring for its question
+    /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
+    /// zero-shot scoring for its question
     #[arg(long)]
     pub probe: Option<PathBuf>,
 
@@ -1502,8 +1526,11 @@ pub struct ProbeArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum ProbeCommands {
-    /// Fit a probe for one choice question on labelled items and save it as JSON
+    /// Fit a probe for each choice, noul, and score question on labelled items, saved as one bundle
     Fit(ProbeFitArgs),
+
+    /// Refit the bundle on gold and teacher rows, and promote it only if val does not get worse
+    Refresh(ProbeRefreshArgs),
 }
 
 #[derive(Args, Debug)]
@@ -1516,9 +1543,17 @@ pub struct ProbeFitArgs {
     #[arg(short, long)]
     pub schema: PathBuf,
 
-    /// Choice question to probe (default: the schema's only choice question)
+    /// Question to probe; repeat for several (default: every question a probe can learn)
     #[arg(short, long)]
-    pub question: Option<String>,
+    pub question: Vec<String>,
+
+    /// Weight of a teacher-labelled row, times its teacher confidence (gold rows weigh 1)
+    #[arg(long, default_value_t = 0.7)]
+    pub teacher_weight: f64,
+
+    /// Embeddings file kept between fits, so a refit embeds only new items
+    #[arg(long, value_name = "PATH")]
+    pub embedding_cache: Option<PathBuf>,
 
     /// Checkpoint whose embeddings the probe reads
     #[arg(
@@ -1535,7 +1570,7 @@ pub struct ProbeFitArgs {
     #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
 
-    /// File to write the probe to
+    /// File to write the probe bundle to
     #[arg(short, long)]
     pub output: PathBuf,
 
@@ -1545,6 +1580,166 @@ pub struct ProbeFitArgs {
 
     #[command(flatten)]
     pub ledger: LedgerArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct ProbeRefreshArgs {
+    /// Folder with train.jsonl, cal.jsonl, and val.jsonl (from `lemmata dataset split`). Cal and
+    /// val must hold human labels only
+    #[arg(long, value_name = "DIR")]
+    pub split_dir: PathBuf,
+
+    /// Question schema
+    #[arg(short, long)]
+    pub schema: PathBuf,
+
+    /// Teacher-labelled rows to train on beside train.jsonl; repeat for several files
+    #[arg(long, value_name = "FILE")]
+    pub teacher_data: Vec<PathBuf>,
+
+    /// Weight of a teacher-labelled row, times its teacher confidence (gold rows weigh 1)
+    #[arg(long, default_value_t = 0.7)]
+    pub teacher_weight: f64,
+
+    /// Embeddings file kept between refreshes, so each embeds only new items
+    #[arg(long, value_name = "PATH")]
+    pub embedding_cache: Option<PathBuf>,
+
+    /// Question to refit; repeat for several (default: every question a probe can learn)
+    #[arg(short, long)]
+    pub question: Vec<String>,
+
+    /// Checkpoint whose embeddings the probes read
+    #[arg(
+        short,
+        long,
+        short_alias = 'm',
+        visible_alias = "model",
+        default_value = "english"
+    )]
+    pub checkpoint: String,
+
+    /// Path to a fine-tuned PEFT adapter directory folded at load time
+    #[arg(long, value_name = "DIR")]
+    pub adapter: Option<PathBuf>,
+
+    /// Long text: auto (the strategy a fine-tuned model was trained with, else truncate-prefix),
+    /// truncate-prefix, head-tail, or sliding-window
+    #[arg(long, default_value = "auto")]
+    pub chunk_strategy: String,
+
+    /// Also fit a deferral policy on cal for this accuracy on the kept items (as `defer fit`)
+    #[arg(long)]
+    pub target_accuracy: Option<f64>,
+
+    /// Probability that the kept items reach --target-accuracy
+    #[arg(long, default_value_t = 0.95)]
+    pub confidence: f64,
+
+    /// Largest drop in val accuracy that still promotes the refit bundle
+    #[arg(long, default_value_t = 0.0)]
+    pub max_val_acc_drop: f64,
+
+    /// Largest rise in val NLL that still promotes the refit bundle
+    #[arg(long, default_value_t = 0.0)]
+    pub max_val_nll_rise: f64,
+
+    /// Folder for probe_bundle.json, defer_policy.json, and refresh_report.json. The bundle
+    /// already there is the one to beat
+    #[arg(long, value_name = "DIR")]
+    pub out: PathBuf,
+
+    /// Output the report as JSON
+    #[arg(long)]
+    pub json: bool,
+
+    #[command(flatten)]
+    pub ledger: LedgerArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct OodArgs {
+    #[command(subcommand)]
+    pub action: OodCommands,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum OodCommands {
+    /// Fit an OOD profile on in-distribution items
+    Fit(OodFitArgs),
+
+    /// Score items against a profile from `ood fit`
+    Score(OodScoreArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct OodFitArgs {
+    /// In-distribution items (JSON, JSONL, or CSV), labelled or not
+    #[arg(short, long, visible_alias = "data")]
+    pub file: PathBuf,
+
+    /// Question schema
+    #[arg(short, long)]
+    pub schema: PathBuf,
+
+    /// Question whose logits give the energy (default: the schema's only question)
+    #[arg(short, long)]
+    pub question: Option<String>,
+
+    /// Share of the in-distribution items that each threshold (energy, word-feature distance) flags
+    #[arg(long, default_value_t = 0.05)]
+    pub fpr: f64,
+
+    /// Checkpoint whose logits the profile reads
+    #[arg(
+        short,
+        long,
+        short_alias = 'm',
+        visible_alias = "model",
+        default_value = "english"
+    )]
+    pub checkpoint: String,
+
+    /// Path to a fine-tuned PEFT adapter directory folded at load time
+    #[arg(long, value_name = "DIR")]
+    pub adapter: Option<PathBuf>,
+
+    /// File to write the profile to
+    #[arg(short, long)]
+    pub output: PathBuf,
+}
+
+#[derive(Args, Debug)]
+pub struct OodScoreArgs {
+    /// Profile from `lemmata ood fit`
+    #[arg(long)]
+    pub profile: PathBuf,
+
+    /// Items to score (JSON, JSONL, or CSV)
+    #[arg(short, long, visible_alias = "data")]
+    pub file: PathBuf,
+
+    /// Checkpoint the profile was fitted with
+    #[arg(
+        short,
+        long,
+        short_alias = 'm',
+        visible_alias = "model",
+        default_value = "english"
+    )]
+    pub checkpoint: String,
+
+    /// Path to a fine-tuned PEFT adapter directory folded at load time
+    #[arg(long, value_name = "DIR")]
+    pub adapter: Option<PathBuf>,
+
+    /// Also write one evaluation per line to this JSONL file
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+
+    /// table or json
+    #[arg(long, default_value = "table", value_parser = ["table", "json"])]
+    pub format: String,
 }
 
 // ============================================================================
@@ -1970,6 +2165,19 @@ pub struct FinetunePrepareArgs {
     #[arg(long, default_value = "auto", value_parser = ["auto", "on", "off"])]
     pub grad_checkpointing: String,
 
+    /// On rows with teacher probabilities, the weight of the task loss against the teacher's
+    /// soft targets (0 to 1; the rest is `T^2 * KL(teacher || student)` at `--distill-temp`)
+    #[arg(long, default_value_t = 0.5)]
+    pub distill_alpha: f64,
+
+    /// Distillation temperature `T` (> 0)
+    #[arg(long, default_value_t = 2.0)]
+    pub distill_temp: f64,
+
+    /// Loss weight of a teacher-labelled row, times its `teacher_confidence` (0 to 1; gold rows weigh 1)
+    #[arg(long, default_value_t = 0.7)]
+    pub teacher_weight: f64,
+
     /// Fine-tuning adaptation strategy: `lora` (rsLoRA), `dora`, or `full`
     #[arg(long, default_value = "lora")]
     pub method: String,
@@ -2369,4 +2577,303 @@ pub struct ExperimentArgs {
     /// Emit paired experiment report as JSON to stdout
     #[arg(long)]
     pub json: bool,
+}
+
+// ============================================================================
+// Teacher LLM loop (`lemmata teacher`)
+// ============================================================================
+
+#[derive(Args, Debug)]
+pub struct TeacherArgs {
+    #[command(subcommand)]
+    pub action: TeacherCommands,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TeacherCommands {
+    /// Rank unlabeled items by System 1 uncertainty and write the queue for `teacher label`
+    Select(TeacherSelectArgs),
+    /// Label a queue with a teacher LLM or command, and keep only the answers that pass the gate
+    Label(TeacherLabelArgs),
+    /// Tier 1: refit the probe bundle on gold and teacher rows, and promote it only if val does
+    /// not get worse (the same as `probe refresh`)
+    Refresh(ProbeRefreshArgs),
+    /// The flywheel: rounds of select, label, merge, Tier 1 refresh and/or Tier 2 distillation,
+    /// each promoted only if val does not get worse, recorded in the ledger
+    Round(TeacherRoundArgs),
+}
+
+/// What a `teacher round` retrains.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum Tier {
+    /// Refit the probes on the frozen encoder (seconds)
+    #[value(name = "1")]
+    #[serde(rename = "1")]
+    One,
+    /// Fine-tune with distillation through `finetune run`
+    #[value(name = "2")]
+    #[serde(rename = "2")]
+    Two,
+    /// Tier 1, then Tier 2
+    #[serde(rename = "both")]
+    Both,
+}
+
+#[derive(Args, Debug)]
+pub struct TeacherRoundArgs {
+    /// Unlabeled items each round selects from
+    #[arg(long)]
+    pub unlabeled: PathBuf,
+
+    /// Split directory of `lemmata dataset split`: gold train.jsonl, val.jsonl, and cal.jsonl.
+    /// Rows in any split, test.jsonl included, are never queued, and test.jsonl is never read
+    /// for training or scoring
+    #[arg(long)]
+    pub split_dir: PathBuf,
+
+    /// Question schema
+    #[arg(short, long)]
+    pub schema: PathBuf,
+
+    /// The starting System 1 checkpoint, which Tier 2 fine-tunes
+    #[arg(
+        short,
+        long,
+        short_alias = 'm',
+        visible_alias = "model",
+        default_value = "english"
+    )]
+    pub checkpoint: String,
+
+    /// A fine-tuned PEFT adapter for the starting system. Tier 2 trains a new one on the base
+    /// with the settings it records: base, chunking, max length, and head settings
+    #[arg(long, value_name = "DIR")]
+    pub adapter: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub who: TeacherChoice,
+
+    /// 1: refit the probes; 2: fine-tune with distillation; both: 1, then 2
+    #[arg(long, value_enum, default_value = "1")]
+    pub tier: Tier,
+
+    /// Rounds to run. A rerun skips the rounds already complete
+    #[arg(long, default_value_t = 1)]
+    pub rounds: u32,
+
+    /// Items queued for the teacher per round
+    #[arg(long)]
+    pub max_queries_per_round: Option<usize>,
+
+    /// Stop once the teacher's cost over all rounds passes this many US dollars
+    #[arg(long, value_name = "USD")]
+    pub max_teacher_usd: Option<f64>,
+
+    /// Reject answers below this confidence
+    #[arg(long, default_value_t = 0.0)]
+    pub min_teacher_confidence: f64,
+
+    /// Refit the deferral policy on cal at this accuracy each round, for the coverage and
+    /// deferral columns and the next round's selection
+    #[arg(long)]
+    pub target_accuracy: Option<f64>,
+
+    /// Audit the teacher on this many gold val rows before it labels (run once, then cached)
+    #[arg(long)]
+    pub audit_val_sample: Option<usize>,
+
+    /// Refuse a teacher whose audit accuracy is below this
+    #[arg(long, requires = "audit_val_sample")]
+    pub min_teacher_val_acc: Option<f64>,
+
+    /// Tier 2: weight of the hard-label loss against the KL to `teacher_probs`
+    #[arg(long, default_value_t = 0.5)]
+    pub distill_alpha: f64,
+
+    /// Tier 2: distillation temperature
+    #[arg(long, default_value_t = 2.0)]
+    pub distill_temp: f64,
+
+    /// Weight of a teacher row (times its confidence) against 1 for a gold row, in both tiers
+    #[arg(long, default_value_t = 0.7)]
+    pub teacher_weight: f64,
+
+    /// Tier 2: train 3 steps on 16 examples, to check the pipeline
+    #[arg(long)]
+    pub smoke_test: bool,
+
+    /// Tier 2: train on the CPU, with CPU PyTorch wheels
+    #[arg(long)]
+    pub cpu: bool,
+
+    /// Tier 2: how a text longer than the max length is cut: truncate-prefix, head-tail, or
+    /// sliding-window (default: what `--adapter` was trained with, else truncate-prefix)
+    #[arg(long)]
+    pub chunk_strategy: Option<crate::model::ChunkStrategy>,
+
+    /// Tier 2: windows per text with `--chunk-strategy sliding-window` (default: what
+    /// `--adapter` was trained with, else 4)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
+    pub max_windows: Option<u32>,
+
+    /// Flywheel directory: `round_<k>/` per round, with the round's progress in `round.json`
+    #[arg(long)]
+    pub out: PathBuf,
+
+    #[command(flatten)]
+    pub ledger: LedgerArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct TeacherSelectArgs {
+    /// Unlabeled items (JSONL, JSON, CSV, or Parquet)
+    #[arg(long)]
+    pub unlabeled: PathBuf,
+
+    /// Split directory of `lemmata dataset split`: rows already in train, val, cal, or test are
+    /// never queued
+    #[arg(long)]
+    pub split_dir: PathBuf,
+
+    /// Question schema
+    #[arg(short, long)]
+    pub schema: PathBuf,
+
+    /// System 1 checkpoint whose probabilities rank the items
+    #[arg(
+        short,
+        long,
+        short_alias = 'm',
+        visible_alias = "model",
+        default_value = "english"
+    )]
+    pub checkpoint: String,
+
+    /// Path to a fine-tuned PEFT adapter directory folded at load time
+    #[arg(long, value_name = "DIR")]
+    pub adapter: Option<PathBuf>,
+
+    /// Deferral policy from `defer fit --export-policy`: its threshold flags `defer_risk`
+    /// (default 0.45)
+    #[arg(long)]
+    pub policy: Option<PathBuf>,
+
+    /// `lemmata conformal --json` report (or `{question: report}`): flags items whose prediction
+    /// set holds more than one label, or none
+    #[arg(long)]
+    pub conformal: Option<PathBuf>,
+
+    /// Comma-separated models, or an ensemble file (`ensemble --export-ensemble`), whose
+    /// disagreement (mutual information) flags an item
+    #[arg(long)]
+    pub ensemble: Option<String>,
+
+    /// OOD profile JSON: flags out-of-distribution items
+    #[arg(long)]
+    pub ood: Option<PathBuf>,
+
+    /// Queue at most this many items
+    #[arg(long)]
+    pub max_queries: Option<usize>,
+
+    /// Estimated Jaccard similarity at or above which an item is a near-duplicate of a
+    /// higher-ranked one and is dropped
+    #[arg(long, default_value_t = crate::teacher::select::NEAR_DUP_THRESHOLD)]
+    pub near_dup_threshold: f64,
+
+    /// Queue file (JSONL); its summary goes next to it as `<name>.summary.json`
+    #[arg(short, long)]
+    pub output: PathBuf,
+}
+
+/// Who answers the queue (`teacher label`, `teacher round`).
+#[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("who").required(true).args(["teacher", "teacher_cmd"])))]
+pub struct TeacherChoice {
+    /// `<provider>:<model>` run by the embedded teacher.py: `bedrock:<model-id>`,
+    /// `anthropic:<model>`, `openai:<model>`, `gemini:<model>`, `vllm:<base-url>|<model>`,
+    /// `openai-compat:<base-url>|<model>`, or `mock:<first|last|keyword>[,p=P][,cost=USD]`
+    #[arg(long)]
+    pub teacher: Option<String>,
+
+    /// Any command that reads queue lines on stdin and writes answer lines on stdout (run with
+    /// `sh -c`)
+    #[arg(long, value_name = "CMD")]
+    pub teacher_cmd: Option<String>,
+
+    /// Ask the teacher this many times per item: the votes become `teacher_probs`
+    #[arg(long, default_value_t = 1, requires = "teacher")]
+    pub teacher_samples: u32,
+
+    /// Price override: USD per million input tokens
+    #[arg(long, requires = "teacher")]
+    pub price_in_per_mtok: Option<f64>,
+
+    /// Price override: USD per million output tokens
+    #[arg(long, requires = "teacher")]
+    pub price_out_per_mtok: Option<f64>,
+}
+
+impl TeacherChoice {
+    pub fn teacher(&self) -> crate::teacher::label::Teacher {
+        use crate::teacher::label::Teacher;
+        match (&self.teacher, &self.teacher_cmd) {
+            (Some(spec), _) => Teacher::Provider {
+                spec: spec.clone(),
+                samples: self.teacher_samples,
+                price_in_per_mtok: self.price_in_per_mtok,
+                price_out_per_mtok: self.price_out_per_mtok,
+            },
+            (None, Some(cmd)) => Teacher::Cmd(cmd.clone()),
+            (None, None) => unreachable!("clap requires --teacher or --teacher-cmd"),
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+pub struct TeacherLabelArgs {
+    /// Queue from `teacher select`
+    #[arg(long)]
+    pub queue: PathBuf,
+
+    /// Question schema the answers are checked against
+    #[arg(short, long)]
+    pub schema: PathBuf,
+
+    #[command(flatten)]
+    pub who: TeacherChoice,
+
+    /// Stop sending items once the teacher's reported cost passes this many US dollars
+    #[arg(long, value_name = "USD")]
+    pub max_teacher_usd: Option<f64>,
+
+    /// Reject answers below this confidence (`teacher_confidence`, or the top of `teacher_probs`)
+    #[arg(long, default_value_t = 0.0)]
+    pub min_teacher_confidence: f64,
+
+    /// Gold val rows: the teacher labels a stratified sample of them first, for accuracy and
+    /// Cohen's kappa, and queue items that repeat a val row are never sent
+    #[arg(long, value_name = "FILE")]
+    pub audit_val: Option<PathBuf>,
+
+    /// Rows in the val audit sample
+    #[arg(long, default_value_t = 30)]
+    pub audit_val_sample: usize,
+
+    /// Stop before labelling when the teacher's val accuracy is below this
+    #[arg(long, requires = "audit_val")]
+    pub min_teacher_val_acc: Option<f64>,
+
+    /// Round number written to each row's `metadata.teacher_round`
+    #[arg(long, default_value_t = 1)]
+    pub round: u32,
+
+    /// Labelled rows (JSONL). `<name>.rejected.jsonl`, `<name>.summary.json`, and
+    /// `<name>.answers.jsonl` (every answer as it arrived, which a rerun reuses for an unchanged
+    /// item) go next to it
+    #[arg(short, long)]
+    pub output: PathBuf,
+
+    #[command(flatten)]
+    pub ledger: LedgerArgs,
 }

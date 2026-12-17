@@ -340,6 +340,11 @@ impl DirectModel {
             .collect()
     }
 
+    /// Tokens per window.
+    pub fn max_len(&self) -> usize {
+        self.max_len
+    }
+
     /// The pooled encoder output of each window of `text`, for linear probes.
     pub fn window_embeddings(&self, text: &str, strategy: ChunkStrategy) -> Result<Vec<Vec<f32>>> {
         self.windows(text, strategy)?

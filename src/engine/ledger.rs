@@ -25,7 +25,8 @@ pub struct LedgerRecord {
     pub timestamp_utc: String,
     #[serde(default)]
     pub parent_run_id: Option<String>,
-    /// `finetune`, `probe`, `ensemble`, `defer`, `climb`, or `climb_final`.
+    /// `finetune`, `probe`, `ensemble`, `defer`, `climb`, `climb_final`, `teacher_label`,
+    /// `teacher_refresh`, or `teacher_round`.
     pub kind: String,
     /// What `-c` takes to load the model again.
     pub model_spec: String,
@@ -56,6 +57,18 @@ pub struct LedgerMetrics {
     pub aurc: Option<f64>,
     pub p50_ms: Option<f64>,
     pub p95_ms: Option<f64>,
+}
+
+impl From<&crate::engine::probe::ValMetrics> for LedgerMetrics {
+    fn from(v: &crate::engine::probe::ValMetrics) -> Self {
+        Self {
+            accuracy: Some(v.accuracy),
+            macro_f1: Some(v.macro_f1),
+            nll: Some(v.nll),
+            ece: Some(v.ece),
+            ..Self::default()
+        }
+    }
 }
 
 /// A System 1 / System 2 operating point. Without a deferral policy, the one that keeps every
@@ -175,6 +188,18 @@ pub fn append(path: &Path, rec: &LedgerRecord) -> Result<()> {
     Ok(())
 }
 
+/// Append `rec` to the run ledger unless `--no-ledger`. The run itself succeeded, so a failure
+/// here only warns.
+pub fn record_run(args: &crate::cli::LedgerArgs, rec: &LedgerRecord) {
+    if args.no_ledger {
+        return;
+    }
+    match append(&args.ledger, rec) {
+        Ok(()) => eprintln!("📒 Recorded {} in {}", rec.run_id, args.ledger.display()),
+        Err(e) => eprintln!("⚠️  Not recorded in {}: {e}", args.ledger.display()),
+    }
+}
+
 /// Every record in `path` (none if it does not exist). A line that is not a whole record, such
 /// as the torn tail of a writer that crashed, is skipped with a warning.
 pub fn read(path: &Path) -> Result<Vec<LedgerRecord>> {
@@ -291,6 +316,62 @@ impl LedgerRecord {
             estimated_train_cost_usd: training_cost_usd(wall_secs, r),
         });
         rec.artifact_dir = Some(artifacts.to_path_buf());
+        Ok(rec)
+    }
+
+    /// A `teacher label` run (kind `teacher_label`): the teacher, what it was sent, what passed
+    /// the gate, what it cost, and its val audit. A teacher is not a System 1 candidate, so its
+    /// audit accuracy stays in `config` and out of the board's metrics.
+    pub fn from_teacher_label(
+        s: &crate::teacher::label::LabelSummary,
+        queue: &Path,
+        round: u32,
+    ) -> Result<Self> {
+        let config = serde_json::json!({
+            "round": round,
+            "queue_sha256": crate::engine::dataset::file_sha256_hex(queue)?,
+            "items_sent": s.items_sent,
+            "accepted": s.accepted,
+            "rejected": s.rejected,
+            "rejected_by_reason": s.rejected_by_reason,
+            "cost_usd": s.cost_usd,
+            "input_tokens": s.input_tokens,
+            "output_tokens": s.output_tokens,
+            "audit_accuracy": s.audit.as_ref().map(|a| a.accuracy),
+            "audit": s.audit,
+        });
+        let mut rec = Self::new(
+            "teacher_label",
+            content_id("teacher_label", &(&s.teacher, &config)),
+            &s.teacher,
+        );
+        rec.config = config;
+        Ok(rec)
+    }
+
+    /// A `probe refresh` / `teacher refresh` (kind `teacher_refresh`), scored on the split's val:
+    /// the candidate's metrics, and whether it was promoted over the current bundle.
+    pub fn from_refresh(
+        report: &crate::engine::probe::RefreshReport,
+        model_spec: &str,
+        split_dir: &Path,
+        out: &Path,
+    ) -> Result<Self> {
+        let config = serde_json::json!({
+            "promoted": report.promoted,
+            "reason": report.reason,
+            "candidate": report.candidate,
+            "current": report.current,
+            "gold_rows": report.gold_rows,
+            "teacher_rows": report.teacher_rows,
+        });
+        let sha = crate::engine::dataset::file_sha256_hex(&split_dir.join("val.jsonl"))?;
+        let id = content_id("teacher_refresh", &(model_spec, &config, &sha));
+        let mut rec = Self::new("teacher_refresh", id, model_spec);
+        rec.metrics = LedgerMetrics::from(&report.candidate);
+        rec.split_sha256 = sha;
+        rec.config = config;
+        rec.artifact_dir = Some(out.to_path_buf());
         Ok(rec)
     }
 

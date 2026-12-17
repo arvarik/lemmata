@@ -2,6 +2,38 @@
 
 All notable changes to lemmata are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.5] - 2026-12-17
+
+### Added
+- **`lemmata ood fit` and `ood score`.** An out-of-distribution profile from two signals: the energy of one question's logits, and each item's word-feature distance to its class centroid. Each threshold flags `--fpr` (default 0.05) of in-distribution items, and a profile scored with another model is refused.
+- **Probes for every question type.** `probe fit` fits every question a probe can learn into one bundle (`--question` picks some): noul questions get a binary logistic probe, and score questions an ordinal softmax probe trained with the fine-tuning loss. `--probe` takes a bundle in `classify`, `test`, `report`, and `defer fit`/`defer run`. Teacher rows weigh `--teacher-weight` times their confidence, and `--embedding-cache` embeds only new items on a refit.
+- **`lemmata probe refresh`** (also `teacher refresh`). It refits the bundle on train plus `--teacher-data`, fits temperatures and, with `--target-accuracy`, a deferral policy on cal. It promotes the new bundle only if val accuracy and val NLL do not get worse (`--max-val-acc-drop`, `--max-val-nll-rise`).
+- **Distillation in fine-tuning.** On a teacher row with `teacher_probs`, the loss is `alpha` × the task loss + (1 − `alpha`) × `T²·KL(teacher ‖ student)` (`--distill-alpha` 0.5, `--distill-temp` 2.0). Each row weighs `--teacher-weight` (0.7) times its confidence; gold rows weigh 1. Multi-label uses binary cross-entropy against the teacher's probabilities. The manifest records the settings and the gold and teacher row counts.
+- **`lemmata teacher select`.** It queues the unlabeled items System 1 is least sure of: deferral risk, conformal set size, ensemble disagreement (`--ensemble`, a model list or an ensemble file), or an `--ood` profile, refused when fitted with another model. It drops near-duplicates (MinHash) and items already in train, val, cal, or test.
+- **`lemmata teacher label`.** One JSONL protocol to any teacher:
+  - `--teacher-cmd "<cmd>"`;
+  - or `--teacher bedrock:`, `anthropic:`, `openai:`, `gemini:`, `vllm:`, or `openai-compat:` through an embedded PEP 723 `teacher.py` that `uv` runs. Logprobs from an OpenAI-compatible server become `teacher_probs`, and `--teacher-samples N` votes.
+
+  The Rust binary gains no dependencies.
+- **The bad-teacher gate.**
+  - Every answer is checked before it is written: a queued id answered once, one label among the options per question (a list is refused), valid probabilities, `--min-teacher-confidence`.
+  - `--audit-val` scores the teacher on gold val rows sent without their labels, and stops below `--min-teacher-val-acc`.
+  - `--max-teacher-usd` caps the spend, and fails closed: teacher.py prices a model only by its exact id (a Bedrock or Vertex prefix and a version or date suffix aside), and under a budget refuses to start for a model without a list price unless `--price-in-per-mtok` and `--price-out-per-mtok` are given. Claude Haiku 5.5 is billed at its higher rate above 100K prompt tokens.
+  - Answers are saved as they arrive, so a rerun pays only for the rest.
+- **`lemmata teacher round`.** The flywheel. Each round selects, labels, and merges the teacher rows with gold train. Then a Tier 1 probe refresh, a Tier 2 distilled fine-tune, or both, is promoted only if gold val does not regress. The round refits the deferral policy and records a `teacher_round` in the ledger. A table shows each round's rows, val accuracy, certified coverage, deferral rate, and $/1k correct. Interrupted Tier 2 training exits 75 and resumes.
+  - With `--adapter`, Tier 2 retrains the way the adapter was trained, as its `training_manifest.json` records: its base when `-c` is left at `english`, its chunk strategy and windows, max length, and head settings. `--chunk-strategy`, `--max-windows`, and the global `--max-len` override them.
+
+### Changed
+- A JSONL row's `metadata` object is never part of the text a model reads. Before, a row without a `state` field passed its metadata to the model. Such rows now read differently, and their decision-cache entries and training-row hashes change.
+
+### Security
+- `teacher label` sends item text to the teacher you choose, and nothing else leaves the machine. Credentials come only from the environment or the provider's credential chain; a custom server URL gets `TEACHER_API_KEY`, and a URL holding credentials is refused. See SECURITY.md.
+- Val, cal, and test stay gold: `select`, `label`, `probe refresh`, and `finetune prepare` refuse a teacher row in any of them. Teacher rows a model trains on are hashed into its `trained_inputs.sha256.bin`, so the leakage checks cover them.
+- The teacher commands need the `--trajectory-format`/`--preprocessor` flags their split was written with (and a preprocessor needs a split written with it). They read split and pipeline files as written and rewrite only the raw pool, so a raw copy of a split row in the pool is never queued, and no file is preprocessed twice.
+- A teacher row that repeats a val, cal, or test item is dropped by `probe refresh` and refused by `finetune prepare`.
+- train.py loads `trainer_state.pt` with `weights_only=True`, so a planted checkpoint cannot run code when training resumes.
+- A saved teacher answer is reused only for the exact text it answered, and an audit saved for another sample is refused.
+
 ## [0.1.4] - 2026-12-17
 
 ### Added
@@ -109,6 +141,7 @@ The first release.
 - `learn` runs every lesson without model downloads, and `guide --samples` writes the sample data and schemas that the recipes use.
 - Prebuilt binaries for Linux (x86_64 glibc and musl, ARM64) and macOS (Intel and Apple Silicon) with build provenance attestations, and a container image on GHCR.
 
+[0.1.5]: https://github.com/arvarik/lemmata/releases/tag/v0.1.5
 [0.1.4]: https://github.com/arvarik/lemmata/releases/tag/v0.1.4
 [0.1.3]: https://github.com/arvarik/lemmata/releases/tag/v0.1.3
 [0.1.2]: https://github.com/arvarik/lemmata/releases/tag/v0.1.2

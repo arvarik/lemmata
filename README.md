@@ -494,6 +494,23 @@ lemmata test -c eurobert --file data/test.jsonl --schema schema/topics.json --pr
 lemmata classify -c eurobert --text "Stocks fell after the earnings report" --schema schema/topics.json --probe probes/eurobert-topics.json
 ```
 
+#### Every question type, teacher rows, refresh, and OOD (`lemmata probe refresh`, `lemmata ood`)
+`probe fit` fits a probe for every question a probe can learn and saves them as one bundle; `--question` (repeatable) picks some. A noul question gets a binary logistic probe, chosen by held-out log-loss (the Brier score is reported too). A score question gets an ordinal softmax probe trained with the loss of the fine-tuning script (a Gaussian soft target, KL plus ranked probability score), chosen by held-out accuracy, then loss. Multi-label choice questions cannot be probed. `--probe` in `classify`, `test`, `report`, and `defer fit`/`defer run` takes a bundle or an older single-probe file, and applies each probe, with its own temperature, to its question.
+
+Teacher-labelled rows (`metadata.label_source` starting with `teacher:`) weigh `--teacher-weight` (default 0.7) times their `metadata.teacher_confidence` for the question, and gold rows weigh 1. The weights enter the loss and the held-out choice of L2. `--embedding-cache FILE` keeps the embeddings between fits, keyed by the model's weight fingerprint, the chunk strategy, the maximum length, and each item's text, so a refit embeds only new items. Another model's cache is ignored with a warning.
+
+`probe refresh` refits the bundle on `train.jsonl` plus the `--teacher-data` rows, fits each probe's temperature on `cal.jsonl` (and, with `--target-accuracy`, a deferral policy as `defer fit` does), and compares it on `val.jsonl` with the bundle already in `--out`, or with the model alone. It promotes the candidate (`probe_bundle.json`, and `defer_policy.json`) only if val accuracy drops by at most `--max-val-acc-drop` and val NLL rises by at most `--max-val-nll-rise` (both 0 by default). Otherwise the promoted files stay as they were. `refresh_report.json` records the comparison either way. Cal and val must hold human labels only, and a teacher row in either is refused.
+
+`ood fit` fits an out-of-distribution profile on in-distribution items, from two signals: the energy of one question's logits, and each item's word-feature distance to its class centroid. Each threshold flags `--fpr` (default 0.05) of the in-distribution items. The profile records the model, and `ood score` refuses another model's profile, because energies depend on the model's logits.
+
+```bash
+lemmata probe fit -c english --data data/train.jsonl --schema schema/questions.json --embedding-cache runs/embeddings.safetensors --output runs/probes.json
+lemmata classify -c english --probe runs/probes.json --file data/customer_support.jsonl --schema schema/questions.json
+lemmata probe refresh --split-dir splits/ --schema schema/questions.json --teacher-data teacher/round1.jsonl --embedding-cache runs/embeddings.safetensors --target-accuracy 0.9 --out runs/tier1
+lemmata ood fit -f data/system1_golden_benchmark.jsonl -s schema/system1_benchmark_questions.json --question department -o runs/ood.json
+lemmata ood score --profile runs/ood.json -f data/customer_support.jsonl
+```
+
 ### 20. Evaluation Report (`lemmata report`)
 A full evaluation of one checkpoint on one labelled file: accuracy, ECE, Brier score, latency percentiles, and throughput. For each choice question it adds per-label precision, recall, and F1, macro-F1 and weighted F1, the most confused label pairs, and the risk-coverage curve with its area (AURC, lower is better). `lemmata test` stays the quick accuracy check, and `lemmata bench` the speed check.
 
@@ -590,6 +607,21 @@ lemmata classify -c runs/long/artifacts --trajectory-format turns --file runs.js
 lemmata ensemble -c deberta-v3,runs/long/artifacts --file runs.jsonl --schema schema/outcome.json --trajectory-format turns
 ```
 
+#### Teacher rows and distillation
+
+A row labelled by a teacher model has its hard label in `ground_truth` and these fields in `metadata`, which never reaches the model's input:
+- `label_source`: `teacher:<provider>:<model>` (absent or `gold` means a human label).
+- `teacher_confidence`: `{question: c}`, with `c` from 0 to 1.
+- `teacher_probs` (optional): `{question: {option: p}}`, summing to 1, except for multi-label choices, which have one probability per option.
+
+A teacher row's loss weighs `--teacher-weight` (default 0.7) times its confidence; a gold row weighs 1. On a row with `teacher_probs`, the loss is `alpha` × the task loss + (1 − `alpha`) × `T² · KL(teacher ‖ student)`, with `alpha` = `--distill-alpha` (default 0.5) and temperature `T` = `--distill-temp` (default 2.0). Multi-label choices use binary cross-entropy against the teacher's probabilities instead. `finetune prepare` checks these fields, and refuses teacher rows in `val`, `cal`, or `test`, which stay gold, so add teacher rows to the training file after `dataset split`. `training_manifest.json` records the settings and the gold, teacher, and soft-teacher row counts under `distillation`. `uv run train.py --self-test-distill` checks the loss.
+
+```bash
+cat splits/train.jsonl runs/teacher/r1_labeled.jsonl > runs/teacher/r1_train.jsonl
+lemmata finetune run --train runs/teacher/r1_train.jsonl --val splits/val.jsonl --cal splits/cal.jsonl \
+  --forbid-test splits/test.jsonl --schema schema/questions.json -c english --teacher-weight 0.7 --out runs/ft_r1
+```
+
 ### 23. Paired Base-vs-Candidate Experimentation (`lemmata experiment`)
 Evaluates a base checkpoint head-to-head against one or more fine-tuned candidates on a locked `test` split, enforcing 5-layer provenance and `trained_inputs.sha256.bin` zero-leakage checks before scoring. When a disjoint `cal` split is provided (`--cal-file` or `--split-dir`), `experiment` compares both raw and fairly post-hoc-calibrated regimes (`PROMOTE`, `PROMOTE_WITH_CALIBRATION`, `INCONCLUSIVE`, `REGRESSED`) with Lancaster mid-p McNemar tests, Holm-Bonferroni per-question multiplicity adjustment, group-aware paired BCa bootstrap 95% CIs, Phipson-Smyth sign-flip permutation p-values, log-softmax NLL, top-label ECE & equal-mass ACE, Excess-AURC, conformal singleton rates, deferral coverage deltas, and ABBA interleaved latency timing:
 
@@ -617,7 +649,7 @@ lemmata compare -c english,english+runs/ft_v1/artifacts --file splits/test.jsonl
 
 `--preprocessor "<cmd>"` runs after the serializer: `sh -c <cmd>` gets the items as DataItem JSONL on stdin and writes them back to stdout. It must keep the same ids in the same order and may change only `state` and `evidence_units`. Its SHA-256 covers the command, plus the script's bytes when the first word is a file. That hash and the format are recorded in `dataset_manifest.json`, `bundle_manifest.json`, and the decision-cache fingerprint.
 
-Both are global flags (`LEMMATA_TRAJECTORY_FORMAT`, `LEMMATA_MAX_TOOL_CHARS`, `LEMMATA_PREPROCESSOR`) and apply wherever lemmata loads items. Pass the same ones to `finetune prepare` and to every later command that reads raw items: the bundle holds the transformed text, and the leakage checks compare it with the test split's transformed text. A split written with `--preprocessor` already holds its output, so don't pass it again for that split.
+Both are global flags (`LEMMATA_TRAJECTORY_FORMAT`, `LEMMATA_MAX_TOOL_CHARS`, `LEMMATA_PREPROCESSOR`) and apply wherever lemmata loads items. Pass the same ones to `finetune prepare` and to every later command that reads raw items: the bundle holds the transformed text, and the leakage checks compare it with the test split's transformed text. A split written with `--preprocessor` already holds its output, so don't pass it again for that split. The teacher commands are the exception (`teacher select`, `label`, `refresh`, `round`, and `probe refresh`): they need the flags their split was written with, and a `--preprocessor` needs a split written with it. They read the split files, and the files they write themselves, as written, and rewrite only the raw pool, so a pool row and its copy in a split read the same. A preprocessor must be deterministic for that comparison to hold.
 
 ```bash
 lemmata classify --file runs.jsonl --schema schema/outcome.json --trajectory-format errors-focused --max-tool-chars 1000
@@ -629,7 +661,7 @@ lemmata experiment --base english --candidate runs/ft_latest/artifacts --split-d
 ```
 
 ### 25. Hill-Climbing and the Run Ledger (`lemmata climb`)
-Each successful `finetune run`, `probe fit`, `ensemble --fit-weights`, `defer fit`, and `climb` candidate appends one JSON line to `runs/ledger.jsonl` (`--ledger <path>` for another file, `--no-ledger` for none). A record holds the run id, kind, model spec, settings, the split it was scored on and that file's SHA-256, val metrics (accuracy, macro-F1, NLL, ECE, AURC, p50/p95 latency), the cascade cost, and for a fine-tune the GPU, wall time, and training cost. Appends take a file lock, so parallel runs never interleave lines.
+Each successful `finetune run`, `probe fit`, `probe refresh` (or `teacher refresh`), `ensemble --fit-weights`, `defer fit`, `teacher label`, each round of `teacher round`, and `climb` candidate appends one JSON line to `runs/ledger.jsonl` (`--ledger <path>` for another file, `--no-ledger` for none). A record holds the run id, kind, model spec, settings, the split it was scored on and that file's SHA-256, val metrics (accuracy, macro-F1, NLL, ECE, AURC, p50/p95 latency), the cascade cost, and for a fine-tune the GPU, wall time, and training cost. Appends take a file lock, so parallel runs never interleave lines.
 
 Costs use `--gpu-hourly-usd` (env `LEMMATA_GPU_HOURLY_USD`, default $0.805, an AWS g6.xlarge on demand):
 - System 1 per 1k items: `avg_latency_secs * gpu_hourly / 3600 * 1000` (20 ms an item on the L4: $0.0045).
@@ -657,6 +689,66 @@ lemmata climb board --pareto --format md          # runs no other run beats on a
 lemmata climb diff <run_a> <run_b>                # paired flips, McNemar, and bootstrap CIs on val
 lemmata climb finalize --test splits/test.jsonl   # the champion on test, once, recorded as climb_final
 ```
+
+### 26. Teacher LLM Labelling (`lemmata teacher`)
+`teacher select` queues the unlabeled items System 1 is least sure of. An item is flagged when its deferral risk `1 − min_q max_c p_c` passes the `--policy` threshold (0.45 without one), its `--conformal` prediction set holds more than one label or none, the `--ensemble` models disagree (mutual information above 0.15 nats), or the `--ood` profile calls it out of distribution (a profile fitted with another model than `-c` is refused, as in `ood score`). Items with more flags come first, then higher risk, then pool order. A near-duplicate (MinHash Jaccard at or above `--near-dup-threshold`, 0.85) of a higher-ranked item is dropped, and `--max-queries` caps the queue. Each queue line carries `system1_priors` and `escalation_reasons`.
+
+`teacher label` speaks one JSONL protocol: queue lines `{"id", "state", "schema", "system1_priors", "escalation_reasons"}` go to the teacher's stdin, and answer lines `{"id", "ground_truth": {question: option}, "teacher_probs"?: {question: {option: p}}, "teacher_confidence"?: {question: c}, "rationale"?, "cost_usd", "input_tokens"?, "output_tokens"?, "latency_ms"?}` come back on its stdout.
+- `--teacher-cmd "<cmd>"` runs any program with `sh -c`.
+- `--teacher <provider>:<model>` runs the embedded PEP 723 `teacher.py` with `uv run`: `bedrock:<model-id>` (the default AWS credential chain), `anthropic:<model>` (`ant auth login`, or `ANTHROPIC_API_KEY`), `openai:<model>` (`OPENAI_API_KEY`), `gemini:<model>` (`GEMINI_API_KEY`), `vllm:<base-url>|<model>` and `openai-compat:<base-url>|<model>` (the top-20 logprobs of the answer letter become `teacher_probs`; `TEACHER_API_KEY` if the server wants a key), or `mock:<first|last|keyword>[,p=P][,cost=USD]` (no network, plain `python3`). `--teacher-samples N` asks N times and turns the votes into `teacher_probs`. Cost comes from token usage and a list-price table. A model is priced only by its exact id, once a provider or region prefix (`us.anthropic.`, `global.anthropic.`, `models/`) and a version or date suffix (`-20251001`, `-v1:0`, `@20251101`) are stripped, so `gpt-5-pro` is not priced as `gpt-5`; Claude Haiku 5.5 is billed at its higher rate for a prompt over 100K tokens. `--price-in-per-mtok` and `--price-out-per-mtok` override the table. The table holds each provider's own list prices; Bedrock and Vertex bill Claude at their own rates, so set the flags to match your bill there. Under `--max-teacher-usd` the price fails closed: teacher.py refuses to start for a model without a list price unless both flags are given (0 for a server you run). Without a budget, such a model counts 0, with a warning.
+
+Credentials come from the environment only, and are never printed or stored. A `--teacher-cmd` is recorded as `teacher:cmd:<12 hex of its SHA-256>`, so a key on the command line never reaches the output. A vLLM or OpenAI-compatible base URL is recorded the same way (`teacher:vllm:<12 hex>|<model>`), and one with a user, password, query, or fragment is refused: put the key in `TEACHER_API_KEY`.
+
+The gate checks every answer before it is written. Its id must be a queue item answered once. Every question needs one label among its options (a score level in range, `true` or `false` for noul); a list of labels is rejected (`list_label`), since probes and Tier 2's single-label fine-tuning cannot use a multi-label row. `teacher_probs` must lie in [0, 1], sum to 1 ± 1e-3, and put the label on top. `teacher_confidence` (or, without it, the top probability) must lie in [0, 1] and reach `--min-teacher-confidence`. Accepted rows go to `--output` with the hard labels in `ground_truth` and `metadata.label_source`, `teacher_round` (`--round`), `teacher_probs`, and `teacher_confidence`. Rejected answers go to `<name>.rejected.jsonl` with their reasons, and `<name>.summary.json` counts them with the cost and tokens. `--max-teacher-usd` refuses an unpriced provider model (above), and stops feeding the teacher once its reported cost passes the budget, kills it, and keeps the answers that arrived; items already in flight can overshoot the budget. Every answer is appended to `<name>.answers.jsonl` (`<name>.audit_answers.jsonl` for the audit) the moment it arrives, with the SHA-256 of the line it answered: a rerun with the same `--output` reuses an answer instead of asking again when its item's line is unchanged, and counts the cost of every answer in the journal against the budget, so a failed or interrupted run is never paid for twice. An item whose text changed under the same id is asked again. A journal written under another teacher, teacher script, or schema, or an audit journal for another val sample, is refused; move it away to ask again.
+
+`--audit-val splits/val.jsonl` first sends a stratified sample of gold val rows (`--audit-val-sample`, 30), without their labels, and reports accuracy and Cohen's kappa per question. The sample takes an equal share of rows from each stratum (each combination of gold labels; with more strata than rows to draw, a seeded random choice of them), so the accuracy is measured on that sample, where a rare label weighs as much as a common one, and not on val's own label distribution. `--min-teacher-val-acc` stops before any labelling when the accuracy falls short. The audit is cached in `runs/teacher/audit/` per teacher, prompt hash, and sample, so a rerun pays nothing for it.
+
+Anti-leakage:
+- `select` refuses a pool that is byte for byte a split file, and drops pool items whose state, exact or normalized, is already in val, cal, test, or train.
+- `label --audit-val` never sends a queue item that repeats a val row, and never writes a val row.
+- Val, cal, and test hold gold rows only: `select` and `label` refuse one that holds a teacher row (`metadata.label_source = "teacher:..."`).
+
+```bash
+lemmata teacher select --unlabeled pool.jsonl --split-dir splits --schema schema/questions.json -c english \
+  --policy runs/ft_v1/defer_policy.json --ensemble english,typed-decisions --max-queries 250 --output runs/teacher/r1_queue.jsonl
+lemmata teacher label --queue runs/teacher/r1_queue.jsonl --schema schema/questions.json \
+  --teacher anthropic:claude-opus-5-5 --max-teacher-usd 5 --min-teacher-confidence 0.7 \
+  --audit-val splits/val.jsonl --min-teacher-val-acc 0.8 --output runs/teacher/r1_labeled.jsonl
+
+# Quote a vLLM spec: `|` is a shell pipe
+lemmata teacher label --queue runs/teacher/r1_queue.jsonl --schema schema/questions.json \
+  --teacher 'vllm:http://localhost:8000/v1|Qwen/Qwen3-32B' --output runs/teacher/r1_labeled.jsonl
+```
+
+`--ensemble` also takes an ensemble file from `ensemble --export-ensemble`, with its own members, weights, and disagreement threshold. `teacher label` records a `teacher_label` run in the ledger (items sent, accepted, rejected, cost, tokens, audit accuracy).
+
+#### The flywheel (`lemmata teacher round`, `lemmata teacher refresh`)
+`teacher refresh` is `probe refresh` (Tier 1): the same arguments and files, and a `teacher_refresh` ledger record with the candidate's and the current bundle's val metrics and whether it was promoted.
+
+`teacher round` runs whole rounds. Round k writes `<--out>/round_k/`:
+1. `queue.jsonl`: `teacher select` with the current system, its probes, and its deferral policy, over the pool minus the rows queued in earlier rounds (`--max-queries-per-round`).
+2. `labeled.jsonl`: `teacher label`. `--audit-val-sample N` audits the teacher on N gold val rows before round 1 labels anything (`--min-teacher-val-acc`); later rounds read the cached audit. `--max-teacher-usd` caps the teacher's cost over all rounds.
+3. `train_merged.jsonl`: the gold `train.jsonl`, then every accepted teacher row so far whose state no gold row has (`teacher_rows.jsonl`). `round.json` records both row counts and SHA-256s.
+4. Tier 1 (`--tier 1`, the default, or `both`): refresh the probes on the merged rows into `tier1/` (embeddings cached in `<--out>/embeddings.safetensors`).
+5. Tier 2 (`--tier 2` or `both`): `finetune run` of `-c` on `train_merged.jsonl` with `--distill-alpha`, `--distill-temp`, and `--teacher-weight`, val and cal from the split, into `tier2/`, then the 5-layer verification. `--smoke-test` and `--cpu` pass through. With `--adapter`, Tier 2 retrains the way that adapter was trained, as its `training_manifest.json` records: its base (when `-c` is left at `english`, as loading the adapter does), chunk strategy and windows, max length, direct heads or Laya head budget. `--chunk-strategy` and `--max-windows` (as in `finetune prepare`) and the global `--max-len` override them; without `--adapter`, fine-tuning's defaults apply. Other training settings (method, rank, epochs, learning rate) stay fine-tuning's defaults.
+6. A candidate replaces the current system only if val accuracy does not drop and val NLL does not rise (the `probe refresh` gate with its defaults). With `--target-accuracy`, the deferral policy is refit on cal for the system the round ends with (`defer_policy.json`).
+7. A `teacher_round` ledger record, after the round's `teacher_label` and `teacher_refresh` records: rows, val accuracy, certified System 1 coverage, deferral rate, teacher and training cost, and $/1k correct.
+
+The rounds stop early when the budget is spent or no pool row is left. A round that fails while labelling (a teacher error, Ctrl-C) keeps its queue and the answers that arrived, so its rerun asks only for the rest, within what is left of `--max-teacher-usd`. `round.json` is written after each step, so a rerun skips the complete rounds and picks a round up after its last finished step: an interrupted Tier 2 fine-tune exits 75, and the same command resumes it from its checkpoint without paying the teacher again. A different pool, split, schema, or starting model needs another `--out`. `test.jsonl` only keeps its rows out of the queue: no round trains or scores on it, and Tier 2 hands it to `finetune` only as the overlap guard. For a split written with `--trajectory-format` or `--preprocessor`, pass the same flags (§24). A teacher row that repeats a val, cal, or test item, after a re-split for example, is dropped by `refresh` and refused by `finetune prepare`.
+
+```bash
+lemmata teacher round --unlabeled pool.jsonl --split-dir splits --schema schema/questions.json -c english \
+  --teacher anthropic:claude-opus-5-5 --tier both --rounds 3 --max-queries-per-round 250 --max-teacher-usd 15 \
+  --audit-val-sample 30 --min-teacher-val-acc 0.8 --target-accuracy 0.95 --out runs/teacher_flywheel
+```
+
+Each run prints the flywheel, one row per round from the starting system. This one is from the test fixture (2 gold train rows, 8 val, 16 cal, CPU), whose mock teacher flips its labels in round 2, so the gate keeps the round 1 probes:
+
+| Round | Gold + Teacher rows | Student val acc | Certified S1 coverage (50% target) | Deferral rate | Total $/1k correct |
+|---|---|---|---|---|---|
+| R0 (base) | 2 + 0 | 62.5% | 0.0% | 100.0% | $5.1685 |
+| R1 (tier 1 probe) | 2 + 10 | 87.5% | 100.0% | 0.0% | $0.1366 |
+| R2 (kept) | 2 + 20 | 87.5% | 100.0% | 0.0% | $0.1417 |
 
 ## 📄 License
 
