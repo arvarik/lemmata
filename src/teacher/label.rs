@@ -625,8 +625,11 @@ fn ask(
     header: &str,
 ) -> Result<Asked> {
     let mut asked = Asked::default();
+    // A run that died mid-line left no newline: the next answer starts a line of its own.
+    let mut torn = false;
     match std::fs::read_to_string(journal) {
         Ok(text) => {
+            torn = !text.ends_with('\n');
             let mut lines = text.lines();
             if lines.next() != Some(header) {
                 bail!(
@@ -672,6 +675,9 @@ fn ask(
         .append(true)
         .open(journal)
         .with_context(|| format!("Cannot write {}", journal.display()))?;
+    if torn {
+        record.write_all(b"\n")?;
+    }
     let mut cmd = teacher.command()?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())

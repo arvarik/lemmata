@@ -569,6 +569,110 @@ for line in sys.stdin:
 }
 
 #[test]
+fn label_reuses_the_answers_an_earlier_attempt_paid_for() {
+    if !has_python() {
+        return;
+    }
+    let queue: Vec<(String, String)> = (0..6)
+        .map(|i| (format!("q{i}"), format!("ticket number {i}")))
+        .collect();
+    let queue: Vec<(&str, &str)> = queue
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let dir = label_fixture("label_journal", &queue);
+    // $1 an answer; logs the ids it reads; with `fail_after` holding n, exits 1 after n answers.
+    std::fs::write(
+        dir.join("flaky_teacher.py"),
+        r#"import json, os, sys
+fail_after = int(open("fail_after").read()) if os.path.exists("fail_after") else None
+for n, line in enumerate(sys.stdin, 1):
+    q = json.loads(line)
+    with open("asked.txt", "a") as log:
+        log.write(q["id"] + "\n")
+    print(json.dumps({"id": q["id"], "ground_truth": {"dept": "billing"}, "cost_usd": 1.0}), flush=True)
+    if fail_after is not None and n >= fail_after:
+        sys.exit(1)
+"#,
+    )
+    .unwrap();
+    let label = |cmd: &str| {
+        lemmata(
+            &dir,
+            &[
+                "teacher",
+                "label",
+                "--queue",
+                "queue.jsonl",
+                "--schema",
+                "schema.json",
+                "--teacher-cmd",
+                cmd,
+                "--max-teacher-usd",
+                "4.5",
+                "--output",
+                "labeled.jsonl",
+            ],
+        )
+    };
+    let asked = || -> Vec<String> {
+        std::fs::read_to_string(dir.join("asked.txt"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+
+    // The teacher fails after 2 paid answers, and a third arrives torn by a crash.
+    std::fs::write(dir.join("fail_after"), "2").unwrap();
+    assert!(!label("python3 flaky_teacher.py").status.success());
+    assert_eq!(asked(), ["q0", "q1"]);
+    let journal = dir.join("labeled.answers.jsonl");
+    let mut text = std::fs::read_to_string(&journal).unwrap();
+    text.push_str(r#"{"id": "q2", "ground_tr"#);
+    std::fs::write(&journal, text).unwrap();
+
+    // The rerun asks only for the rest, and the $2 already spent counts against the $4.50
+    // budget: the answer that passes it is the last.
+    std::fs::remove_file(dir.join("fail_after")).unwrap();
+    ok(&label("python3 flaky_teacher.py"));
+    // (The teacher may read one item past the budget before lemmata kills it.)
+    let again = asked()[2..].to_vec();
+    assert_eq!(again[..3], ["q2", "q3", "q4"], "{again:?}");
+    assert!(
+        !again.iter().any(|id| id == "q0" || id == "q1"),
+        "{again:?}"
+    );
+    let summary = read_json(&dir.join("labeled.summary.json"));
+    assert_eq!(summary["accepted"], 5, "{summary}");
+    assert!((summary["cost_usd"].as_f64().unwrap() - 5.0).abs() < 1e-9);
+    assert_eq!(summary["rejected_by_reason"]["over_budget"], 1, "{summary}");
+    // Every answer the teacher sent is a line of its own in the journal.
+    let lines: Vec<String> = std::fs::read_to_string(&journal)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines.len(), 1 + 2 + 1 + 3, "{lines:?}");
+    assert!(
+        lines[4..]
+            .iter()
+            .all(|l| serde_json::from_str::<Value>(l).is_ok())
+    );
+
+    // Another teacher does not get this teacher's answers.
+    let before = asked().len();
+    let out = label("python3 flaky_teacher.py --other");
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("labeled.answers.jsonl"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(asked().len(), before);
+}
+
+#[test]
 fn label_runs_the_embedded_teacher_py_with_the_mock_provider() {
     if !has_python() {
         return;
