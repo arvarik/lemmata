@@ -70,3 +70,110 @@ jobs:
         run: |
           target/debug/lemmata --version
           target/debug/lemmata completions bash > /dev/null
+
+  # Builds and packages the static musl binary exactly as release.yml does, then installs it through
+  # install.sh from a local mirror, so a broken installer or a dynamic binary fails before a tag.
+  release-smoke:
+    name: Release smoke (static musl + install.sh)
+    runs-on: ubuntu-latest
+    env:
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cross and shellcheck
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross,shellcheck
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-smoke
+
+      - name: Check installer syntax
+        run: |
+          sh -n install.sh
+          shellcheck install.sh
+
+      - name: Build and package like the release
+        id: package
+        uses: taiki-e/upload-rust-binary-action@v1
+        with:
+          bin: lemmata
+          target: ${{ env.TARGET }}
+          archive: $bin-$target
+          checksum: sha256
+          include: README.md,LICENSE
+          locked: true
+          dry-run: true
+          dry-run-intended: true
+
+      - name: Verify the binary is statically linked
+        run: |
+          set -eu
+          bin="target/${TARGET}/release/lemmata"
+          file "$bin"
+          ldd "$bin" || true
+          if readelf -d "$bin" | grep -q '(NEEDED)'; then
+            echo "::error::$bin links shared libraries:"
+            readelf -d "$bin" | grep '(NEEDED)'
+            exit 1
+          fi
+
+      - name: Install through install.sh from a local mirror
+        run: |
+          set -eu
+          mirror="$RUNNER_TEMP/mirror"
+          mkdir -p "$mirror"
+          cp "lemmata-${TARGET}.tar.gz" "lemmata-${TARGET}.sha256" "$mirror/"
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory "$mirror" >/dev/null 2>&1 &
+          for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:8765/ >/dev/null && break; sleep 0.2; done
+          export LEMMATA_DOWNLOAD_BASE=http://127.0.0.1:8765
+
+          # A good mirror installs, through a pipe exactly like the README command.
+          sh < install.sh
+          BIN_DIR="$RUNNER_TEMP/bin" sh install.sh
+          "$RUNNER_TEMP/bin/lemmata" --version
+          "$RUNNER_TEMP/bin/lemmata" --version | grep -q "^lemmata $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')$"
+          "$RUNNER_TEMP/bin/lemmata" --help >/dev/null
+
+          # A corrupted checksum must fail and install nothing.
+          echo "0000000000000000000000000000000000000000000000000000000000000000  lemmata-${TARGET}.tar.gz" > "$mirror/lemmata-${TARGET}.sha256"
+          if BIN_DIR="$RUNNER_TEMP/bad" sh install.sh; then
+            echo "::error::install.sh accepted a corrupted checksum"
+            exit 1
+          fi
+          test ! -e "$RUNNER_TEMP/bad/lemmata"
+
+          # A missing checksum must fail unless the caller opts out.
+          rm "$mirror/lemmata-${TARGET}.sha256"
+          if BIN_DIR="$RUNNER_TEMP/bad" sh install.sh; then
+            echo "::error::install.sh installed without a checksum"
+            exit 1
+          fi
+          BIN_DIR="$RUNNER_TEMP/insecure" sh install.sh --allow-insecure-no-checksum
+          "$RUNNER_TEMP/insecure/lemmata" --version
+
+          # An unwritable BIN_DIR fails before downloading.
+          mkdir -p "$RUNNER_TEMP/ro" && chmod 555 "$RUNNER_TEMP/ro"
+          if BIN_DIR="$RUNNER_TEMP/ro" sh install.sh 2>"$RUNNER_TEMP/ro.err"; then
+            echo "::error::install.sh accepted an unwritable BIN_DIR"
+            exit 1
+          fi
+          grep -q "Cannot write to" "$RUNNER_TEMP/ro.err"
+
+          # A download cut short must run nothing: no install, no files in the working directory.
+          last_line_start=$(( $(wc -c < install.sh) - $(tail -n 1 install.sh | wc -c) ))
+          mkdir -p "$RUNNER_TEMP/cut"
+          for n in $(seq 1 97 "$last_line_start") "$last_line_start"; do
+            head -c "$n" install.sh | (cd "$RUNNER_TEMP/cut" && BIN_DIR="$RUNNER_TEMP/cutbin" sh) >/dev/null 2>&1 || true
+            if [ -n "$(ls -A "$RUNNER_TEMP/cut")" ] || [ -e "$RUNNER_TEMP/cutbin/lemmata" ]; then
+              echo "::error::install.sh cut at byte $n ran part of the install"
+              exit 1
+            fi
+          done

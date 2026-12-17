@@ -1,17 +1,15 @@
 name: Security Audit
 
+# Runs on every PR and push to main, not only when Cargo files change: a new advisory or a yanked
+# crate turns the badge red without any change here.
 on:
   schedule:
     # Run every Monday at 04:00 UTC
     - cron: '0 4 * * 1'
   push:
-    paths:
-      - 'Cargo.lock'
-      - 'Cargo.toml'
+    branches: [main]
   pull_request:
-    paths:
-      - 'Cargo.lock'
-      - 'Cargo.toml'
+    branches: [main]
   workflow_dispatch:
 
 permissions:

@@ -57,19 +57,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux x86_64 (glibc)
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-          # Linux x86_64 (musl static binary)
+          # Linux static musl binaries: the install.sh default, they run on any distro (x86_64 and ARM64)
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
-          # Linux ARM64 (cross-compiled)
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+          # Linux glibc binaries for cargo-binstall. cross builds them against an old glibc, so they
+          # do not depend on the runner image's glibc.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            build-tool: cross
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
-          # macOS Intel (x86_64)
+          # macOS Intel (x86_64) and Apple Silicon (ARM64)
           - target: x86_64-apple-darwin
             os: macos-latest
-          # macOS Apple Silicon (ARM64)
           - target: aarch64-apple-darwin
             os: macos-latest
 
@@ -86,7 +88,37 @@ jobs:
           archive: $bin-$target
           checksum: sha256
           include: README.md,LICENSE
+          locked: true
+          build-tool: ${{ matrix.build-tool }}
           token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check the archive exists
+        env:
+          TAR: ${{ steps.upload.outputs.tar }}
+        run: test -n "$TAR" && test -f "$TAR"
+
+      # musl builds must stay static, and glibc builds must run on Amazon Linux 2023 (glibc 2.34).
+      - name: Check the binary links as promised
+        if: contains(matrix.target, '-linux-')
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -eu
+          bin="target/${TARGET}/release/lemmata"
+          test -f "$bin"
+          case "$TARGET" in
+            *-musl)
+              if readelf -d "$bin" | grep -q '(NEEDED)'; then
+                echo "::error::$bin links shared libraries"; exit 1
+              fi ;;
+            *-gnu)
+              max=$(readelf -V "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+              echo "Highest glibc symbol version: $max"
+              test -n "$max"
+              if [ "$(printf '%s\n' "$max" 2.34 | sort -V | tail -1)" != 2.34 ]; then
+                echo "::error::$bin needs glibc $max, newer than Amazon Linux 2023's 2.34"; exit 1
+              fi ;;
+          esac
 
       - name: Attest Build Provenance
         uses: actions/attest@v4
@@ -134,31 +166,3 @@ jobs:
         uses: actions/attest@v4
         with:
           subject-path: target/x86_64-unknown-linux-musl/release/lemmata
-
-  # crates.io versions cannot be deleted, so publish only after every other job succeeds.
-  # Gated on CARGO_PUBLISH_ENABLED because the `lemmata` name on crates.io is owned by an unrelated project.
-  publish-crate:
-    name: Publish to crates.io
-    if: vars.CARGO_PUBLISH_ENABLED == 'true'
-    needs: [upload-assets, publish-ghcr-package]
-    runs-on: ubuntu-latest
-    environment: release
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      # Trusted Publishing: GitHub's OIDC token buys a short-lived crates.io token, so no secret is stored.
-      - name: Authenticate with crates.io
-        id: auth
-        uses: rust-lang/crates-io-auth-action@v1
-
-      - name: Publish crate
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish --locked

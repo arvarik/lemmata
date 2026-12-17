@@ -2,14 +2,14 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#   "torch>=2.6.0,<2.9.0",
-#   "transformers>=4.49.0,<5.0.0",
-#   "peft>=0.14.0,<0.19.0",
-#   "safetensors>=0.5.0",
-#   "accelerate>=1.3.0",
-#   "huggingface-hub>=0.28.0",
-#   "sentencepiece>=0.2.0",
-#   "protobuf>=4.25.0",
+#   "torch>=2.13.0,<3",
+#   "transformers>=5.27.1,<6",
+#   "peft>=0.22.0,<1",
+#   "safetensors>=0.8.0",
+#   "accelerate>=1.16.0",
+#   "huggingface-hub>=2.7.0",
+#   "sentencepiece>=0.2.3",
+#   "protobuf>=6.31.1",
 # ]
 #
 # [[tool.uv.index]]
@@ -24,8 +24,8 @@
 #
 # [tool.uv.sources]
 # torch = [
-#   { index = "pytorch-cuda", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
-#   { index = "pytorch-cpu", marker = "sys_platform != 'linux' or platform_machine != 'x86_64'" },
+#   { index = "pytorch-cuda", marker = "sys_platform == 'linux'" },
+#   { index = "pytorch-cpu", marker = "sys_platform != 'linux'" },
 # ]
 # ///
 """Self-bootstrapping external-GPU fine-tuning script for Lemmata System 1 models.
@@ -655,6 +655,84 @@ def run_dry_validate(bundle_dir: Path, artifacts_dir: Path | None) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Model Loading Helpers
+# ---------------------------------------------------------------------------
+
+
+def model_type_of(model_dir: Path) -> str | None:
+    cfg = model_dir / "config.json"
+    if not cfg.exists():
+        return None
+    return json.loads(cfg.read_text(encoding="utf-8")).get("model_type")
+
+
+def needs_remote_code(model_dir: Path) -> bool:
+    """Run a checkpoint's own modeling code only when transformers has no native class for it.
+
+    EuroBERT's remote code targets transformers 4.x and fails to load on 5.x, which ships a
+    native EuroBERT. NeoBERT has no native class, so it still runs its own model.py.
+    """
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
+
+    return model_type_of(model_dir) not in CONFIG_MAPPING_NAMES
+
+
+def install_xformers_swiglu_shim() -> None:
+    """NeoBERT's model.py imports `xformers.ops.SwiGLU`, which this script does not install.
+
+    This pure-PyTorch SwiGLU has the same parameters (`w12`, `w3`) and math, and calls them as
+    modules, so LoRA layers on `w12` and `w3` train. It also replaces an installed xformers,
+    whose fused kernel reads the weights directly and would skip those LoRA layers.
+    """
+    import importlib.machinery
+    import types
+
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    class SwiGLU(nn.Module):
+        def __init__(
+            self,
+            in_features: int,
+            hidden_features: int,
+            out_features: int | None = None,
+            bias: bool = True,
+            *,
+            _pack_weights: bool = True,
+        ) -> None:
+            super().__init__()
+            self.w12 = nn.Linear(in_features, 2 * hidden_features, bias=bias)
+            self.w3 = nn.Linear(hidden_features, out_features or in_features, bias=bias)
+
+        def forward(self, x: Any) -> Any:
+            x1, x2 = self.w12(x).chunk(2, dim=-1)
+            return self.w3(F.silu(x1) * x2)
+
+    ops = types.ModuleType("xformers.ops")
+    ops.__spec__ = importlib.machinery.ModuleSpec("xformers.ops", None)
+    ops.SwiGLU = SwiGLU  # type: ignore[attr-defined]
+    pkg = types.ModuleType("xformers")
+    pkg.__spec__ = importlib.machinery.ModuleSpec("xformers", None, is_package=True)
+    pkg.__path__ = []  # type: ignore[attr-defined]
+    pkg.ops = ops  # type: ignore[attr-defined]
+    sys.modules["xformers"] = pkg
+    sys.modules["xformers.ops"] = ops
+
+
+def recompute_rope_tables(model: Any) -> None:
+    """Recompute NeoBERT's RoPE table, as NeoBERT.__init__ does.
+
+    transformers 5 builds models on the meta device, so a non-persistent buffer that only a
+    remote model's __init__ computes comes back as uninitialized memory.
+    """
+    for mod in model.modules():
+        precompute = getattr(sys.modules.get(type(mod).__module__), "precompute_freqs_cis", None)
+        if precompute is not None and "freqs_cis" in mod._buffers:
+            cfg = mod.config
+            mod.freqs_cis = precompute(cfg.hidden_size // cfg.num_attention_heads, cfg.max_length)
+
+
+# ---------------------------------------------------------------------------
 # Full GPU / Smoke-Test PyTorch + HuggingFace PEFT Training Engine
 # ---------------------------------------------------------------------------
 
@@ -893,6 +971,9 @@ def run_training(args: argparse.Namespace) -> int:
         if (base_dir / "tokenizer" / "tokenizer.json").exists()
         else base_dir
     )
+    # Loading the tokenizer already imports NeoBERT's remote modeling code.
+    if model_type_of(base_dir) == "neobert":
+        install_xformers_swiglu_shim()
     tokenizer = AutoTokenizer.from_pretrained(str(tok_dir), trust_remote_code=True)
 
     entail_idx = 0
@@ -906,9 +987,12 @@ def run_training(args: argparse.Namespace) -> int:
         max_seq_len = int(bm.get("max_len") or base_model.max_len)
         head_max_len = int(bm.get("head_max_len") or base_model.head_max_len)
     elif paradigm == "nli_cross_encoder":
+        # transformers 5 loads the stored dtype by default (bf16 for some checkpoints). Train F32
+        # master weights; autocast runs the bf16/fp16 math.
         base_model = AutoModelForSequenceClassification.from_pretrained(
-            str(base_dir), trust_remote_code=True
+            str(base_dir), trust_remote_code=needs_remote_code(base_dir), dtype=torch.float32
         )
+        recompute_rope_tables(base_model)
         cfg_id2label = {
             int(k): str(v).lower() for k, v in base_model.config.id2label.items()
         }
@@ -931,8 +1015,9 @@ def run_training(args: argparse.Namespace) -> int:
         head_max_len = 256
     elif paradigm == "mlm_cloze":
         base_model = AutoModelForMaskedLM.from_pretrained(
-            str(base_dir), trust_remote_code=True
+            str(base_dir), trust_remote_code=needs_remote_code(base_dir), dtype=torch.float32
         )
+        recompute_rope_tables(base_model)
         with_sp = tokenizer.encode("probe", add_special_tokens=True)
         bare_sp = tokenizer.encode("probe", add_special_tokens=False)
         start = next(
@@ -996,11 +1081,20 @@ def run_training(args: argparse.Namespace) -> int:
     # 6. Register NEFTune noisy-embedding hook during `model.train()`
     hp = bundle["hyperparameters"]
     neftune_alpha = float(hp.get("neftune_alpha", 5.0))
-    emb_module = (
-        model.get_base_model().get_input_embeddings()
-        if hasattr(model, "get_base_model")
-        else model.get_input_embeddings()
-    )
+    emb_owner = model.get_base_model() if hasattr(model, "get_base_model") else model
+    try:
+        emb_module = emb_owner.get_input_embeddings()
+    except NotImplementedError:
+        # NeoBERT names its token embedding `encoder`, which transformers 5 does not find.
+        vocab = getattr(getattr(emb_owner, "config", None), "vocab_size", None)
+        emb_module = next(
+            (
+                m
+                for m in emb_owner.modules()
+                if isinstance(m, nn.Embedding) and m.num_embeddings == vocab
+            ),
+            None,
+        )
 
     def _neftune_hook(_mod: nn.Module, _inp: Any, output: torch.Tensor) -> torch.Tensor:
         if model.training and neftune_alpha > 0.0 and output.ndim == 3:
@@ -1278,7 +1372,10 @@ def run_training(args: argparse.Namespace) -> int:
                 )
                 first_m = len(mlm_prefix_ids) + len(ex["st_ids"]) + len(ex["q_ids"])
                 inp = torch.tensor([seq], dtype=torch.long, device=device)
-                logits_seq = model(input_ids=inp).logits[0, first_m : first_m + n_masks]
+                # Unpadded single sequences, but NeoBERT's attention requires an explicit mask.
+                logits_seq = model(input_ids=inp, attention_mask=torch.ones_like(inp)).logits[
+                    0, first_m : first_m + n_masks
+                ]
                 lp = F.log_softmax(logits_seq.float(), dim=-1)
 
                 with torch.no_grad():
@@ -1293,7 +1390,9 @@ def run_training(args: argparse.Namespace) -> int:
                     na_m = len(mlm_prefix_ids) + len(ex["na_ids"]) + len(ex["q_ids"])
                     na_inp = torch.tensor([na_seq], dtype=torch.long, device=device)
                     na_lp = F.log_softmax(
-                        model(input_ids=na_inp).logits[0, na_m : na_m + n_masks].float(),
+                        model(input_ids=na_inp, attention_mask=torch.ones_like(na_inp))
+                        .logits[0, na_m : na_m + n_masks]
+                        .float(),
                         dim=-1,
                     )
 

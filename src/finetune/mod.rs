@@ -69,8 +69,9 @@ impl FromStr for FinetuneMethod {
 pub enum CudaBackend {
     /// CUDA 12.6 wheels (supports AWS T4 `g4dn`, A10G `g5`, L4 `g6`, L40S `g6e`, A100 `p4d`, H100 `p5`).
     Cu126,
-    /// CUDA 12.8 wheels (supports Ada/Hopper/Blackwell `B200`/`p6`).
-    Cu128,
+    /// CUDA 12.9 wheels (adds Blackwell `B200`/`p6`). PyTorch's last cu128 build (2.11) fails
+    /// `pip-audit`, so `cu128` selects these wheels too.
+    Cu129,
     /// CPU-only PyTorch wheels (for local smoke testing).
     Cpu,
 }
@@ -79,7 +80,7 @@ impl CudaBackend {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Cu126 => "cu126",
-            Self::Cu128 => "cu128",
+            Self::Cu129 => "cu129",
             Self::Cpu => "cpu",
         }
     }
@@ -91,9 +92,9 @@ impl FromStr for CudaBackend {
     fn from_str(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "cu126" | "cuda126" | "12.6" => Ok(Self::Cu126),
-            "cu128" | "cuda128" | "12.8" => Ok(Self::Cu128),
+            "cu129" | "cuda129" | "12.9" | "cu128" | "cuda128" | "12.8" => Ok(Self::Cu129),
             "cpu" => Ok(Self::Cpu),
-            other => bail!("Unknown CUDA wheel target '{other}'. Supported: cu126, cu128, cpu"),
+            other => bail!("Unknown CUDA wheel target '{other}'. Supported: cu126, cu129, cpu"),
         }
     }
 }
@@ -540,13 +541,13 @@ fn copy_or_write_jsonl(src: &Path, items: &[DataItem], dst: &Path) -> Result<()>
 fn render_train_py(cuda: CudaBackend) -> String {
     match cuda {
         CudaBackend::Cu126 => TRAIN_PY_TEMPLATE.to_string(),
-        CudaBackend::Cu128 => TRAIN_PY_TEMPLATE.replace(
+        CudaBackend::Cu129 => TRAIN_PY_TEMPLATE.replace(
             "https://download.pytorch.org/whl/cu126",
-            "https://download.pytorch.org/whl/cu128",
+            "https://download.pytorch.org/whl/cu129",
         ),
         CudaBackend::Cpu => TRAIN_PY_TEMPLATE.replace(
-            r#"{ index = "pytorch-cuda", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }"#,
-            r#"{ index = "pytorch-cpu", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }"#,
+            r#"{ index = "pytorch-cuda", marker = "sys_platform == 'linux'" }"#,
+            r#"{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }"#,
         ),
     }
 }
@@ -1640,4 +1641,24 @@ pub fn count_jsonl_rows(path: &Path) -> Result<usize> {
         }
     }
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // render_train_py rewrites the PEP 723 header by exact string match, so a header edit that
+    // misses the pattern would silently keep the default CUDA 12.6 wheels.
+    #[test]
+    fn every_wheel_target_rewrites_the_header() {
+        let linux_cuda = r#"{ index = "pytorch-cuda", marker = "sys_platform == 'linux'" }"#;
+        let cu126 = render_train_py(CudaBackend::Cu126);
+        assert!(cu126.contains(linux_cuda) && cu126.contains("/whl/cu126"));
+        let cu129 = render_train_py(CudaBackend::Cu129);
+        assert!(cu129.contains("/whl/cu129") && !cu129.contains("/whl/cu126"));
+        assert_eq!("cu128".parse::<CudaBackend>().unwrap(), CudaBackend::Cu129);
+        let cpu = render_train_py(CudaBackend::Cpu);
+        assert!(!cpu.contains(linux_cuda));
+        assert!(cpu.contains(r#"{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }"#));
+    }
 }

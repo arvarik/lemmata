@@ -3,7 +3,7 @@
 [![CI](https://github.com/arvarik/lemmata/actions/workflows/ci.yml/badge.svg)](https://github.com/arvarik/lemmata/actions/workflows/ci.yml)
 [![Security Audit](https://github.com/arvarik/lemmata/actions/workflows/audit.yml/badge.svg)](https://github.com/arvarik/lemmata/actions/workflows/audit.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org)
 
 > **A high-performance Rust CLI and engine for Laya System 1 decision and classification models.**
 
@@ -120,9 +120,14 @@ Choice options keep the order the schema lists them in, as Laya was trained. For
 ## 🚀 Installation & Quickstart
 
 ### 1. Standalone Installer (macOS & Linux)
-Installs the pre-built binary for your platform and verifies SHA-256 checksum:
+Installs the pre-built binary for your platform and verifies its SHA-256 checksum. On Linux it installs the static musl build, which runs on any distribution (Ubuntu, Amazon Linux 2023, Debian, Alpine) on x86_64 and ARM64:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/arvarik/lemmata/main/install.sh | sh
+```
+Pin a release with `VERSION=v0.1.1`, pick the install directory with `BIN_DIR=~/bin`, or a build with `LEMMATA_TARGET=x86_64-unknown-linux-gnu` (set them on the `sh` side of the pipe).
+The glibc build needs glibc 2.18 or newer, and on x86_64 it runs CPU inference about 12% faster than the musl build:
+```bash
+curl -fsSL https://raw.githubusercontent.com/arvarik/lemmata/main/install.sh | LEMMATA_TARGET="$(uname -m)-unknown-linux-gnu" sh
 ```
 
 ### 2. Via `cargo binstall` (Fast Prebuilt Binary)

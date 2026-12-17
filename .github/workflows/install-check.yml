@@ -1,0 +1,54 @@
+name: Install Check
+
+# Installs each published release with the README command on Linux and macOS.
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release tag to install, such as v0.1.1
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: Install (${{ matrix.name }})
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ubuntu-x86_64
+            os: ubuntu-latest
+          - name: ubuntu-arm64
+            os: ubuntu-24.04-arm
+          - name: amazonlinux-2023
+            os: ubuntu-latest
+            container: amazonlinux:2023
+          - name: macos-arm64
+            os: macos-latest
+    env:
+      # A completed Release run installs the latest release unpinned, exactly like the README command.
+      VERSION: ${{ inputs.version }}
+      EXPECTED: ${{ inputs.version || github.event.workflow_run.head_branch }}
+    steps:
+      - name: Add the tools a minimal container lacks
+        if: matrix.container
+        run: |
+          command -v curl || dnf install -y curl-minimal
+          dnf install -y tar gzip sed
+
+      - name: Install with the README command
+        env:
+          INSTALLER: https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh
+        run: |
+          set -eu
+          curl -fsSL "$INSTALLER" | BIN_DIR="$HOME/lemmata-bin" sh
+          "$HOME/lemmata-bin/lemmata" --help >/dev/null
+          test "$("$HOME/lemmata-bin/lemmata" --version)" = "lemmata ${EXPECTED#v}"
