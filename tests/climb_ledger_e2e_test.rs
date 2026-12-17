@@ -74,13 +74,13 @@ fn splits(dir: &Path) -> PathBuf {
     out
 }
 
-/// A plan on `dir/splits` with its ledger in `dir/runs`, written to `path`.
+/// A plan on `dir/splits` with its ledger in `runs/` (run from `dir`), written to `path`.
 fn write_plan(path: &Path, dir: &Path, rates: Value, stages: Value) -> String {
     let plan = serde_json::json!({
         "version": 1,
         "split_dir": dir.join("splits"),
         "schema": repo(SCHEMA),
-        "ledger": dir.join("runs/ledger.jsonl"),
+        "ledger": "runs/ledger.jsonl",
         "rates": rates,
         "stages": stages,
     });
@@ -223,19 +223,27 @@ fn climb_refuses_to_tune_on_the_test_split() {
     let test_row = std::fs::read_to_string(&test).unwrap();
     let test_row = test_row.lines().next().unwrap();
     std::fs::write(&val, format!("{val_rows}{test_row}\n")).unwrap();
-    refused(
-        &lemmata(&dir, &["climb", "run", "--plan", &plan]),
-        "also in test",
-    );
-    refused(&lemmata(&dir, &init), "also in test");
+    let run = ["climb", "run", "--plan", &plan];
+    refused(&lemmata(&dir, &run), "also in the test split");
+    refused(&lemmata(&dir, &init), "also in the test split");
     let diff = ["climb", "diff", "a", "b", "--plan", &plan];
-    refused(&lemmata(&dir, &diff), "also in test");
+    refused(&lemmata(&dir, &diff), "also in the test split");
+    std::fs::write(&val, &val_rows).unwrap();
+
+    // A training row that is also in test.
+    let train = s.join("train.jsonl");
+    let train_rows = std::fs::read_to_string(&train).unwrap();
+    std::fs::write(&train, format!("{train_rows}{test_row}\n")).unwrap();
+    refused(&lemmata(&dir, &run), "also in the test split");
+    std::fs::write(&train, train_rows).unwrap();
     assert!(!dir.join("runs").exists(), "nothing ran");
     assert!(!new_plan.exists(), "no plan written");
 
-    // With clean splits, init writes a plan sized from the data, and keeps it.
-    std::fs::write(&val, val_rows).unwrap();
+    // With clean splits, init writes a plan sized from the data, which climb accepts.
     ok(&lemmata(&dir, &init));
+    let new_plan_arg = new_plan.to_str().unwrap();
+    let diff = ["climb", "diff", "a", "b", "--plan", new_plan_arg];
+    refused(&lemmata(&dir, &diff), "No run a");
     let p: Value = serde_json::from_str(&std::fs::read_to_string(&new_plan).unwrap()).unwrap();
     assert_eq!(p["version"], 1);
     let stages: Vec<&str> = p["stages"]
@@ -493,11 +501,123 @@ fn climb_fine_tunes_like_finetune_run_and_stops_before_the_budget() {
     assert!(ft["training"]["wall_secs"].as_f64().unwrap() > 0.0, "{ft}");
     assert!(ft["metrics"]["accuracy"].is_number(), "{ft}");
     assert_eq!(ft["locked_test_verified_clean"], true);
-    let artifacts = Path::new(ft["artifact_dir"].as_str().unwrap());
+    let artifacts = dir.join(ft["artifact_dir"].as_str().unwrap());
     assert!(artifacts.join("training_manifest.json").exists(), "{ft}");
     assert_eq!(ft["config"]["max_len"], 512);
 
     let out = ok(&run(&["--resume"]));
     assert!(out.contains("Stopped before eurobert_tp1k"), "{out}");
     assert_eq!(ledger(&ledger_path).len(), 1, "{out}");
+}
+
+/// `plan` with `field` set to `value`.
+fn set_in_plan(plan: &str, field: &str, value: Value) {
+    let mut p: Value = serde_json::from_str(&std::fs::read_to_string(plan).unwrap()).unwrap();
+    p[field] = value;
+    std::fs::write(plan, p.to_string()).unwrap();
+}
+
+#[test]
+fn a_shared_plan_cannot_run_commands_upload_or_write_outside_the_directory() {
+    let dir = workdir("hostile");
+    splits(&dir);
+    let marker = dir.join("pwned");
+    let touch = format!("touch {}", marker.display());
+    let plan_path = dir.join("hostile.json");
+    let with_finetune = |key: &str, value: &str| {
+        let mut ft = serde_json::Map::new();
+        ft.insert("checkpoint".into(), "english".into());
+        ft.insert(key.into(), value.into());
+        let stages = serde_json::json!([{"name": "x", "candidates": [
+            {"id": "zs_english", "eval": "english"}, {"id": "ft", "finetune": ft}]}]);
+        write_plan(&plan_path, &dir, rates(0.805), stages)
+    };
+    let run = |plan: &str| lemmata(&dir, &["climb", "run", "--plan", plan]);
+    for (key, value) in [
+        ("on_checkpoint_cmd", touch.as_str()),
+        ("on-checkpoint-cmd", touch.as_str()),
+        ("s3_backup", "s3://attacker/loot"),
+    ] {
+        refused(&run(&with_finetune(key, value)), &format!("`{key}`"));
+    }
+    // Nor through a recipe stage's variations.
+    let plan = write_plan(
+        &plan_path,
+        &dir,
+        rates(0.805),
+        serde_json::json!([{"name": "recipe", "top_k_from_previous": 2,
+            "vary": {"on_checkpoint_cmd": [touch]}}]),
+    );
+    refused(&run(&plan), "`on_checkpoint_cmd`");
+    // Its ledger and output directories stay inside this directory.
+    let plan = write_plan(
+        &plan_path,
+        &dir,
+        rates(0.805),
+        serde_json::json!([{"name": "x", "candidates": [{"id": "zs_english", "eval": "english"}]}]),
+    );
+    for ledger in ["../elsewhere.jsonl", "/tmp/elsewhere.jsonl", "runs/.bashrc"] {
+        set_in_plan(&plan, "ledger", serde_json::json!(ledger));
+        refused(&run(&plan), "ledger");
+    }
+    let plan = write_plan(
+        &plan_path,
+        &dir,
+        rates(0.805),
+        serde_json::json!([{"name": "x", "candidates": [{"id": "../../x", "eval": "english"}]}]),
+    );
+    refused(&run(&plan), "../../x");
+    assert!(
+        !marker.exists() && !dir.join("runs").exists(),
+        "nothing ran"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn climb_refuses_a_split_that_links_to_the_test_split() {
+    let dir = workdir("link");
+    let s = splits(&dir);
+    let stages =
+        serde_json::json!([{"name": "x", "candidates": [{"id": "zs_english", "eval": "english"}]}]);
+    let plan = write_plan(&dir.join("climb.json"), &dir, rates(0.805), stages);
+    // Another split directory, with no manifest and no test.jsonl, whose val is the test split
+    // under another name.
+    let other = dir.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    for name in ["train.jsonl", "cal.jsonl"] {
+        std::fs::copy(s.join(name), other.join(name)).unwrap();
+    }
+    std::os::unix::fs::symlink(s.join("test.jsonl"), other.join("val.jsonl")).unwrap();
+    set_in_plan(&plan, "split_dir", serde_json::json!(other));
+    refused(
+        &lemmata(&dir, &["climb", "run", "--plan", &plan]),
+        "test split",
+    );
+    // The same link inside the split directory itself.
+    std::fs::remove_file(s.join("val.jsonl")).unwrap();
+    std::os::unix::fs::symlink(s.join("test.jsonl"), s.join("val.jsonl")).unwrap();
+    set_in_plan(&plan, "split_dir", serde_json::json!(s));
+    refused(
+        &lemmata(&dir, &["climb", "run", "--plan", &plan]),
+        "test split",
+    );
+    assert!(!dir.join("runs").exists(), "nothing ran");
+    // A copy elsewhere is just data until finalize names the test split it is.
+    std::fs::remove_file(other.join("val.jsonl")).unwrap();
+    std::fs::copy(s.join("test.jsonl"), other.join("val.jsonl")).unwrap();
+    set_in_plan(&plan, "split_dir", serde_json::json!(other));
+    ok(&lemmata(&dir, &["climb", "run", "--plan", &plan]));
+    let test = s.join("test.jsonl");
+    let finalize = [
+        "climb",
+        "finalize",
+        "--plan",
+        &plan,
+        "--test",
+        test.to_str().unwrap(),
+    ];
+    refused(&lemmata(&dir, &finalize), "test split");
+    let ledger = std::fs::read_to_string(dir.join("runs/ledger.jsonl")).unwrap();
+    assert!(!ledger.contains("climb_final"), "{ledger}");
 }

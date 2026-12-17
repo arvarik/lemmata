@@ -629,7 +629,9 @@ Costs use `--gpu-hourly-usd` (env `LEMMATA_GPU_HOURLY_USD`, default $0.805, an A
 - Per 1k correct: `(S1 + S2) / (coverage * kept_accuracy + (1 - coverage) * system2_accuracy)`.
 - Training: `wall_secs / 3600 * gpu_hourly`.
 
-The test split never steers a climb. Before anything runs, `climb init`, `run`, and `diff` refuse a val or cal file with the test split's SHA-256 in `dataset_manifest.json`, val or cal rows that also occur in test, and a plan that names `test.jsonl`. Candidates are scored on val and calibrated on cal. The ledger takes test-split results only from `climb finalize`, which scores a run on test once (again only with `--force`).
+The test split never steers a climb. Before anything runs, `climb init`, `run`, and `diff` refuse a train, val, or cal file that is the test split (by its resolved path, or its SHA-256 in `dataset_manifest.json`), rows that also occur in test, and a plan that names `test.jsonl`. Candidates are scored on val and calibrated on cal. The ledger takes test-split results only from `climb finalize`, which scores a run on test once (again only with `--force`).
+
+A plan is a file people share, so climb runs one only as data. A fine-tune candidate sets training settings only (`checkpoint`, `max_len`, `chunk_strategy`, `max_windows`, `head_max_len`, `direct_head`, `multi_label`, `method`, `rank`, `alpha`, `no_rslora`, `lora_dropout`, `unfreeze_laya_head`, `epochs`, `lr`, `batch_size`, `grad_accum`, `class_weights` as `auto`, `none`, or an inline object, `focal_gamma`, `label_smoothing`, `neftune_alpha`, `rdrop_alpha`, `grad_checkpointing`, `seed`, `eval_steps`, `patience`); a plan that sets anything else, such as a checkpoint command, an S3 backup, or a data path, is refused. Its ledger is a `.jsonl` path inside the working directory, and fine-tunes are written beside it.
 
 ```bash
 # A starter plan from the installed encoders (add others with --candidate hf:org/encoder),

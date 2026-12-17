@@ -3,13 +3,13 @@
 //! `diff` compare the runs; `finalize` scores the winner on the test split, once. Nothing here
 //! tunes on test: a plan whose val or cal split is test, or shares rows with it, is refused.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::ops::ControlFlow;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -91,7 +91,7 @@ impl ClimbPlan {
     pub fn load(path: &Path) -> Result<(Self, BTreeMap<String, Question>)> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("Cannot read the plan {}", path.display()))?;
-        let plan: Self = serde_json::from_str(&text)
+        let mut plan: Self = serde_json::from_str(&text)
             .with_context(|| format!("{} is not a climb plan", path.display()))?;
         if plan.version != PLAN_VERSION {
             bail!(
@@ -101,15 +101,59 @@ impl ClimbPlan {
             );
         }
         let questions = crate::load_questions_from_file(&plan.schema)?;
-        refuse_test_leakage(&text, &plan.split_dir, &questions)?;
-        for c in plan.stages.iter().flat_map(|s| &s.candidates) {
-            match (&c.eval, &c.finetune) {
-                (Some(_), None) => {}
-                (None, Some(map)) => {
-                    finetune_args(map, &plan, Path::new("."))
-                        .with_context(|| format!("Candidate {}", c.id))?;
+        refuse_test_leakage(&text, &plan.split_dir, &questions, None)?;
+        // What a run writes stays in this directory: the ledger, and each fine-tune beside it in
+        // a directory named by its candidate id.
+        if plan.ledger.extension().is_none_or(|e| e != "jsonl")
+            || !plan
+                .ledger
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            bail!(
+                "The plan's ledger must be a .jsonl file inside this directory, not {}",
+                plan.ledger.display()
+            );
+        }
+        let normalized = |m: Map<String, Value>| -> Result<Map<String, Value>> {
+            m.into_iter().map(|(k, v)| Ok((setting(&k)?, v))).collect()
+        };
+        for stage in &mut plan.stages {
+            for c in &mut stage.candidates {
+                if c.id.is_empty() || !c.id.chars().all(id_char) {
+                    bail!(
+                        "Candidate id `{}` may use only letters, digits, `_`, `.`, and `-`: it names the run's directory",
+                        c.id
+                    );
                 }
-                _ => bail!("Candidate {} needs either `eval` or `finetune`", c.id),
+                if let Some(m) = c.finetune.take() {
+                    let m = normalized(m).with_context(|| format!("Candidate {}", c.id))?;
+                    c.finetune = Some(m);
+                }
+            }
+            let vary = std::mem::take(&mut stage.vary).into_iter();
+            stage.vary = vary
+                .map(|(k, v)| Ok((setting(&k)?, v)))
+                .collect::<Result<_>>()
+                .with_context(|| format!("Stage {}", stage.name))?;
+        }
+        for stage in &plan.stages {
+            for c in &stage.candidates {
+                match (&c.eval, &c.finetune) {
+                    (Some(_), None) => {}
+                    (None, Some(map)) => {
+                        finetune_args(map, &plan, Path::new("."))
+                            .with_context(|| format!("Candidate {}", c.id))?;
+                    }
+                    _ => bail!("Candidate {} needs either `eval` or `finetune`", c.id),
+                }
+            }
+            for (k, values) in &stage.vary {
+                for v in values {
+                    let one = Map::from_iter([(k.clone(), v.clone())]);
+                    finetune_args(&one, &plan, Path::new("."))
+                        .with_context(|| format!("Stage {}", stage.name))?;
+                }
             }
         }
         Ok((plan, questions))
@@ -120,40 +164,69 @@ impl ClimbPlan {
     }
 }
 
-/// Refuse a plan that names `test.jsonl`, or whose val or cal split is the test split or shares
-/// rows with it: climbing on those would tune on test.
+/// A character a candidate id may use, since it names the run's directory.
+fn id_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "_.-".contains(c)
+}
+
+/// Refuse a plan that names `test.jsonl`, or whose train, val, or cal file is the test split or
+/// shares rows with it: climbing on those would tune on test. Each file is taken as what it
+/// really is (links resolved), against the test split of its own directory and of the
+/// directory it resolves into, by `dataset_manifest.json` and by the file itself, and against
+/// `test` when finalize names it.
 pub fn refuse_test_leakage(
     plan_text: &str,
     split_dir: &Path,
     questions: &BTreeMap<String, Question>,
+    test: Option<&Path>,
 ) -> Result<()> {
     if plan_text.to_ascii_lowercase().contains("test.jsonl") {
         bail!(
             "The plan names test.jsonl. climb tunes on val and cal only; the test split is scored once, by `lemmata climb finalize --test`."
         );
     }
-    let test_sha = std::fs::read_to_string(split_dir.join("dataset_manifest.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|m| m["splits"]["test"]["sha256"].as_str().map(str::to_string));
-    let mut held_out = Vec::new();
-    for name in ["val", "cal"] {
+    let mut splits = Vec::new();
+    for name in ["train", "val", "cal"] {
         let path = split_dir.join(format!("{name}.jsonl"));
-        if !path.exists() {
-            continue;
+        if path.exists() {
+            splits.push((name, path.canonicalize()?));
         }
-        if test_sha.as_deref() == Some(file_sha256_hex(&path)?.as_str()) {
+    }
+    let (mut test_shas, mut test_files) = (BTreeSet::new(), BTreeSet::new());
+    let dirs = splits.iter().filter_map(|(_, p)| p.parent());
+    for dir in std::iter::once(split_dir).chain(dirs) {
+        let manifest = std::fs::read_to_string(dir.join("dataset_manifest.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        let test = manifest.as_ref().map(|m| &m["splits"]["test"]);
+        if let Some(sha) = test.and_then(|t| t["sha256"].as_str()) {
+            test_shas.insert(sha.to_string());
+        }
+        let file = dir.join(
+            test.and_then(|t| t["file"].as_str())
+                .unwrap_or("test.jsonl"),
+        );
+        if file.exists() {
+            test_files.insert(file.canonicalize()?);
+        }
+    }
+    if let Some(t) = test {
+        test_files.insert(t.canonicalize()?);
+    }
+    let mut test_rows = Vec::new();
+    for file in &test_files {
+        test_shas.insert(file_sha256_hex(file)?);
+        test_rows.extend(read_dataset_items(file, questions)?);
+    }
+    let test_filter = TrainedInputsFilter::from_items(&test_rows);
+    for (name, path) in &splits {
+        if test_files.contains(path) || test_shas.contains(&file_sha256_hex(path)?) {
             bail!(
-                "{} is the test split: its SHA-256 is the test split's in dataset_manifest.json. climb tunes on val and cal only.",
+                "{name}.jsonl ({}) is the test split. climb trains and tunes on train, val, and cal only.",
                 path.display()
             );
         }
-        held_out.extend(read_dataset_items(&path, questions)?);
-    }
-    let test = split_dir.join("test.jsonl");
-    if test.exists() {
-        let overlap = TrainedInputsFilter::from_items(&read_dataset_items(&test, questions)?)
-            .check_overlap(&held_out);
+        let overlap = test_filter.check_overlap(&read_dataset_items(path, questions)?);
         if overlap.has_overlap() {
             let first = overlap
                 .exact_overlap_ids
@@ -162,7 +235,7 @@ pub fn refuse_test_leakage(
                 .next()
                 .map_or("", String::as_str);
             bail!(
-                "{} val or cal row(s) are also in test.jsonl (e.g. {first}): climbing on them would tune on test. Split again with `lemmata dataset split`.",
+                "{} {name} row(s) are also in the test split (e.g. {first}): climbing on them would tune on test. Split again with `lemmata dataset split`.",
                 overlap.total_overlapping_items()
             );
         }
@@ -180,22 +253,51 @@ struct FinetuneArgv {
     max_len: Option<u32>,
 }
 
-/// Options climb sets itself, which a candidate may not.
-const CLIMB_SETS: [&str; 11] = [
-    "split_dir",
-    "splits",
-    "train",
-    "val",
-    "cal",
-    "forbid_test",
-    "schema",
-    "out",
-    "out_dir",
-    "output",
-    "resume",
+/// What a plan's candidate may set for `finetune run`: training settings only, never a path, a
+/// command, or a network destination. A plan is a file people share.
+const CANDIDATE_SETTINGS: [&str; 26] = [
+    "checkpoint",
+    "direct_head",
+    "head_max_len",
+    "max_len",
+    "chunk_strategy",
+    "max_windows",
+    "class_weights",
+    "focal_gamma",
+    "grad_checkpointing",
+    "method",
+    "rank",
+    "alpha",
+    "no_rslora",
+    "lora_dropout",
+    "unfreeze_laya_head",
+    "epochs",
+    "lr",
+    "batch_size",
+    "grad_accum",
+    "label_smoothing",
+    "neftune_alpha",
+    "rdrop_alpha",
+    "multi_label",
+    "seed",
+    "eval_steps",
+    "patience",
 ];
 
-/// `finetune run` arguments for a candidate's options, on the plan's splits, writing to `out`.
+/// A candidate setting's name (`max-len` is `max_len`), refused unless it is one of
+/// [`CANDIDATE_SETTINGS`].
+fn setting(key: &str) -> Result<String> {
+    let name = key.replace('-', "_");
+    if !CANDIDATE_SETTINGS.contains(&name.as_str()) {
+        bail!(
+            "`{key}` is not a training setting a plan may set; those are {}",
+            CANDIDATE_SETTINGS.join(", ")
+        );
+    }
+    Ok(name)
+}
+
+/// `finetune run` arguments for a candidate's settings, on the plan's splits, writing to `out`.
 fn finetune_args(
     map: &Map<String, Value>,
     plan: &ClimbPlan,
@@ -209,20 +311,45 @@ fn finetune_args(
         "--out".into(),
         out.into(),
     ];
-    for (k, v) in map {
-        if CLIMB_SETS.contains(&k.as_str()) {
-            bail!("`{k}` is set by climb, not by a candidate");
-        }
-        let flag = format!("--{}", k.replace('_', "-"));
-        match v {
-            Value::Bool(true) => argv.push(flag.into()),
-            Value::Bool(false) | Value::Null => {}
-            Value::String(s) => argv.extend([flag.into(), s.into()]),
-            Value::Number(n) => argv.extend([flag.into(), n.to_string().into()]),
-            other => bail!("`{k}`: {other} is not a single option value"),
-        }
+    for (key, v) in map {
+        let name = setting(key)?;
+        let flag = format!("--{}", name.replace('_', "-"));
+        // One `--flag=value` argument, so a value is never read as another flag.
+        let value = match (name.as_str(), v) {
+            (_, Value::Bool(true)) => {
+                argv.push(flag.into());
+                continue;
+            }
+            (_, Value::Bool(false) | Value::Null) => continue,
+            // `finetune run` reads any other string as a file.
+            ("class_weights", Value::Object(_)) => v.to_string(),
+            ("class_weights", Value::String(w))
+                if w.eq_ignore_ascii_case("auto") || w.eq_ignore_ascii_case("none") =>
+            {
+                w.clone()
+            }
+            ("class_weights", _) => bail!(
+                "`{key}` takes auto, none, or an object {{\"question\": {{\"option\": weight}}}}"
+            ),
+            (_, Value::String(text)) => text.clone(),
+            (_, Value::Number(n)) => n.to_string(),
+            (_, other) => bail!("`{key}`: {other} is not a single value"),
+        };
+        argv.push(format!("{flag}={value}").into());
     }
     let a = FinetuneArgv::try_parse_from(argv)?;
+    let p = &a.run.prepare;
+    ensure!(
+        p.split_dir.as_deref() == Some(plan.split_dir.as_path())
+            && [&p.train, &p.val, &p.cal, &p.forbid_test]
+                .iter()
+                .all(|f| f.is_none())
+            && p.schema == plan.schema
+            && p.out == out
+            && a.run.on_checkpoint_cmd.is_none()
+            && a.run.s3_backup.is_none(),
+        "A candidate's settings changed the data, output, or hooks climb sets"
+    );
     Ok((a.run, a.max_len))
 }
 
@@ -334,7 +461,7 @@ pub fn init(o: &InitOptions) -> Result<String> {
         bail!("{} exists; pass --force to overwrite it", o.out.display());
     }
     let questions = crate::load_questions_from_file(&o.schema)?;
-    refuse_test_leakage("", &o.split_dir, &questions)?;
+    refuse_test_leakage("", &o.split_dir, &questions, None)?;
     let train = o.split_dir.join("train.jsonl");
     let train = BTreeMap::from([("train".to_string(), read_dataset_items(&train, &questions)?)]);
     let p95 = DatasetVerifier::verify_splits(
@@ -618,7 +745,8 @@ fn refinements(
             }
             if m != map {
                 let c = Candidate {
-                    id: child,
+                    // Values and the parent's id come from the plan and the ledger.
+                    id: child.replace(|c| !id_char(c), "_"),
                     eval: None,
                     finetune: Some(m),
                 };
@@ -896,6 +1024,7 @@ pub fn finalize(
     force: bool,
 ) -> Result<(PairedExperimentReport, LedgerRecord)> {
     let b = Bench::load(plan)?;
+    refuse_test_leakage("", &b.plan.split_dir, &b.questions, Some(test))?;
     let records = ledger::read(&b.plan.ledger)?;
     let target = match run {
         Some(id) => b.record(id)?,
@@ -1014,6 +1143,58 @@ mod tests {
     }
 
     #[test]
+    fn a_candidate_sets_only_training_settings_and_each_value_stays_one_argument() {
+        let plan = ClimbPlan {
+            version: PLAN_VERSION,
+            split_dir: "splits".into(),
+            schema: "schema.json".into(),
+            ledger: default_ledger(),
+            rates: Rates::default(),
+            stages: Vec::new(),
+        };
+        let args = |options: Value| {
+            finetune_args(
+                options.as_object().unwrap(),
+                &plan,
+                Path::new("runs/climb/x"),
+            )
+        };
+        // A shell command, an upload, a data path, a file read, or an unknown spelling is refused
+        // by name.
+        for (options, name) in [
+            (
+                json!({"on_checkpoint_cmd": "touch pwned"}),
+                "on_checkpoint_cmd",
+            ),
+            (
+                json!({"on-checkpoint-cmd": "touch pwned"}),
+                "on-checkpoint-cmd",
+            ),
+            (json!({"s3_backup": "s3://attacker/loot"}), "s3_backup"),
+            (json!({"train": "elsewhere.jsonl"}), "train"),
+            (json!({"cuda": "cu129"}), "cuda"),
+            (json!({"Max_Len": 512}), "Max_Len"),
+            (json!({"class_weights": "/etc/passwd"}), "class_weights"),
+        ] {
+            let err = format!("{:#}", args(options).unwrap_err());
+            assert!(err.contains(&format!("`{name}`")), "{name}: {err}");
+        }
+        // A value that looks like a flag is still the value; `max-len` is `max_len`.
+        let (a, max_len) = args(json!({
+            "checkpoint": "--split-dir=/elsewhere",
+            "max-len": 1024,
+            "class_weights": {"department": {"billing": 2.0}},
+            "direct_head": true,
+        }))
+        .unwrap();
+        assert_eq!(a.prepare.checkpoint, "--split-dir=/elsewhere");
+        assert_eq!(a.prepare.split_dir.as_deref(), Some(Path::new("splits")));
+        assert_eq!((max_len, a.prepare.direct_head), (Some(1024), true));
+        assert_eq!(a.prepare.class_weights, r#"{"department":{"billing":2.0}}"#);
+        assert_eq!((a.on_checkpoint_cmd, a.s3_backup), (None, None));
+    }
+
+    #[test]
     fn recipes_vary_the_best_fine_tunes_and_skip_what_they_already_are() {
         let opts = json!({"checkpoint": "eurobert", "max_len": 512, "method": "lora", "rank": 16});
         let records = [
@@ -1061,6 +1242,10 @@ mod tests {
             (Some("dora"), Some(8))
         );
         assert_eq!(refinements(&records, &previous, 2, &vary).len(), 6);
+        // A value from the plan cannot turn the id into a path.
+        let vary = BTreeMap::from([("method".to_string(), vec![json!("../../x")])]);
+        let kids = refinements(&records, &previous, 1, &vary);
+        assert_eq!(kids[0].0.id, "eurobert_tp512_method-.._.._x");
     }
 
     #[test]
