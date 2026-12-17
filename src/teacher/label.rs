@@ -7,8 +7,9 @@
 //! line per item on stdout: any `--teacher-cmd`, or the embedded `teacher.py` for
 //! `--teacher <provider>:<model>`. lemmata itself makes no network calls.
 //!
-//! Every answer is appended to a journal next to the output the moment it arrives, so a rerun
-//! after a failure or a crash reuses what was paid for, and counts it against the budget.
+//! Every answer is appended to a journal next to the output the moment it arrives, with the
+//! SHA-256 of the line it answered, so a rerun after a failure or a crash counts what was paid for
+//! against the budget, and reuses each answer for an item whose line is unchanged.
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -75,9 +76,8 @@ impl Teacher {
     }
 
     /// The first line of an answer journal: who answers, under which prompt.
-    fn journal_header(&self, schema: &Value) -> String {
+    fn journal_header(&self, schema: &Value) -> Value {
         json!({"teacher": self.label_source(), "prompt_sha256": self.prompt_hash(schema)})
-            .to_string()
     }
 
     /// What decides the answers besides the items: the schema, plus teacher.py and its sample
@@ -304,7 +304,7 @@ pub fn run(opts: &LabelOptions) -> Result<LabelSummary> {
         .map(|q| (q.id.as_str(), q.line.as_str()))
         .collect();
     let journal = opts.output.with_extension("answers.jsonl");
-    let header = opts.teacher.journal_header(&schema);
+    let header = opts.teacher.journal_header(&schema).to_string();
     let asked = ask(&opts.teacher, &items, budget, &journal, &header)?;
     add_spend(&mut summary, &asked);
     summary.items_sent = asked.sent;
@@ -420,12 +420,12 @@ fn audit(
             "The val audit sample is empty: --audit-val-sample must be at least 1, and the --audit-val file needs gold-labelled rows"
         );
     }
+    let digest = compute_item_set_digest(&sample);
     let key = sha256_hex(
         format!(
-            "{}\0{}\0{}",
+            "{}\0{}\0{digest}",
             opts.teacher.label_source(),
             opts.teacher.prompt_hash(schema),
-            compute_item_set_digest(&sample)
         )
         .as_bytes(),
     );
@@ -454,13 +454,15 @@ fn audit(
         .zip(&lines)
         .map(|(item, line)| (item.id.as_str(), line.as_str()))
         .collect();
-    let header = opts.teacher.journal_header(schema);
+    // The audit's answers stand for this sample alone: answers to another are another audit.
+    let mut header = opts.teacher.journal_header(schema);
+    header["sample_sha256"] = json!(digest);
     let asked = ask(
         &opts.teacher,
         &items,
         opts.max_teacher_usd,
         &journal,
-        &header,
+        &header.to_string(),
     )?;
     add_spend(summary, &asked);
     if let Some(failure) = asked.failure {
@@ -588,17 +590,30 @@ struct Asked {
 }
 
 impl Asked {
-    /// Keep `line`, and count the cost and tokens it reports.
-    fn tally(&mut self, line: String) {
-        if let Ok(answer) = serde_json::from_str::<Value>(&line) {
+    /// Count the cost and tokens `answer` reports.
+    fn pay(&mut self, answer: &str) {
+        if let Ok(answer) = serde_json::from_str::<Value>(answer) {
             let number = |k: &str| answer.get(k).and_then(Value::as_f64).unwrap_or(0.0);
             // A negative cost must not buy budget back.
             self.cost_usd += number("cost_usd").max(0.0);
             self.input_tokens += number("input_tokens").max(0.0) as u64;
             self.output_tokens += number("output_tokens").max(0.0) as u64;
         }
-        self.answers.push(line);
     }
+}
+
+/// An answer journal line: an answer as the teacher sent it, and the SHA-256 of the line it
+/// answered (none when its id names no item asked about).
+#[derive(Serialize, Deserialize)]
+struct Journaled {
+    sent_sha256: Option<String>,
+    answer: String,
+}
+
+/// The id an answer names.
+fn answer_id(answer: &str) -> Option<String> {
+    let answer: Value = serde_json::from_str(answer).ok()?;
+    Some(answer.get("id")?.as_str()?.to_string())
 }
 
 fn add_spend(summary: &mut LabelSummary, asked: &Asked) {
@@ -607,11 +622,13 @@ fn add_spend(summary: &mut LabelSummary, asked: &Asked) {
     summary.output_tokens += asked.output_tokens;
 }
 
-/// Ask the teacher about the `(id, line)` items that `journal` holds no answer for, and append
-/// each answer to `journal` the moment it arrives, so whatever stops this run, an answer is paid
-/// for once and its cost is never lost. A new journal starts with `header`; one with another
-/// header holds another teacher's answers, and is refused. Returns the journal's earlier answers
-/// and the new ones.
+/// Ask the teacher about the `(id, line)` items that `journal` holds no answer to, and append
+/// each answer to `journal` the moment it arrives, with the SHA-256 of the line it answered, so
+/// whatever stops this run, an answer is paid for once and its cost is never lost. An earlier
+/// answer is reused only for the very line it answered: an item whose line changed is asked again,
+/// though the earlier answer still counts as spent. A new journal starts with `header`; one with
+/// another header holds answers under another teacher, prompt, or audit sample, and is refused.
+/// Returns the reused answers and the new ones.
 ///
 /// The lines stream from a writer thread. Once the answers' reported cost passes `budget`, stop
 /// feeding, kill the teacher (its whole process group), and keep what arrived. Items the teacher
@@ -624,7 +641,12 @@ fn ask(
     journal: &Path,
     header: &str,
 ) -> Result<Asked> {
+    let sha: HashMap<&str, String> = items
+        .iter()
+        .map(|(id, line)| (*id, sha256_hex(line.as_bytes())))
+        .collect();
     let mut asked = Asked::default();
+    let mut answered = HashSet::new();
     // A run that died mid-line left no newline: the next answer starts a line of its own.
     let mut torn = false;
     match std::fs::read_to_string(journal) {
@@ -633,14 +655,23 @@ fn ask(
             let mut lines = text.lines();
             if lines.next() != Some(header) {
                 bail!(
-                    "{} holds answers already paid for, from another teacher, teacher script, or schema. Move it away to ask again",
+                    "{} holds answers already paid for under another teacher, teacher script, schema, or audit sample. Move it away to ask again",
                     journal.display()
                 );
             }
-            for line in lines.filter(|l| !l.trim().is_empty()) {
-                asked.tally(line.to_string());
+            // A line torn by a crash holds no answer.
+            for earlier in lines.filter_map(|l| serde_json::from_str::<Journaled>(l).ok()) {
+                asked.sent += 1;
+                asked.pay(&earlier.answer);
+                if let Some(id) = answer_id(&earlier.answer)
+                    && sha
+                        .get(id.as_str())
+                        .is_some_and(|s| earlier.sent_sha256.as_ref() == Some(s))
+                {
+                    answered.insert(id);
+                    asked.answers.push(earlier.answer);
+                }
             }
-            asked.sent = asked.answers.len();
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if let Some(dir) = journal.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -651,14 +682,6 @@ fn ask(
         }
         Err(e) => return Err(e).with_context(|| format!("Cannot read {}", journal.display())),
     }
-    let answered: HashSet<String> = asked
-        .answers
-        .iter()
-        .filter_map(|line| {
-            let answer: Value = serde_json::from_str(line).ok()?;
-            Some(answer.get("id")?.as_str()?.to_string())
-        })
-        .collect();
     let input: Vec<String> = items
         .iter()
         .filter(|(id, _)| !answered.contains(*id))
@@ -715,13 +738,18 @@ fn ask(
         if line.is_empty() {
             continue;
         }
-        if let Err(e) = record.write_all(format!("{line}\n").as_bytes()) {
+        let entry = Journaled {
+            sent_sha256: answer_id(&line).and_then(|id| sha.get(id.as_str()).cloned()),
+            answer: line,
+        };
+        if let Err(e) = record.write_all(format!("{}\n", json!(entry)).as_bytes()) {
             kill(&mut child);
             let _ = child.wait();
             return Err(e)
                 .with_context(|| format!("Cannot record an answer in {}", journal.display()));
         }
-        asked.tally(line);
+        asked.pay(&entry.answer);
+        asked.answers.push(entry.answer);
         if budget.is_some_and(|b| asked.cost_usd > b) {
             asked.stopped = true;
             stop.store(true, Ordering::Relaxed);

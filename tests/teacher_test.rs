@@ -629,7 +629,7 @@ for n, line in enumerate(sys.stdin, 1):
     assert_eq!(asked(), ["q0", "q1"]);
     let journal = dir.join("labeled.answers.jsonl");
     let mut text = std::fs::read_to_string(&journal).unwrap();
-    text.push_str(r#"{"id": "q2", "ground_tr"#);
+    text.push_str(r#"{"sent_sha256":"0f3a"#);
     std::fs::write(&journal, text).unwrap();
 
     // The rerun asks only for the rest, and the $2 already spent counts against the $4.50
@@ -670,6 +670,117 @@ for n, line in enumerate(sys.stdin, 1):
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(asked().len(), before);
+}
+
+#[test]
+fn label_reuses_an_answer_only_for_the_content_it_answered() {
+    if !has_python() {
+        return;
+    }
+    let dir = label_fixture(
+        "label_content",
+        &[
+            ("q0", "billing for my invoice"),
+            ("q1", "technical issue with login"),
+            ("q2", "billing question on a charge"),
+        ],
+    );
+    let val = |v1: &str| {
+        write_jsonl(
+            &dir.join("val.jsonl"),
+            &[
+                gold("v0", "billing invoice refund please", "billing"),
+                gold("v1", v1, "technical"),
+            ],
+        )
+    };
+    val("technical crash in the app");
+    // Labels by keyword, and logs the id of every item it reads.
+    std::fs::write(
+        dir.join("logging_teacher.py"),
+        r#"import json, sys
+for line in sys.stdin:
+    q = json.loads(line)
+    with open("asked.txt", "a") as log:
+        log.write(q["id"] + "\n")
+    label = "technical" if "technical" in q["state"]["text"] else "billing"
+    print(json.dumps({"id": q["id"], "ground_truth": {"dept": label}, "cost_usd": 0.5}), flush=True)
+"#,
+    )
+    .unwrap();
+    let label = || {
+        lemmata(
+            &dir,
+            &[
+                "teacher",
+                "label",
+                "--queue",
+                "queue.jsonl",
+                "--schema",
+                "schema.json",
+                "--teacher-cmd",
+                "python3 logging_teacher.py",
+                "--audit-val",
+                "val.jsonl",
+                "--audit-val-sample",
+                "2",
+                "--output",
+                "labeled.jsonl",
+            ],
+        )
+    };
+    let asked = || -> Vec<String> {
+        std::fs::read_to_string(dir.join("asked.txt"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+    ok(&label());
+    assert_eq!(asked().len(), 2 + 3);
+
+    // q2's text changes under the same id: q2 alone is asked again, and labelled by its new text.
+    let mut queue = read_jsonl(&dir.join("queue.jsonl"));
+    queue[2]["state"]["text"] = json!("technical outage on the dashboard");
+    write_jsonl(&dir.join("queue.jsonl"), &queue);
+    ok(&label());
+    assert_eq!(asked()[5..], ["q2"]);
+    let rows = by_id(&read_jsonl(&dir.join("labeled.jsonl")));
+    assert_eq!(rows["q2"]["ground_truth"]["dept"], "technical");
+    assert_eq!(
+        rows["q2"]["state"]["text"],
+        "technical outage on the dashboard"
+    );
+    // Every answer paid for counts, the one for q2's old text too: 2 audit + 4 queue at $0.50.
+    let summary = read_json(&dir.join("labeled.summary.json"));
+    assert!(
+        (summary["cost_usd"].as_f64().unwrap() - 3.0).abs() < 1e-9,
+        "{summary}"
+    );
+
+    // A val row changes under the same id: the audit journal answered another sample, and is
+    // refused without asking anything.
+    val("technical failure of the app");
+    let out = label();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("labeled.audit_answers.jsonl"), "{stderr}");
+    assert_eq!(asked().len(), 6);
+    // Moved away, the audit asks the new sample again (the cache holds the old sample's result),
+    // and the queue's answers are reused.
+    std::fs::rename(
+        dir.join("labeled.audit_answers.jsonl"),
+        dir.join("old_audit_answers.jsonl"),
+    )
+    .unwrap();
+    ok(&label());
+    let mut again = asked()[6..].to_vec();
+    again.sort();
+    assert_eq!(again, ["v0", "v1"]);
+    assert_eq!(
+        read_json(&dir.join("labeled.summary.json"))["audit"]["cached"],
+        false
+    );
 }
 
 #[test]

@@ -2852,7 +2852,8 @@ pub struct TeacherLabelArgs {
     pub round: u32,
 
     /// Labelled rows (JSONL). `<name>.rejected.jsonl`, `<name>.summary.json`, and
-    /// `<name>.answers.jsonl` (every answer as it arrived, which a rerun reuses) go next to it
+    /// `<name>.answers.jsonl` (every answer as it arrived, which a rerun reuses for an unchanged
+    /// item) go next to it
     #[arg(short, long)]
     pub output: PathBuf,
 
