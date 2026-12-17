@@ -1726,6 +1726,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cuda_without_the_cuda_build_says_how_to_get_it() {
+        if candle_core::utils::cuda_is_available() {
+            return; // The CUDA build: CI checks it reaches the driver.
+        }
+        let err = cuda_device().unwrap_err().to_string();
+        assert!(err.contains("no CUDA support"), "{err}");
+        assert!(err.contains("LEMMATA_CUDA=1"), "{err}");
+    }
+
+    #[test]
     fn passes_keep_order_and_stay_under_the_token_budget() {
         // Lengths 1..=600 tokens: short ones share passes, and every pass fits the budget.
         let seqs: Vec<usize> = (1..=600).rev().collect();

@@ -650,6 +650,27 @@ fn test_documented_commands_parse() {
     );
 }
 
+/// `gpu doctor --json` runs on any host, with or without a GPU, and prints one JSON object.
+#[test]
+fn test_gpu_doctor_json() {
+    let out = Command::new(env!("CARGO_BIN_EXE_lemmata"))
+        // A token skips the Hugging Face login check, which would need the network.
+        .env("HF_TOKEN", "unused")
+        .args(["gpu", "doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v["gpus"].is_array(), "{v}");
+    assert!(v["disks"].is_array(), "{v}");
+    assert!(v["lemmata_cuda"]["ok"].is_boolean(), "{v}");
+    assert_eq!(v["hf_auth"], true, "{v}");
+}
+
 /// Two `classify --receipts` runs append to one log and continue its hash chain.
 #[test]
 fn test_classify_receipts_append_and_verify() {

@@ -14,7 +14,7 @@ docker run --rm -v "$PWD":/src -w /src \
     apt-get install -y -qq --no-install-recommends ca-certificates curl gcc g++ pkg-config >/dev/null
     curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal
     . "$HOME/.cargo/env"
-    cargo build --release --locked --features candle-core/cuda,candle-nn/cuda,candle-transformers/cuda
+    RUSTFLAGS="--cfg lemmata_cuda" cargo build --release --locked
     # The runner has no NVIDIA driver. The toolkit stub stands in for libcuda.so.1, so the binary
     # loads every library it needs and prints its version.
     mkdir -p /tmp/stub && ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /tmp/stub/libcuda.so.1

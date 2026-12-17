@@ -1,6 +1,6 @@
 [package]
 name = "lemmata"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.89.0"
 authors = ["Lemmata Developers"]
@@ -39,6 +39,14 @@ libc = "0.2.191"
 candle-core = { version = "0.11.1", features = ["accelerate", "metal"] }
 candle-nn = { version = "0.11.1", features = ["accelerate", "metal"] }
 candle-transformers = { version = "0.11.1", features = ["accelerate", "metal"] }
+
+# The CUDA build: `RUSTFLAGS="--cfg lemmata_cuda" cargo build --release` with the CUDA 12 toolkit
+# (see .github/cuda12-build.sh). A cfg, not a feature, because `--all-features` would then need
+# nvcc everywhere; Cargo.lock still pins these crates, so `cargo audit` covers them.
+[target.'cfg(lemmata_cuda)'.dependencies]
+candle-core = { version = "0.11.1", features = ["cuda"] }
+candle-nn = { version = "0.11.1", features = ["cuda"] }
+candle-transformers = { version = "0.11.1", features = ["cuda"] }
 
 [lib]
 name = "lemmata"

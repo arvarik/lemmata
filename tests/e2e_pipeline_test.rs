@@ -500,6 +500,54 @@ fn end_to_end_dataset_finetune_adapter_merge_and_paired_experiment_cli() {
         "bundle/data/test.jsonl must never exist"
     );
 
+    // 4b. `lemmata finetune run` trains with `uv run train.py` (a fake `uv` here). A Spot
+    // interruption (exit 75) ends it with exit 75 and the resume command; other failures are errors.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = tmp.join("fake_uv");
+        std::fs::create_dir_all(&fake).unwrap();
+        let uv = fake.join("uv");
+        std::fs::write(
+            &uv,
+            "#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args\"\nexit \"$FAKE_UV_EXIT\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", fake.display(), std::env::var("PATH").unwrap());
+        let out_dir = tmp.join("ft_run_fake");
+        let run = |code: &str| {
+            Command::new(env!("CARGO_BIN_EXE_lemmata"))
+                .env("PATH", &path)
+                .env("FAKE_UV_EXIT", code)
+                .env("LEMMATA_CACHE_DIR", &cache_dir)
+                .args(["finetune", "run", "--split-dir"])
+                .arg(&splits_dir)
+                .arg("--schema")
+                .arg(&schema_path)
+                .args(["-c", "english", "--cpu", "--out"])
+                .arg(&out_dir)
+                .output()
+                .unwrap()
+        };
+        let out = run("75");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(75), "{stdout}");
+        assert!(
+            stdout.contains("Resume with:") && stdout.contains("--resume"),
+            "{stdout}"
+        );
+        let args = std::fs::read_to_string(fake.join("args")).unwrap();
+        assert!(args.starts_with("run "), "{args}");
+        assert!(args.contains("bundle/train.py --cpu"), "{args}");
+        assert!(!out_dir.join("bundle/data/test.jsonl").exists());
+
+        let out = run("3");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("train.py failed"), "{stderr}");
+    }
+
     // 5. Execute `python3 bundle/train.py --dry-validate` to emit real `trained_inputs.sha256.bin`,
     // then materialize a valid DoRA adapter + calibration + `training_manifest.json` in `artifacts/`.
     let artifacts_dir = run_dir.join("artifacts");

@@ -2,6 +2,20 @@
 
 All notable changes to lemmata are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-16
+
+### Added
+- NVIDIA GPU inference: `--device cuda`, and `--device auto` picks Metal, then CUDA, then the CPU. Releases publish an x86_64 Linux CUDA 12 build (`lemmata-x86_64-unknown-linux-gnu-cuda12`), built in `nvidia/cuda:12.6.3-devel-ubuntu22.04` and checked to need nothing beyond glibc 2.34 (Amazon Linux 2023) and the CUDA 12 libraries. It needs NVIDIA driver 560 or newer. Build it from source with `RUSTFLAGS="--cfg lemmata_cuda" cargo build --release`.
+- `install.sh` installs the CUDA 12 build on x86_64 Linux hosts with an NVIDIA driver and the CUDA 12 runtime, and the musl build when the CUDA build cannot load its libraries. `LEMMATA_CUDA=1` requires it, `LEMMATA_CUDA=0` skips it.
+- `--gpu-batch N` scores N items per batched forward call on a GPU, in passes cut by sequence length so a batch cannot exhaust GPU memory. NLI checkpoints now batch across items too. The default stays 1: batches ran slower on Apple Metal.
+- `lemmata gpu doctor` reports GPUs, driver, CUDA support, `uv`, the Hugging Face CLI and login, disks, and the EC2 instance, with training advice. `lemmata gpu setup` installs `uv`, puts the caches on a scratch disk (`.env.lemmata`), and downloads the PyTorch wheels.
+- `lemmata finetune run` prepares, trains with `uv run train.py`, and verifies in one step. It picks CUDA wheels from the GPU it finds, reuses local base weights, passes `SIGTERM` on so `train.py` saves a checkpoint, and after a Spot interruption exits 75 with the resume command (`--s3-backup` copies checkpoints to S3).
+- `train.py --check-cuda`, and `training_manifest.json` records the NVIDIA driver version.
+
+### Changed
+- `info`, `bench`, and `report` show the device. Decision cache entries are keyed by device, because CPU, Metal, and CUDA kernels round differently.
+- Models and datasets download with `hf`, else `huggingface-cli`, else `uvx --from huggingface_hub hf`, so a host with only `uv` needs no `pip install`.
+
 ## [0.1.1] - 2026-12-16
 
 ### Added
