@@ -315,9 +315,10 @@ pub fn shared_with_adapter(
         return Ok(m.clone());
     }
     let started = Instant::now();
-    // A direct classifier brings its own heads, so it runs on any base encoder.
-    let model = if let Some(adir) = adapter_dir.filter(|a| super::direct::is_direct_classifier(a))
-    {
+    // A direct classifier brings its own heads, so it runs on any base encoder. A full
+    // fine-tune's artifacts hold the encoder and its config, so they can stand in for `dir`.
+    let direct = adapter_dir.or(Some(dir));
+    let model = if let Some(adir) = direct.filter(|a| super::direct::is_direct_classifier(a)) {
         super::direct::DirectModel::load(dir, adir).map(|m| NativeModel::Direct(Box::new(m)))
     } else {
         match ckpt {

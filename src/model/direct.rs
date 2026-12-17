@@ -33,7 +33,7 @@ use super::native::{
 };
 use super::neobert::NeoBert;
 use super::safetensors::inspect_safetensors;
-use super::{ChunkStrategy, QuestionType};
+use super::{ChunkStrategy, Question, QuestionType};
 
 /// The head configuration in a direct classifier's artifacts directory.
 pub const HEAD_CONFIG: &str = "lemmata_head_config.json";
@@ -136,6 +136,7 @@ pub struct DirectModel {
     max_len: usize,
     /// Most sliding windows per text (0: no limit), as in training.
     max_windows: usize,
+    /// The choice heads were trained multi-label, so their windows pool by maximum.
     multi_label: bool,
     device: Device,
     // ponytail: the last 64 texts, oldest first, scanned linearly. Enough for one item's
@@ -342,30 +343,17 @@ impl DirectModel {
     }
 
     /// One request's logits: its head's options in `req.options` order (a shortlist may pass a
-    /// subset), pooled over the windows like the other native models, or by their maximum when
-    /// the heads were trained multi-label.
+    /// subset), pooled over the windows like the other native models. A multi-label head's
+    /// choice questions keep each option's highest window logit instead.
     fn answer(&self, req: &ScoreRequest, text: &TextLogits, input_tokens: usize) -> Result<Scored> {
         let head = self.head_for(req)?;
-        let columns = req
-            .options
-            .iter()
-            .map(|o| {
-                let j = head.options.iter().position(|h| h == o).ok_or_else(|| {
-                    anyhow!(
-                        "Option '{o}' is not one of the options the direct-classifier head for '{}' was trained on: {:?}",
-                        head.id,
-                        head.options
-                    )
-                })?;
-                Ok(head.offset + j)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let columns = columns(head, req.question, req.options)?;
         let per_window: Vec<Vec<f64>> = text
             .windows
             .iter()
             .map(|w| columns.iter().map(|&c| f64::from(w[c])).collect())
             .collect();
-        let logits = if self.multi_label {
+        let logits = if self.multi_label && head.qtype == QuestionType::Choice {
             max_pool(&per_window)
         } else {
             pool(per_window)
@@ -377,7 +365,7 @@ impl DirectModel {
     }
 
     /// The head for `req`'s question: by id when the head config knows the id, else the one
-    /// head with the question's type and full option list.
+    /// head of the question's type whose options match all of the question's.
     fn head_for(&self, req: &ScoreRequest) -> Result<&Head> {
         if let Some(head) = req
             .question_id
@@ -385,11 +373,13 @@ impl DirectModel {
         {
             return Ok(head);
         }
-        let options = req.question.render_options();
-        let mut found = self
-            .questions
-            .iter()
-            .filter(|h| h.qtype == req.question.qtype && h.options == options);
+        let q = req.question;
+        let options = q.render_options();
+        let mut found = self.questions.iter().filter(|h| {
+            h.qtype == q.qtype
+                && h.options.len() == options.len()
+                && columns(h, q, &options).is_ok()
+        });
         match (found.next(), found.next()) {
             (Some(head), None) => Ok(head),
             (Some(a), Some(b)) => bail!(
@@ -519,6 +509,43 @@ fn tensor_prefix(file: &Path, embeddings: &str) -> Result<String> {
         })
 }
 
+/// The head columns that score `options`, which come from `q.render_options()` (a choice
+/// shortlist may keep some of them, in any order). A choice option matches the head option with
+/// the same text, else the same key (the text before the first ':'), so a head saved with bare
+/// keys or with since-edited descriptions still reads. A score or noul option is its position in
+/// `q.render_options()`: only the position names the level or the answer.
+fn columns(head: &Head, q: &Question, options: &[String]) -> Result<Vec<usize>> {
+    let rendered = q.render_options();
+    if q.qtype != QuestionType::Choice && head.options.len() != rendered.len() {
+        bail!(
+            "The direct-classifier head for '{}' has {} options, but this {:?} question has {}. Classify with the schema it was fine-tuned on.",
+            head.id,
+            head.options.len(),
+            q.qtype,
+            rendered.len()
+        );
+    }
+    let key = |s: &str| s.split_once(':').map_or(s, |(k, _)| k).trim().to_string();
+    options
+        .iter()
+        .map(|o| {
+            let j = if q.qtype == QuestionType::Choice {
+                let exact = head.options.iter().position(|h| h == o);
+                exact.or_else(|| head.options.iter().position(|h| key(h) == key(o)))
+            } else {
+                rendered.iter().position(|r| r == o)
+            };
+            j.map(|j| head.offset + j).ok_or_else(|| {
+                anyhow!(
+                    "Option '{o}' is not one of the options the direct-classifier head for '{}' was trained on: {:?}",
+                    head.id,
+                    head.options
+                )
+            })
+        })
+        .collect()
+}
+
 /// Multi-label window pooling: each option keeps its highest logit over the windows.
 fn max_pool(per_window: &[Vec<f64>]) -> Vec<f64> {
     let mut out = per_window.first().cloned().unwrap_or_default();
@@ -533,7 +560,6 @@ fn max_pool(per_window: &[Vec<f64>]) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Question;
     use serde_json::json;
     use std::path::PathBuf;
 
@@ -606,31 +632,32 @@ mod tests {
         t
     }
 
-    /// Head files for one three-option choice question over `base_dir`'s encoder.
-    fn write_heads(dir: &Path, base_dir: &Path) {
+    /// Head files for `questions` (the head config's list) over `base_dir`'s encoder.
+    fn write_heads(dir: &Path, base_dir: &Path, questions: &Value, multi_label: bool) {
         std::fs::create_dir_all(dir).unwrap();
         let cfg = read_json(&base_dir.join("config.json")).unwrap();
         let hidden = cfg["hidden_size"].as_u64().unwrap() as usize;
         let head = json!({
             "paradigm": "direct_classifier", "pooling": "mean", "hidden_size": hidden,
-            "model_type": cfg["model_type"],
-            "questions": [{"id": "q", "type": "choice", "options": ["a", "b", "c"]}],
+            "model_type": cfg["model_type"], "multi_label": multi_label, "questions": questions,
         });
         std::fs::write(dir.join(HEAD_CONFIG), head.to_string()).unwrap();
-        let w = (0..3 * hidden)
-            .map(|i| (i as f32 * 0.37).sin() * 0.1)
-            .collect();
-        let weights = HashMap::from([
-            (
-                "heads.0.weight".to_string(),
-                Tensor::from_vec(w, (3, hidden), &Device::Cpu).unwrap(),
-            ),
-            (
-                "heads.0.bias".to_string(),
-                Tensor::zeros(3, DType::F32, &Device::Cpu).unwrap(),
-            ),
-        ]);
+        let mut weights = HashMap::new();
+        for (i, q) in questions.as_array().unwrap().iter().enumerate() {
+            let n = q["options"].as_array().unwrap().len();
+            let w = (0..n * hidden)
+                .map(|k| (k as f32 * 0.37 + i as f32).sin() * 0.1)
+                .collect();
+            let w = Tensor::from_vec(w, (n, hidden), &Device::Cpu).unwrap();
+            let b = Tensor::zeros(n, DType::F32, &Device::Cpu).unwrap();
+            weights.insert(format!("heads.{i}.weight"), w);
+            weights.insert(format!("heads.{i}.bias"), b);
+        }
         save(&weights, dir.join(HEAD_WEIGHTS));
+    }
+
+    fn one_choice() -> Value {
+        json!([{"id": "q", "type": "choice", "options": ["a", "b", "c"]}])
     }
 
     fn logits(model: &DirectModel, state: &str) -> Vec<f64> {
@@ -664,7 +691,7 @@ mod tests {
             .collect();
         let dirs = ["plain", "bare", "prefixed"].map(|d| tmp.join(d));
         for dir in &dirs {
-            write_heads(dir, &base);
+            write_heads(dir, &base, &one_choice(), false);
         }
         save(&bare, dirs[1].join("model.safetensors"));
         save(&tuned, dirs[2].join("model.safetensors"));
@@ -695,7 +722,7 @@ mod tests {
         }
         for (i, base) in bases.iter().enumerate() {
             let heads = tmp.join(format!("heads{i}"));
-            write_heads(&heads, base);
+            write_heads(&heads, base, &one_choice(), false);
             let model = DirectModel::load(base, &heads).unwrap();
             let window = |text| {
                 model
@@ -723,6 +750,102 @@ mod tests {
                     base.display()
                 );
             }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn options_map_to_head_columns_by_key_or_position() {
+        let tmp = temp_dir("columns");
+        let base = tmp.join("base");
+        tiny_eurobert(&base);
+        let question = |q: Value| -> Question { serde_json::from_value(q).unwrap() };
+        let churn = question(
+            json!({"type": "noul", "instructions": "The customer may leave.",
+            "criteria": ["false: stays", "true: leaves"]}),
+        );
+        let dept = question(json!({"type": "choice", "instructions": "Which team?",
+            "criteria": {"billing": "invoices", "technical": "bugs", "other": null}}));
+        let urgency = question(json!({"type": "score", "instructions": "How urgent?",
+            "criteria": ["calm", "busy", "on fire"]}));
+        // Heads in id order, with options worded unlike the questions' rendering: bare or
+        // re-described choice keys, score levels by number, noul answers bare. Columns: churn
+        // 0-1, dept 2-4, escalate 5-6, urgency 7-9.
+        let heads = json!([
+            {"id": "churn", "type": "noul", "options": ["false", "true"]},
+            {"id": "dept", "type": "choice", "options": ["billing", "technical", "other: anything else"]},
+            {"id": "escalate", "type": "noul", "options": ["false", "true"]},
+            {"id": "urgency", "type": "score", "options": ["0", "1", "2"]},
+        ]);
+        let text = "w4 w5 w6 w7 w8 w9 w10 w11 w12 w13";
+        let strategy = ChunkStrategy::SlidingWindow;
+        for multi_label in [false, true] {
+            let dir = tmp.join(format!("heads_{multi_label}"));
+            write_heads(&dir, &base, &heads, multi_label);
+            // Six tokens a window, so the text takes several.
+            let manifest = json!({"base_model": {"max_len": 6}});
+            std::fs::write(dir.join("training_manifest.json"), manifest.to_string()).unwrap();
+            let model = DirectModel::load(&base, &dir).unwrap();
+            let raw = model
+                .forward(&model.windows(text, strategy).unwrap())
+                .unwrap();
+            assert!(raw.len() > 1, "{} windows", raw.len());
+            let pooled = |columns: &[usize], max: bool| {
+                let per_window: Vec<Vec<f64>> = raw
+                    .iter()
+                    .map(|w| columns.iter().map(|&c| f64::from(w[c])).collect())
+                    .collect();
+                if max {
+                    max_pool(&per_window)
+                } else {
+                    pool(per_window)
+                }
+            };
+            let score = |id: Option<&str>, q: &Question, options: &[String]| {
+                let req = ScoreRequest {
+                    state: text,
+                    question: q,
+                    question_id: id,
+                    options,
+                    strategy,
+                    hypothesis_template: None,
+                    multi_label: false,
+                };
+                model.score_batch(&[req]).map(|mut s| s.remove(0).logits)
+            };
+            let all = |q: &Question| q.render_options();
+
+            // Score and noul read by position and pool like single-label heads; a multi-label
+            // head's choice questions keep each option's highest window logit.
+            assert_ne!(pooled(&[7, 8, 9], true), pooled(&[7, 8, 9], false));
+            let got = score(Some("urgency"), &urgency, &all(&urgency)).unwrap();
+            assert_eq!(got, pooled(&[7, 8, 9], false));
+            let got = score(Some("dept"), &dept, &all(&dept)).unwrap();
+            assert_eq!(got, pooled(&[2, 3, 4], multi_label));
+            let shortlist = ["other".to_string(), "billing: invoices".to_string()];
+            let got = score(Some("dept"), &dept, &shortlist).unwrap();
+            assert_eq!(got, pooled(&[4, 2], multi_label));
+            // Two noul questions share their options, so the id tells their heads apart.
+            let got = score(Some("churn"), &churn, &all(&churn)).unwrap();
+            assert_eq!(got, pooled(&[0, 1], false));
+            let got = score(Some("escalate"), &churn, &all(&churn)).unwrap();
+            assert_eq!(got, pooled(&[5, 6], false));
+            let err = score(None, &churn, &all(&churn)).unwrap_err().to_string();
+            assert!(err.contains("have the same options"), "{err}");
+            // Without an id, a question whose type and options fit one head gets that head.
+            let got = score(None, &urgency, &all(&urgency)).unwrap();
+            assert_eq!(got, pooled(&[7, 8, 9], false));
+
+            let err = score(Some("dept"), &dept, &["sales".to_string()]).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("'sales' is not one of the options"),
+                "{err}"
+            );
+            let four = question(json!({"type": "score", "instructions": "How urgent?",
+                "criteria": ["calm", "busy", "urgent", "on fire"]}));
+            let err = score(Some("urgency"), &four, &all(&four)).unwrap_err();
+            assert!(err.to_string().contains("has 3 options"), "{err}");
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }
