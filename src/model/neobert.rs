@@ -52,8 +52,15 @@ impl Block {
         })
     }
 
-    /// `x` is (1, seq, d). There is no attention mask, because lemmata runs one unpadded sequence.
-    fn forward(&self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> candle_core::Result<Tensor> {
+    /// `x` is (batch, seq, d). `key_bias` is (batch, 1, 1, seq): 0 for real tokens, a large
+    /// negative value for padding.
+    fn forward(
+        &self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        key_bias: Option<&Tensor>,
+    ) -> candle_core::Result<Tensor> {
         let (b, t, d) = x.dims3()?;
         let hd = d / self.n_heads;
         // `qkv(x).view(b, t, heads, 3 * hd).chunk(3)`: each head's q, k and v sit side by side,
@@ -67,7 +74,10 @@ impl Block {
         let q = candle_nn::rotary_emb::rope_i(&qkv.get(0)?.contiguous()?, cos, sin)?;
         let k = candle_nn::rotary_emb::rope_i(&qkv.get(1)?.contiguous()?, cos, sin)?;
         let v = qkv.get(2)?.contiguous()?;
-        let att = (q.matmul(&k.t()?)? / (hd as f64).sqrt())?;
+        let mut att = (q.matmul(&k.t()?)? / (hd as f64).sqrt())?;
+        if let Some(bias) = key_bias {
+            att = att.broadcast_add(bias)?;
+        }
         let att = candle_nn::ops::softmax_last_dim(&att)?;
         let ctx = att.matmul(&v)?.transpose(1, 2)?.reshape((b, t, d))?;
         let x = (x + ctx.apply(&self.wo)?)?;
@@ -77,16 +87,84 @@ impl Block {
     }
 }
 
-/// NeoBERT masked-LM (pre-RMSNorm, SwiGLU, RoPE), ported from model.py.
-pub struct NeoBertMlm {
+/// Read `dir/config.json`.
+fn read_config(dir: &Path) -> Result<Config> {
+    let path = dir.join("config.json");
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    serde_json::from_str(&text)
+        .with_context(|| format!("Malformed NeoBERT config in {}", path.display()))
+}
+
+/// The bare NeoBERT encoder (`NeoBERT` in model.py): embeddings, blocks, and the final RMSNorm.
+pub struct NeoBert {
     embed: Embedding,
     blocks: Vec<Block>,
     layer_norm: RmsNorm,
-    decoder: Linear,
     /// RoPE tables for positions 0..max_length, (max_length, head_dim / 2), like `freqs_cis`.
     cos: Tensor,
     sin: Tensor,
     device: Device,
+}
+
+impl NeoBert {
+    /// Load the encoder described by `dir/config.json` from `vb`, which holds the encoder's bare
+    /// tensor names (`encoder.weight`, `transformer_encoder.0.…`, `layer_norm.weight`).
+    pub fn load_with_vb(dir: &Path, vb: VarBuilder<'_>, device: Device) -> Result<Self> {
+        Self::new(&read_config(dir)?, vb, device)
+    }
+
+    fn new(cfg: &Config, vb: VarBuilder<'_>, device: Device) -> Result<Self> {
+        let blocks = (0..cfg.num_hidden_layers)
+            .map(|i| Block::load(vb.pp(format!("transformer_encoder.{i}")), cfg))
+            .collect::<candle_core::Result<Vec<_>>>()?;
+
+        // precompute_freqs_cis, in f32 as torch computes it: angle = pos / theta^(2i / head_dim).
+        let head_dim = cfg.hidden_size / cfg.num_attention_heads;
+        let half = head_dim / 2;
+        let inv_freq: Vec<f32> = (0..half)
+            .map(|i| 1.0 / ROPE_THETA.powf((2 * i) as f32 / head_dim as f32))
+            .collect();
+        let angles: Vec<f32> = (0..cfg.max_length)
+            .flat_map(|p| inv_freq.iter().map(move |f| p as f32 * f))
+            .collect();
+        let angles = Tensor::from_vec(angles, (cfg.max_length, half), &device)?;
+
+        Ok(Self {
+            embed: candle_nn::embedding(cfg.vocab_size, cfg.hidden_size, vb.pp("encoder"))?,
+            blocks,
+            layer_norm: candle_nn::rms_norm(cfg.hidden_size, cfg.norm_eps, vb.pp("layer_norm"))?,
+            cos: angles.cos()?,
+            sin: angles.sin()?,
+            device,
+        })
+    }
+
+    /// Final normalized hidden states, (batch, seq, hidden), for `ids` (batch, seq). `mask`
+    /// (batch, seq, F32) is 1 for real tokens and 0 for padding, which no token attends to.
+    pub fn forward(&self, ids: &Tensor, mask: Option<&Tensor>) -> Result<Tensor> {
+        let (b, t) = ids.dims2()?;
+        let max_len = self.cos.dim(0)?;
+        if t == 0 || t > max_len {
+            bail!("NeoBERT reads 1 to {max_len} tokens, got {t}");
+        }
+        let cos = self.cos.narrow(0, 0, t)?;
+        let sin = self.sin.narrow(0, 0, t)?;
+        let key_bias = mask
+            .map(|m| m.affine(1e9, -1e9)?.reshape((b, 1, 1, t)))
+            .transpose()?;
+        let mut x = self.embed.forward(ids)?;
+        for block in &self.blocks {
+            x = block.forward(&x, &cos, &sin, key_bias.as_ref())?;
+        }
+        Ok(x.apply(&self.layer_norm)?)
+    }
+}
+
+/// NeoBERT masked-LM (pre-RMSNorm, SwiGLU, RoPE), ported from model.py.
+pub struct NeoBertMlm {
+    model: NeoBert,
+    decoder: Linear,
 }
 
 impl NeoBertMlm {
@@ -106,93 +184,40 @@ impl NeoBertMlm {
 
     /// Load `NeoBertMlm` from `dir/config.json` using a caller-supplied `VarBuilder` (e.g. `PeftBackend`).
     pub fn load_with_vb(dir: &Path, vb: VarBuilder<'_>, device: Device) -> Result<Self> {
-        let path = dir.join("config.json");
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("Failed to read {}", path.display()))?;
-        let cfg: Config = serde_json::from_str(&text)
-            .with_context(|| format!("Malformed NeoBERT config in {}", path.display()))?;
-
-        let blocks = (0..cfg.num_hidden_layers)
-            .map(|i| Block::load(vb.pp(format!("model.transformer_encoder.{i}")), &cfg))
-            .collect::<candle_core::Result<Vec<_>>>()?;
-
-        // precompute_freqs_cis, in f32 as torch computes it: angle = pos / theta^(2i / head_dim).
-        let head_dim = cfg.hidden_size / cfg.num_attention_heads;
-        let half = head_dim / 2;
-        let inv_freq: Vec<f32> = (0..half)
-            .map(|i| 1.0 / ROPE_THETA.powf((2 * i) as f32 / head_dim as f32))
-            .collect();
-        let angles: Vec<f32> = (0..cfg.max_length)
-            .flat_map(|p| inv_freq.iter().map(move |f| p as f32 * f))
-            .collect();
-        let angles = Tensor::from_vec(angles, (cfg.max_length, half), &device)?;
-
+        let cfg = read_config(dir)?;
         Ok(Self {
-            embed: candle_nn::embedding(cfg.vocab_size, cfg.hidden_size, vb.pp("model.encoder"))?,
-            blocks,
-            layer_norm: candle_nn::rms_norm(
-                cfg.hidden_size,
-                cfg.norm_eps,
-                vb.pp("model.layer_norm"),
-            )?,
+            model: NeoBert::new(&cfg, vb.pp("model"), device)?,
             decoder: candle_nn::linear(cfg.hidden_size, cfg.vocab_size, vb.pp("decoder"))?,
-            cos: angles.cos()?,
-            sin: angles.sin()?,
-            device,
         })
+    }
+
+    /// Final normalized hidden states, (seq, hidden), for one unpadded sequence.
+    fn hidden(&self, ids: &[u32]) -> Result<Tensor> {
+        let input = Tensor::new(ids, &self.model.device)?.unsqueeze(0)?;
+        Ok(self.model.forward(&input, None)?.squeeze(0)?)
     }
 
     /// Masked-LM logits for one unpadded sequence of token ids, at `positions` only.
     /// Returns one vocab-sized row per position, in the order given.
     // ponytail: one sequence per forward pass on CPU. Batch with a padding mask if throughput matters.
     pub fn mlm_logits_at(&self, ids: &[u32], positions: &[usize]) -> Result<Vec<Vec<f32>>> {
-        let max_len = self.cos.dim(0)?;
-        if ids.is_empty() || ids.len() > max_len {
-            bail!("NeoBERT reads 1 to {max_len} tokens, got {}", ids.len());
-        }
         if let Some(p) = positions.iter().find(|&&p| p >= ids.len()) {
             bail!("position {p} is outside the {}-token sequence", ids.len());
         }
         if positions.is_empty() {
             return Ok(Vec::new());
         }
-        let t = ids.len();
-        let cos = self.cos.narrow(0, 0, t)?;
-        let sin = self.sin.narrow(0, 0, t)?;
-        let mut x = self
-            .embed
-            .forward(&Tensor::new(ids, &self.device)?.unsqueeze(0)?)?;
-        for block in &self.blocks {
-            x = block.forward(&x, &cos, &sin)?;
-        }
-        // The final RMSNorm and the decoder act per token, so only the requested rows need them.
+        // The decoder acts per token, so only the requested rows need it.
         let rows = positions.iter().map(|&p| p as u32).collect::<Vec<_>>();
-        let logits = x
-            .squeeze(0)?
-            .index_select(&Tensor::new(rows, &self.device)?, 0)?
-            .apply(&self.layer_norm)?
+        let logits = self
+            .hidden(ids)?
+            .index_select(&Tensor::new(rows, &self.model.device)?, 0)?
             .apply(&self.decoder)?;
         Ok(logits.to_vec2::<f32>()?)
     }
 
     /// Mean of the final normalized hidden states over all tokens, for linear probes.
     pub fn mean_hidden(&self, ids: &[u32]) -> Result<Vec<f32>> {
-        let max_len = self.cos.dim(0)?;
-        if ids.is_empty() || ids.len() > max_len {
-            bail!("NeoBERT reads 1 to {max_len} tokens, got {}", ids.len());
-        }
-        let t = ids.len();
-        let cos = self.cos.narrow(0, 0, t)?;
-        let sin = self.sin.narrow(0, 0, t)?;
-        let mut x = self
-            .embed
-            .forward(&Tensor::new(ids, &self.device)?.unsqueeze(0)?)?;
-        for block in &self.blocks {
-            x = block.forward(&x, &cos, &sin)?;
-        }
-        Ok(x.squeeze(0)?
-            .apply(&self.layer_norm)?
-            .mean(0)?
-            .to_vec1::<f32>()?)
+        Ok(self.hidden(ids)?.mean(0)?.to_vec1::<f32>()?)
     }
 }

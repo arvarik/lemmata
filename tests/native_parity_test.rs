@@ -72,6 +72,7 @@ fn native_inference_matches_python_reference() {
             .map(|((c, q), o)| ScoreRequest {
                 state: c["state"].as_str().unwrap(),
                 question: q,
+                question_id: None,
                 options: o,
                 strategy: ChunkStrategy::TruncatePrefix,
                 hypothesis_template: None,
