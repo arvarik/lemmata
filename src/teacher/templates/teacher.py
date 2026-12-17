@@ -374,10 +374,10 @@ def main():
             parser.error("mock:<rule> takes first, last, or keyword")
         setting = dict(s.split("=", 1) for s in settings)
         p = float(setting["p"]) if "p" in setting else None
-        cost = float(setting.get("cost", 0))
+        flat_cost = float(setting.get("cost", 0))
 
         def call(item, questions, spend):
-            spend["cost_usd"] += cost
+            spend["cost_usd"] += flat_cost
             text = state_text(item).lower()
             labels, probs = {}, {}
             for qid, q in questions.items():
@@ -516,6 +516,20 @@ def self_test():
     assert math.isclose(cost(haiku, 100_000, 10_000), 0.015)
     assert math.isclose(cost(haiku, 100_001, 10_000), (100_001 * 0.50 + 10_000 * 2.50) / 1e6)
     assert math.isclose(cost(price_for("claude-haiku-5-5", 1, 2), 200_000, 0), 0.2)
+    # A provider's reply goes through main's loop, and its tokens are charged at the model's price.
+    reply = '{"labels": {"dept": "billing", "level": "2", "escalate": "true"}}'
+    saved = json_provider, sys.argv, sys.stdin, sys.stdout
+    globals()["json_provider"] = lambda provider, model: lambda system, user: (reply, 1000, 100)
+    sys.argv = ["teacher.py", "--teacher", "anthropic:claude-haiku-4-5", "--require-price"]
+    sys.stdin = io.StringIO(json.dumps({"id": "t1", "state": "refund", "schema": questions}) + "\n")
+    sys.stdout = io.StringIO()
+    try:
+        main()
+        out = json.loads(sys.stdout.getvalue())
+    finally:
+        globals()["json_provider"], sys.argv, sys.stdin, sys.stdout = saved
+    assert out.get("ground_truth", {}).get("dept") == "billing", out
+    assert math.isclose(out["cost_usd"], (1000 * 1 + 100 * 5) / 1e6), out
     print("teacher.py self-test passed")
 
 
