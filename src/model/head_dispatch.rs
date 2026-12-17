@@ -14,6 +14,8 @@ pub enum HeadParadigm {
     PairwiseNliCrossEncoder,
     /// EuroBERT / NeoBERT pretrained MLM `lm_head` verbalizer scoring candidate tokens at `[MASK]`.
     GenerativeMlmVerbalizer,
+    /// A fine-tuned encoder with one linear head per question on its mean-pooled output.
+    DirectClassifier,
 }
 
 impl HeadParadigm {
@@ -22,6 +24,7 @@ impl HeadParadigm {
             Self::JointSinglePass => "joint_single_pass",
             Self::PairwiseNliCrossEncoder => "pairwise_nli_cross_encoder",
             Self::GenerativeMlmVerbalizer => "generative_mlm_verbalizer",
+            Self::DirectClassifier => "direct_classifier",
         }
     }
 
@@ -36,6 +39,9 @@ impl HeadParadigm {
             Self::GenerativeMlmVerbalizer => {
                 "Generative MLM lm_head verbalizer scoring candidate label tokens at [MASK]"
             }
+            Self::DirectClassifier => {
+                "Fine-tuned encoder with one linear head per question on its mean-pooled output"
+            }
         }
     }
 
@@ -44,6 +50,7 @@ impl HeadParadigm {
             Self::JointSinglePass => "O(1) single-pass",
             Self::PairwiseNliCrossEncoder => "O(K) pairwise NLI",
             Self::GenerativeMlmVerbalizer => "O(1) MLM verbalizer",
+            Self::DirectClassifier => "O(1) single-pass",
         }
     }
 }
@@ -322,7 +329,7 @@ pub fn score_head_paradigm_adjustment(
     custom_template: Option<&str>,
 ) -> f64 {
     match head_paradigm_for(ckpt) {
-        HeadParadigm::JointSinglePass => 0.0,
+        HeadParadigm::JointSinglePass | HeadParadigm::DirectClassifier => 0.0,
         HeadParadigm::PairwiseNliCrossEncoder => {
             if custom_template.is_none() && q.hypothesis_template.is_none() {
                 return 0.0;
