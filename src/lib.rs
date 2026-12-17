@@ -86,7 +86,27 @@ pub fn resolve_data_source(
 }
 
 /// Resolve the appropriate DataSource based on CLI arguments with optional directory filtering.
+/// Its items go through `--trajectory-format` and `--preprocessor` (`datasource::trajectory`).
 pub fn resolve_data_source_filtered(
+    data_dir: &Path,
+    file: Option<&Path>,
+    is_stdin: bool,
+    inline_text: Option<&str>,
+    extensions: Option<&str>,
+    no_recursive: bool,
+) -> Result<Box<dyn DataSource>> {
+    let source = raw_data_source(
+        data_dir,
+        file,
+        is_stdin,
+        inline_text,
+        extensions,
+        no_recursive,
+    )?;
+    Ok(Box::new(datasource::trajectory::Prepared(source)))
+}
+
+fn raw_data_source(
     data_dir: &Path,
     file: Option<&Path>,
     is_stdin: bool,

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::datasource::DataItem;
+use crate::datasource::trajectory::{PreprocessorRecord, item_transform, prepare_items};
 use crate::engine::attest::to_hex;
 use crate::engine::cache::compute_schema_hash;
 use crate::engine::calibrate::DEFAULT_MIN_BUCKET_SAMPLES;
@@ -545,6 +546,8 @@ pub struct ImportReport {
     pub deduplicated_ids: usize,
     pub dry_run_command: Option<String>,
     pub warnings: Vec<String>,
+    /// `--trajectory-format` / `--preprocessor` applied to the items (`null` if neither).
+    pub preprocessor: Option<PreprocessorRecord>,
 }
 
 /// Parse repeatable `KEY=VALUE` CLI flags (e.g., `--label-map department=category`).
@@ -750,6 +753,9 @@ impl DatasetImporter {
             }
         }
 
+        // Every dataset read (`import`, `split`, `experiment`, `verify`) sees the served text.
+        let items = prepare_items(items)?;
+        report.preprocessor = item_transform().record();
         report.imported_items = items.len();
         report.item_set_digest = compute_item_set_digest(&items);
 
@@ -2211,6 +2217,9 @@ pub struct DatasetManifest {
     pub splits: BTreeMap<String, SplitFileMeta>,
     /// `question_id -> label -> split_name -> support_count`
     pub per_question_support: BTreeMap<String, BTreeMap<String, BTreeMap<String, usize>>>,
+    /// `--trajectory-format` / `--preprocessor` that produced the split files (`null` if neither).
+    #[serde(default)]
+    pub preprocessor: Option<PreprocessorRecord>,
 }
 
 /// In-memory result returned by `DatasetSplitter::split_items`.
@@ -2345,6 +2354,7 @@ impl DatasetSplitter {
         let items = read_dataset_items(input_path)?;
         let src_sha = file_sha256_hex(input_path).ok();
         let mut output = Self::split_items(config, &items, questions, src_sha)?;
+        output.manifest.preprocessor = item_transform().record();
         std::fs::create_dir_all(out_dir)
             .with_context(|| format!("Failed to create split dir {}", out_dir.display()))?;
 
@@ -2790,6 +2800,7 @@ impl DatasetSplitter {
             },
             splits: splits_meta,
             per_question_support,
+            preprocessor: None,
         };
 
         Ok(SplitOutput {
