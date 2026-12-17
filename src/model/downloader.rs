@@ -289,7 +289,7 @@ impl Downloader {
         Ok(())
     }
 
-    /// Download what the native loaders read from `hf` (see [`HF_FILES`]) into `dir`, then check
+    /// Download what the native loaders read from `hf` (the files in `HF_FILES`) into `dir`, then check
     /// that the repo had a single `model.safetensors` and a backbone lemmata runs.
     pub fn download_hf(&self, hf: &HfRepo, dir: &Path, dry_run: bool) -> Result<()> {
         let mut cmd = self.cli.command();
