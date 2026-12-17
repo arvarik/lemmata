@@ -582,6 +582,21 @@ lemmata classify -c runs/long/artifacts --trajectory-format turns --file runs.js
 lemmata ensemble -c deberta-v3,runs/long/artifacts --file runs.jsonl --schema schema/outcome.json --trajectory-format turns
 ```
 
+#### Teacher rows and distillation
+
+A row labelled by a teacher model has its hard label in `ground_truth` and these fields in `metadata`, which never reaches the model's input:
+- `label_source`: `teacher:<provider>:<model>` (absent or `gold` means a human label).
+- `teacher_confidence`: `{question: c}`, with `c` from 0 to 1.
+- `teacher_probs` (optional): `{question: {option: p}}`, summing to 1, except for multi-label choices, which have one probability per option.
+
+A teacher row's loss weighs `--teacher-weight` (default 0.7) times its confidence; a gold row weighs 1. On a row with `teacher_probs`, the loss is `alpha` × the task loss + (1 − `alpha`) × `T² · KL(teacher ‖ student)`, with `alpha` = `--distill-alpha` (default 0.5) and temperature `T` = `--distill-temp` (default 2.0). Multi-label choices use binary cross-entropy against the teacher's probabilities instead. `finetune prepare` checks these fields, and refuses teacher rows in `val`, `cal`, or `test`, which stay gold, so add teacher rows to the training file after `dataset split`. `training_manifest.json` records the settings and the gold, teacher, and soft-teacher row counts under `distillation`. `uv run train.py --self-test-distill` checks the loss.
+
+```bash
+cat splits/train.jsonl runs/teacher/r1_labeled.jsonl > runs/teacher/r1_train.jsonl
+lemmata finetune run --train runs/teacher/r1_train.jsonl --val splits/val.jsonl --cal splits/cal.jsonl \
+  --forbid-test splits/test.jsonl --schema schema/questions.json -c english --teacher-weight 0.7 --out runs/ft_r1
+```
+
 ### 23. Paired Base-vs-Candidate Experimentation (`lemmata experiment`)
 Evaluates a base checkpoint head-to-head against one or more fine-tuned candidates on a locked `test` split, enforcing 5-layer provenance and `trained_inputs.sha256.bin` zero-leakage checks before scoring. When a disjoint `cal` split is provided (`--cal-file` or `--split-dir`), `experiment` compares both raw and fairly post-hoc-calibrated regimes (`PROMOTE`, `PROMOTE_WITH_CALIBRATION`, `INCONCLUSIVE`, `REGRESSED`) with Lancaster mid-p McNemar tests, Holm-Bonferroni per-question multiplicity adjustment, group-aware paired BCa bootstrap 95% CIs, Phipson-Smyth sign-flip permutation p-values, log-softmax NLL, top-label ECE & equal-mass ACE, Excess-AURC, conformal singleton rates, deferral coverage deltas, and ABBA interleaved latency timing:
 

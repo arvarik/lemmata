@@ -99,9 +99,9 @@ fn text(i: usize) -> String {
 
 fn labels(i: usize) -> Value {
     json!({
-        "dept": if i % 2 == 0 { "billing" } else { "technical" },
+        "dept": if i.is_multiple_of(2) { "billing" } else { "technical" },
         "urgency": i % 3,
-        "refund": i % 4 == 0,
+        "refund": i.is_multiple_of(4),
     })
 }
 
