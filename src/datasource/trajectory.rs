@@ -521,7 +521,8 @@ struct Returned {
 }
 
 /// Run `sh -c command` with `items` as DataItem JSONL on stdin, and read the same items, in the
-/// same order, back from its stdout. Only `state` and `evidence_units` may change.
+/// same order, back from its stdout. Only `state` and `evidence_units` may change; units it passes
+/// through unchanged are dropped once they no longer cover the same text.
 fn run_preprocessor(command: &str, items: Vec<DataItem>) -> Result<Vec<DataItem>> {
     let mut input = Vec::new();
     for item in &items {
@@ -592,10 +593,20 @@ fn run_preprocessor(command: &str, items: Vec<DataItem>) -> Result<Vec<DataItem>
                 )));
             }
             let text = state_to_text(&back.state);
+            let span = |u: &EvidenceUnit| u.char_span[0]..u.char_span[1];
+            if back.evidence_units == item.evidence_units {
+                // Passed through untouched: they hold only while they cover the same text.
+                let old = state_to_text(&item.state);
+                if back.evidence_units.iter().any(|u| old.get(span(u)) != text.get(span(u))) {
+                    item.evidence_units.clear();
+                }
+                item.state = back.state;
+                return Ok(item);
+            }
             if let Some(u) = back
                 .evidence_units
                 .iter()
-                .find(|u| text.get(u.char_span[0]..u.char_span[1]).is_none())
+                .find(|u| text.get(span(u)).is_none())
             {
                 return Err(fail(format!(
                     "gave item {:?} evidence unit {} with span {:?}, outside its {}-byte state text or not on character boundaries",
@@ -935,6 +946,30 @@ mod tests {
             let out = run_preprocessor(cmd, items()).unwrap();
             assert_eq!(out[1].evidence_units[0].char_span, [0, 5]);
             assert_eq!(out[1].evidence_units[0].label.as_deref(), Some("user"));
+        }
+
+        #[test]
+        fn drops_passed_through_units_that_no_longer_line_up() {
+            let unit = |a, b| EvidenceUnit {
+                id: "T01".into(),
+                label: None,
+                error: false,
+                char_span: [a, b],
+            };
+            let mut with_units = items();
+            with_units[0].evidence_units = vec![unit(0, 5)];
+            with_units[1].evidence_units = vec![unit(0, 6)];
+            // Appending text leaves the spans on their turns; prefixing shifts them.
+            let out = run_preprocessor(
+                r#"sed 's/"state":"\([^"]*\)"/"state":"\1 END"/'"#,
+                with_units.clone(),
+            )
+            .unwrap();
+            assert_eq!(out[0].state, json!("first END"));
+            assert_eq!(out[0].evidence_units, vec![unit(0, 5)]);
+            let out = run_preprocessor(r#"sed 's/"state":"/"state":"PRE /'"#, with_units).unwrap();
+            assert_eq!(out[1].state, json!("PRE second"));
+            assert!(out[0].evidence_units.is_empty() && out[1].evidence_units.is_empty());
         }
 
         #[test]
