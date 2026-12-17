@@ -609,7 +609,7 @@ impl LayaClassifier {
                 (Some(p), _) => self.probe_scores(p, state_text, q, active_ckpt, native, dir)?,
                 (None, Some(scored)) => scored,
                 (None, None) => {
-                    self.score_options(state_text, q, eval_options, active_ckpt, true)?
+                    self.score_options(state_text, q, Some(qid), eval_options, active_ckpt, true)?
                 }
             };
             total_tokens += scored.input_tokens;
@@ -1009,7 +1009,8 @@ impl LayaClassifier {
         // Residual and stacked probes read the zero-shot logits, which they were fitted on
         // rounded to 4 decimals, as answers report them.
         let zero_shot = if probe.uses_zero_shot() {
-            let scored = self.score_options(state_text, q, &q.render_options(), ckpt, true)?;
+            let qid = Some(probe.question_id.as_str());
+            let scored = self.score_options(state_text, q, qid, &q.render_options(), ckpt, true)?;
             input_tokens += scored.input_tokens;
             Some(
                 scored
@@ -1049,7 +1050,22 @@ impl LayaClassifier {
         active_ckpt: Checkpoint,
     ) -> Result<Vec<f64>> {
         Ok(self
-            .score_options(state_text, q, options, active_ckpt, false)?
+            .score_options(state_text, q, None, options, active_ckpt, false)?
+            .logits)
+    }
+
+    /// [`Self::compute_option_logits`] for the schema's question `qid`. A direct classifier
+    /// picks the question's head by id, and questions with the same options need it.
+    pub fn compute_question_logits(
+        &self,
+        state_text: &str,
+        qid: &str,
+        q: &Question,
+        options: &[String],
+    ) -> Result<Vec<f64>> {
+        let ckpt = self.config.checkpoint;
+        Ok(self
+            .score_options(state_text, q, Some(qid), options, ckpt, false)?
             .logits)
     }
 
@@ -1061,6 +1077,7 @@ impl LayaClassifier {
         &self,
         state_text: &str,
         q: &Question,
+        qid: Option<&str>,
         options: &[String],
         ckpt: Checkpoint,
         chunked: bool,
@@ -1084,7 +1101,7 @@ impl LayaClassifier {
             return native::shared_with_adapter(ckpt, &dir, adir)?.score(&native::ScoreRequest {
                 state: state_text,
                 question: q,
-                question_id: None,
+                question_id: qid,
                 options,
                 strategy,
                 hypothesis_template: self.config.hypothesis_template.as_deref(),

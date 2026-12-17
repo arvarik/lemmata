@@ -323,7 +323,8 @@ impl CalibrationTuner {
                     let options = q.render_options();
                     let k = options.len().max(2);
                     let bucket_key = classifier.get_temperature_bucket(q.qtype, k);
-                    let raw_logits = classifier.compute_option_logits(&state_text, q, &options)?;
+                    let raw_logits =
+                        classifier.compute_question_logits(&state_text, qid, q, &options)?;
 
                     let (target_idx, target_label, option_weights, choice_keys) = match q.qtype {
                         QuestionType::Choice => {
