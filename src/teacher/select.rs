@@ -73,6 +73,7 @@ pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
         bail!("--near-dup-threshold must be between 0 and 1");
     }
     let questions = crate::load_questions_from_file(&opts.schema)?;
+    crate::datasource::trajectory::ensure_split_rewrite(&opts.split_dir)?;
 
     // 1. The splits. A pool that is a split file is refused outright.
     let pool_sha = file_sha256_hex(&opts.unlabeled)?;
@@ -107,7 +108,12 @@ pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
     }
 
     // 2. The pool, without rows already in a split.
-    let pool = read_dataset_items(&opts.unlabeled, &questions)?;
+    // The pool is the one raw input: it gets the whole rewrite, as the split's rows did.
+    let pool = crate::engine::read_dataset_items_with(
+        &opts.unlabeled,
+        &questions,
+        Some(crate::datasource::trajectory::raw_input_transform().clone()),
+    )?;
     let pool_rows = pool.len();
     let mut excluded = BTreeMap::new();
     let pool: Vec<_> = pool

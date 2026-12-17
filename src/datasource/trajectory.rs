@@ -13,7 +13,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -64,6 +64,15 @@ impl ItemTransform {
     }
 
     /// What manifests and fingerprints record: `None` when the transform is off.
+    /// This rewrite for files that already hold its output: the trajectory format leaves
+    /// rendered text as it is, and the preprocessor must not run twice.
+    pub fn without_preprocessor(&self) -> ItemTransform {
+        ItemTransform {
+            preprocessor: None,
+            ..self.clone()
+        }
+    }
+
     pub fn record(&self) -> Option<PreprocessorRecord> {
         self.is_active().then(|| PreprocessorRecord {
             command: self.preprocessor.clone(),
@@ -93,10 +102,75 @@ impl ItemTransform {
 }
 
 static TRANSFORM: OnceLock<ItemTransform> = OnceLock::new();
+static RAW_TRANSFORM: OnceLock<ItemTransform> = OnceLock::new();
 
 /// Set the process-wide transform before the first item loads. Later calls have no effect.
 pub fn set_item_transform(transform: ItemTransform) {
     let _ = TRANSFORM.set(transform);
+}
+
+/// For the teacher pipeline, whose files hold `--preprocessor`'s output already (its split must
+/// be made with it, see [`ensure_split_rewrite`]): every read skips the preprocessor, and only
+/// the raw pool, read with [`raw_input_transform`], gets it.
+pub fn set_item_transform_for_written_files(transform: ItemTransform) {
+    let _ = TRANSFORM.set(transform.without_preprocessor());
+    let _ = RAW_TRANSFORM.set(transform);
+}
+
+/// The whole rewrite the flags ask for, for raw rows such as the teacher pool.
+pub fn raw_input_transform() -> &'static ItemTransform {
+    RAW_TRANSFORM.get().unwrap_or_else(item_transform)
+}
+
+/// The rewrite a split's files hold, from its `dataset_manifest.json`.
+pub fn split_record(split_dir: &Path) -> Option<PreprocessorRecord> {
+    let text = std::fs::read_to_string(split_dir.join("dataset_manifest.json")).ok()?;
+    let manifest: Value = serde_json::from_str(&text).ok()?;
+    serde_json::from_value(manifest.get("preprocessor")?.clone()).ok()
+}
+
+/// Refuses a split whose files hold another rewrite than the one raw rows get in this run: a raw
+/// row and its copy in the split would never match, and teacher rows would read unlike gold rows.
+/// A preprocessor needs a split made with it, since split files are never preprocessed again.
+pub fn ensure_split_rewrite(split_dir: &Path) -> Result<()> {
+    let active = raw_input_transform().record();
+    match split_record(split_dir) {
+        Some(split) if active.as_ref() != Some(&split) => bail!(
+            "{} was split with {}, and this run has {}. Pass the same flags, so new rows are rewritten the way its rows were",
+            split_dir.display(),
+            describe(Some(&split)),
+            describe(active.as_ref())
+        ),
+        None if active.as_ref().is_some_and(|a| a.command.is_some()) => bail!(
+            "{} was split without --preprocessor, so its rows are raw and never match preprocessed ones. Split the raw data with it first (`lemmata --preprocessor ... dataset split`), then pass it here too",
+            split_dir.display()
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn describe(record: Option<&PreprocessorRecord>) -> String {
+    let Some(r) = record else {
+        return "neither --trajectory-format nor --preprocessor".to_string();
+    };
+    let mut flags = Vec::new();
+    if let Some(format) = r.trajectory_format {
+        let name = clap::ValueEnum::to_possible_value(&format)
+            .map(|v| v.get_name().to_string())
+            .unwrap_or_default();
+        flags.push(format!(
+            "--trajectory-format {name} --max-tool-chars {}",
+            r.max_tool_chars.unwrap_or(DEFAULT_MAX_TOOL_CHARS)
+        ));
+    }
+    if let Some(command) = &r.command {
+        let sha = r.sha256.as_deref().unwrap_or_default();
+        flags.push(format!(
+            "--preprocessor `{command}` (SHA-256 {})",
+            &sha[..sha.len().min(12)]
+        ));
+    }
+    flags.join(" ")
 }
 
 /// The process-wide transform: off until [`set_item_transform`].

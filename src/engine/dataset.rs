@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::datasource::DataItem;
-use crate::datasource::trajectory::{PreprocessorRecord, item_transform, prepare_items};
+use crate::datasource::trajectory::{ItemTransform, PreprocessorRecord, item_transform};
 use crate::engine::attest::to_hex;
 use crate::engine::cache::compute_schema_hash;
 use crate::engine::calibrate::DEFAULT_MIN_BUCKET_SAMPLES;
@@ -480,11 +480,24 @@ pub fn read_dataset_items(
     path: &Path,
     questions: &BTreeMap<String, Question>,
 ) -> Result<Vec<DataItem>> {
+    read_dataset_items_with(path, questions, None)
+}
+
+/// [`read_dataset_items`] with `transform` in place of `--trajectory-format`/`--preprocessor`.
+pub fn read_dataset_items_with(
+    path: &Path,
+    questions: &BTreeMap<String, Question>,
+    transform: Option<ItemTransform>,
+) -> Result<Vec<DataItem>> {
     let cfg = ImportConfig {
         schema: (!questions.is_empty()).then(|| questions.clone()),
         ..ImportConfig::default()
     };
-    let (items, _) = DatasetImporter::import(&cfg, &ImportSource::File(path.to_path_buf()), None)?;
+    let source = ImportSource::File(path.to_path_buf());
+    let (items, _) = match &transform {
+        Some(t) => DatasetImporter::import_with(&cfg, &source, None, t)?,
+        None => DatasetImporter::import(&cfg, &source, None)?,
+    };
     Ok(items)
 }
 
@@ -609,6 +622,16 @@ impl DatasetImporter {
         config: &ImportConfig,
         source: &ImportSource,
         output_path: Option<&Path>,
+    ) -> Result<(Vec<DataItem>, ImportReport)> {
+        Self::import_with(config, source, output_path, item_transform())
+    }
+
+    /// [`Self::import`] with `transform` in place of `--trajectory-format`/`--preprocessor`.
+    pub fn import_with(
+        config: &ImportConfig,
+        source: &ImportSource,
+        output_path: Option<&Path>,
+        transform: &ItemTransform,
     ) -> Result<(Vec<DataItem>, ImportReport)> {
         let mut report = ImportReport::default();
         let mut hf_class_labels: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -762,8 +785,8 @@ impl DatasetImporter {
         }
 
         // Every dataset read (`import`, `split`, `experiment`, `verify`) sees the served text.
-        let items = prepare_items(items)?;
-        report.preprocessor = item_transform().record();
+        let items = transform.apply(items)?;
+        report.preprocessor = transform.record();
         report.imported_items = items.len();
         report.item_set_digest = compute_item_set_digest(&items);
 

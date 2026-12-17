@@ -42,13 +42,23 @@ fn main() -> Result<()> {
     lemmata::model::native::set_device(cli.device);
     lemmata::model::native::set_batch_size(cli.gpu_batch as usize);
     lemmata::model::native::set_max_len(cli.max_len.map(|n| n as usize));
-    lemmata::datasource::trajectory::set_item_transform(
-        lemmata::datasource::trajectory::ItemTransform {
-            format: cli.trajectory_format,
-            max_tool_chars: cli.max_tool_chars,
-            preprocessor: cli.preprocessor.clone().filter(|c| !c.trim().is_empty()),
-        },
-    );
+    let transform = lemmata::datasource::trajectory::ItemTransform {
+        format: cli.trajectory_format,
+        max_tool_chars: cli.max_tool_chars,
+        preprocessor: cli.preprocessor.clone().filter(|c| !c.trim().is_empty()),
+    };
+    // The teacher pipeline reads split and pipeline files that hold the preprocessor's output
+    // already; only its raw pool is preprocessed.
+    let written_files = match &cli.command {
+        Commands::Teacher(_) => true,
+        Commands::Probe(p) => matches!(p.action, lemmata::cli::ProbeCommands::Refresh(_)),
+        _ => false,
+    };
+    if written_files {
+        lemmata::datasource::trajectory::set_item_transform_for_written_files(transform);
+    } else {
+        lemmata::datasource::trajectory::set_item_transform(transform);
+    }
     if let Err(e) = run(cli) {
         if let Some(io_err) = e.downcast_ref::<std::io::Error>()
             && io_err.kind() == std::io::ErrorKind::BrokenPipe

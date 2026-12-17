@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{ProbeBundle, ProbeFitOptions, fit_probe_bundle, is_teacher_row, target_index};
 use crate::datasource::DataItem;
+use crate::engine::TrainedInputsFilter;
 use crate::engine::calibrate::{
     MAX_TEMPERATURE, MIN_TEMPERATURE, ValidationSample, compute_bucket_metrics,
     golden_section_search,
@@ -88,6 +89,7 @@ const P_FLOOR: f64 = 5e-5;
 /// within the allowed accuracy drop and NLL rise; `refresh_report.json` is written either way.
 pub fn refresh(opts: &RefreshOptions) -> Result<RefreshReport> {
     let start = Instant::now();
+    crate::datasource::trajectory::ensure_split_rewrite(&opts.split_dir)?;
     let read = |path: &Path| -> Result<Vec<DataItem>> {
         if !path.exists() {
             bail!(
@@ -113,8 +115,32 @@ pub fn refresh(opts: &RefreshOptions) -> Result<RefreshReport> {
             );
         }
     }
+    // A teacher row that repeats a val, cal, or test item never trains: val gates, cal
+    // calibrates, and test scores the result. A re-split can move a labelled item into them.
+    let test = opts.split_dir.join("test.jsonl");
+    let mut held_out: Vec<DataItem> = val.iter().chain(&cal).cloned().collect();
+    if test.exists() {
+        held_out.extend(read(&test)?);
+    }
+    let held_out = TrainedInputsFilter::from_items(&held_out);
+    let mut dropped = Vec::new();
     for path in &opts.teacher_data {
-        train.extend(read(path)?);
+        for row in read(path)? {
+            match held_out
+                .check_overlap(std::slice::from_ref(&row))
+                .has_overlap()
+            {
+                true => dropped.push(row.id),
+                false => train.push(row),
+            }
+        }
+    }
+    if !dropped.is_empty() {
+        eprintln!(
+            "⚠️  Dropped {} teacher rows that repeat val, cal, or test items ({})",
+            dropped.len(),
+            dropped[..dropped.len().min(5)].join(", ")
+        );
     }
 
     let bundle_path = opts.out.join(BUNDLE_FILE);

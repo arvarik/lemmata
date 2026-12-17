@@ -273,6 +273,110 @@ fn teacher_refresh_is_probe_refresh() {
     }
 }
 
+#[test]
+fn refresh_drops_teacher_rows_that_repeat_held_out_items() {
+    if !ready() {
+        return;
+    }
+    let dir = fixture("refresh_held_out");
+    // Eight pool rows, and teacher copies of a val, a cal, and a test row (as after a re-split).
+    let mut teacher = rows("p", 14, 18, true);
+    for (prefix, i) in [("v", 1), ("c", 5), ("t", 13)] {
+        let mut copy = rows(prefix, i, i + 1, true).remove(0);
+        copy["id"] = json!(format!("copy_{}", copy["id"].as_str().unwrap()));
+        teacher.push(copy);
+    }
+    for row in &mut teacher {
+        row["metadata"] = json!({"label_source": "teacher:cmd:0123456789ab", "teacher_round": 1,
+                                 "teacher_confidence": {"topic": 0.9}});
+    }
+    write_jsonl(&dir.join("teacher.jsonl"), &teacher);
+    let out = lemmata(
+        &dir,
+        &[
+            "probe",
+            "refresh",
+            "--split-dir",
+            "splits",
+            "--schema",
+            "schema.json",
+            "-c",
+            "english",
+            "--teacher-data",
+            "teacher.jsonl",
+            "--out",
+            "out",
+        ],
+    );
+    ok(&out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("3 teacher rows") && stderr.contains("copy_t13_alpha"),
+        "{stderr}"
+    );
+    assert_eq!(
+        read_json(&dir.join("out/refresh_report.json"))["teacher_rows"],
+        8
+    );
+}
+
+/// Prefixes each item's text with "[P] ": running it twice shows.
+const PREFIX_PY: &str = r#"import json, sys
+for line in sys.stdin:
+    item = json.loads(line)
+    s = item["state"]
+    item["state"] = "[P] " + (s if isinstance(s, str) else s["text"])
+    print(json.dumps(item))
+"#;
+
+#[test]
+fn a_preprocessed_split_never_queues_a_held_out_or_queued_row_again() {
+    if !ready() {
+        return;
+    }
+    let dir = fixture("preprocessed");
+    std::fs::write(dir.join("prefix.py"), PREFIX_PY).unwrap();
+    // The split as `lemmata --preprocessor "python3 prefix.py" dataset split` writes it.
+    let command = "python3 prefix.py";
+    for name in ["train", "val", "cal", "test"] {
+        let path = dir.join("splits").join(format!("{name}.jsonl"));
+        let mut rows = read_jsonl(&path);
+        for row in &mut rows {
+            row["state"] = json!(format!("[P] {}", row["state"]["text"].as_str().unwrap()));
+        }
+        write_jsonl(&path, &rows);
+    }
+    let record = json!({"command": command,
+                        "sha256": lemmata::datasource::trajectory::preprocessor_sha256(command),
+                        "trajectory_format": null, "max_tool_chars": null});
+    std::fs::write(
+        dir.join("splits/dataset_manifest.json"),
+        json!({"preprocessor": record}).to_string(),
+    )
+    .unwrap();
+    ok(&round(&dir, "2", &["--preprocessor", command]));
+    let queued = |k: usize| -> Vec<String> {
+        read_jsonl(&dir.join(format!("flywheel/round_{k}/queue.jsonl")))
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (q1, q2) = (queued(1), queued(2));
+    assert!(!q1.is_empty() && !q2.is_empty(), "{q1:?} {q2:?}");
+    assert!(q2.iter().all(|id| !q1.contains(id)), "{q1:?} {q2:?}");
+    assert!(
+        q1.iter().chain(&q2).all(|id| !id.starts_with("leak")),
+        "{q1:?} {q2:?}"
+    );
+    for row in read_jsonl(&dir.join("flywheel/round_2/teacher_rows.jsonl")) {
+        let state = row["state"].as_str().unwrap();
+        assert!(
+            state.starts_with("[P] ") && !state.starts_with("[P] [P]"),
+            "{state}"
+        );
+    }
+}
+
 fn round(dir: &Path, rounds: &str, extra: &[&str]) -> Output {
     let mut args = vec![
         "teacher",

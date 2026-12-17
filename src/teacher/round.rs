@@ -102,6 +102,7 @@ struct Flywheel<'a> {
 /// checkpoints of Tier 2 training that was interrupted.
 pub fn run(a: &TeacherRoundArgs, max_len: Option<u32>) -> Result<ControlFlow<PathBuf, Vec<Round>>> {
     let questions = crate::load_questions_from_file(&a.schema)?;
+    crate::datasource::trajectory::ensure_split_rewrite(&a.split_dir)?;
     let split = |name: &str| a.split_dir.join(format!("{name}.jsonl"));
     let held_out = |name: &str| -> Result<Vec<DataItem>> {
         let path = split(name);

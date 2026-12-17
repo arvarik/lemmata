@@ -54,7 +54,8 @@ pub use dataset::{
     SplitRatios, TRAINED_FILTER_MAGIC, TokenizerAuditStats, TrainedInputsFilter,
     compute_item_digest, compute_item_set_digest, compute_state_merkle_sha256, file_sha256_hex,
     normalize_state_for_leakage, normalize_template_for_grouping, parse_key_val_pairs,
-    parse_value_map_specs, read_dataset_items, sha256_hex, sha256_u64_prefix, write_dataset_jsonl,
+    parse_value_map_specs, read_dataset_items, read_dataset_items_with, sha256_hex,
+    sha256_u64_prefix, write_dataset_jsonl,
 };
 pub use evaluator::{BaselineComparison, Evaluator};
 pub use experiment::{ArenaDisagreement, ExperimentRunner, ModelArenaEntry, ModelArenaReport};

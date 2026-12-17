@@ -1130,6 +1130,16 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         f
     };
     let mut filter = filter_of([Some(&train_items), Some(&val_items), cal_items.as_deref()]);
+    // Val gates and cal calibrates, so a teacher row must not repeat one of their items.
+    let mut held_out = filter_of([None, Some(&val_items), cal_items.as_deref()]);
+    let teacher_rows = |items: &[DataItem]| -> Vec<DataItem> {
+        items
+            .iter()
+            .filter(|i| is_teacher_row(i))
+            .cloned()
+            .collect()
+    };
+    let mut teacher = teacher_rows(&train_items);
     let transformed = item_transform().is_active();
     let train_items = prepare_items(train_items)?;
     let val_items = prepare_items(val_items)?;
@@ -1140,6 +1150,28 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
             Some(&val_items),
             cal_items.as_deref(),
         ]));
+        held_out.extend_from(&filter_of([None, Some(&val_items), cal_items.as_deref()]));
+        teacher.extend(teacher_rows(&train_items));
+    }
+    let repeats = held_out.check_items(&teacher);
+    if repeats.has_leakage() {
+        let mut ids: Vec<&String> = repeats
+            .exact_leaked_ids
+            .iter()
+            .chain(&repeats.normalized_leaked_ids)
+            .collect();
+        ids.sort();
+        ids.dedup();
+        bail!(
+            "{} teacher-labelled rows in {} repeat val or cal items ({}). Teacher rows must label unlabeled data: drop them, or label the item in its split",
+            ids.len(),
+            train_src.display(),
+            ids.iter()
+                .take(5)
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
 
     let expected_test_file_sha256 = if let Some(ref ts) = test_src {

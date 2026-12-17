@@ -28,6 +28,8 @@ All notable changes to lemmata are listed here. The format follows [Keep a Chang
 ### Security
 - `teacher label` sends item text to the teacher you choose, and nothing else leaves the machine. Credentials come only from the environment or the provider's credential chain; a custom server URL gets `TEACHER_API_KEY`, and a URL holding credentials is refused. See SECURITY.md.
 - Val, cal, and test stay gold: `select`, `label`, `probe refresh`, and `finetune prepare` refuse a teacher row in any of them. Teacher rows a model trains on are hashed into its `trained_inputs.sha256.bin`, so the leakage checks cover them.
+- The teacher commands need the `--trajectory-format`/`--preprocessor` flags their split was written with (and a preprocessor needs a split written with it). They read split and pipeline files as written and rewrite only the raw pool, so a raw copy of a split row in the pool is never queued, and no file is preprocessed twice.
+- A teacher row that repeats a val, cal, or test item is dropped by `probe refresh` and refused by `finetune prepare`.
 - train.py loads `trainer_state.pt` with `weights_only=True`, so a planted checkpoint cannot run code when training resumes.
 - A saved teacher answer is reused only for the exact text it answered, and an audit saved for another sample is refused.
 
