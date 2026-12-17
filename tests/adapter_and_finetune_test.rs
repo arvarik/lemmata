@@ -657,6 +657,35 @@ fn train_py_runs_no_hub_kernels_unless_asked() {
 }
 
 #[test]
+fn train_py_refuses_an_hf_base_whose_config_would_load_hub_code() {
+    let code = r#"
+import json, runpy, sys, tempfile
+from pathlib import Path
+refuse = runpy.run_path(sys.argv[1])["refuse_hub_code"]
+def refused(cfg, sub=""):
+    d = Path(tempfile.mkdtemp())
+    (d / sub).mkdir(parents=True, exist_ok=True)
+    (d / sub / "config.json").write_text(json.dumps(cfg))
+    try:
+        refuse(d)
+    except SystemExit:
+        return True
+    return False
+assert not refused({"model_type": "modernbert", "attn_implementation": "sdpa"})
+assert refused({"model_type": "modernbert", "attn_implementation": "kernels-community/flash-attn3"})
+assert refused({"model_type": "modernbert", "attn_implementation": "flash_attention_2"})
+assert refused({"model_type": "modernbert", "quantization_config": {"quant_method": "bitsandbytes"}})
+assert refused({"attn_implementation": "kernels-community/flash-attn3"}, "encoder")
+"#;
+    let train_py = concat!(env!("CARGO_MANIFEST_DIR"), "/src/finetune/templates/train.py");
+    let out = Command::new("python3")
+        .args(["-c", code, train_py])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
 fn laya_live_peft_adapter_matches_merged_checkpoint_and_resets_temperatures() {
     let tmp = unique_temp_dir("laya_merge_roundtrip");
     let base_dir = tmp.join("tiny_laya");

@@ -55,8 +55,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-# transformers would fetch precompiled kernels from the Hub and run them, and lemmata runs no code
-# from the Hub. USE_HUB_KERNELS=YES turns them back on.
+# transformers fetches precompiled kernels from the Hub and runs them, and lemmata runs no code
+# from the Hub (an hf: base whose config asks for some is refused: `refuse_hub_code`).
+# USE_HUB_KERNELS=YES turns the default ones back on.
 os.environ.setdefault("USE_HUB_KERNELS", "NO")
 from typing import Any
 
@@ -1056,6 +1057,23 @@ def position_limit(model_dir: Path) -> int | None:
     )
 
 
+def refuse_hub_code(model_dir: Path) -> None:
+    """Refuse an `hf:` base whose config would have transformers fetch code from the Hub and run
+    it: a Hub kernel for attention or experts, `flash_attention_*` without flash-attn installed
+    (transformers falls back to a Hub kernel), or a quantization method. USE_HUB_KERNELS does not
+    cover these."""
+    for cfg in (model_dir / "config.json", model_dir / "encoder" / "config.json"):
+        if not cfg.exists():
+            continue
+        c = json.loads(cfg.read_text(encoding="utf-8"))
+        keys = ("attn_implementation", "_attn_implementation", "experts_implementation")
+        if any(c.get(k) not in (None, "eager", "sdpa") for k in keys) or c.get("quantization_config"):
+            raise SystemExit(
+                f"{cfg}: its attention, experts, or quantization settings would have transformers "
+                "fetch and run code from the Hub, and lemmata never runs code from an hf: base."
+            )
+
+
 def needs_remote_code(model_dir: Path, trusted: bool) -> bool:
     """Run a checkpoint's own modeling code only when transformers has no native class for it,
     and only for a trusted checkpoint.
@@ -1245,6 +1263,8 @@ def run_training(args: argparse.Namespace) -> int:
             )
         )
         base_dir = dl_root / sub_dir if sub_dir and (dl_root / sub_dir).exists() else dl_root
+    if not trust_code:
+        refuse_hub_code(base_dir)
 
     remote_hdr_sha = safetensors_header_sha256(base_dir / "model.safetensors")
     if bm.get("local_base_header_sha256") and bm["local_base_header_sha256"] != remote_hdr_sha:
