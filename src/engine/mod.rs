@@ -3,6 +3,7 @@ pub mod cache;
 pub mod calibrate;
 pub mod cascade;
 pub mod classifier;
+pub mod climb;
 pub mod conformal;
 pub mod consensus;
 pub mod dataset;

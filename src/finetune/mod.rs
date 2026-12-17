@@ -649,7 +649,7 @@ fn dir_files_bytes_recursive(dir: &Path) -> u64 {
 /// The longest input `dir`'s position table covers, read as train.py's `position_limit` reads
 /// it: the encoder's own config.json, `max_position_embeddings` or NeoBERT's `max_length`.
 /// `None` when the base is not on this machine.
-fn position_limit(dir: &Path) -> Option<usize> {
+pub(crate) fn position_limit(dir: &Path) -> Option<usize> {
     let encoder = dir.join("encoder/config.json");
     let cfg = if encoder.exists() {
         encoder

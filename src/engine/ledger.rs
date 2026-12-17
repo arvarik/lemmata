@@ -407,6 +407,20 @@ pub fn sort_records(records: &mut [LedgerRecord], by: BoardSort) {
     });
 }
 
+/// The board's rows: val and cal runs (only the Pareto front with `pareto`) sorted by `by`,
+/// then the test-split finals, which are never ranked against them.
+pub fn board_rows(records: Vec<LedgerRecord>, by: BoardSort, pareto: bool) -> Vec<LedgerRecord> {
+    let (mut finals, mut rows): (Vec<_>, Vec<_>) =
+        records.into_iter().partition(|r| r.split_eval == "test");
+    if pareto {
+        rows = self::pareto(&rows);
+    }
+    sort_records(&mut rows, by);
+    sort_records(&mut finals, by);
+    rows.extend(finals);
+    rows
+}
+
 /// The board as a Markdown table, for a PR or a model card.
 pub fn board_markdown(records: &[LedgerRecord]) -> String {
     let row = |cells: Vec<String>| format!("| {} |\n", cells.join(" | "));
@@ -653,6 +667,32 @@ mod tests {
         assert_eq!(order(&records), ["low", "mid", "high"]);
         sort_records(&mut records, BoardSort::Nll);
         assert_eq!(order(&records), ["high", "mid", "low"]);
+    }
+
+    #[test]
+    fn test_split_finals_come_last_and_stay_out_of_the_front() {
+        let rec = |id: &str, split: &str, acc: f64| {
+            let mut r = LedgerRecord::new("climb", id, "english");
+            r.split_eval = split.into();
+            r.metrics.accuracy = Some(acc);
+            r.cascade = LedgerCascade::keep_all(0.02, acc, &Rates::default());
+            r.metrics.p95_ms = Some(20.0);
+            r
+        };
+        let rows = |pareto| {
+            let records = vec![
+                rec("final", "test", 0.99),
+                rec("a", "val", 0.8),
+                rec("b", "val", 0.9),
+            ];
+            let ids: Vec<String> = board_rows(records, BoardSort::Accuracy, pareto)
+                .into_iter()
+                .map(|r| r.run_id)
+                .collect();
+            ids
+        };
+        assert_eq!(rows(false), ["b", "a", "final"]);
+        assert_eq!(rows(true), ["b", "final"]);
     }
 
     #[test]

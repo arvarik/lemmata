@@ -36,6 +36,66 @@ fn ok(out: &Output) -> String {
     format!("{stdout}{stderr}")
 }
 
+/// The command failed, saying `needle`.
+fn refused(out: &Output, needle: &str) {
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success() && all.contains(needle),
+        "{needle}: {all}"
+    );
+}
+
+const BENCH: &str = "data/system1_golden_benchmark.jsonl";
+const SCHEMA: &str = "schema/system1_benchmark_questions.json";
+
+/// The 24-item benchmark split into `dir/splits`: 19 train, 1 val, 2 cal, 2 test.
+fn splits(dir: &Path) -> PathBuf {
+    let out = dir.join("splits");
+    let (bench, schema) = (repo(BENCH), repo(SCHEMA));
+    ok(&lemmata(
+        dir,
+        &[
+            "dataset",
+            "split",
+            "--file",
+            bench.to_str().unwrap(),
+            "--schema",
+            schema.to_str().unwrap(),
+            "--out-dir",
+            out.to_str().unwrap(),
+            "--seed",
+            "42",
+        ],
+    ));
+    out
+}
+
+/// A plan on `dir/splits` with its ledger in `dir/runs`, written to `path`.
+fn write_plan(path: &Path, dir: &Path, rates: Value, stages: Value) -> String {
+    let plan = serde_json::json!({
+        "version": 1,
+        "split_dir": dir.join("splits"),
+        "schema": repo(SCHEMA),
+        "ledger": dir.join("runs/ledger.jsonl"),
+        "rates": rates,
+        "stages": stages,
+    });
+    std::fs::write(path, serde_json::to_string_pretty(&plan).unwrap()).unwrap();
+    path.to_str().unwrap().to_string()
+}
+
+fn rates(gpu_hourly_usd: f64) -> Value {
+    serde_json::json!({"gpu_hourly_usd": gpu_hourly_usd, "system2_cost_per_call_usd": 0.005, "system2_accuracy": 0.98})
+}
+
+fn sha(path: &Path) -> String {
+    lemmata::engine::file_sha256_hex(path).unwrap()
+}
+
 fn ledger(path: &Path) -> Vec<Value> {
     std::fs::read_to_string(path)
         .unwrap_or_default()
@@ -111,4 +171,333 @@ fn defer_fit_appends_one_record_and_never_a_test_split() {
     let out = ok(&fit(splits.join("test.jsonl").to_str().unwrap(), &[]));
     assert!(out.contains("climb finalize"), "{out}");
     assert_eq!(ledger(&dir.join("runs/ledger.jsonl")).len(), 1);
+}
+
+#[test]
+fn climb_refuses_to_tune_on_the_test_split() {
+    let dir = workdir("leak");
+    let s = splits(&dir);
+    let schema = repo(SCHEMA);
+    let baselines = serde_json::json!([{"name": "baselines", "candidates": [
+        {"id": "zs_english", "eval": "english"}, {"id": "zs_deberta", "eval": "deberta-v3"}]}]);
+    let plan = write_plan(&dir.join("climb.json"), &dir, rates(0.805), baselines);
+    let (sd, sc) = (s.to_str().unwrap(), schema.to_str().unwrap());
+    let init = [
+        "climb",
+        "init",
+        "--split-dir",
+        sd,
+        "--schema",
+        sc,
+        "--candidate",
+        "english",
+    ];
+    let new_plan = dir.join("new.json");
+    let mut init: Vec<&str> = init.to_vec();
+    init.extend(["--out", new_plan.to_str().unwrap()]);
+
+    // A plan that names the test split anywhere.
+    let named = write_plan(
+        &dir.join("named.json"),
+        &dir,
+        rates(0.805),
+        serde_json::json!([{"name": "sneaky", "candidates": [
+            {"id": "ft", "finetune": {"checkpoint": "english", "val": "splits/test.jsonl"}}]}]),
+    );
+    refused(
+        &lemmata(&dir, &["climb", "run", "--plan", &named]),
+        "test.jsonl",
+    );
+
+    // val is the test split.
+    let (val, test) = (s.join("val.jsonl"), s.join("test.jsonl"));
+    let val_rows = std::fs::read_to_string(&val).unwrap();
+    std::fs::copy(&test, &val).unwrap();
+    refused(
+        &lemmata(&dir, &["climb", "run", "--plan", &plan]),
+        "test split",
+    );
+    refused(&lemmata(&dir, &init), "test split");
+
+    // A val row that is also in test.
+    let test_row = std::fs::read_to_string(&test).unwrap();
+    let test_row = test_row.lines().next().unwrap();
+    std::fs::write(&val, format!("{val_rows}{test_row}\n")).unwrap();
+    refused(
+        &lemmata(&dir, &["climb", "run", "--plan", &plan]),
+        "also in test",
+    );
+    refused(&lemmata(&dir, &init), "also in test");
+    let diff = ["climb", "diff", "a", "b", "--plan", &plan];
+    refused(&lemmata(&dir, &diff), "also in test");
+    assert!(!dir.join("runs").exists(), "nothing ran");
+    assert!(!new_plan.exists(), "no plan written");
+
+    // With clean splits, init writes a plan sized from the data, and keeps it.
+    std::fs::write(&val, val_rows).unwrap();
+    ok(&lemmata(&dir, &init));
+    let p: Value = serde_json::from_str(&std::fs::read_to_string(&new_plan).unwrap()).unwrap();
+    assert_eq!(p["version"], 1);
+    let stages: Vec<&str> = p["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            "baselines",
+            "backbone_x_context",
+            "recipe",
+            "ensemble_and_defer"
+        ]
+    );
+    assert!(
+        p["stages"][0]["candidates"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!({"id": "zs_english", "eval": "english"})),
+        "{p}"
+    );
+    // The longest tenth of the texts pass Laya's 512 tokens: head-tail keeps both ends.
+    let stage1 = &p["stages"][1]["candidates"];
+    let ft = &stage1
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "english_ht512")
+        .expect("english fine-tune")["finetune"];
+    assert_eq!(
+        (ft["checkpoint"].as_str(), ft["max_len"].as_u64()),
+        (Some("english"), Some(512)),
+        "{ft}"
+    );
+    assert_eq!(ft["chunk_strategy"], "head-tail");
+    assert_eq!(p["stages"][2]["top_k_from_previous"], 2);
+    assert_eq!(
+        p["stages"][3]["defer_targets"],
+        serde_json::json!([0.9, 0.95, 0.98])
+    );
+    refused(&lemmata(&dir, &init), "--force");
+}
+
+#[test]
+fn climb_runs_resumes_stops_at_the_budget_and_finalizes_once() {
+    let dir = workdir("run");
+    let s = splits(&dir);
+    let ledger_path = dir.join("runs/ledger.jsonl");
+    let plan = write_plan(
+        &dir.join("climb.json"),
+        &dir,
+        rates(0.805),
+        serde_json::json!([
+            {"name": "baselines", "candidates": [
+                {"id": "zs_english", "eval": "english"}, {"id": "zs_deberta", "eval": "deberta-v3"}]},
+            {"name": "backbone_x_context", "candidates": [
+                {"id": "eurobert_tp512", "finetune": {"checkpoint": "eurobert", "max_len": 512}}]},
+        ]),
+    );
+    // No fine-tune like it in the ledger: one GPU hour, $0.81, is more than the $0.50 left.
+    let run = |extra: &[&str]| {
+        let mut args = vec!["climb", "run", "--plan", &plan, "--budget-usd", "0.5"];
+        args.extend(extra);
+        lemmata(&dir, &args)
+    };
+    let out = ok(&run(&[]));
+    assert!(
+        out.contains("Stopped before eurobert_tp512") && out.contains("--budget-usd"),
+        "{out}"
+    );
+    let records = ledger(&ledger_path);
+    let val_sha = sha(&s.join("val.jsonl"));
+    assert_eq!(records.len(), 2, "{records:?}");
+    for r in &records {
+        assert_eq!(
+            (r["kind"].as_str(), r["split_eval"].as_str()),
+            (Some("climb"), Some("val"))
+        );
+        assert_eq!(r["split_sha256"], val_sha.as_str());
+        assert!(
+            r["metrics"]["accuracy"].is_number()
+                && r["cascade"]["cost_per_1k_correct_usd"].is_number(),
+            "{r}"
+        );
+    }
+    let ids: Vec<String> = records
+        .iter()
+        .map(|r| r["run_id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        ids[0].starts_with("zs_english_") && ids[1].starts_with("zs_deberta_"),
+        "{ids:?}"
+    );
+
+    // Again: what the ledger has is refused without --resume, and skipped with it.
+    refused(&run(&[]), "--resume");
+    let out = ok(&run(&["--resume"]));
+    assert!(out.contains("Stopped before eurobert_tp512"), "{out}");
+    assert_eq!(ledger(&ledger_path).len(), 2, "{out}");
+
+    // The board, as a Markdown table of the Pareto front.
+    let board = lemmata(
+        &dir,
+        &[
+            "climb",
+            "board",
+            "--ledger",
+            ledger_path.to_str().unwrap(),
+            "--pareto",
+            "--format",
+            "md",
+        ],
+    );
+    let md = String::from_utf8_lossy(&board.stdout);
+    assert!(board.status.success() && md.starts_with("| Run |"), "{md}");
+
+    // A paired comparison of the two baselines on val.
+    let out = ok(&lemmata(
+        &dir,
+        &["climb", "diff", &ids[0], &ids[1], "--plan", &plan],
+    ));
+    assert!(out.contains("McNemar"), "{out}");
+
+    // Stage 3 fits a deferral policy on the champion per target; ensembles are not built yet.
+    let plan3 = write_plan(
+        &dir.join("climb3.json"),
+        &dir,
+        rates(0.805),
+        serde_json::json!([
+            {"name": "baselines", "candidates": [
+                {"id": "zs_english", "eval": "english"}, {"id": "zs_deberta", "eval": "deberta-v3"}]},
+            {"name": "ensemble_and_defer", "ensemble_top_k": 3, "defer_targets": [0.5]},
+        ]),
+    );
+    let out = ok(&lemmata(
+        &dir,
+        &["climb", "run", "--plan", &plan3, "--resume"],
+    ));
+    assert!(
+        out.contains("ensemble --fit-weights") && out.contains("50%"),
+        "{out}"
+    );
+    let defer: Vec<Value> = ledger(&ledger_path)
+        .into_iter()
+        .filter(|r| r["kind"] == "defer")
+        .collect();
+    assert!(
+        defer
+            .iter()
+            .all(|r| r["split_eval"] == "cal"
+                && ids.iter().any(|id| r["parent_run_id"] == id.as_str())),
+        "{defer:?}"
+    );
+
+    // finalize scores the champion on test once.
+    let test = s.join("test.jsonl");
+    let finalize = |extra: &[&str]| {
+        let mut args = vec![
+            "climb",
+            "finalize",
+            "--plan",
+            &plan,
+            "--test",
+            test.to_str().unwrap(),
+        ];
+        args.extend(extra);
+        lemmata(&dir, &args)
+    };
+    ok(&finalize(&[]));
+    let records = ledger(&ledger_path);
+    let last = records.last().unwrap();
+    assert_eq!(
+        (last["kind"].as_str(), last["split_eval"].as_str()),
+        (Some("climb_final"), Some("test"))
+    );
+    assert_eq!(last["split_sha256"], sha(&test).as_str());
+    assert!(
+        ids.iter().any(|id| last["parent_run_id"] == id.as_str()),
+        "{last}"
+    );
+    assert!(last["metrics"]["accuracy"].is_number(), "{last}");
+    refused(&finalize(&[]), "--force");
+    ok(&finalize(&["--force"]));
+    let finals: Vec<Value> = ledger(&ledger_path)
+        .into_iter()
+        .filter(|r| r["kind"] == "climb_final")
+        .collect();
+    assert_eq!(finals.len(), 2);
+    assert_ne!(finals[0]["run_id"], finals[1]["run_id"]);
+}
+
+/// `uv` and the EuroBERT weights: what a real `--smoke-test --cpu` fine-tune needs.
+fn can_train() -> bool {
+    repo("models/eurobert/model.safetensors").exists()
+        && Command::new("uv")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(unix)]
+#[test]
+fn climb_fine_tunes_like_finetune_run_and_stops_before_the_budget() {
+    if !can_train() {
+        eprintln!("skipped: needs uv and models/eurobert");
+        return;
+    }
+    let dir = workdir("train");
+    splits(&dir);
+    std::os::unix::fs::symlink(repo("models"), dir.join("models")).unwrap();
+    let ledger_path = dir.join("runs/ledger.jsonl");
+    // At $10 an hour, a fine-tune with nothing like it in the ledger is estimated at $10.
+    let plan = write_plan(
+        &dir.join("climb.json"),
+        &dir,
+        rates(10.0),
+        serde_json::json!([{"name": "backbone_x_context", "candidates": [
+            {"id": "eurobert_tp512", "finetune": {"checkpoint": "eurobert", "max_len": 512}},
+            {"id": "eurobert_tp1k", "finetune": {"checkpoint": "eurobert", "max_len": 1024}}]}]),
+    );
+    // The first fits in $10.001; the second does not, after the first's seconds of training.
+    let run = |extra: &[&str]| {
+        let mut args = vec![
+            "climb",
+            "run",
+            "--plan",
+            &plan,
+            "--budget-usd",
+            "10.001",
+            "--smoke-test",
+            "--cpu",
+        ];
+        args.extend(extra);
+        lemmata(&dir, &args)
+    };
+    let out = ok(&run(&[]));
+    assert!(out.contains("Stopped before eurobert_tp1k"), "{out}");
+    let records = ledger(&ledger_path);
+    assert_eq!(records.len(), 1, "{records:?}");
+    let ft = &records[0];
+    assert_eq!(
+        (ft["kind"].as_str(), ft["split_eval"].as_str()),
+        (Some("finetune"), Some("val"))
+    );
+    assert!(
+        ft["run_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("eurobert_tp512_"),
+        "{ft}"
+    );
+    assert!(ft["training"]["wall_secs"].as_f64().unwrap() > 0.0, "{ft}");
+    assert!(ft["metrics"]["accuracy"].is_number(), "{ft}");
+    assert_eq!(ft["locked_test_verified_clean"], true);
+    let artifacts = Path::new(ft["artifact_dir"].as_str().unwrap());
+    assert!(artifacts.join("training_manifest.json").exists(), "{ft}");
+    assert_eq!(ft["config"]["max_len"], 512);
+
+    let out = ok(&run(&["--resume"]));
+    assert!(out.contains("Stopped before eurobert_tp1k"), "{out}");
+    assert_eq!(ledger(&ledger_path).len(), 1, "{out}");
 }

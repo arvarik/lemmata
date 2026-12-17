@@ -87,6 +87,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Finetune(args) => handle_finetune(args, cli.max_len),
         Commands::Gpu(args) => handle_gpu(args),
         Commands::Experiment(args) => handle_experiment(args),
+        Commands::Climb(args) => handle_climb(args),
         Commands::Learn(args) => handle_learn(args),
         Commands::Guide(args) => handle_guide(args),
         Commands::Completions(args) => handle_completions(args),
@@ -2927,35 +2928,174 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
             Ok(())
         }
         lemmata::finetune::RunOutcome::Interrupted { checkpoints } => {
-            let mut argv: Vec<String> = std::env::args().collect();
-            if !argv.iter().any(|a| a == "--resume") {
-                argv.push("--resume".into());
-            }
-            let quoted: Vec<String> = argv
-                .iter()
-                .map(|a| {
-                    if a.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "-_./=:@,+".contains(c))
-                    {
-                        a.clone()
-                    } else {
-                        format!("'{}'", a.replace('\'', "'\\''"))
-                    }
-                })
-                .collect();
-            println!(
-                "\n⏸  Training stopped at a checkpoint in {} (Spot interruption or a signal).\nResume with:\n  {}",
-                checkpoints.display(),
-                quoted.join(" ")
-            );
-            if run.s3_backup.is_some() {
-                println!(
-                    "On a new instance, the same command first restores the checkpoints from S3."
-                );
-            }
-            std::process::exit(lemmata::finetune::EXIT_INTERRUPTED);
+            exit_interrupted(&checkpoints, run.s3_backup.is_some())
         }
     }
+}
+
+/// Training stopped at a checkpoint: print this command with `--resume`, and exit 75.
+fn exit_interrupted(checkpoints: &std::path::Path, s3_backup: bool) -> ! {
+    let mut argv: Vec<String> = std::env::args().collect();
+    if !argv.iter().any(|a| a == "--resume") {
+        argv.push("--resume".into());
+    }
+    let quoted: Vec<String> = argv
+        .iter()
+        .map(|a| {
+            if a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./=:@,+".contains(c))
+            {
+                a.clone()
+            } else {
+                format!("'{}'", a.replace('\'', "'\\''"))
+            }
+        })
+        .collect();
+    println!(
+        "\n⏸  Training stopped at a checkpoint in {} (Spot interruption or a signal).\nResume with:\n  {}",
+        checkpoints.display(),
+        quoted.join(" ")
+    );
+    if s3_backup {
+        println!("On a new instance, the same command first restores the checkpoints from S3.");
+    }
+    std::process::exit(lemmata::finetune::EXIT_INTERRUPTED);
+}
+
+fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
+    use lemmata::cli::ClimbCommands as C;
+    use lemmata::engine::climb;
+    match args.action {
+        C::Init {
+            split_dir,
+            schema,
+            out,
+            candidates,
+            force,
+        } => {
+            let opts = climb::InitOptions {
+                split_dir,
+                schema,
+                out,
+                candidates,
+                force,
+            };
+            println!("{}", climb::init(&opts)?);
+            println!(
+                "Edit it, then: lemmata climb run --plan {} --budget-usd 10",
+                opts.out.display()
+            );
+        }
+        C::Run {
+            plan,
+            budget_usd,
+            max_hours,
+            resume,
+            cpu,
+            smoke_test,
+        } => {
+            let opts = climb::RunOptions {
+                plan,
+                budget_usd,
+                max_hours,
+                resume,
+                cpu,
+                smoke_test,
+            };
+            match climb::run(&opts)? {
+                climb::ClimbOutcome::Done => println!(
+                    "\n✅ Every stage ran. Next: lemmata climb board --pareto, then lemmata climb finalize --test <split-dir>/test.jsonl"
+                ),
+                climb::ClimbOutcome::Stopped(why) => {
+                    println!("\n⏹  {why} Raise the cap and run again with --resume to go on.")
+                }
+                climb::ClimbOutcome::Interrupted { checkpoints } => {
+                    exit_interrupted(&checkpoints, false)
+                }
+            }
+        }
+        C::Board {
+            ledger,
+            sort,
+            pareto,
+            format,
+            slice_by,
+            plan,
+        } => {
+            use lemmata::engine::ledger as l;
+            let records = l::board_rows(l::read(&ledger)?, sort, pareto);
+            match format {
+                ExperimentFormat::Json => println!("{}", serde_json::to_string_pretty(&records)?),
+                ExperimentFormat::Md => print!("{}", l::board_markdown(&records)),
+                ExperimentFormat::Table => println!("{}", l::board_table(&records)),
+            }
+            if let Some(by) = slice_by {
+                let by = by
+                    .parse::<lemmata::engine::SliceBy>()
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                climb::slice_champion(&plan, &by)?;
+            }
+        }
+        C::Diff {
+            run_a,
+            run_b,
+            plan,
+            format,
+        } => {
+            let (report, fixed) = climb::diff(&plan, &run_a, &run_b)?;
+            match format {
+                ExperimentFormat::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({"diff": report, "newly_fixed": fixed})
+                    )?
+                ),
+                ExperimentFormat::Md => {
+                    print!("{}", PairedExperimentRunner::format_markdown(&report))
+                }
+                ExperimentFormat::Table => {
+                    print!("{}", PairedExperimentRunner::format_table(&report))
+                }
+            }
+            if format != ExperimentFormat::Json && !fixed.is_empty() {
+                println!("\n✅ Newly right with {run_b} (wrong with {run_a}):");
+                for c in &fixed {
+                    println!(
+                        "  {} {}: {} (was {}) {}",
+                        c.item_id, c.question_id, c.truth, c.candidate_pred, c.snippet
+                    );
+                }
+            }
+        }
+        C::Finalize {
+            test,
+            run,
+            champion: _,
+            plan,
+            force,
+            format,
+        } => {
+            let (report, rec) = climb::finalize(&plan, &test, run.as_deref(), force)?;
+            match format {
+                ExperimentFormat::Json => {
+                    println!("{}", PairedExperimentRunner::format_json(&report)?)
+                }
+                ExperimentFormat::Md => {
+                    print!("{}", PairedExperimentRunner::format_markdown(&report))
+                }
+                ExperimentFormat::Table => {
+                    print!("{}", PairedExperimentRunner::format_table(&report))
+                }
+            }
+            eprintln!(
+                "📒 Recorded {} for {} on {}: the test split is spent for this run",
+                rec.run_id,
+                rec.parent_run_id.as_deref().unwrap_or_default(),
+                test.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn handle_finetune(args: FinetuneArgs, max_len: Option<u32>) -> Result<()> {

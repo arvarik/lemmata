@@ -620,6 +620,29 @@ lemmata experiment --base english --candidate runs/ft_latest/artifacts --split-d
   --trajectory-format turns --preprocessor ./redact.py
 ```
 
+### 25. Hill-Climbing and the Run Ledger (`lemmata climb`)
+Each successful `finetune run`, `probe fit`, `ensemble --fit-weights`, `defer fit`, and `climb` candidate appends one JSON line to `runs/ledger.jsonl` (`--ledger <path>` for another file, `--no-ledger` for none). A record holds the run id, kind, model spec, settings, the split it was scored on and that file's SHA-256, val metrics (accuracy, macro-F1, NLL, ECE, AURC, p50/p95 latency), the cascade cost, and for a fine-tune the GPU, wall time, and training cost. Appends take a file lock, so parallel runs never interleave lines.
+
+Costs use `--gpu-hourly-usd` (env `LEMMATA_GPU_HOURLY_USD`, default $0.805, an AWS g6.xlarge on demand):
+- System 1 per 1k items: `avg_latency_secs * gpu_hourly / 3600 * 1000` (20 ms an item on the L4: $0.0045).
+- System 2 per 1k items: `deferral_rate * 1000 * cost_per_call` (`defer fit --system2-cost`).
+- Per 1k correct: `(S1 + S2) / (coverage * kept_accuracy + (1 - coverage) * system2_accuracy)`.
+- Training: `wall_secs / 3600 * gpu_hourly`.
+
+The test split never steers a climb. Before anything runs, `climb init`, `run`, and `diff` refuse a val or cal file with the test split's SHA-256 in `dataset_manifest.json`, val or cal rows that also occur in test, and a plan that names `test.jsonl`. Candidates are scored on val and calibrated on cal. The ledger takes test-split results only from `climb finalize`, which scores a run on test once (again only with `--force`).
+
+```bash
+# A starter plan from the installed encoders (add others with --candidate hf:org/encoder),
+# sized to the p95 training text and the GPU
+lemmata climb init --split-dir splits --schema schema/questions.json
+# Baselines, fine-tunes, recipes on the best two, and deferral policies on the champion.
+# Stops cleanly before a fine-tune that would pass the budget; --resume skips what the ledger has
+lemmata climb run --plan climb.json --budget-usd 10 --max-hours 2
+lemmata climb board --pareto --format md          # runs no other run beats on accuracy, $/1k correct, and p95
+lemmata climb diff <run_a> <run_b>                # paired flips, McNemar, and bootstrap CIs on val
+lemmata climb finalize --test splits/test.jsonl   # the champion on test, once, recorded as climb_final
+```
+
 ## 📄 License
 
 Apache License 2.0.

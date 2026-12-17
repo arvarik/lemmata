@@ -1,0 +1,1083 @@
+//! `lemmata climb`: hill-climbing on the val split. A plan lists candidates by stage; `run`
+//! scores each one on val (calibrated on cal) and records it in the run ledger; `board` and
+//! `diff` compare the runs; `finalize` scores the winner on the test split, once. Nothing here
+//! tunes on test: a plan whose val or cal split is test, or shares rows with it, is refused.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::cli::FinetuneRunArgs;
+use crate::datasource::DataItem;
+use crate::engine::calibrate::CalibrationTuner;
+use crate::engine::cascade::CascadeRouter;
+use crate::engine::classifier::{ClassifierConfig, LayaClassifier};
+use crate::engine::dataset::{
+    DatasetVerifier, DatasetVerifyConfig, TrainedInputsFilter, file_sha256_hex, read_dataset_items,
+};
+use crate::engine::ledger::{self, BoardSort, LedgerCascade, LedgerMetrics, LedgerRecord, Rates};
+use crate::engine::model_calibration::apply_persisted_calibration;
+use crate::engine::paired_eval::{
+    ExperimentParticipant, PairedExperimentConfig, PairedExperimentReport, PairedExperimentRunner,
+    RegressionCase,
+};
+use crate::engine::slicing::{SliceBy, evaluate_slices, print_slice_report};
+use crate::engine::stats::{StatsEngine, SystemStatsReport};
+use crate::model::{Checkpoint, ModelSpec, Question};
+
+/// The plan format `climb init` writes.
+pub const PLAN_VERSION: u32 = 1;
+/// Training time assumed for a fine-tune with nothing like it in the ledger: one GPU hour.
+pub const DEFAULT_TRAIN_SECS: f64 = 3600.0;
+/// Confidence of the deferral fits in a plan's `defer_targets`, as `defer fit`'s default.
+const DEFER_CONFIDENCE: f64 = 0.95;
+
+/// A climb plan (`climb.json`): stages of candidates, scored on `split_dir`'s val split.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClimbPlan {
+    pub version: u32,
+    pub split_dir: PathBuf,
+    pub schema: PathBuf,
+    #[serde(default = "default_ledger")]
+    pub ledger: PathBuf,
+    #[serde(default)]
+    pub rates: Rates,
+    pub stages: Vec<Stage>,
+}
+
+fn default_ledger() -> PathBuf {
+    PathBuf::from(ledger::LEDGER_FILE)
+}
+
+/// One stage. It runs its `candidates`; with `top_k_from_previous` and `vary`, also each of the
+/// previous stage's best `k` fine-tunes under every combination of `vary`; with
+/// `defer_targets`, a deferral policy on the champion per target accuracy.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Stage {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<Candidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k_from_previous: Option<usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vary: BTreeMap<String, Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ensemble_top_k: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub defer_targets: Vec<f64>,
+}
+
+/// A model to score (`eval`: a `-c` spec) or to fine-tune (`finetune`: `finetune run` options by
+/// long name, e.g. `{"checkpoint": "eurobert", "max_len": 4096, "method": "dora"}`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Candidate {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finetune: Option<Map<String, Value>>,
+}
+
+impl ClimbPlan {
+    /// Read a plan and its schema. A plan that would let the test split steer the climb is
+    /// refused here, before anything runs.
+    pub fn load(path: &Path) -> Result<(Self, BTreeMap<String, Question>)> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("Cannot read the plan {}", path.display()))?;
+        let plan: Self = serde_json::from_str(&text)
+            .with_context(|| format!("{} is not a climb plan", path.display()))?;
+        if plan.version != PLAN_VERSION {
+            bail!(
+                "{} is plan version {}; this lemmata reads version {PLAN_VERSION}",
+                path.display(),
+                plan.version
+            );
+        }
+        let questions = crate::load_questions_from_file(&plan.schema)?;
+        refuse_test_leakage(&text, &plan.split_dir, &questions)?;
+        for c in plan.stages.iter().flat_map(|s| &s.candidates) {
+            match (&c.eval, &c.finetune) {
+                (Some(_), None) => {}
+                (None, Some(map)) => {
+                    finetune_args(map, &plan, Path::new("."))
+                        .with_context(|| format!("Candidate {}", c.id))?;
+                }
+                _ => bail!("Candidate {} needs either `eval` or `finetune`", c.id),
+            }
+        }
+        Ok((plan, questions))
+    }
+
+    fn split(&self, name: &str) -> Option<PathBuf> {
+        Some(self.split_dir.join(format!("{name}.jsonl"))).filter(|p| p.exists())
+    }
+}
+
+/// Refuse a plan that names `test.jsonl`, or whose val or cal split is the test split or shares
+/// rows with it: climbing on those would tune on test.
+pub fn refuse_test_leakage(
+    plan_text: &str,
+    split_dir: &Path,
+    questions: &BTreeMap<String, Question>,
+) -> Result<()> {
+    if plan_text.to_ascii_lowercase().contains("test.jsonl") {
+        bail!(
+            "The plan names test.jsonl. climb tunes on val and cal only; the test split is scored once, by `lemmata climb finalize --test`."
+        );
+    }
+    let test_sha = std::fs::read_to_string(split_dir.join("dataset_manifest.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|m| m["splits"]["test"]["sha256"].as_str().map(str::to_string));
+    let mut held_out = Vec::new();
+    for name in ["val", "cal"] {
+        let path = split_dir.join(format!("{name}.jsonl"));
+        if !path.exists() {
+            continue;
+        }
+        if test_sha.as_deref() == Some(file_sha256_hex(&path)?.as_str()) {
+            bail!(
+                "{} is the test split: its SHA-256 is the test split's in dataset_manifest.json. climb tunes on val and cal only.",
+                path.display()
+            );
+        }
+        held_out.extend(read_dataset_items(&path, questions)?);
+    }
+    let test = split_dir.join("test.jsonl");
+    if test.exists() {
+        let overlap = TrainedInputsFilter::from_items(&read_dataset_items(&test, questions)?)
+            .check_overlap(&held_out);
+        if overlap.has_overlap() {
+            let first = overlap
+                .exact_overlap_ids
+                .iter()
+                .chain(&overlap.normalized_overlap_ids)
+                .next()
+                .map_or("", String::as_str);
+            bail!(
+                "{} val or cal row(s) are also in test.jsonl (e.g. {first}): climbing on them would tune on test. Split again with `lemmata dataset split`.",
+                overlap.total_overlapping_items()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `finetune run`'s arguments, so a candidate's options parse exactly as on the command line.
+#[derive(Parser)]
+#[command(no_binary_name = true)]
+struct FinetuneArgv {
+    #[command(flatten)]
+    run: FinetuneRunArgs,
+    #[arg(long)]
+    max_len: Option<u32>,
+}
+
+/// Options climb sets itself, which a candidate may not.
+const CLIMB_SETS: [&str; 11] = [
+    "split_dir",
+    "splits",
+    "train",
+    "val",
+    "cal",
+    "forbid_test",
+    "schema",
+    "out",
+    "out_dir",
+    "output",
+    "resume",
+];
+
+/// `finetune run` arguments for a candidate's options, on the plan's splits, writing to `out`.
+fn finetune_args(
+    map: &Map<String, Value>,
+    plan: &ClimbPlan,
+    out: &Path,
+) -> Result<(FinetuneRunArgs, Option<u32>)> {
+    let mut argv: Vec<OsString> = vec![
+        "--split-dir".into(),
+        plan.split_dir.clone().into(),
+        "--schema".into(),
+        plan.schema.clone().into(),
+        "--out".into(),
+        out.into(),
+    ];
+    for (k, v) in map {
+        if CLIMB_SETS.contains(&k.as_str()) {
+            bail!("`{k}` is set by climb, not by a candidate");
+        }
+        let flag = format!("--{}", k.replace('_', "-"));
+        match v {
+            Value::Bool(true) => argv.push(flag.into()),
+            Value::Bool(false) | Value::Null => {}
+            Value::String(s) => argv.extend([flag.into(), s.into()]),
+            Value::Number(n) => argv.extend([flag.into(), n.to_string().into()]),
+            other => bail!("`{k}`: {other} is not a single option value"),
+        }
+    }
+    let a = FinetuneArgv::try_parse_from(argv)?;
+    Ok((a.run, a.max_len))
+}
+
+/// A loaded plan with its val and cal items.
+struct Bench {
+    plan: ClimbPlan,
+    questions: BTreeMap<String, Question>,
+    val: Vec<DataItem>,
+    val_sha: String,
+    cal: Option<(Vec<DataItem>, String)>,
+}
+
+impl Bench {
+    fn load(path: &Path) -> Result<Self> {
+        let (plan, questions) = ClimbPlan::load(path)?;
+        let Some(val_path) = plan.split("val") else {
+            bail!(
+                "No val.jsonl in {}: climb scores candidates on it",
+                plan.split_dir.display()
+            );
+        };
+        let cal = match plan.split("cal") {
+            Some(p) => Some((read_dataset_items(&p, &questions)?, file_sha256_hex(&p)?)),
+            None => None,
+        };
+        Ok(Self {
+            val: read_dataset_items(&val_path, &questions)?,
+            val_sha: file_sha256_hex(&val_path)?,
+            plan,
+            questions,
+            cal,
+        })
+    }
+
+    /// The classifier `spec` names: a fine-tune with the calibration it trained with, a stock
+    /// model with temperatures fit on cal.
+    fn classifier(&self, spec: &str) -> Result<LayaClassifier> {
+        let spec = ModelSpec::resolve(spec, None)?;
+        let mut cfg = ClassifierConfig::with_model_spec(&spec);
+        if !spec.is_custom_or_adapted()
+            && let Some((cal, _)) = &self.cal
+        {
+            let (_, fit) =
+                CalibrationTuner::with_model_spec(&spec).fit(cal, &self.questions, "cal")?;
+            apply_persisted_calibration(&mut cfg, &fit);
+        }
+        Ok(LayaClassifier::new(cfg))
+    }
+
+    /// `spec` scored on val.
+    fn score(&self, spec: &str) -> Result<SystemStatsReport> {
+        StatsEngine::new(self.classifier(spec)?)
+            .with_iterations(1)
+            .with_warmup(1)
+            .evaluate(&self.val, &self.questions)
+    }
+
+    /// The most accurate model scored on this val split.
+    fn champion(&self, records: &[LedgerRecord]) -> Option<LedgerRecord> {
+        let mut scored: Vec<LedgerRecord> = records
+            .iter()
+            .filter(|r| {
+                r.split_sha256 == self.val_sha
+                    && matches!(r.kind.as_str(), "climb" | "finetune")
+                    && r.metrics.accuracy.is_some()
+            })
+            .cloned()
+            .collect();
+        ledger::sort_records(&mut scored, BoardSort::Accuracy);
+        scored.into_iter().next()
+    }
+
+    fn record(&self, run_id: &str) -> Result<LedgerRecord> {
+        ledger::read(&self.plan.ledger)?
+            .into_iter()
+            .find(|r| r.run_id == run_id)
+            .with_context(|| format!("No run {run_id} in {}", self.plan.ledger.display()))
+    }
+}
+
+/// `climb init` options.
+pub struct InitOptions {
+    pub split_dir: PathBuf,
+    pub schema: PathBuf,
+    pub out: PathBuf,
+    /// More encoders to fine-tune (and score, when they have a task head).
+    pub candidates: Vec<String>,
+    pub force: bool,
+}
+
+/// Stock encoders by the name `-c` takes, and whether a starter plan fine-tunes them.
+const ENCODERS: [(Checkpoint, &str, bool); 8] = [
+    (Checkpoint::English, "english", false),
+    (Checkpoint::Multilingual, "multilingual", false),
+    (Checkpoint::TypedDecisions, "typed-decisions", true),
+    (Checkpoint::ModernBertZeroShot, "modernbert-zeroshot", false),
+    (Checkpoint::DebertaV3ZeroShot, "deberta-v3", true),
+    (Checkpoint::ModernBertNli, "modernbert-nli", true),
+    (Checkpoint::EuroBert, "eurobert", true),
+    (Checkpoint::NeoBert, "neobert", false),
+];
+
+/// `climb init`: write a starter plan, and say what is in it. Stage 0 scores the installed
+/// encoders zero-shot; stage 1 fine-tunes the strong ones and `--candidate`s at the shortest
+/// `max_len` that holds the p95 training text; stage 2 tries recipes on the best two; stage 3
+/// fits deferral policies on the champion.
+pub fn init(o: &InitOptions) -> Result<String> {
+    if o.out.exists() && !o.force {
+        bail!("{} exists; pass --force to overwrite it", o.out.display());
+    }
+    let questions = crate::load_questions_from_file(&o.schema)?;
+    refuse_test_leakage("", &o.split_dir, &questions)?;
+    let train = o.split_dir.join("train.jsonl");
+    let train = BTreeMap::from([("train".to_string(), read_dataset_items(&train, &questions)?)]);
+    let p95 = DatasetVerifier::verify_splits(
+        &DatasetVerifyConfig::default(),
+        &train,
+        &questions,
+        None,
+        None,
+    )?
+    .tokenizer
+    .state_tokens_p95;
+    let gpu = crate::gpu::gpus().into_iter().next();
+    let batch = gpu
+        .as_ref()
+        .map_or(8, |g| crate::gpu::advise(g).train_batch_size);
+
+    let mut specs: Vec<(String, bool)> = ENCODERS
+        .iter()
+        .filter(|(c, _, _)| crate::model::native::native_available(*c))
+        .map(|&(_, name, tune)| (name.to_string(), tune))
+        .collect();
+    for c in &o.candidates {
+        match specs.iter_mut().find(|(s, _)| s == c) {
+            Some(s) => s.1 = true,
+            None => specs.push((c.clone(), true)),
+        }
+    }
+    let (mut baselines, mut finetunes) = (Vec::new(), Vec::new());
+    for (spec, tune) in &specs {
+        if ModelSpec::resolve(spec, None).is_ok() {
+            baselines.push(Candidate {
+                id: format!("zs_{}", slug(spec)),
+                eval: Some(spec.clone()),
+                finetune: None,
+            });
+        }
+        if *tune {
+            let located = ModelSpec::locate(spec, None)?;
+            let limit = located.family.context_window().min(
+                crate::finetune::position_limit(&located.base_weights_dir()).unwrap_or(usize::MAX),
+            );
+            finetunes.push(sized(spec, limit, p95, batch));
+        }
+    }
+    if baselines.is_empty() && finetunes.is_empty() {
+        bail!(
+            "No encoders installed to climb with. Download one (`lemmata download eurobert`) or name one with --candidate"
+        );
+    }
+    let summary = format!(
+        "📝 Wrote {}: {} zero-shot baselines and {} fine-tunes, sized for a p95 of {p95} tokens, batch {batch} on {}",
+        o.out.display(),
+        baselines.len(),
+        finetunes.len(),
+        gpu.as_ref().map_or("the CPU", |g| g.name.as_str())
+    );
+    let plan = ClimbPlan {
+        version: PLAN_VERSION,
+        split_dir: o.split_dir.clone(),
+        schema: o.schema.clone(),
+        ledger: default_ledger(),
+        rates: Rates::default(),
+        stages: vec![
+            Stage {
+                name: "baselines".into(),
+                candidates: baselines,
+                ..Stage::default()
+            },
+            Stage {
+                name: "backbone_x_context".into(),
+                candidates: finetunes,
+                ..Stage::default()
+            },
+            Stage {
+                name: "recipe".into(),
+                top_k_from_previous: Some(2),
+                vary: BTreeMap::from([
+                    ("method".into(), vec![json!("lora"), json!("dora")]),
+                    ("rank".into(), vec![json!(8), json!(16)]),
+                ]),
+                ..Stage::default()
+            },
+            Stage {
+                name: "ensemble_and_defer".into(),
+                ensemble_top_k: Some(3),
+                defer_targets: vec![0.90, 0.95, 0.98],
+                ..Stage::default()
+            },
+        ],
+    };
+    if let Some(dir) = o.out.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&o.out, serde_json::to_string_pretty(&plan)? + "\n")?;
+    Ok(summary)
+}
+
+/// `hf:org/Name-v2` or `models/name` → `name_v2`.
+fn slug(spec: &str) -> String {
+    spec.rsplit(['/', ':'])
+        .next()
+        .unwrap_or(spec)
+        .to_lowercase()
+        .replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+}
+
+/// A stage-1 fine-tune of `spec`: the shortest `max_len` that holds the p95 text, up to `limit`
+/// tokens; head-tail chunking when even that cuts it; a batch that fits the GPU at that length.
+fn sized(spec: &str, limit: usize, p95: usize, batch: usize) -> Candidate {
+    let max_len = [512, 1024, 2048, 4096, 8192]
+        .into_iter()
+        .find(|&l| l >= p95)
+        .unwrap_or(8192)
+        .min(limit);
+    let cut = p95 > max_len;
+    let batch_size = (batch * 512 / max_len).max(1);
+    let len = if max_len >= 1024 {
+        format!("{}k", max_len / 1024)
+    } else {
+        max_len.to_string()
+    };
+    let finetune = json!({
+        "checkpoint": spec,
+        "max_len": max_len,
+        "chunk_strategy": if cut { "head-tail" } else { "truncate-prefix" },
+        "class_weights": "auto",
+        "method": "lora",
+        "rank": 16,
+        "batch_size": batch_size,
+        "grad_accum": (batch * 2 / batch_size).max(1),
+    });
+    Candidate {
+        id: format!("{}_{}{len}", slug(spec), if cut { "ht" } else { "tp" }),
+        eval: None,
+        finetune: finetune.as_object().cloned(),
+    }
+}
+
+/// `climb run` options.
+pub struct RunOptions {
+    pub plan: PathBuf,
+    pub budget_usd: Option<f64>,
+    pub max_hours: Option<f64>,
+    pub resume: bool,
+    pub cpu: bool,
+    pub smoke_test: bool,
+}
+
+/// How `climb run` ended.
+pub enum ClimbOutcome {
+    /// Every stage ran.
+    Done,
+    /// Stopped cleanly before a candidate, by `--budget-usd` or `--max-hours`.
+    Stopped(String),
+    /// Training stopped at a checkpoint (a Spot interruption or a signal); `--resume` goes on.
+    Interrupted { checkpoints: PathBuf },
+}
+
+/// `climb run`: each stage's candidates in order, skipping those the ledger has.
+pub fn run(opts: &RunOptions) -> Result<ClimbOutcome> {
+    let b = Bench::load(&opts.plan)?;
+    let plan = &b.plan;
+    // A result depends on the candidate, the splits, the schema, and smoke-test training.
+    let sha = |name: &str| plan.split(name).map(|p| file_sha256_hex(&p)).transpose();
+    let inputs = json!({
+        "train": sha("train")?,
+        "val": sha("val")?,
+        "cal": sha("cal")?,
+        "schema": file_sha256_hex(&plan.schema)?,
+        "smoke_test": opts.smoke_test,
+    });
+    let key = |c: &Candidate| ledger::content_id(&c.id, &(c, &inputs));
+    if !opts.resume {
+        let records = ledger::read(&plan.ledger)?;
+        let done = plan
+            .stages
+            .iter()
+            .flat_map(|s| &s.candidates)
+            .filter(|c| records.iter().any(|r| r.run_id == key(c)))
+            .count();
+        if done > 0 {
+            bail!(
+                "{done} of this plan's candidates are already in {}. Pass --resume to skip them and go on.",
+                plan.ledger.display()
+            );
+        }
+    }
+    let started = Instant::now();
+    let (mut keys, mut previous) = (Vec::new(), Vec::new());
+    for stage in &plan.stages {
+        let mut todo: Vec<(Candidate, Option<String>)> =
+            stage.candidates.iter().map(|c| (c.clone(), None)).collect();
+        if let Some(k) = stage.top_k_from_previous {
+            let records = ledger::read(&plan.ledger)?;
+            todo.extend(refinements(&records, &previous, k, &stage.vary));
+        }
+        let mut stage_keys = Vec::new();
+        for (cand, parent) in todo {
+            let run_id = key(&cand);
+            stage_keys.push(run_id.clone());
+            keys.push(run_id.clone());
+            let records = ledger::read(&plan.ledger)?;
+            if records.iter().any(|r| r.run_id == run_id) {
+                println!("⏭  {}: already in the ledger", cand.id);
+                continue;
+            }
+            if let Some(why) = stop_reason(&b, opts, &cand, &records, &keys, started) {
+                return Ok(ClimbOutcome::Stopped(why));
+            }
+            println!("\n==> {}: {}", stage.name, cand.id);
+            let rec = match run_candidate(&b, opts, &cand, &run_id, parent, &stage.name)? {
+                ControlFlow::Continue(rec) => rec,
+                ControlFlow::Break(checkpoints) => {
+                    return Ok(ClimbOutcome::Interrupted { checkpoints });
+                }
+            };
+            let champion = b.champion(&records);
+            ledger::append(&plan.ledger, &rec)?;
+            println!("{}", delta_line(&cand.id, &rec, champion.as_ref()));
+            crate::model::native::release_models();
+        }
+        if let Some(k) = stage.ensemble_top_k {
+            println!(
+                "ℹ️  {}: climb does not build ensembles of the top {k} yet; fit one with `lemmata ensemble --fit-weights`",
+                stage.name
+            );
+        }
+        for &target in &stage.defer_targets {
+            if let Some(why) = defer_on_champion(&b, opts, target, started)? {
+                return Ok(ClimbOutcome::Stopped(why));
+            }
+        }
+        previous = stage_keys;
+    }
+    Ok(ClimbOutcome::Done)
+}
+
+/// Each of the best `k` fine-tunes among `previous` under every combination of `vary` that
+/// changes it, with its parent's run id.
+fn refinements(
+    records: &[LedgerRecord],
+    previous: &[String],
+    k: usize,
+    vary: &BTreeMap<String, Vec<Value>>,
+) -> Vec<(Candidate, Option<String>)> {
+    let mut combos: Vec<Vec<(&String, &Value)>> = vec![Vec::new()];
+    for (key, values) in vary {
+        combos = combos
+            .into_iter()
+            .flat_map(|c| {
+                values.iter().map(move |v| {
+                    let mut c = c.clone();
+                    c.push((key, v));
+                    c
+                })
+            })
+            .collect();
+    }
+    let mut parents: Vec<LedgerRecord> = records
+        .iter()
+        .filter(|r| r.kind == "finetune" && previous.contains(&r.run_id))
+        .cloned()
+        .collect();
+    ledger::sort_records(&mut parents, BoardSort::Accuracy);
+    let mut out = Vec::new();
+    for p in parents.iter().take(k) {
+        let Ok(Candidate {
+            id,
+            finetune: Some(map),
+            ..
+        }) = serde_json::from_value(p.config["candidate"].clone())
+        else {
+            continue;
+        };
+        for combo in &combos {
+            let (mut m, mut child) = (map.clone(), id.clone());
+            for (key, v) in combo {
+                m.insert((*key).clone(), (*v).clone());
+                let v = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+                child.push_str(&format!("_{key}-{v}"));
+            }
+            if m != map {
+                let c = Candidate {
+                    id: child,
+                    eval: None,
+                    finetune: Some(m),
+                };
+                out.push((c, Some(p.run_id.clone())));
+            }
+        }
+    }
+    out
+}
+
+/// Why `cand` must not start: its estimated training cost would take this plan's spend past
+/// `--budget-usd`, or its estimated time would run past `--max-hours`.
+fn stop_reason(
+    b: &Bench,
+    opts: &RunOptions,
+    cand: &Candidate,
+    records: &[LedgerRecord],
+    keys: &[String],
+    started: Instant,
+) -> Option<String> {
+    let est_secs = cand
+        .finetune
+        .as_ref()
+        .map_or(0.0, |m| estimate_secs(m, records, opts.smoke_test));
+    if let Some(budget) = opts.budget_usd {
+        let spent: f64 = records
+            .iter()
+            .filter(|r| keys.contains(&r.run_id))
+            .filter_map(|r| r.training.as_ref())
+            .map(|t| t.estimated_train_cost_usd)
+            .sum();
+        let est = ledger::training_cost_usd(est_secs, &b.plan.rates);
+        if spent + est > budget {
+            return Some(format!(
+                "Stopped before {}: ${spent:.4} spent + ${est:.4} estimated would pass --budget-usd {budget}.",
+                cand.id
+            ));
+        }
+    }
+    if let Some(hours) = opts.max_hours {
+        let elapsed = started.elapsed().as_secs_f64();
+        if elapsed + est_secs > hours * 3600.0 {
+            return Some(format!(
+                "Stopped before {}: {:.2} h elapsed + {:.2} h estimated would pass --max-hours {hours}.",
+                cand.id,
+                elapsed / 3600.0,
+                est_secs / 3600.0
+            ));
+        }
+    }
+    None
+}
+
+/// Seconds a fine-tune will train: the longest fine-tune like it in the ledger (same checkpoint,
+/// `max_len`, and smoke test), else [`DEFAULT_TRAIN_SECS`].
+fn estimate_secs(map: &Map<String, Value>, records: &[LedgerRecord], smoke_test: bool) -> f64 {
+    records
+        .iter()
+        .filter(|r| {
+            let f = &r.config["candidate"]["finetune"];
+            let same = |k: &str| map.get(k).unwrap_or(&Value::Null) == &f[k];
+            r.kind == "finetune"
+                && r.config["smoke_test"].as_bool().unwrap_or(false) == smoke_test
+                && same("checkpoint")
+                && same("max_len")
+        })
+        .filter_map(|r| r.training.as_ref().map(|t| t.wall_secs))
+        .reduce(f64::max)
+        .unwrap_or(DEFAULT_TRAIN_SECS)
+}
+
+/// Score an eval candidate, or train a fine-tune through `finetune run`'s code and score it.
+/// `Break` carries the checkpoints of training that was interrupted.
+fn run_candidate(
+    b: &Bench,
+    opts: &RunOptions,
+    cand: &Candidate,
+    run_id: &str,
+    parent: Option<String>,
+    stage: &str,
+) -> Result<ControlFlow<PathBuf, LedgerRecord>> {
+    let r = &b.plan.rates;
+    let mut rec = if let Some(spec) = &cand.eval {
+        LedgerRecord::new("climb", run_id, spec.as_str()).with_report(&b.score(spec)?, r)
+    } else {
+        let map = cand
+            .finetune
+            .as_ref()
+            .context("checked by ClimbPlan::load")?;
+        let out = b
+            .plan
+            .ledger
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join("climb")
+            .join(run_id);
+        let (mut args, max_len) = finetune_args(map, &b.plan, &out)?;
+        args.resume = opts.resume;
+        args.cpu |= opts.cpu;
+        args.smoke_test |= opts.smoke_test;
+        let (artifacts, report) = match crate::finetune::run_from_args(&args, max_len)? {
+            crate::finetune::RunOutcome::Trained { artifacts, report } => (artifacts, report),
+            crate::finetune::RunOutcome::Interrupted { checkpoints } => {
+                return Ok(ControlFlow::Break(checkpoints));
+            }
+        };
+        let spec = format!("{}+{}", args.prepare.checkpoint.trim(), artifacts.display());
+        let mut rec = LedgerRecord::from_finetune(run_id, &spec, &artifacts, r)?
+            .with_report(&b.score(&spec)?, r);
+        rec.locked_test_verified_clean =
+            report.row_leakage_checked && report.leaked_item_ids.is_empty();
+        if opts.smoke_test {
+            rec.config["smoke_test"] = json!(true);
+        }
+        rec
+    };
+    rec.parent_run_id = parent;
+    rec.split_sha256 = b.val_sha.clone();
+    rec.config["stage"] = json!(stage);
+    rec.config["candidate"] = serde_json::to_value(cand)?;
+    Ok(ControlFlow::Continue(rec))
+}
+
+/// `id`'s val accuracy against the champion before it.
+fn delta_line(id: &str, rec: &LedgerRecord, champion: Option<&LedgerRecord>) -> String {
+    let acc = rec.metrics.accuracy.unwrap_or(0.0);
+    match champion.and_then(|c| Some((c, c.metrics.accuracy?))) {
+        Some((c, best)) if acc > best => format!(
+            "🏆 {id}: val accuracy {:.1}%, the new champion ({:+.1} pts over {})",
+            acc * 100.0,
+            (acc - best) * 100.0,
+            c.run_id
+        ),
+        Some((c, best)) => format!(
+            "   {id}: val accuracy {:.1}% ({:+.1} pts against the champion {}, {:.1}%)",
+            acc * 100.0,
+            (acc - best) * 100.0,
+            c.run_id,
+            best * 100.0
+        ),
+        None => format!(
+            "🏆 {id}: val accuracy {:.1}%, the first champion",
+            acc * 100.0
+        ),
+    }
+}
+
+/// Stage 3: a deferral policy for the champion at `target` accuracy, fit on cal (on val without
+/// one). Returns why to stop, past `--max-hours`.
+fn defer_on_champion(
+    b: &Bench,
+    opts: &RunOptions,
+    target: f64,
+    started: Instant,
+) -> Result<Option<String>> {
+    let records = ledger::read(&b.plan.ledger)?;
+    let Some(champ) = b.champion(&records) else {
+        println!("ℹ️  No champion on val yet to fit a deferral policy for");
+        return Ok(None);
+    };
+    let (items, split, sha) = match &b.cal {
+        Some((cal, sha)) => (cal, "cal", sha),
+        None => (&b.val, "val", &b.val_sha),
+    };
+    let id = format!("defer{:.0}", target * 100.0);
+    let run_id = ledger::content_id(&id, &(&champ.run_id, target, &b.plan.rates, sha));
+    if records.iter().any(|r| r.run_id == run_id) {
+        println!("⏭  {id}: already in the ledger");
+        return Ok(None);
+    }
+    if let Some(h) = opts.max_hours
+        && started.elapsed().as_secs_f64() > h * 3600.0
+    {
+        return Ok(Some(format!("Stopped before {id}: past --max-hours {h}.")));
+    }
+    let fit = CascadeRouter::fit(
+        items,
+        &b.questions,
+        &b.classifier(&champ.model_spec)?,
+        target,
+        DEFER_CONFIDENCE,
+        b.plan.rates.system2_cost_per_call_usd,
+    )?;
+    match LedgerRecord::from_defer(&fit, &champ.model_spec, &b.plan.rates) {
+        Some(mut rec) => {
+            rec.run_id = run_id;
+            rec.parent_run_id = Some(champ.run_id.clone());
+            (rec.split_eval, rec.split_sha256) = (split.into(), sha.clone());
+            ledger::append(&b.plan.ledger, &rec)?;
+            let c = rec
+                .cascade
+                .as_ref()
+                .context("from_defer sets the cascade")?;
+            println!(
+                "✅ {id} on {}: {:.0}% target, {:.1}% kept by System 1, ${:.4} per 1k correct",
+                champ.run_id,
+                target * 100.0,
+                c.coverage_s1 * 100.0,
+                c.cost_per_1k_correct_usd
+            );
+        }
+        None => println!(
+            "   {id} on {}: no threshold reaches {:.0}% accuracy at {:.0}% confidence on {} labelled {split} items",
+            champ.run_id,
+            target * 100.0,
+            DEFER_CONFIDENCE * 100.0,
+            fit.labelled_items
+        ),
+    }
+    Ok(None)
+}
+
+/// `climb board --slice-by`: the val champion's accuracy and calibration per slice.
+pub fn slice_champion(plan: &Path, by: &SliceBy) -> Result<()> {
+    let b = Bench::load(plan)?;
+    let champ = b
+        .champion(&ledger::read(&b.plan.ledger)?)
+        .context("No run scored on this plan's val split yet")?;
+    println!("\n🔎 The champion {} on val, by slice", champ.run_id);
+    let slices = evaluate_slices(&b.classifier(&champ.model_spec)?, &b.val, &b.questions, by)?;
+    print_slice_report(&slices);
+    Ok(())
+}
+
+/// `climb diff`: run `a` against run `b` on val, paired, and the items `b` newly gets right.
+pub fn diff(
+    plan: &Path,
+    a: &str,
+    b_id: &str,
+) -> Result<(PairedExperimentReport, Vec<RegressionCase>)> {
+    let b = Bench::load(plan)?;
+    let (ra, rb) = (b.record(a)?, b.record(b_id)?);
+    let (ca, cb) = (b.classifier(&ra.model_spec)?, b.classifier(&rb.model_spec)?);
+    let res_a = ca.classify_batch(&b.val, &b.questions)?;
+    crate::model::native::release_models();
+    let res_b = cb.classify_batch(&b.val, &b.questions)?;
+    let cfg = PairedExperimentConfig::default();
+    let report = PairedExperimentRunner::evaluate_precomputed_pair(
+        &cfg,
+        &ra.run_id,
+        &rb.run_id,
+        ca.config(),
+        cb.config(),
+        &res_a,
+        &res_b,
+        &b.val,
+        None,
+        &b.questions,
+    )?;
+    // The other way round, `b`'s regressions are the items it fixed.
+    let fixed = PairedExperimentRunner::evaluate_precomputed_pair(
+        &cfg,
+        &rb.run_id,
+        &ra.run_id,
+        cb.config(),
+        ca.config(),
+        &res_b,
+        &res_a,
+        &b.val,
+        None,
+        &b.questions,
+    )?
+    .primary
+    .top_regressions;
+    Ok((report, fixed))
+}
+
+/// `climb finalize`: the champion (or `run`) against the best other zero-shot baseline on the
+/// test split, with `experiment`'s provenance checks, recorded as `climb_final`. Once per run
+/// and test split, unless `force`.
+pub fn finalize(
+    plan: &Path,
+    test: &Path,
+    run: Option<&str>,
+    force: bool,
+) -> Result<(PairedExperimentReport, LedgerRecord)> {
+    let b = Bench::load(plan)?;
+    let records = ledger::read(&b.plan.ledger)?;
+    let target = match run {
+        Some(id) => b.record(id)?,
+        None => b
+            .champion(&records)
+            .context("No run scored on this plan's val split yet: `lemmata climb run` first")?,
+    };
+    let test_sha = file_sha256_hex(test)?;
+    let finals: Vec<&LedgerRecord> = records
+        .iter()
+        .filter(|r| {
+            r.kind == "climb_final"
+                && r.parent_run_id.as_deref() == Some(target.run_id.as_str())
+                && r.split_sha256 == test_sha
+        })
+        .collect();
+    if let Some(prev) = finals.first()
+        && !force
+    {
+        bail!(
+            "{} was already scored on this test split ({} at {}). Scoring it again makes test a split you choose by; pass --force if you must.",
+            target.run_id,
+            prev.run_id,
+            prev.timestamp_utc
+        );
+    }
+    let mut baselines: Vec<LedgerRecord> = records
+        .iter()
+        .filter(|r| {
+            r.kind == "climb"
+                && r.split_sha256 == b.val_sha
+                && r.run_id != target.run_id
+                && r.metrics.accuracy.is_some()
+        })
+        .cloned()
+        .collect();
+    ledger::sort_records(&mut baselines, BoardSort::Accuracy);
+    let base = baselines
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| target.clone());
+    let participant = |r: &LedgerRecord| -> Result<ExperimentParticipant> {
+        let p = ExperimentParticipant::new(r.run_id.clone(), b.classifier(&r.model_spec)?);
+        Ok(match &r.artifact_dir {
+            Some(dir) => p.with_artifact_dir(dir),
+            None => p,
+        })
+    };
+    let manifest = Some(b.plan.split_dir.join("dataset_manifest.json")).filter(|p| p.exists());
+    let report = PairedExperimentRunner::run_paired(
+        &PairedExperimentConfig::default(),
+        &participant(&base)?,
+        &participant(&target)?,
+        &read_dataset_items(test, &b.questions)?,
+        b.cal.as_ref().map(|(c, _)| c.as_slice()),
+        &b.questions,
+        Some(test),
+        manifest.as_deref(),
+    )?;
+    let p = &report.primary;
+    let lat = report.latency.as_ref();
+    let mut rec = LedgerRecord::new(
+        "climb_final",
+        ledger::content_id("final", &(&target.run_id, &test_sha, finals.len())),
+        target.model_spec.clone(),
+    );
+    rec.parent_run_id = Some(target.run_id.clone());
+    rec.split_eval = "test".into();
+    rec.split_sha256 = test_sha;
+    rec.metrics = LedgerMetrics {
+        accuracy: Some(p.accuracy.candidate),
+        macro_f1: p.macro_f1.as_ref().map(|m| m.candidate),
+        nll: Some(p.nll.candidate),
+        ece: Some(p.ece.candidate),
+        aurc: Some(p.aurc.candidate),
+        p50_ms: lat.map(|l| l.candidate_p50_ms),
+        p95_ms: lat.map(|l| l.candidate_p95_ms),
+    };
+    rec.cascade = lat
+        .filter(|l| l.candidate_items_per_sec > 0.0)
+        .and_then(|l| {
+            LedgerCascade::keep_all(
+                1.0 / l.candidate_items_per_sec,
+                p.accuracy.candidate,
+                &b.plan.rates,
+            )
+        });
+    rec.config = json!({
+        "base": base.run_id,
+        "regime": report.active_regime,
+        "verdict": report.verdict,
+        "accuracy_delta": p.accuracy.delta,
+    });
+    rec.artifact_dir = target.artifact_dir.clone();
+    rec.locked_test_verified_clean =
+        report.provenance.verified && !report.provenance.leakage_detected;
+    ledger::append(&b.plan.ledger, &rec)?;
+    Ok((report, rec))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A climb fine-tune record of `id` with `finetune` options, as `run_candidate` writes it.
+    fn finetune(id: &str, run_id: &str, acc: f64, wall_secs: f64, options: Value) -> LedgerRecord {
+        let mut r = LedgerRecord::new("finetune", run_id, "eurobert");
+        r.metrics.accuracy = Some(acc);
+        r.training = Some(ledger::LedgerTraining {
+            gpu_name: "NVIDIA L4".into(),
+            wall_secs,
+            estimated_train_cost_usd: 0.0,
+        });
+        r.config = json!({"candidate": {"id": id, "finetune": options}});
+        r
+    }
+
+    #[test]
+    fn recipes_vary_the_best_fine_tunes_and_skip_what_they_already_are() {
+        let opts = json!({"checkpoint": "eurobert", "max_len": 512, "method": "lora", "rank": 16});
+        let records = [
+            finetune(
+                "eurobert_tp512",
+                "eurobert_tp512_1",
+                0.9,
+                100.0,
+                opts.clone(),
+            ),
+            finetune(
+                "deberta_v3_ht512",
+                "deberta_v3_ht512_1",
+                0.8,
+                100.0,
+                opts.clone(),
+            ),
+            finetune("other_plan", "other_plan_1", 0.99, 100.0, opts),
+        ];
+        let previous = [
+            "eurobert_tp512_1".to_string(),
+            "deberta_v3_ht512_1".to_string(),
+        ];
+        let vary = BTreeMap::from([
+            ("method".to_string(), vec![json!("lora"), json!("dora")]),
+            ("rank".to_string(), vec![json!(8), json!(16)]),
+        ]);
+        let kids = refinements(&records, &previous, 1, &vary);
+        let ids: Vec<&str> = kids.iter().map(|(c, _)| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "eurobert_tp512_method-lora_rank-8",
+                "eurobert_tp512_method-dora_rank-8",
+                "eurobert_tp512_method-dora_rank-16"
+            ]
+        );
+        assert!(
+            kids.iter()
+                .all(|(_, p)| p.as_deref() == Some("eurobert_tp512_1"))
+        );
+        let dora8 = kids[1].0.finetune.as_ref().unwrap();
+        assert_eq!(
+            (dora8["method"].as_str(), dora8["rank"].as_u64()),
+            (Some("dora"), Some(8))
+        );
+        assert_eq!(refinements(&records, &previous, 2, &vary).len(), 6);
+    }
+
+    #[test]
+    fn a_fine_tune_is_estimated_from_the_longest_one_like_it() {
+        let opts = |len: u64| json!({"checkpoint": "eurobert", "max_len": len});
+        let records = [
+            finetune("a", "a_1", 0.9, 300.0, opts(512)),
+            finetune("b", "b_1", 0.9, 500.0, opts(512)),
+            finetune("c", "c_1", 0.9, 900.0, opts(1024)),
+        ];
+        let map = |len: u64| opts(len).as_object().cloned().unwrap();
+        assert_eq!(estimate_secs(&map(512), &records, false), 500.0);
+        assert_eq!(
+            estimate_secs(&map(2048), &records, false),
+            DEFAULT_TRAIN_SECS
+        );
+        // A smoke test says nothing about a real run's time.
+        assert_eq!(estimate_secs(&map(512), &records, true), DEFAULT_TRAIN_SECS);
+    }
+}
