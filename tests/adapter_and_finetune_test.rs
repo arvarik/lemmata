@@ -647,9 +647,16 @@ fn train_py_runs_no_hub_kernels_unless_asked() {
             cmd.env("USE_HUB_KERNELS", v);
         }
         let code = "import os, runpy, sys; runpy.run_path(sys.argv[1]); print(os.environ['USE_HUB_KERNELS'])";
-        let train_py = concat!(env!("CARGO_MANIFEST_DIR"), "/src/finetune/templates/train.py");
+        let train_py = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/finetune/templates/train.py"
+        );
         let out = cmd.args(["-c", code, train_py]).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
     assert_eq!(env_after_import(None), "NO");
@@ -677,12 +684,19 @@ assert refused({"model_type": "modernbert", "attn_implementation": "flash_attent
 assert refused({"model_type": "modernbert", "quantization_config": {"quant_method": "bitsandbytes"}})
 assert refused({"attn_implementation": "kernels-community/flash-attn3"}, "encoder")
 "#;
-    let train_py = concat!(env!("CARGO_MANIFEST_DIR"), "/src/finetune/templates/train.py");
+    let train_py = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/finetune/templates/train.py"
+    );
     let out = Command::new("python3")
         .args(["-c", code, train_py])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

@@ -84,7 +84,11 @@ impl Stage {
         {
             bail!("ensemble_top_k pools 2 to 5 models, not {k}");
         }
-        if let Some(t) = self.defer_targets.iter().find(|t| !(**t > 0.0 && **t < 1.0)) {
+        if let Some(t) = self
+            .defer_targets
+            .iter()
+            .find(|t| !(**t > 0.0 && **t < 1.0))
+        {
             bail!("each of defer_targets must be strictly between 0 and 1, not {t}");
         }
         Ok(())

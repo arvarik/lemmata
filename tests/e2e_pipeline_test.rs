@@ -545,7 +545,10 @@ fn end_to_end_dataset_finetune_adapter_merge_and_paired_experiment_cli() {
         let out = run("3");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{stderr}");
-        assert!(stderr.contains("train.py failed (exit status: 3)"), "{stderr}");
+        assert!(
+            stderr.contains("train.py failed (exit status: 3)"),
+            "{stderr}"
+        );
         // Killed by a signal (the out-of-memory killer sends SIGKILL), it says which.
         let out = run("kill");
         let stderr = String::from_utf8_lossy(&out.stderr);
