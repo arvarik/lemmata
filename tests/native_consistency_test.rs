@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use lemmata::datasource::DataItem;
-use lemmata::engine::LayaClassifier;
+use lemmata::engine::{ClassifierConfig, LayaClassifier};
 use lemmata::model::native::{Backend, native_available, set_backend};
 use lemmata::model::{Checkpoint, ChunkStrategy, DecisionResult, Question};
 
@@ -164,5 +164,40 @@ fn native_answers_do_not_depend_on_how_they_are_computed() {
         }
         lemmata::model::native::release_models();
         eprintln!("{name}: consistent");
+    }
+}
+
+/// Fine-tuning trains only choice questions as multi-label, so multi-label serving leaves score
+/// and yes/no answers as they are.
+#[test]
+fn multi_label_serving_changes_only_choice_answers() {
+    set_backend(Backend::Native);
+    let questions = schema();
+    let nli = [
+        Checkpoint::ModernBertZeroShot,
+        Checkpoint::DebertaV3ZeroShot,
+        Checkpoint::ModernBertNli,
+    ];
+    for ckpt in nli.into_iter().filter(|&c| native_available(c)) {
+        let single = LayaClassifier::with_checkpoint(ckpt);
+        let mut cfg = ClassifierConfig::with_checkpoint(ckpt);
+        cfg.multi_label = true;
+        let multi = LayaClassifier::new(cfg);
+        for t in TEXTS {
+            let (a, b) = (
+                classify(&single, t, &questions),
+                classify(&multi, t, &questions),
+            );
+            for qid in ["urgency", "churn"] {
+                for (label, p) in &a.answers[qid].probabilities {
+                    let q = b.answers[qid].probabilities[label];
+                    assert!(
+                        (p - q).abs() < 1e-9,
+                        "{}/{qid}/{label}: {p} vs {q}",
+                        ckpt.short_name()
+                    );
+                }
+            }
+        }
     }
 }
