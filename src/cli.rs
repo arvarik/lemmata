@@ -227,6 +227,22 @@ pub struct CompletionsArgs {
     pub shell: clap_complete::Shell,
 }
 
+/// Where a successful run is recorded (`runs/ledger.jsonl`), and the GPU price for its costs.
+#[derive(Args, Debug, Clone)]
+pub struct LedgerArgs {
+    /// Run ledger that a successful run appends one JSON line to
+    #[arg(long, default_value = crate::engine::ledger::LEDGER_FILE)]
+    pub ledger: PathBuf,
+
+    /// Do not record this run in the ledger
+    #[arg(long, conflicts_with = "ledger")]
+    pub no_ledger: bool,
+
+    /// GPU price in USD per hour, for the ledger's cost columns (default: AWS g6.xlarge on demand)
+    #[arg(long, env = "LEMMATA_GPU_HOURLY_USD", default_value_t = crate::engine::ledger::DEFAULT_GPU_HOURLY_USD)]
+    pub gpu_hourly_usd: f64,
+}
+
 #[derive(Args, Debug)]
 pub struct DownloadArgs {
     /// Model checkpoint (english, multilingual, typed-decisions, route, modernbert-zeroshot, modernbert-nli, deberta-v3, eurobert, neobert)
@@ -855,6 +871,9 @@ pub struct EnsembleArgs {
     /// Output report as JSON
     #[arg(long)]
     pub json: bool,
+
+    #[command(flatten)]
+    pub ledger: LedgerArgs,
 }
 
 #[derive(Args, Debug)]
@@ -934,6 +953,9 @@ pub struct DeferFitArgs {
     /// Path to a fine-tuned PEFT adapter directory folded at load time
     #[arg(long, value_name = "DIR")]
     pub adapter: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub ledger: LedgerArgs,
 }
 
 #[derive(Args, Debug)]
@@ -1483,6 +1505,9 @@ pub struct ProbeFitArgs {
     /// Path to a fine-tuned PEFT adapter directory folded at load time
     #[arg(long, value_name = "DIR")]
     pub adapter: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub ledger: LedgerArgs,
 }
 
 // ============================================================================
@@ -1836,6 +1861,9 @@ pub struct FinetuneRunArgs {
     /// Copy checkpoints and artifacts to this S3 prefix with the AWS CLI (`s3://bucket/run`)
     #[arg(long)]
     pub s3_backup: Option<String>,
+
+    #[command(flatten)]
+    pub ledger: LedgerArgs,
 }
 
 #[derive(Args, Debug)]

@@ -721,6 +721,53 @@ fn parse_class_weights(
     Ok(weights.into())
 }
 
+/// `finetune prepare` options from its arguments and the global `--max-len`, with the wheels
+/// already chosen.
+pub fn prepare_options(
+    prep: &crate::cli::FinetunePrepareArgs,
+    cuda: CudaBackend,
+    max_len: Option<u32>,
+) -> Result<PrepareOptions> {
+    let model = ModelSpec::locate(&prep.checkpoint, None)?;
+    let method = prep.method.parse::<FinetuneMethod>()?;
+    Ok(PrepareOptions {
+        split_dir: prep.split_dir.clone(),
+        train_file: prep.train.clone(),
+        val_file: prep.val.clone(),
+        cal_file: prep.cal.clone(),
+        forbid_test_file: prep.forbid_test.clone(),
+        schema_path: prep.schema.clone(),
+        model,
+        hf: HfRepo::parse(&prep.checkpoint)?,
+        direct_head: prep.direct_head,
+        method,
+        rank: prep.rank,
+        alpha: prep.alpha,
+        use_rslora: !prep.no_rslora,
+        lora_dropout: prep.lora_dropout,
+        unfreeze_laya_head: prep.unfreeze_laya_head,
+        epochs: prep.epochs,
+        lr: prep.lr,
+        batch_size: prep.batch_size,
+        grad_accum: prep.grad_accum,
+        label_smoothing: prep.label_smoothing,
+        neftune_alpha: prep.neftune_alpha,
+        rdrop_alpha: prep.rdrop_alpha,
+        multi_label: prep.multi_label,
+        max_len: max_len.map(|n| n as usize),
+        head_max_len: prep.head_max_len.map(|n| n as usize),
+        chunk_strategy: prep.chunk_strategy,
+        max_windows: prep.max_windows as usize,
+        class_weights: prep.class_weights.clone(),
+        focal_gamma: prep.focal_gamma,
+        grad_checkpointing: prep.grad_checkpointing.clone(),
+        cuda,
+        seed: prep.seed,
+        create_tar: prep.tar,
+        out_dir: prep.out.clone(),
+    })
+}
+
 /// Validate dataset splits, check zero train/test overlap, and generate a portable GPU bundle.
 pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
     let ckpt = opts.model.family;
@@ -2048,6 +2095,63 @@ pub fn run(opts: &RunOptions) -> Result<RunOutcome> {
         }
         code => bail!("train.py failed (exit {code:?}). Its output is above."),
     }
+}
+
+/// `finetune run`: choose the PyTorch wheels for this host's GPU, prepare the bundle, train it,
+/// and verify the artifact. An artifact that fails verification is an error.
+pub fn run_from_args(
+    run: &crate::cli::FinetuneRunArgs,
+    max_len: Option<u32>,
+) -> Result<RunOutcome> {
+    let prep = &run.prepare;
+    let cuda = match &prep.cuda {
+        Some(c) => c.parse::<CudaBackend>()?,
+        None => {
+            let gpus = crate::gpu::gpus();
+            let wheels = crate::gpu::wheels_for(&gpus);
+            match gpus.first() {
+                Some(g) => println!("==> {} found: {} PyTorch wheels", g.name, wheels.as_str()),
+                None => println!("==> No NVIDIA GPU found: CPU PyTorch wheels"),
+            }
+            wheels
+        }
+    };
+    let mut train_args = Vec::new();
+    for (on, flag) in [
+        (run.resume, "--resume"),
+        (run.smoke_test, "--smoke-test"),
+        (run.cpu, "--cpu"),
+        (run.merge_full, "--merge-full"),
+    ] {
+        if on {
+            train_args.push(flag.to_string());
+        }
+    }
+    if let Some(n) = run.eval_steps {
+        train_args.extend(["--eval-steps".into(), n.to_string()]);
+    }
+    if let Some(n) = run.patience {
+        train_args.extend(["--patience".into(), n.to_string()]);
+    }
+    if let Some(cmd) = &run.on_checkpoint_cmd {
+        train_args.extend(["--on-checkpoint-cmd".into(), cmd.clone()]);
+    }
+    let opts = RunOptions {
+        prepare: prepare_options(prep, cuda, max_len)?,
+        train_args,
+        s3_backup: run.s3_backup.clone(),
+    };
+    let outcome = self::run(&opts)?;
+    if let RunOutcome::Trained { report, .. } = &outcome {
+        print!("{}", format_verification_table(report));
+        if !report.valid {
+            bail!(
+                "Fine-tuning artifact verification failed: {}",
+                report.errors.join("; ")
+            );
+        }
+    }
+    Ok(outcome)
 }
 
 /// `aws s3 sync from to`. A failed copy warns and goes on: the source files are still there.
