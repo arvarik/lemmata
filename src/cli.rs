@@ -2627,7 +2627,8 @@ pub struct TeacherSelectArgs {
     #[arg(long)]
     pub conformal: Option<PathBuf>,
 
-    /// Comma-separated models whose disagreement (mutual information) flags an item
+    /// Comma-separated models, or an ensemble file (`ensemble --export-ensemble`), whose
+    /// disagreement (mutual information) flags an item
     #[arg(long)]
     pub ensemble: Option<String>,
 

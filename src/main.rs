@@ -3772,10 +3772,7 @@ fn handle_teacher(args: lemmata::cli::TeacherArgs) -> Result<()> {
                     model: resolve_model_spec(&a.checkpoint, a.adapter.as_deref())?,
                     policy: a.policy,
                     conformal: a.conformal,
-                    ensemble: match &a.ensemble {
-                        Some(list) => ModelSpec::parse_list(list)?,
-                        None => Vec::new(),
-                    },
+                    ensemble: a.ensemble,
                     ood: a.ood,
                     max_queries: a.max_queries,
                     near_dup_threshold: a.near_dup_threshold,

@@ -32,8 +32,9 @@ pub struct SelectOptions {
     pub policy: Option<PathBuf>,
     /// A `lemmata conformal --json` report, applied to every question, or `{qid: report}`.
     pub conformal: Option<PathBuf>,
-    /// Ensemble members for the mutual-information signal (empty: off).
-    pub ensemble: Vec<ModelSpec>,
+    /// The mutual-information signal's ensemble: an ensemble file (`ensemble --export-ensemble`),
+    /// or comma-separated model specs.
+    pub ensemble: Option<String>,
     /// An [`OodProfile`] JSON file.
     pub ood: Option<PathBuf>,
     pub max_queries: Option<usize>,
@@ -127,9 +128,17 @@ pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
         Some(path) => Some(load_conformal(path, &questions)?),
         None => None,
     };
-    let ensemble = match opts.ensemble.as_slice() {
-        [] => None,
-        members => Some(ConsensusEngine::new(members.to_vec()).evaluate_batch(&pool, &questions)?),
+    let ensemble = match opts.ensemble.as_deref() {
+        None => None,
+        Some(arg) => {
+            let path = Path::new(arg);
+            let engine = if path.is_file() && path.extension().is_some_and(|e| e == "json") {
+                ConsensusEngine::load(path)?
+            } else {
+                ConsensusEngine::new(ModelSpec::parse_list(arg)?)
+            };
+            Some(engine.evaluate_batch(&pool, &questions)?)
+        }
     };
     let ood = match &opts.ood {
         Some(path) => {

@@ -246,6 +246,50 @@ fn select_ranks_dedups_and_excludes_held_out_rows() {
 }
 
 #[test]
+fn select_takes_an_ensemble_file() {
+    let dir = select_fixture("select_ensemble_file");
+    ok(&lemmata(
+        &dir,
+        &[
+            "ensemble",
+            "-c",
+            "english,typed-decisions",
+            "--export-ensemble",
+            "ens.json",
+        ],
+    ));
+    let select = |ensemble: &str, output: &str| {
+        let out = lemmata(
+            &dir,
+            &[
+                "teacher",
+                "select",
+                "--unlabeled",
+                "pool.jsonl",
+                "--split-dir",
+                "splits",
+                "--schema",
+                "schema.json",
+                "--ensemble",
+                ensemble,
+                "--output",
+                output,
+            ],
+        );
+        ok(&out);
+        let summary = read_json(&dir.join(output).with_extension("summary.json"));
+        summary["flagged"]["ensemble_mi"].as_u64().unwrap_or(0)
+    };
+    // The file's own threshold applies: at 0, any disagreement of the mock members flags an item.
+    let mut file = read_json(&dir.join("ens.json"));
+    file["disagreement_threshold"] = json!(0.0);
+    std::fs::write(dir.join("ens.json"), file.to_string()).unwrap();
+    assert!(select("ens.json", "file.jsonl") > 0);
+    // The same members as a list keep the default 0.15, which no mock disagreement passes.
+    assert_eq!(select("english,typed-decisions", "list.jsonl"), 0);
+}
+
+#[test]
 fn select_refuses_a_test_pool_and_teacher_rows_in_held_out_splits() {
     let dir = select_fixture("select_refuse");
     std::fs::copy(
