@@ -315,6 +315,39 @@ impl LedgerRecord {
         Ok(rec)
     }
 
+    /// A `probe refresh` / `teacher refresh` (kind `teacher_refresh`), scored on the split's val:
+    /// the candidate's metrics, and whether it was promoted over the current bundle.
+    pub fn from_refresh(
+        report: &crate::engine::probe::RefreshReport,
+        model_spec: &str,
+        split_dir: &Path,
+        out: &Path,
+    ) -> Result<Self> {
+        let config = serde_json::json!({
+            "promoted": report.promoted,
+            "reason": report.reason,
+            "candidate": report.candidate,
+            "current": report.current,
+            "gold_rows": report.gold_rows,
+            "teacher_rows": report.teacher_rows,
+        });
+        let sha = crate::engine::dataset::file_sha256_hex(&split_dir.join("val.jsonl"))?;
+        let id = content_id("teacher_refresh", &(model_spec, &config, &sha));
+        let mut rec = Self::new("teacher_refresh", id, model_spec);
+        let c = &report.candidate;
+        rec.metrics = LedgerMetrics {
+            accuracy: Some(c.accuracy),
+            macro_f1: Some(c.macro_f1),
+            nll: Some(c.nll),
+            ece: Some(c.ece),
+            ..LedgerMetrics::default()
+        };
+        rec.split_sha256 = sha;
+        rec.config = config;
+        rec.artifact_dir = Some(out.to_path_buf());
+        Ok(rec)
+    }
+
     /// The `defer fit` operating point, or `None` when no threshold was certified. Its accuracy
     /// is the cascade's: kept items as measured, deferred ones at `r.system2_accuracy`.
     pub fn from_defer(fit: &DeferFit, model_spec: &str, r: &Rates) -> Option<Self> {

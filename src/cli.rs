@@ -1652,6 +1652,9 @@ pub struct ProbeRefreshArgs {
     /// Output the report as JSON
     #[arg(long)]
     pub json: bool,
+
+    #[command(flatten)]
+    pub ledger: LedgerArgs,
 }
 
 #[derive(Args, Debug)]
@@ -2586,6 +2589,9 @@ pub enum TeacherCommands {
     Select(TeacherSelectArgs),
     /// Label a queue with a teacher LLM or command, and keep only the answers that pass the gate
     Label(TeacherLabelArgs),
+    /// Tier 1: refit the probe bundle on gold and teacher rows, and promote it only if val does
+    /// not get worse (the same as `probe refresh`)
+    Refresh(ProbeRefreshArgs),
 }
 
 #[derive(Args, Debug)]

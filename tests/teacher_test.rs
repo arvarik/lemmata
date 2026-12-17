@@ -481,11 +481,19 @@ print(json.dumps({"id": "ghost", "ground_truth": {"dept": "billing"}}), flush=Tr
     assert_eq!(rec["model_spec"], json!(source));
     let c = &rec["config"];
     assert_eq!(
-        [&c["round"], &c["items_sent"], &c["accepted"], &c["rejected"]],
+        [
+            &c["round"],
+            &c["items_sent"],
+            &c["accepted"],
+            &c["rejected"]
+        ],
         [&json!(3), &json!(6), &json!(2), &json!(5)]
     );
     assert!((c["cost_usd"].as_f64().unwrap() - 0.06).abs() < 1e-9);
-    assert_eq!((&c["input_tokens"], &c["output_tokens"]), (&json!(600), &json!(60)));
+    assert_eq!(
+        (&c["input_tokens"], &c["output_tokens"]),
+        (&json!(600), &json!(60))
+    );
     assert_eq!(c["audit_accuracy"], Value::Null);
     ok(&lemmata(
         &dir,
@@ -745,7 +753,10 @@ with open("seen.jsonl", "a") as log:
 
     // The two runs that labelled are in the ledger with their audit accuracy; the refused one is not.
     let ledger = read_jsonl(&dir.join("runs/ledger.jsonl"));
-    let audits: Vec<&Value> = ledger.iter().map(|r| &r["config"]["audit_accuracy"]).collect();
+    let audits: Vec<&Value> = ledger
+        .iter()
+        .map(|r| &r["config"]["audit_accuracy"])
+        .collect();
     assert_eq!(audits, [&json!(1.0), &json!(1.0)]);
 }
 

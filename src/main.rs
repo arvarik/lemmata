@@ -2389,6 +2389,7 @@ fn handle_probe_fit(args: lemmata::cli::ProbeFitArgs) -> Result<()> {
 
 fn handle_probe_refresh(args: lemmata::cli::ProbeRefreshArgs) -> Result<()> {
     let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
+    let spec_str = spec_arg(&args.checkpoint, args.adapter.as_deref());
     let opts = lemmata::engine::RefreshOptions {
         questions: load_questions_from_file(&args.schema)?,
         split_dir: args.split_dir,
@@ -2407,6 +2408,8 @@ fn handle_probe_refresh(args: lemmata::cli::ProbeRefreshArgs) -> Result<()> {
         spec,
     };
     let report = lemmata::engine::refresh(&opts)?;
+    let rec = LedgerRecord::from_refresh(&report, &spec_str, &opts.split_dir, &opts.out)?;
+    record_run(&args.ledger, &rec);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
@@ -3810,6 +3813,7 @@ fn handle_teacher(args: lemmata::cli::TeacherArgs) -> Result<()> {
             let rec = LedgerRecord::from_teacher_label(&summary, &a.queue, a.round)?;
             record_run(&a.ledger, &rec);
         }
+        TeacherCommands::Refresh(r) => handle_probe_refresh(r)?,
     }
     Ok(())
 }
