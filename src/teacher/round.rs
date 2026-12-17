@@ -402,6 +402,7 @@ impl Flywheel<'_> {
             ft.smoke_test = a.smoke_test;
             ft.cpu = a.cpu;
             ft.resume = out.join("checkpoints/last/trainer_state.pt").exists();
+            let max_len = tier2_settings(a, &mut ft.prepare, max_len)?;
             let artifacts = match crate::finetune::run_from_args(&ft, max_len)? {
                 RunOutcome::Trained { artifacts, .. } => artifacts,
                 RunOutcome::Interrupted { checkpoints } => {
@@ -574,9 +575,178 @@ pub fn flywheel_table(rounds: &[Round], target: Option<f64>) -> String {
     table.to_string()
 }
 
+/// Tier 2 retrains the way the starting `--adapter` was trained, as its `training_manifest.json`
+/// records: its base when `-c` kept the default `english` (as loading the adapter does), its
+/// chunking and windows, its head settings, and its max length. `--chunk-strategy`,
+/// `--max-windows`, and the global `--max-len` win; without an adapter, fine-tuning's defaults
+/// stay. Returns the max length to train at.
+fn tier2_settings(
+    a: &TeacherRoundArgs,
+    p: &mut crate::cli::FinetunePrepareArgs,
+    mut max_len: Option<u32>,
+) -> Result<Option<u32>> {
+    let start = a
+        .adapter
+        .as_deref()
+        .map(|dir| ModelSpec::locate(&a.checkpoint, Some(dir)))
+        .transpose()?;
+    let manifest = start
+        .as_ref()
+        .and_then(|spec| crate::model::TrainingManifest::load_opt(spec.adapter_dir.as_deref()?));
+    if let (Some(spec), Some(m)) = (&start, manifest) {
+        let base = &m.base_model;
+        if a.checkpoint.trim().eq_ignore_ascii_case("english") {
+            // The base the adapter loads on: a name `-c` takes, unlike the manifest's short one.
+            p.checkpoint = match crate::model::HfRepo::parse(&base.checkpoint_slug) {
+                Ok(Some(hf)) => hf.to_string(),
+                _ => spec.family.repo_id().to_string(),
+            };
+        }
+        if let Some(c) = &m.chunking {
+            p.chunk_strategy = c.strategy;
+            if c.max_windows > 0 {
+                p.max_windows = c.max_windows as u32;
+            }
+        }
+        max_len = max_len.or(base.max_len.map(|n| n as u32));
+        p.direct_head |= base.paradigm == "direct_classifier";
+        if base.paradigm == "laya_joint_decision" {
+            // A head budget at or above a shorter --max-len falls back to the checkpoint's own.
+            p.head_max_len = base
+                .head_max_len
+                .map(|n| n as u32)
+                .filter(|&n| max_len.is_none_or(|len| n < len));
+        }
+    }
+    if let Some(strategy) = a.chunk_strategy {
+        p.chunk_strategy = strategy;
+    }
+    if let Some(n) = a.max_windows {
+        p.max_windows = n;
+    }
+    Ok(max_len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ChunkStrategy;
+    use std::path::Path;
+
+    /// A LoRA adapter whose manifest records training on `multilingual` with head-tail chunking
+    /// at 1024 tokens, 6 windows, and a 200-token head.
+    fn head_tail_adapter() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lemmata_tier2_settings_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = json!({"peft_type": "LORA", "r": 4, "lora_alpha": 8.0});
+        std::fs::write(dir.join("adapter_config.json"), cfg.to_string()).unwrap();
+        // A header-only safetensors file: two empty LoRA tensors.
+        let entry = json!({"dtype": "F32", "shape": [0], "data_offsets": [0, 0]});
+        let header = json!({"layers.0.attn.Wqkv.lora_A.weight": entry,
+            "layers.0.attn.Wqkv.lora_B.weight": entry})
+        .to_string();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header.as_bytes());
+        std::fs::write(dir.join("adapter_model.safetensors"), bytes).unwrap();
+        let manifest = json!({"manifest_version": "1", "run_id": "ft_x", "status": "completed",
+            "base_model": {"checkpoint_slug": "laya-multi", "paradigm": "laya_joint_decision",
+                           "max_len": 1024, "head_max_len": 200},
+            "chunking": {"strategy": "head-tail", "max_windows": 6}});
+        std::fs::write(dir.join("training_manifest.json"), manifest.to_string()).unwrap();
+        dir
+    }
+
+    /// `teacher round` flags, and the `finetune run` arguments Tier 2 starts from.
+    fn tier2(
+        flags: &[&str],
+        max_len: Option<u32>,
+    ) -> (crate::cli::FinetunePrepareArgs, Option<u32>) {
+        #[derive(Parser)]
+        #[command(no_binary_name = true)]
+        struct Round {
+            #[command(flatten)]
+            a: TeacherRoundArgs,
+        }
+        let required = ["--unlabeled", "u", "--split-dir", "s", "--schema", "q.json"];
+        let a = Round::try_parse_from(required.iter().chain(flags).chain(&[
+            "--teacher-cmd",
+            "t",
+            "--out",
+            "o",
+        ]))
+        .unwrap()
+        .a;
+        let mut p = FinetuneArgv::try_parse_from(["--schema", "q.json"])
+            .unwrap()
+            .run
+            .prepare;
+        let max_len = tier2_settings(&a, &mut p, max_len).unwrap();
+        (p, max_len)
+    }
+
+    #[test]
+    fn tier_2_trains_with_the_starting_adapters_settings() {
+        let adapter = head_tail_adapter();
+        let adapter = adapter.to_str().unwrap();
+        // The adapter's recorded base (-c kept its default), chunking, windows, head, and max
+        // length.
+        let (p, max_len) = tier2(&["--adapter", adapter], None);
+        assert_eq!(
+            (p.checkpoint.as_str(), p.chunk_strategy, p.max_windows),
+            (
+                "convaiinnovations/laya-multilingual",
+                ChunkStrategy::HeadTail,
+                6
+            )
+        );
+        assert_eq!((p.head_max_len, max_len), (Some(200), Some(1024)));
+        // The round's flags and the global --max-len win.
+        let (p, max_len) = tier2(
+            &[
+                "--adapter",
+                adapter,
+                "--chunk-strategy",
+                "sliding-window",
+                "--max-windows",
+                "3",
+            ],
+            Some(512),
+        );
+        assert_eq!(
+            (p.chunk_strategy, p.max_windows, max_len),
+            (ChunkStrategy::SlidingWindow, 3, Some(512))
+        );
+        // Without an adapter, fine-tuning's defaults.
+        let (p, max_len) = tier2(&[], None);
+        assert_eq!(
+            (p.chunk_strategy, p.max_windows, p.head_max_len, max_len),
+            (ChunkStrategy::TruncatePrefix, 4, None, None)
+        );
+        // Direct heads on EuroBERT: direct heads again, and no Laya head budget.
+        let manifest = json!({"manifest_version": "1", "run_id": "ft_x", "status": "completed",
+            "base_model": {"checkpoint_slug": "eurobert-210m", "paradigm": "direct_classifier",
+                           "max_len": 2048, "head_max_len": 256}});
+        std::fs::write(
+            Path::new(adapter).join("training_manifest.json"),
+            manifest.to_string(),
+        )
+        .unwrap();
+        let (p, max_len) = tier2(&["--adapter", adapter], None);
+        assert_eq!(
+            (
+                p.checkpoint.as_str(),
+                p.direct_head,
+                p.head_max_len,
+                max_len
+            ),
+            ("EuroBERT/EuroBERT-210m", true, None, Some(2048))
+        );
+        let _ = std::fs::remove_dir_all(adapter);
+    }
 
     #[test]
     fn an_uncertified_round_defers_everything() {

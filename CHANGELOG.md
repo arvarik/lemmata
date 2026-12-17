@@ -21,6 +21,7 @@ All notable changes to lemmata are listed here. The format follows [Keep a Chang
   - `--max-teacher-usd` caps the spend, and fails closed: teacher.py prices a model only by its exact id (a Bedrock or Vertex prefix and a version or date suffix aside), and under a budget refuses to start for a model without a list price unless `--price-in-per-mtok` and `--price-out-per-mtok` are given. Claude Haiku 5.5 is billed at its higher rate above 100K prompt tokens.
   - Answers are saved as they arrive, so a rerun pays only for the rest.
 - **`lemmata teacher round`.** The flywheel. Each round selects, labels, and merges the teacher rows with gold train. Then a Tier 1 probe refresh, a Tier 2 distilled fine-tune, or both, is promoted only if gold val does not regress. The round refits the deferral policy and records a `teacher_round` in the ledger. A table shows each round's rows, val accuracy, certified coverage, deferral rate, and $/1k correct. Interrupted Tier 2 training exits 75 and resumes.
+  - With `--adapter`, Tier 2 retrains the way the adapter was trained, as its `training_manifest.json` records: its base when `-c` is left at `english`, its chunk strategy and windows, max length, and head settings. `--chunk-strategy`, `--max-windows`, and the global `--max-len` override them.
 
 ### Changed
 - A JSONL row's `metadata` object is never part of the text a model reads. Before, a row without a `state` field passed its metadata to the model. Such rows now read differently, and their decision-cache entries and training-row hashes change.
