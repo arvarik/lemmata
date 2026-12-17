@@ -852,7 +852,7 @@ fn stop_reason(
             })
             .filter_map(|r| r.training.as_ref())
             .map(|t| t.estimated_train_cost_usd)
-            .sum();
+            .fold(0.0, |total, c| total + c);
         let est = ledger::training_cost_usd(est_secs, &b.plan.rates);
         if spent + est > budget {
             return Some(format!(

@@ -324,7 +324,8 @@ fn climb_runs_resumes_stops_at_the_budget_and_finalizes_once() {
     };
     let out = ok(&run(&[]));
     assert!(
-        out.contains("Stopped before eurobert_tp512") && out.contains("--budget-usd"),
+        out.contains("Stopped before eurobert_tp512: $0.0000 spent")
+            && out.contains("--budget-usd"),
         "{out}"
     );
     let records = ledger(&ledger_path);
