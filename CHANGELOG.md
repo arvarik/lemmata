@@ -18,7 +18,7 @@ All notable changes to lemmata are listed here. The format follows [Keep a Chang
 - **The bad-teacher gate.**
   - Every answer is checked before it is written: a queued id answered once, one label among the options per question (a list is refused), valid probabilities, `--min-teacher-confidence`.
   - `--audit-val` scores the teacher on gold val rows sent without their labels, and stops below `--min-teacher-val-acc`.
-  - `--max-teacher-usd` caps the spend.
+  - `--max-teacher-usd` caps the spend, and fails closed: teacher.py prices a model only by its exact id (a Bedrock or Vertex prefix and a version or date suffix aside), and under a budget refuses to start for a model without a list price unless `--price-in-per-mtok` and `--price-out-per-mtok` are given. Claude Haiku 5.5 is billed at its higher rate above 100K prompt tokens.
   - Answers are saved as they arrive, so a rerun pays only for the rest.
 - **`lemmata teacher round`.** The flywheel. Each round selects, labels, and merges the teacher rows with gold train. Then a Tier 1 probe refresh, a Tier 2 distilled fine-tune, or both, is promoted only if gold val does not regress. The round refits the deferral policy and records a `teacher_round` in the ledger. A table shows each round's rows, val accuracy, certified coverage, deferral rate, and $/1k correct. Interrupted Tier 2 training exits 75 and resumes.
 

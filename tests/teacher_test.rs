@@ -652,6 +652,57 @@ for line in sys.stdin:
     assert_eq!(ids(&rejected), ["q3", "q4", "q5", "q6", "q7", "q8", "q9"]);
 }
 
+#[cfg(unix)]
+#[test]
+fn label_refuses_an_unpriced_model_under_a_budget() {
+    if !has_python() {
+        return;
+    }
+    let dir = label_fixture("label_unpriced", &[("q1", "Refund the invoice")]);
+    // A `uv` that runs teacher.py with plain python3: no package is installed, nothing fetched.
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("uv"), "#!/bin/sh\nshift\nexec python3 \"$@\"\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(bin.join("uv"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_lemmata"))
+        .current_dir(&dir)
+        .env("LEMMATA_BACKEND", "mock")
+        .env("LEMMATA_CACHE_DIR", dir.join("cache"))
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        )
+        .env_remove("OPENAI_API_KEY")
+        .args([
+            "teacher",
+            "label",
+            "--queue",
+            "queue.jsonl",
+            "--schema",
+            "schema.json",
+            "--teacher",
+            "openai:gpt-5-pro",
+            "--max-teacher-usd",
+            "1",
+            "--output",
+            "labeled.jsonl",
+        ])
+        .output()
+        .unwrap();
+    // gpt-5-pro contains gpt-5's key but has no price of its own, so the budget could not hold:
+    // teacher.py stops before it builds a client, and says which flags give the price.
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("no list price for 'gpt-5-pro'"), "{err}");
+    assert!(
+        err.contains("--price-in-per-mtok") && err.contains("--price-out-per-mtok"),
+        "{err}"
+    );
+    assert!(!err.contains("Traceback"), "{err}");
+    assert!(read_jsonl(&dir.join("labeled.jsonl")).is_empty());
+}
+
 #[test]
 fn label_reuses_the_answers_an_earlier_attempt_paid_for() {
     if !has_python() {

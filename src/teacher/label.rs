@@ -98,7 +98,9 @@ impl Teacher {
         sha256_hex(&bytes)
     }
 
-    fn command(&self) -> Result<Command> {
+    /// The teacher's process. `require_price`: a budget is enforced, so teacher.py refuses a
+    /// model it cannot price.
+    fn command(&self, require_price: bool) -> Result<Command> {
         match self {
             Self::Cmd(cmd) => {
                 let mut c = Command::new("sh");
@@ -129,6 +131,9 @@ impl Teacher {
                 }
                 if let Some(p) = price_out_per_mtok {
                     c.arg("--price-out-per-mtok").arg(p.to_string());
+                }
+                if require_price {
+                    c.arg("--require-price");
                 }
                 Ok(c)
             }
@@ -705,7 +710,7 @@ fn ask(
     if torn {
         record.write_all(b"\n")?;
     }
-    let mut cmd = teacher.command()?;
+    let mut cmd = teacher.command(budget.is_some())?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
