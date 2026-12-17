@@ -132,29 +132,9 @@ fn ids(rows: &[Value]) -> Vec<&str> {
 #[test]
 fn select_ranks_dedups_and_excludes_held_out_rows() {
     let dir = select_fixture("select");
-    // An OOD profile fitted on the gold rows, so the --ood path runs end to end.
-    let questions = lemmata::load_questions_from_file(&dir.join("schema.json")).unwrap();
-    let items: Vec<lemmata::datasource::DataItem> = [
-        gold("a", TRAIN_TEXT, "billing"),
-        gold("b", VAL_TEXT, "technical"),
-    ]
-    .into_iter()
-    .map(|v| serde_json::from_value(v).unwrap())
-    .collect();
-    let profile = lemmata::engine::OodDetector::fit(
-        "test",
-        &items,
-        &lemmata::engine::LayaClassifier::with_checkpoint(lemmata::model::Checkpoint::English),
-        &questions,
-        "dept",
-        0.05,
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("ood.json"),
-        serde_json::to_string(&profile).unwrap(),
-    )
-    .unwrap();
+    // An OOD profile fitted on the gold rows with the same model, so the --ood path runs end to
+    // end. Fitted by the binary in `dir`, so its weight fingerprint matches select's.
+    fit_ood(&dir, "english");
 
     let out = lemmata(
         &dir,
@@ -243,6 +223,64 @@ fn select_ranks_dedups_and_excludes_held_out_rows() {
     );
     ok(&out);
     assert_eq!(ids(&read_jsonl(&dir.join("runs/top1.jsonl"))), ["dup_a"]);
+}
+
+/// `lemmata ood fit` on two gold rows with `checkpoint`, into `dir/ood.json`.
+fn fit_ood(dir: &Path, checkpoint: &str) {
+    write_jsonl(
+        &dir.join("ood_gold.jsonl"),
+        &[
+            gold("a", TRAIN_TEXT, "billing"),
+            gold("b", VAL_TEXT, "technical"),
+        ],
+    );
+    ok(&lemmata(
+        dir,
+        &[
+            "ood",
+            "fit",
+            "--file",
+            "ood_gold.jsonl",
+            "--schema",
+            "schema.json",
+            "-c",
+            checkpoint,
+            "--output",
+            "ood.json",
+        ],
+    ));
+}
+
+#[test]
+fn select_refuses_an_ood_profile_fitted_with_another_model() {
+    let dir = select_fixture("select_ood_model");
+    fit_ood(&dir, "typed-decisions");
+    let out = lemmata(
+        &dir,
+        &[
+            "teacher",
+            "select",
+            "--unlabeled",
+            "pool.jsonl",
+            "--split-dir",
+            "splits",
+            "--schema",
+            "schema.json",
+            "-c",
+            "english",
+            "--ood",
+            "ood.json",
+            "--output",
+            "queue.jsonl",
+        ],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("was fitted with convaiinnovations/laya-typed-decisions"),
+        "{err}"
+    );
+    assert!(!dir.join("queue.jsonl").exists());
 }
 
 #[test]
