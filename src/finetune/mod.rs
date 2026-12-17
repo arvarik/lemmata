@@ -1127,13 +1127,58 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         .then(|| safetensors_header_sha256(&local_base_st))
         .transpose()?;
 
-    // Deterministic short hash over config + train sha for reproducible run IDs
+    let effective_lr = opts.lr.unwrap_or(match opts.method {
+        FinetuneMethod::Full => 2.0e-5,
+        FinetuneMethod::Lora | FinetuneMethod::Dora => defaults.default_lr_lora,
+    });
+    let method = serde_json::json!({
+        "mode": opts.method.as_str(),
+        "peft_type": match opts.method {
+            FinetuneMethod::Lora => Some("LORA"),
+            FinetuneMethod::Dora => Some("DORA"),
+            FinetuneMethod::Full => None,
+        },
+        "r": (opts.method != FinetuneMethod::Full).then_some(opts.rank),
+        "lora_alpha": (opts.method != FinetuneMethod::Full).then_some(opts.alpha),
+        "use_rslora": opts.use_rslora,
+        "use_dora": opts.method == FinetuneMethod::Dora,
+        "lora_dropout": opts.lora_dropout,
+        "target_modules": defaults.target_modules,
+        "modules_to_save": defaults.modules_to_save,
+    });
+    let hyperparameters = serde_json::json!({
+        "seed": opts.seed,
+        "epochs": opts.epochs,
+        "batch_size": opts.batch_size,
+        "grad_accum": opts.grad_accum,
+        "lr_lora": effective_lr,
+        "lr_head": defaults.default_lr_head,
+        "weight_decay": 0.01,
+        "warmup_ratio": 0.08,
+        "label_smoothing": opts.label_smoothing,
+        "neftune_alpha": opts.neftune_alpha,
+        "rdrop_alpha": opts.rdrop_alpha,
+        "multi_label": opts.multi_label,
+        "cuda_wheel": opts.cuda.as_str(),
+        "class_weights": class_weights,
+        "focal_gamma": opts.focal_gamma,
+        "grad_checkpointing": opts.grad_checkpointing,
+    });
+    let chunking = serde_json::json!({
+        "strategy": opts.chunk_strategy.as_str(),
+        "max_windows": opts.max_windows,
+    });
+
+    // Deterministic short hash over the base, train sha, and every training setting: two
+    // configurations on the same data never share a run id.
     let mut id_seed = format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{max_len}|{head_budget}|{}",
         repo_id,
-        opts.method.as_str(),
         splits_map["train"].file_sha256,
-        opts.seed
+        canonical_json_string(&method)?,
+        canonical_json_string(&hyperparameters)?,
+        canonical_json_string(&chunking)?,
+        canonical_json_string(&item_transform().record())?,
     );
     if direct {
         id_seed.push_str("|direct_classifier");
@@ -1152,11 +1197,6 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         name.replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
         id_hex
     );
-
-    let effective_lr = opts.lr.unwrap_or(match opts.method {
-        FinetuneMethod::Full => 2.0e-5,
-        FinetuneMethod::Lora | FinetuneMethod::Dora => defaults.default_lr_lora,
-    });
 
     let bundle_manifest = BundleManifest {
         manifest_version: TRAINING_MANIFEST_VERSION.to_string(),
@@ -1180,43 +1220,9 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         }),
         splits: splits_map,
         expected_test_file_sha256,
-        method: serde_json::json!({
-            "mode": opts.method.as_str(),
-            "peft_type": match opts.method {
-                FinetuneMethod::Lora => Some("LORA"),
-                FinetuneMethod::Dora => Some("DORA"),
-                FinetuneMethod::Full => None,
-            },
-            "r": (opts.method != FinetuneMethod::Full).then_some(opts.rank),
-            "lora_alpha": (opts.method != FinetuneMethod::Full).then_some(opts.alpha),
-            "use_rslora": opts.use_rslora,
-            "use_dora": opts.method == FinetuneMethod::Dora,
-            "lora_dropout": opts.lora_dropout,
-            "target_modules": defaults.target_modules,
-            "modules_to_save": defaults.modules_to_save,
-        }),
-        hyperparameters: serde_json::json!({
-            "seed": opts.seed,
-            "epochs": opts.epochs,
-            "batch_size": opts.batch_size,
-            "grad_accum": opts.grad_accum,
-            "lr_lora": effective_lr,
-            "lr_head": defaults.default_lr_head,
-            "weight_decay": 0.01,
-            "warmup_ratio": 0.08,
-            "label_smoothing": opts.label_smoothing,
-            "neftune_alpha": opts.neftune_alpha,
-            "rdrop_alpha": opts.rdrop_alpha,
-            "multi_label": opts.multi_label,
-            "cuda_wheel": opts.cuda.as_str(),
-            "class_weights": class_weights,
-            "focal_gamma": opts.focal_gamma,
-            "grad_checkpointing": opts.grad_checkpointing,
-        }),
-        chunking: serde_json::json!({
-            "strategy": opts.chunk_strategy.as_str(),
-            "max_windows": opts.max_windows,
-        }),
+        method,
+        hyperparameters,
+        chunking,
         preprocessor: item_transform().record(),
     };
 
