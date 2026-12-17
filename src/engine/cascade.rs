@@ -201,12 +201,17 @@ impl CascadeRouter {
             bail!("--target-accuracy and --confidence must be strictly between 0 and 1");
         }
         let samples = collect_samples(items, questions, classifier)?;
+        let cfg = classifier.config();
+        let name = cfg.ensemble.as_ref().map_or_else(
+            || cfg.checkpoint.repo_id().to_string(),
+            |ensemble| ensemble.id(),
+        );
         Ok(fit_samples(
             &samples,
             target_accuracy,
             confidence,
             system2_cost,
-            classifier.config().checkpoint.repo_id(),
+            &name,
         ))
     }
 }

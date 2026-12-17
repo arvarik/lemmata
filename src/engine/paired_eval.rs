@@ -15,6 +15,7 @@ use comfy_table::{Cell, Color, ContentArrangement, Table};
 use serde::{Deserialize, Serialize};
 
 use crate::datasource::DataItem;
+use crate::engine::ConsensusEngine;
 use crate::engine::cache::compute_schema_hash;
 use crate::engine::calibrate::{DEFAULT_MIN_BUCKET_SAMPLES, MAX_TEMPERATURE, MIN_TEMPERATURE};
 use crate::engine::cascade::{CascadeRouter, fit_samples};
@@ -26,7 +27,7 @@ use crate::engine::dataset::{
 use crate::engine::metrics::resolve_ground_truth_for_question;
 use crate::engine::probe::choice_labels;
 use crate::engine::slicing::{SliceBy, extract_item_slice};
-use crate::model::{DecisionAnswer, DecisionResult, Question, QuestionType};
+use crate::model::{DecisionAnswer, DecisionResult, ModelSpec, Question, QuestionType};
 
 /// Calibration comparison protocol for `PairedExperimentRunner`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1247,27 +1248,34 @@ impl PairedExperimentRunner {
             bail!("Question schema cannot be empty for paired experimentation");
         }
 
-        // 1. 5-layer provenance & train/test leakage guard
-        let cand_spec = candidate.classifier.config().model_spec();
-        let inferred_art_dir = cand_spec
-            .adapter_dir
-            .clone()
-            .or_else(|| cand_spec.model_dir.clone());
-        let effective_art_dir = candidate
-            .artifact_dir
-            .as_deref()
-            .or(inferred_art_dir.as_deref());
-        let cand_base_dir = cand_spec.base_weights_dir();
-        let provenance = verify_experiment_provenance_with_base_dir(
-            test_items,
-            test_path,
-            questions,
-            Some(base.classifier.config().checkpoint.repo_id()),
-            dataset_manifest_path,
-            effective_art_dir,
-            Some(&cand_base_dir),
-            config.allow_leakage,
-        )?;
+        // 1. 5-layer provenance & train/test leakage guard, on every member of an ensemble
+        let check = |spec: &ModelSpec, art_dir: Option<&Path>| {
+            verify_experiment_provenance_with_base_dir(
+                test_items,
+                test_path,
+                questions,
+                Some(base.classifier.config().checkpoint.repo_id()),
+                dataset_manifest_path,
+                art_dir,
+                Some(&spec.base_weights_dir()),
+                config.allow_leakage,
+            )
+        };
+        let provenance = match candidate.classifier.config().ensemble.as_deref() {
+            Some(ensemble) => ensemble_provenance(ensemble, check)?,
+            None => {
+                let cand_spec = candidate.classifier.config().model_spec();
+                let inferred_art_dir = cand_spec
+                    .adapter_dir
+                    .clone()
+                    .or_else(|| cand_spec.model_dir.clone());
+                let effective_art_dir = candidate
+                    .artifact_dir
+                    .as_deref()
+                    .or(inferred_art_dir.as_deref());
+                check(&cand_spec, effective_art_dir)?
+            }
+        };
 
         // 2. Execute raw test passes + ABBA timing passes
         let (base_raw_results, cand_raw_results, latency) =
@@ -1852,6 +1860,42 @@ impl PairedExperimentRunner {
         std::fs::write(path, content)
             .with_context(|| format!("Failed to write experiment report to {}", path.display()))
     }
+}
+
+/// The provenance of an ensemble candidate: each member's artifacts must pass the checks one
+/// candidate's do, and a refusal names the member.
+fn ensemble_provenance(
+    ensemble: &ConsensusEngine,
+    check: impl Fn(&ModelSpec, Option<&Path>) -> Result<ProvenanceAuditReport>,
+) -> Result<ProvenanceAuditReport> {
+    let mut merged: Option<ProvenanceAuditReport> = None;
+    for (spec, name) in ensemble.members().iter().zip(ensemble.member_names()) {
+        let art_dir = spec.adapter_dir.as_deref().or(spec.model_dir.as_deref());
+        let mut rep = check(spec, art_dir).with_context(|| format!("Ensemble member {name}"))?;
+        rep.warnings
+            .iter_mut()
+            .for_each(|w| *w = format!("{name}: {w}"));
+        merged = Some(match merged {
+            None => rep,
+            Some(mut all) => {
+                all.verified &= rep.verified;
+                all.leakage_detected |= rep.leakage_detected;
+                all.leakage_overridden |= rep.leakage_overridden;
+                all.run_id = match (all.run_id, rep.run_id) {
+                    (Some(a), Some(b)) => Some(format!("{a},{b}")),
+                    (a, b) => a.or(b),
+                };
+                all.split_id = all.split_id.or(rep.split_id);
+                all.leaked_item_ids.extend(rep.leaked_item_ids);
+                all.leaked_item_ids.sort();
+                all.leaked_item_ids.dedup();
+                all.leaked_item_ids.truncate(25);
+                all.warnings.extend(rep.warnings);
+                all
+            }
+        });
+    }
+    merged.context("The ensemble candidate has no members")
 }
 
 type DecisionStream = Vec<(String, DecisionResult)>;

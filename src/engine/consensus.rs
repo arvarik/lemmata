@@ -1,9 +1,10 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use comfy_table::{Cell, Color, Table};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use super::classifier::{ClassifierConfig, LayaClassifier, confidence_from_probs};
 use crate::datasource::DataItem;
@@ -64,6 +65,32 @@ pub struct WeightFit {
 
 /// Each member's results, in item order: `member_results[c][i]` is member `c` on item `i`.
 pub type MemberResults = Vec<Vec<(String, DecisionResult)>>;
+
+/// The file `lemmata ensemble --export-ensemble` writes and `--ensemble` reads.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnsembleFile {
+    pub version: u32,
+    /// The members as `-c` takes them. A relative path resolves against the file's directory
+    /// first, then the working directory.
+    pub members: Vec<String>,
+    /// Each member's [`ModelSpec::display_model_id`], whose `@` fingerprint covers its weights and
+    /// adapter. Loading refuses a member that no longer matches.
+    pub member_ids: Vec<String>,
+    pub weights: Vec<f64>,
+    pub disagreement_threshold: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit: Option<EnsembleFit>,
+}
+
+/// How `--fit-weights` fitted an ensemble file's weights.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnsembleFit {
+    /// SHA-256 of the labelled file.
+    pub file_sha256: String,
+    pub labelled_decisions: usize,
+    pub log_loss: f64,
+    pub equal_weights_log_loss: f64,
+}
 
 /// Pools several models (checkpoints, `hf:` models, local dirs, base+adapter) into one ensemble
 /// with a linear pool: the weighted average of the members' probabilities.
@@ -139,6 +166,62 @@ impl ConsensusEngine {
         let canonical = serde_json::json!({ "member_ids": self.names, "weights": self.weights });
         let digest = crate::engine::attest::to_hex(&Sha256::digest(canonical.to_string()));
         format!("ensemble:{}", &digest[..12])
+    }
+
+    /// This ensemble as a file, with its members as `-c` took them.
+    pub fn to_file(&self, members: Vec<String>, fit: Option<EnsembleFit>) -> EnsembleFile {
+        EnsembleFile {
+            version: 1,
+            members,
+            member_ids: self.names.clone(),
+            weights: self.weights.clone(),
+            disagreement_threshold: self.disagreement_threshold,
+            fit,
+        }
+    }
+
+    /// Read an ensemble file. A member whose weights or adapter changed since the file was
+    /// written is refused, by name.
+    pub fn load(path: &Path) -> Result<Self> {
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("Failed to open ensemble file {}", path.display()))?;
+        let file: EnsembleFile = serde_json::from_reader(file)
+            .with_context(|| format!("{} is not an ensemble file", path.display()))?;
+        if file.version != 1 {
+            bail!(
+                "{} is ensemble file version {}, and this lemmata reads version 1",
+                path.display(),
+                file.version
+            );
+        }
+        let n = file.members.len();
+        if n == 0 || file.member_ids.len() != n || file.weights.len() != n {
+            bail!(
+                "{} needs one member id and one weight per member",
+                path.display()
+            );
+        }
+        let dir = path.parent().unwrap_or(Path::new(""));
+        let specs = file
+            .members
+            .iter()
+            .map(|m| {
+                ModelSpec::resolve(&rebase_member(m, dir), None)
+                    .with_context(|| format!("Ensemble member {m} in {}", path.display()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let engine = Self::new(specs)
+            .with_weights(file.weights)?
+            .with_threshold(file.disagreement_threshold);
+        for ((member, was), now) in file.members.iter().zip(&file.member_ids).zip(&engine.names) {
+            if was != now {
+                bail!(
+                    "Ensemble member {member} changed since {} was written: it was {was} and is now {now}. Fit the ensemble again with `lemmata ensemble --export-ensemble`.",
+                    path.display()
+                );
+            }
+        }
+        Ok(engine)
     }
 
     /// The members with a positive weight. Only they run: a member weighted 0 adds nothing.
@@ -498,6 +581,24 @@ impl ConsensusEngine {
             disputed_count
         );
     }
+}
+
+/// `member` with each relative path in it (a directory, or a side of `base+adapter`) moved under
+/// `dir` when it exists there.
+fn rebase_member(member: &str, dir: &Path) -> String {
+    member
+        .split('+')
+        .map(|part| {
+            let path = Path::new(part.trim());
+            let under = dir.join(path);
+            if path.is_relative() && !part.trim().starts_with("hf:") && under.exists() {
+                under.display().to_string()
+            } else {
+                part.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 fn round4(x: f64) -> f64 {
