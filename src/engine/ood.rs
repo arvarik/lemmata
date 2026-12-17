@@ -7,7 +7,7 @@ use crate::engine::classifier::LayaClassifier;
 use crate::engine::features::vectorize_text;
 use crate::engine::guardrail::GuardAction;
 use crate::engine::metrics::resolve_ground_truth_for_question;
-use crate::model::{DecisionResult, Question};
+use crate::model::{DecisionResult, ModelSpec, Question};
 
 /// How this build computes energy. A profile fitted another way cannot be compared with it.
 pub const ENERGY_KIND: &str = "neg-logsumexp-raw-logits";
@@ -27,6 +27,37 @@ pub struct OodProfile {
     pub std_energy: f64,
     pub energy_threshold: f64,
     pub distance_threshold: f64,
+    /// The model whose logits gave the energies (its display id). Empty in profiles from before
+    /// lemmata recorded it.
+    #[serde(default)]
+    pub model: String,
+    /// That model's weight fingerprint: another model's energies are not comparable.
+    #[serde(default)]
+    pub fingerprint: String,
+    /// The question whose logits give the energy, so `lemmata ood score` needs no schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<Question>,
+}
+
+impl OodProfile {
+    /// Refuse a model other than the one this profile was fitted with.
+    pub fn ensure_model(&self, spec: &ModelSpec) -> Result<()> {
+        if self.fingerprint.is_empty() {
+            eprintln!(
+                "⚠️  OOD profile '{}' does not record its model, so lemmata cannot check that it was fitted with {}.",
+                self.name,
+                spec.display_model_id()
+            );
+        } else if self.fingerprint != spec.portable_fingerprint()? {
+            bail!(
+                "OOD profile '{}' was fitted with {}, not {}: another model's energies are not comparable. Fit a profile for it with `lemmata ood fit`.",
+                self.name,
+                self.model,
+                spec.display_model_id()
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Evaluation report for a single input tested for OOD anomalies.
@@ -65,7 +96,8 @@ impl OodDetector {
 
     /// Fit an OOD profile on a golden in-distribution baseline dataset.
     ///
-    /// The energy threshold flags `fpr_rate` of the in-distribution items (0.05 keeps 95% TPR).
+    /// The energy threshold and the distance threshold each flag `fpr_rate` of the
+    /// in-distribution items (0.05 keeps 95% TPR).
     pub fn fit(
         name: impl Into<String>,
         items: &[DataItem],
@@ -84,6 +116,7 @@ impl OodDetector {
         }
 
         let mut class_features: BTreeMap<String, Vec<Vec<f64>>> = BTreeMap::new();
+        let mut all_features = Vec::with_capacity(items.len());
         let mut energy_scores = Vec::with_capacity(items.len());
         let batch_results = classifier.classify_batch(items, questions)?;
 
@@ -113,6 +146,7 @@ impl OodDetector {
 
             energy_scores.push(compute_free_energy(answer_logits(ans, target_qid)?));
 
+            all_features.push(feat.clone());
             class_features.entry(assigned_class).or_default().push(feat);
         }
 
@@ -160,14 +194,24 @@ impl OodDetector {
             class_variances.insert(cls, avg_dist.max(1e-3));
         }
 
-        // Empirical (1 - fpr_rate) quantile of the in-distribution energies.
-        let mut sorted = energy_scores.clone();
-        sorted.sort_by(f64::total_cmp);
-        let rank = ((1.0 - fpr_rate.clamp(0.0, 1.0)) * n).ceil() as usize;
-        let energy_threshold = sorted[rank.clamp(1, sorted.len()) - 1];
-        let distance_threshold = 1.65;
+        // Empirical (1 - fpr_rate) quantiles of the in-distribution energies and distances.
+        let quantile = |mut values: Vec<f64>| {
+            values.sort_by(f64::total_cmp);
+            let rank = ((1.0 - fpr_rate.clamp(0.0, 1.0)) * n).ceil() as usize;
+            values[rank.clamp(1, values.len()) - 1]
+        };
+        let energy_threshold = quantile(energy_scores);
+        let distances = all_features
+            .iter()
+            .map(|f| nearest_class(&centroids, &class_variances, f).0)
+            .collect();
+        let distance_threshold = quantile(distances);
 
+        let spec = classifier.config().model_spec();
         Ok(OodProfile {
+            model: spec.display_model_id(),
+            fingerprint: spec.portable_fingerprint()?,
+            question: Some(q.clone()),
             energy_kind: ENERGY_KIND.to_string(),
             name: name.into(),
             question_id: target_qid.to_string(),
@@ -195,24 +239,11 @@ impl OodDetector {
         let feat = vectorize_text(text);
         let energy = compute_free_energy(answer_logits(ans, &self.profile.question_id)?);
         let energy_z = (energy - self.profile.mean_energy) / self.profile.std_energy;
-
-        let mut min_dist = f64::INFINITY;
-        let mut closest_class = "unknown".to_string();
-
-        for (cls, centroid) in &self.profile.centroids {
-            let variance = self
-                .profile
-                .class_variances
-                .get(cls)
-                .copied()
-                .unwrap_or(1.0);
-            let scaled_dist = euclidean_distance(&feat, centroid) / variance;
-
-            if scaled_dist < min_dist {
-                min_dist = scaled_dist;
-                closest_class = cls.clone();
-            }
-        }
+        let (min_dist, closest_class) = nearest_class(
+            &self.profile.centroids,
+            &self.profile.class_variances,
+            &feat,
+        );
 
         let energy_factor = 1.0 / (1.0 + (-energy_z + 1.5).exp());
         let dist_factor = 1.0 / (1.0 + (-(min_dist - self.profile.distance_threshold) * 2.0).exp());
@@ -221,7 +252,8 @@ impl OodDetector {
         let is_ood = anomaly_score.is_nan()
             || anomaly_score >= 0.55
             || energy >= self.profile.energy_threshold
-            || min_dist >= self.profile.distance_threshold;
+            // Strictly past it: the threshold is an in-distribution item's own distance.
+            || min_dist > self.profile.distance_threshold;
 
         let action = if anomaly_score.is_nan()
             || min_dist.is_nan()
@@ -242,7 +274,7 @@ impl OodDetector {
             energy_z_score: (energy_z * 10000.0).round() / 10000.0,
             mahalanobis_distance: (min_dist * 10000.0).round() / 10000.0,
             anomaly_score: (anomaly_score * 10000.0).round() / 10000.0,
-            closest_class,
+            closest_class: closest_class.to_string(),
             action,
         })
     }
@@ -292,6 +324,23 @@ fn answer_logits<'a>(ans: &'a crate::model::DecisionAnswer, qid: &str) -> Result
     ans.logits.as_deref().ok_or_else(|| {
         anyhow::anyhow!("The answer for '{qid}' has no raw logits, which energy scoring needs")
     })
+}
+
+/// The class whose centroid is nearest `feat`, in units of that class's spread.
+fn nearest_class<'a>(
+    centroids: &'a BTreeMap<String, Vec<f64>>,
+    variances: &BTreeMap<String, f64>,
+    feat: &[f64],
+) -> (f64, &'a str) {
+    centroids
+        .iter()
+        .map(|(cls, c)| {
+            let variance = variances.get(cls).copied().unwrap_or(1.0);
+            (euclidean_distance(feat, c) / variance, cls.as_str())
+        })
+        .fold((f64::INFINITY, "unknown"), |best, d| {
+            if d.0 < best.0 { d } else { best }
+        })
 }
 
 pub fn euclidean_distance(a: &[f64], b: &[f64]) -> f64 {
@@ -381,6 +430,46 @@ mod tests {
     }
 
     #[test]
+    fn the_distance_threshold_is_fitted_like_the_energy_threshold() {
+        // Real tickets spread out within a class, so no text lies 1.65 class spreads away.
+        let questions =
+            crate::load_questions_from_file("schema/system1_benchmark_questions.json".as_ref())
+                .unwrap();
+        let read = |path: &str| {
+            crate::resolve_data_source("data".as_ref(), Some(path.as_ref()), false, None)
+                .unwrap()
+                .read_items()
+                .unwrap()
+        };
+        let items = read("data/system1_golden_benchmark.jsonl");
+        let classifier = LayaClassifier::with_checkpoint(Checkpoint::English);
+        let profile =
+            OodDetector::fit("p", &items, &classifier, &questions, "department", 0.05).unwrap();
+        let threshold = profile.distance_threshold;
+        let detector = OodDetector::new(profile).unwrap();
+        let distance = |text: &str| {
+            detector
+                .evaluate("x", text, &classifier, &questions)
+                .unwrap()
+                .mahalanobis_distance
+        };
+        // Held-out tickets from the same domain stay within it; text sharing no words lies past it.
+        for ticket in read("data/customer_support.jsonl") {
+            assert!(distance(&ticket.state_text()) <= threshold, "{}", ticket.id);
+        }
+        for text in [
+            "Preheat the oven to 220C, then knead the dough with olive oil, rosemary and sea salt.",
+            "1729 3141 2718 1618 6022 9109 6626 2998 1380 8314 5772 4669",
+        ] {
+            assert!(
+                distance(text) > threshold,
+                "{text}: {} vs {threshold}",
+                distance(text)
+            );
+        }
+    }
+
+    #[test]
     fn energy_uses_logits_not_probabilities() {
         // Shifting every logit leaves the softmax unchanged but moves the energy by the shift.
         let z = [4.0, 1.0, 0.5];
@@ -391,6 +480,36 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_records_its_model_and_refuses_another() {
+        let questions = BTreeMap::from([(
+            "dept".to_string(),
+            Question::new_choice("Department", vec!["billing".into(), "technical".into()]),
+        )]);
+        let items: Vec<DataItem> = (0..4)
+            .map(|i| {
+                DataItem::new(
+                    format!("i{i}"),
+                    serde_json::json!(format!("refund {i}")),
+                    "t",
+                )
+            })
+            .collect();
+        let classifier = LayaClassifier::with_checkpoint(Checkpoint::English);
+        let profile = OodDetector::fit("p", &items, &classifier, &questions, "dept", 0.05).unwrap();
+        assert_eq!(profile.model, Checkpoint::English.repo_id());
+        assert_eq!(profile.fingerprint.len(), 64);
+        assert_eq!(
+            profile.question.as_ref().map(|q| q.render_options()),
+            Some(questions["dept"].render_options())
+        );
+        let english = crate::model::ModelSpec::from_checkpoint(Checkpoint::English);
+        let multilingual = crate::model::ModelSpec::from_checkpoint(Checkpoint::Multilingual);
+        assert!(profile.ensure_model(&english).is_ok());
+        let err = profile.ensure_model(&multilingual).unwrap_err().to_string();
+        assert!(err.contains(Checkpoint::English.repo_id()), "{err}");
+    }
+
+    #[test]
     fn stale_profiles_are_rejected() {
         let profile: OodProfile = serde_json::from_value(serde_json::json!({
             "name": "old", "question_id": "dept", "target_classes": [], "centroids": {},
@@ -398,6 +517,8 @@ mod tests {
             "energy_threshold": 0.1, "distance_threshold": 1.65
         }))
         .unwrap();
+        // It loads (a profile from before lemmata recorded the model), then fails the energy check.
+        assert!(profile.fingerprint.is_empty() && profile.question.is_none());
         assert!(OodDetector::new(profile).is_err());
     }
 }

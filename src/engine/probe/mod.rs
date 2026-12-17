@@ -86,8 +86,8 @@ pub struct Probe {
     /// Divides the logits before the softmax. `probe refresh` fits it on cal; 1 otherwise.
     #[serde(default = "one")]
     pub temperature: f64,
-    /// Held-out loss that chose the L2 strength and the probe kind: log-loss for noul, train.py's
-    /// score loss for score. Choice probes choose by accuracy.
+    /// Held-out loss: log-loss for noul, which chooses the L2 strength and the probe kind by it,
+    /// and train.py's loss for score, which chooses by accuracy, then by it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_loss: Option<f64>,
     /// Held-out Brier score of a noul probe.
@@ -668,9 +668,11 @@ struct Validation {
     loss: Option<f64>,
     /// Brier score (noul).
     brier: Option<f64>,
-    /// What chooses the L2 strength and the probe kind, higher being better: accuracy for
-    /// choice, minus the loss for noul and score.
-    score: f64,
+    /// What chooses the L2 strength and the probe kind, compared in order, higher being better:
+    /// accuracy for choice; log-loss, then Brier, for noul (negated); accuracy, then the loss, for
+    /// score. On a small held-out fifth, score loss alone picks the strongest L2, whose flat
+    /// distributions put the mean level between levels.
+    score: (f64, f64),
 }
 
 struct FeatureFit {
@@ -829,19 +831,19 @@ fn validate(
             accuracy,
             loss: None,
             brier: None,
-            score: accuracy,
+            score: (accuracy, 0.0),
         },
         QuestionType::Noul => Validation {
             accuracy,
             loss: Some(loss),
             brier: Some(brier),
-            score: -loss,
+            score: (-loss, -brier),
         },
         QuestionType::Score => Validation {
             accuracy,
             loss: Some(loss),
             brier: None,
-            score: -loss,
+            score: (accuracy, -loss),
         },
     }
 }

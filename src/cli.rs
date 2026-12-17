@@ -160,9 +160,15 @@ pub enum Commands {
 
     /// Fit supervised linear probes on labelled data
     #[command(
-        after_help = "Examples:\n  lemmata probe fit -c eurobert --data data/train.jsonl --schema schema/topics.json --output probes/eurobert-topics.json\n  lemmata classify -c eurobert --probe probes/eurobert-topics.json --file data/test.jsonl --schema schema/topics.json"
+        after_help = "Examples:\n  lemmata probe fit -c eurobert --data data/train.jsonl --schema schema/topics.json --output probes/eurobert-topics.json\n  lemmata classify -c eurobert --probe probes/eurobert-topics.json --file data/test.jsonl --schema schema/topics.json\n  lemmata probe refresh --split-dir splits/ --schema schema/topics.json --teacher-data teacher/round1.jsonl --embedding-cache runs/embeddings.safetensors --out runs/tier1"
     )]
     Probe(ProbeArgs),
+
+    /// Flag items unlike the data a model was checked on (out-of-distribution detection)
+    #[command(
+        after_help = "Examples:\n  lemmata ood fit -f data/system1_golden_benchmark.jsonl -s schema/system1_benchmark_questions.json --question department -o runs/ood.json\n  lemmata ood score --profile runs/ood.json -f data/customer_support.jsonl"
+    )]
+    Ood(OodArgs),
 
     /// Full evaluation report for one checkpoint: accuracy, calibration, speed, and escalation
     #[command(
@@ -402,7 +408,8 @@ pub struct ClassifyArgs {
     #[arg(long, default_value_t = 0)]
     pub shortlist_k: usize,
 
-    /// Supervised probe from `lemmata probe fit`. It replaces zero-shot scoring for its question
+    /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
+    /// zero-shot scoring for its question
     #[arg(long)]
     pub probe: Option<PathBuf>,
 }
@@ -543,7 +550,8 @@ pub struct TestArgs {
     #[arg(long, default_value_t = 0)]
     pub shortlist_k: usize,
 
-    /// Supervised probe from `lemmata probe fit`. It replaces zero-shot scoring for its question
+    /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
+    /// zero-shot scoring for its question
     #[arg(long)]
     pub probe: Option<PathBuf>,
 
@@ -927,6 +935,11 @@ pub struct DeferFitArgs {
     #[arg(long)]
     pub export_policy: Option<PathBuf>,
 
+    /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
+    /// zero-shot scoring for its question
+    #[arg(long)]
+    pub probe: Option<PathBuf>,
+
     /// Output the fit as JSON
     #[arg(long)]
     pub json: bool,
@@ -967,6 +980,11 @@ pub struct DeferRunArgs {
     /// A policy file from `defer fit --export-policy`, instead of --risk-threshold
     #[arg(long)]
     pub policy: Option<PathBuf>,
+
+    /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
+    /// zero-shot scoring for its question
+    #[arg(long)]
+    pub probe: Option<PathBuf>,
 
     /// System 2 cost per deferred item in USD
     #[arg(long, default_value_t = 0.005)]
@@ -1327,7 +1345,8 @@ pub struct ReportArgs {
     #[arg(long, default_value_t = 0)]
     pub shortlist_k: usize,
 
-    /// Supervised probe from `lemmata probe fit`. It replaces zero-shot scoring for its question
+    /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
+    /// zero-shot scoring for its question
     #[arg(long)]
     pub probe: Option<PathBuf>,
 
@@ -1443,8 +1462,11 @@ pub struct ProbeArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum ProbeCommands {
-    /// Fit a probe for one choice question on labelled items and save it as JSON
+    /// Fit a probe for each choice, noul, and score question on labelled items, saved as one bundle
     Fit(ProbeFitArgs),
+
+    /// Refit the bundle on gold and teacher rows, and promote it only if val does not get worse
+    Refresh(ProbeRefreshArgs),
 }
 
 #[derive(Args, Debug)]
@@ -1457,9 +1479,17 @@ pub struct ProbeFitArgs {
     #[arg(short, long)]
     pub schema: PathBuf,
 
-    /// Choice question to probe (default: the schema's only choice question)
+    /// Question to probe; repeat for several (default: every question a probe can learn)
     #[arg(short, long)]
-    pub question: Option<String>,
+    pub question: Vec<String>,
+
+    /// Weight of a teacher-labelled row, times its teacher confidence (gold rows weigh 1)
+    #[arg(long, default_value_t = 0.7)]
+    pub teacher_weight: f64,
+
+    /// Embeddings file kept between fits, so a refit embeds only new items
+    #[arg(long, value_name = "PATH")]
+    pub embedding_cache: Option<PathBuf>,
 
     /// Checkpoint whose embeddings the probe reads
     #[arg(
@@ -1476,13 +1506,170 @@ pub struct ProbeFitArgs {
     #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
 
-    /// File to write the probe to
+    /// File to write the probe bundle to
     #[arg(short, long)]
     pub output: PathBuf,
 
     /// Path to a fine-tuned PEFT adapter directory folded at load time
     #[arg(long, value_name = "DIR")]
     pub adapter: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct ProbeRefreshArgs {
+    /// Folder with train.jsonl, cal.jsonl, and val.jsonl (from `lemmata dataset split`). Cal and
+    /// val must hold human labels only
+    #[arg(long, value_name = "DIR")]
+    pub split_dir: PathBuf,
+
+    /// Question schema
+    #[arg(short, long)]
+    pub schema: PathBuf,
+
+    /// Teacher-labelled rows to train on beside train.jsonl; repeat for several files
+    #[arg(long, value_name = "FILE")]
+    pub teacher_data: Vec<PathBuf>,
+
+    /// Weight of a teacher-labelled row, times its teacher confidence (gold rows weigh 1)
+    #[arg(long, default_value_t = 0.7)]
+    pub teacher_weight: f64,
+
+    /// Embeddings file kept between refreshes, so each embeds only new items
+    #[arg(long, value_name = "PATH")]
+    pub embedding_cache: Option<PathBuf>,
+
+    /// Question to refit; repeat for several (default: every question a probe can learn)
+    #[arg(short, long)]
+    pub question: Vec<String>,
+
+    /// Checkpoint whose embeddings the probes read
+    #[arg(
+        short,
+        long,
+        short_alias = 'm',
+        visible_alias = "model",
+        default_value = "english"
+    )]
+    pub checkpoint: String,
+
+    /// Path to a fine-tuned PEFT adapter directory folded at load time
+    #[arg(long, value_name = "DIR")]
+    pub adapter: Option<PathBuf>,
+
+    /// Long text: auto (the strategy a fine-tuned model was trained with, else truncate-prefix),
+    /// truncate-prefix, head-tail, or sliding-window
+    #[arg(long, default_value = "auto")]
+    pub chunk_strategy: String,
+
+    /// Also fit a deferral policy on cal for this accuracy on the kept items (as `defer fit`)
+    #[arg(long)]
+    pub target_accuracy: Option<f64>,
+
+    /// Probability that the kept items reach --target-accuracy
+    #[arg(long, default_value_t = 0.95)]
+    pub confidence: f64,
+
+    /// Largest drop in val accuracy that still promotes the refit bundle
+    #[arg(long, default_value_t = 0.0)]
+    pub max_val_acc_drop: f64,
+
+    /// Largest rise in val NLL that still promotes the refit bundle
+    #[arg(long, default_value_t = 0.0)]
+    pub max_val_nll_rise: f64,
+
+    /// Folder for probe_bundle.json, defer_policy.json, and refresh_report.json. The bundle
+    /// already there is the one to beat
+    #[arg(long, value_name = "DIR")]
+    pub out: PathBuf,
+
+    /// Output the report as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct OodArgs {
+    #[command(subcommand)]
+    pub action: OodCommands,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum OodCommands {
+    /// Fit an OOD profile on in-distribution items
+    Fit(OodFitArgs),
+
+    /// Score items against a profile from `ood fit`
+    Score(OodScoreArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct OodFitArgs {
+    /// In-distribution items (JSON, JSONL, or CSV), labelled or not
+    #[arg(short, long, visible_alias = "data")]
+    pub file: PathBuf,
+
+    /// Question schema
+    #[arg(short, long)]
+    pub schema: PathBuf,
+
+    /// Question whose logits give the energy (default: the schema's only question)
+    #[arg(short, long)]
+    pub question: Option<String>,
+
+    /// Share of the in-distribution items that each threshold (energy, word-feature distance) flags
+    #[arg(long, default_value_t = 0.05)]
+    pub fpr: f64,
+
+    /// Checkpoint whose logits the profile reads
+    #[arg(
+        short,
+        long,
+        short_alias = 'm',
+        visible_alias = "model",
+        default_value = "english"
+    )]
+    pub checkpoint: String,
+
+    /// Path to a fine-tuned PEFT adapter directory folded at load time
+    #[arg(long, value_name = "DIR")]
+    pub adapter: Option<PathBuf>,
+
+    /// File to write the profile to
+    #[arg(short, long)]
+    pub output: PathBuf,
+}
+
+#[derive(Args, Debug)]
+pub struct OodScoreArgs {
+    /// Profile from `lemmata ood fit`
+    #[arg(long)]
+    pub profile: PathBuf,
+
+    /// Items to score (JSON, JSONL, or CSV)
+    #[arg(short, long, visible_alias = "data")]
+    pub file: PathBuf,
+
+    /// Checkpoint the profile was fitted with
+    #[arg(
+        short,
+        long,
+        short_alias = 'm',
+        visible_alias = "model",
+        default_value = "english"
+    )]
+    pub checkpoint: String,
+
+    /// Path to a fine-tuned PEFT adapter directory folded at load time
+    #[arg(long, value_name = "DIR")]
+    pub adapter: Option<PathBuf>,
+
+    /// Also write one evaluation per line to this JSONL file
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+
+    /// table or json
+    #[arg(long, default_value = "table", value_parser = ["table", "json"])]
+    pub format: String,
 }
 
 // ============================================================================

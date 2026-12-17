@@ -78,7 +78,9 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Calibrate(args) => handle_calibrate(args),
         Commands::Probe(args) => match args.action {
             lemmata::cli::ProbeCommands::Fit(fit) => handle_probe_fit(fit),
+            lemmata::cli::ProbeCommands::Refresh(r) => handle_probe_refresh(r),
         },
+        Commands::Ood(args) => handle_ood(args),
         Commands::Report(args) => handle_report(args),
         Commands::Dataset(args) => handle_dataset(args),
         Commands::Finetune(args) => handle_finetune(args, cli.max_len),
@@ -138,6 +140,24 @@ fn chunk_strategy_arg(arg: &str) -> Result<Option<lemmata::model::ChunkStrategy>
 
 fn resolve_model_spec(checkpoint: &str, adapter: Option<&std::path::Path>) -> Result<ModelSpec> {
     ModelSpec::resolve(checkpoint, adapter)
+}
+
+/// `--probe FILE`: a probe bundle, or a single probe read as a bundle of one.
+fn load_probe(
+    path: Option<&std::path::Path>,
+) -> Result<Option<std::sync::Arc<lemmata::engine::ProbeBundle>>> {
+    path.map(|p| lemmata::engine::ProbeBundle::load(p).map(std::sync::Arc::new))
+        .transpose()
+}
+
+/// A classifier for `spec` that applies the probes in `--probe`, if given.
+fn classifier_with_probe(
+    spec: &ModelSpec,
+    probe: Option<&std::path::Path>,
+) -> Result<LayaClassifier> {
+    let mut cfg = ClassifierConfig::with_model_spec(spec);
+    cfg.probe = load_probe(probe)?;
+    Ok(LayaClassifier::new(cfg))
 }
 
 fn ensure_parent_dir(path: &std::path::Path) -> Result<()> {
@@ -424,11 +444,7 @@ fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
         config.chunk_strategy = s;
     }
     config.shortlist_k = args.shortlist_k;
-    if let Some(path) = &args.probe {
-        config.probe = Some(std::sync::Arc::new(lemmata::engine::ProbeBundle::load(
-            path,
-        )?));
-    }
+    config.probe = load_probe(args.probe.as_deref())?;
     if (args.temperature - 1.0).abs() > 1e-6 {
         config.temperature = args.temperature;
         if args.config.is_none() {
@@ -759,11 +775,7 @@ fn handle_test(args: TestArgs) -> Result<()> {
         cfg.chunk_strategy = s;
     }
     cfg.shortlist_k = args.shortlist_k;
-    if let Some(path) = &args.probe {
-        cfg.probe = Some(std::sync::Arc::new(lemmata::engine::ProbeBundle::load(
-            path,
-        )?));
-    }
+    cfg.probe = load_probe(args.probe.as_deref())?;
     if let Some(config_path) = &args.config {
         apply_calibrated_config(&mut cfg, config_path, args.temperature.is_none())?;
     }
@@ -1709,7 +1721,7 @@ fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
     let items = lemmata::datasource::trajectory::prepare_items(
         lemmata::datasource::FileSource::new(&args.val_data).read_items()?,
     )?;
-    let classifier = LayaClassifier::with_model_spec(&spec);
+    let classifier = classifier_with_probe(&spec, args.probe.as_deref())?;
     log_status(
         args.json,
         format!(
@@ -1833,7 +1845,7 @@ fn handle_defer(args: DeferArgs) -> Result<()> {
                 bail!("No items found to route");
             }
 
-            let classifier = LayaClassifier::with_model_spec(&spec);
+            let classifier = classifier_with_probe(&spec, run_args.probe.as_deref())?;
             let router = CascadeRouter::new(CascadeConfig {
                 risk_threshold,
                 system2_cost_per_call: run_args.system2_cost,
@@ -2160,53 +2172,227 @@ fn handle_taxonomy(args: lemmata::cli::TaxonomyArgs) -> Result<()> {
     }
 }
 
+/// `--chunk-strategy` for a probe: auto is what the classifier would use for this model.
+fn probe_strategy(spec: &ModelSpec, arg: &str) -> Result<lemmata::model::ChunkStrategy> {
+    Ok(chunk_strategy_arg(arg)?
+        .unwrap_or_else(|| ClassifierConfig::with_model_spec(spec).chunk_strategy))
+}
+
 fn handle_probe_fit(args: lemmata::cli::ProbeFitArgs) -> Result<()> {
     let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
-    let checkpoint = spec.family;
-    if checkpoint == Checkpoint::AutoRoute {
-        bail!("A probe reads one model's embeddings. Choose a checkpoint other than route.");
-    }
-    let strategy = chunk_strategy_arg(&args.chunk_strategy)?.unwrap_or_default();
     let questions = load_questions_from_file(&args.schema)?;
-    let qid = match &args.question {
-        Some(q) => q.clone(),
-        None => {
-            let choices: Vec<&String> = questions
-                .iter()
-                .filter(|(_, q)| q.qtype == lemmata::model::QuestionType::Choice)
-                .map(|(id, _)| id)
-                .collect();
-            match choices.as_slice() {
-                [only] => (*only).clone(),
-                _ => bail!(
-                    "The schema has {} choice questions. Pick one with --question.",
-                    choices.len()
-                ),
-            }
-        }
-    };
-    let q = questions
-        .get(&qid)
-        .ok_or_else(|| anyhow::anyhow!("Question '{qid}' is not in the schema"))?;
     let items = resolve_data_source(std::path::Path::new("data"), Some(&args.data), false, None)?
         .read_items()?;
-    let probe = lemmata::engine::fit_probe_with_spec(&spec, &items, &qid, q, strategy)?;
-    write_json_file(&args.output, &probe)?;
+    let opts = lemmata::engine::ProbeFitOptions {
+        strategy: probe_strategy(&spec, &args.chunk_strategy)?,
+        teacher_weight: args.teacher_weight,
+        embedding_cache: args.embedding_cache,
+        only: (!args.question.is_empty()).then_some(args.question),
+    };
+    let bundle = lemmata::engine::fit_probe_bundle(&spec, &items, &questions, &opts)?;
+    write_json_file(&args.output, &bundle)?;
+    for (qid, probe) in &bundle.probes {
+        let loss = probe
+            .validation_loss
+            .map(|l| format!(", loss {l:.3}"))
+            .unwrap_or_default();
+        println!(
+            "🧭 '{qid}' ({}): {} kind, {} labels, {} training items, L2 {}. Held-out accuracy: probe {:.1}%, zero-shot {:.1}%{loss}.",
+            format!("{:?}", probe.qtype).to_lowercase(),
+            probe.mode(),
+            probe.labels.len(),
+            probe.train_samples,
+            probe.l2,
+            probe.validation_accuracy * 100.0,
+            probe.zero_shot_validation_accuracy * 100.0,
+        );
+        if probe.validation_accuracy < probe.zero_shot_validation_accuracy {
+            eprintln!(
+                "⚠️  The '{qid}' probe is less accurate than zero-shot scoring here. Fine-tuned checkpoints (Laya, NLI) usually do better with `lemmata calibrate --fit-label-bias`."
+            );
+        }
+    }
     println!(
-        "🧭 Probe for '{qid}' on {}: {} kind, {} labels, {} training items, L2 {}. Held-out accuracy: probe {:.1}%, zero-shot {:.1}%. Saved to {}",
+        "💾 {} probes on {} ({} gold rows, {} teacher rows; embedded {} new, {} cached). Saved to {}",
+        bundle.probes.len(),
         spec.display_model_id(),
-        probe.mode(),
-        probe.labels.len(),
-        probe.train_samples,
-        probe.l2,
-        probe.validation_accuracy * 100.0,
-        probe.zero_shot_validation_accuracy * 100.0,
+        bundle.gold_rows,
+        bundle.teacher_rows,
+        bundle.embedded_new,
+        bundle.embedded_cached,
         args.output.display()
     );
-    if probe.validation_accuracy < probe.zero_shot_validation_accuracy {
-        eprintln!(
-            "⚠️  The probe is less accurate than zero-shot scoring here. Fine-tuned checkpoints (Laya, NLI) usually do better with `lemmata calibrate --fit-label-bias`."
-        );
+    Ok(())
+}
+
+fn handle_probe_refresh(args: lemmata::cli::ProbeRefreshArgs) -> Result<()> {
+    let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
+    let opts = lemmata::engine::RefreshOptions {
+        questions: load_questions_from_file(&args.schema)?,
+        split_dir: args.split_dir,
+        teacher_data: args.teacher_data,
+        fit: lemmata::engine::ProbeFitOptions {
+            strategy: probe_strategy(&spec, &args.chunk_strategy)?,
+            teacher_weight: args.teacher_weight,
+            embedding_cache: args.embedding_cache,
+            only: (!args.question.is_empty()).then_some(args.question),
+        },
+        target_accuracy: args.target_accuracy,
+        confidence: args.confidence,
+        max_val_acc_drop: args.max_val_acc_drop,
+        max_val_nll_rise: args.max_val_nll_rise,
+        out: args.out,
+        spec,
+    };
+    let report = lemmata::engine::refresh(&opts)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    let (current, candidate) = (&report.current, &report.candidate);
+    let mut table = Table::new();
+    table.set_header(vec![
+        "Val (current → candidate)",
+        "Accuracy",
+        "Macro-F1",
+        "NLL",
+        "ECE",
+    ]);
+    let rows = current
+        .questions
+        .iter()
+        .filter_map(|(qid, c)| Some((qid.as_str(), c, candidate.questions.get(qid)?)))
+        .chain([("all questions", current, candidate)]);
+    for (name, c, n) in rows {
+        let cell = |a: f64, b: f64| format!("{a:.3} → {b:.3}");
+        table.add_row(vec![
+            name.to_string(),
+            cell(c.accuracy, n.accuracy),
+            cell(c.macro_f1, n.macro_f1),
+            cell(c.nll, n.nll),
+            cell(c.ece, n.ece),
+        ]);
+    }
+    println!("{table}");
+    println!(
+        "{} {}.\nTrained on {} gold and {} teacher rows (embedded {} new, {} cached) in {:.1}s. Report: {}",
+        if report.promoted { "✅" } else { "⏸️ " },
+        report.reason,
+        report.gold_rows,
+        report.teacher_rows,
+        report.embedded_new,
+        report.embedded_cached,
+        report.seconds,
+        opts.out.join(lemmata::engine::probe::REPORT_FILE).display()
+    );
+    Ok(())
+}
+
+fn handle_ood(args: lemmata::cli::OodArgs) -> Result<()> {
+    use lemmata::engine::{OodDetector, OodProfile};
+    match args.action {
+        lemmata::cli::OodCommands::Fit(a) => {
+            let spec = resolve_model_spec(&a.checkpoint, a.adapter.as_deref())?;
+            if spec.family == Checkpoint::AutoRoute {
+                bail!(
+                    "An OOD profile reads one model's logits. Choose a checkpoint other than route."
+                );
+            }
+            let mut questions = load_questions_from_file(&a.schema)?;
+            let qid = match a.question {
+                Some(q) => q,
+                None if questions.len() == 1 => {
+                    questions.keys().next().cloned().unwrap_or_default()
+                }
+                None => bail!(
+                    "The schema has {} questions. Pick one with --question.",
+                    questions.len()
+                ),
+            };
+            let q = questions
+                .remove(&qid)
+                .ok_or_else(|| anyhow::anyhow!("Question '{qid}' is not in the schema"))?;
+            let questions = std::collections::BTreeMap::from([(qid.clone(), q)]);
+            let items =
+                resolve_data_source(std::path::Path::new("data"), Some(&a.file), false, None)?
+                    .read_items()?;
+            let name = a
+                .file
+                .file_stem()
+                .map_or("ood".into(), |s| s.to_string_lossy().into_owned());
+            let classifier = LayaClassifier::with_model_spec(&spec);
+            let profile = OodDetector::fit(name, &items, &classifier, &questions, &qid, a.fpr)?;
+            write_json_file(&a.output, &profile)?;
+            println!(
+                "🛰️  OOD profile for '{qid}' on {} from {} items ({} classes): energy threshold {:.3}, flagging about {:.0}% of them. Saved to {}",
+                profile.model,
+                items.len(),
+                profile.target_classes.len(),
+                profile.energy_threshold,
+                a.fpr * 100.0,
+                a.output.display()
+            );
+        }
+        lemmata::cli::OodCommands::Score(a) => {
+            let text = std::fs::read_to_string(&a.profile)
+                .map_err(|e| anyhow::anyhow!("Failed to read {}: {e}", a.profile.display()))?;
+            let profile: OodProfile = serde_json::from_str(&text).map_err(|e| {
+                anyhow::anyhow!("{} is not an OOD profile: {e}", a.profile.display())
+            })?;
+            let spec = resolve_model_spec(&a.checkpoint, a.adapter.as_deref())?;
+            profile.ensure_model(&spec)?;
+            let question = profile.question.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{} does not record its question: it predates `lemmata ood fit`. Refit it with `lemmata ood fit`.",
+                    a.profile.display()
+                )
+            })?;
+            let questions =
+                std::collections::BTreeMap::from([(profile.question_id.clone(), question)]);
+            let detector = OodDetector::new(profile)?;
+            let items =
+                resolve_data_source(std::path::Path::new("data"), Some(&a.file), false, None)?
+                    .read_items()?;
+            let evals = detector.evaluate_batch(
+                &items,
+                &LayaClassifier::with_model_spec(&spec),
+                &questions,
+            )?;
+            let ood_count = evals.iter().filter(|e| e.is_ood).count();
+            if let Some(path) = &a.output {
+                ensure_parent_dir(path)?;
+                let lines: String = evals
+                    .iter()
+                    .map(|e| serde_json::to_string(e).map(|l| l + "\n"))
+                    .collect::<Result<_, _>>()?;
+                std::fs::write(path, lines)?;
+            }
+            if a.format == "json" {
+                let out = serde_json::json!({"items": evals, "ood_count": ood_count});
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                return Ok(());
+            }
+            let mut table = Table::new();
+            table.set_header(vec![
+                "Item", "OOD", "Energy z", "Distance", "Anomaly", "Closest", "Action",
+            ]);
+            for e in &evals {
+                table.add_row(vec![
+                    e.item_id.clone(),
+                    if e.is_ood { "yes" } else { "no" }.to_string(),
+                    format!("{:.2}", e.energy_z_score),
+                    format!("{:.2}", e.mahalanobis_distance),
+                    format!("{:.2}", e.anomaly_score),
+                    e.closest_class.clone(),
+                    format!("{:?}", e.action),
+                ]);
+            }
+            println!("{table}");
+            println!(
+                "🛰️  {ood_count} of {} items are out of distribution.",
+                evals.len()
+            );
+        }
     }
     Ok(())
 }
@@ -2369,11 +2555,7 @@ fn handle_report(args: ReportArgs) -> Result<()> {
         cfg.chunk_strategy = s;
     }
     cfg.shortlist_k = args.shortlist_k;
-    if let Some(path) = &args.probe {
-        cfg.probe = Some(std::sync::Arc::new(lemmata::engine::ProbeBundle::load(
-            path,
-        )?));
-    }
+    cfg.probe = load_probe(args.probe.as_deref())?;
     if let Some(config_path) = &args.config {
         apply_calibrated_config(&mut cfg, config_path, args.temperature.is_none())?;
     }

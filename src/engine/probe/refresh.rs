@@ -3,13 +3,25 @@
 //! get worse.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use super::ProbeFitOptions;
-use crate::model::{ModelSpec, Question};
+use super::{ProbeBundle, ProbeFitOptions, fit_probe_bundle, is_teacher_row, target_index};
+use crate::datasource::DataItem;
+use crate::engine::calibrate::{
+    MAX_TEMPERATURE, MIN_TEMPERATURE, ValidationSample, compute_bucket_metrics,
+    golden_section_search,
+};
+use crate::engine::cascade::{CascadeConfig, CascadeRouter};
+use crate::engine::classifier::{ClassifierConfig, LayaClassifier};
+use crate::engine::metrics::{
+    calculate_ece, parse_noul_ground_truth, resolve_ground_truth_for_question, winning_probability,
+};
+use crate::model::{ChunkStrategy, DecisionAnswer, ModelSpec, Question, QuestionType};
 
 /// The promoted bundle in `--out`.
 pub const BUNDLE_FILE: &str = "probe_bundle.json";
@@ -67,6 +79,308 @@ pub struct RefreshReport {
     pub seconds: f64,
 }
 
+/// Answers round probabilities to 1e-4, so a 0 means less than this.
+const P_FLOOR: f64 = 5e-5;
+
+/// Fit a candidate bundle on the gold train rows and the teacher rows, fit each probe's
+/// temperature on cal (and the deferral policy, with `target_accuracy`), and compare candidate
+/// and current on val. The candidate is promoted (`probe_bundle.json`, `defer_policy.json`) only
+/// within the allowed accuracy drop and NLL rise; `refresh_report.json` is written either way.
 pub fn refresh(opts: &RefreshOptions) -> Result<RefreshReport> {
-    todo!("{opts:?}")
+    let start = Instant::now();
+    let read = |path: &Path| -> Result<Vec<DataItem>> {
+        if !path.exists() {
+            bail!(
+                "{} is missing. A refresh reads train, cal, and val.",
+                path.display()
+            );
+        }
+        crate::engine::read_dataset_items(path, &opts.questions)
+    };
+    let split = |name: &str| read(&opts.split_dir.join(format!("{name}.jsonl")));
+    let (mut train, cal, val) = (split("train")?, split("cal")?, split("val")?);
+    for (name, rows) in [("val", &val), ("cal", &cal)] {
+        let teacher: Vec<&str> = rows
+            .iter()
+            .filter(|r| is_teacher_row(r))
+            .map(|r| r.id.as_str())
+            .collect();
+        if !teacher.is_empty() {
+            bail!(
+                "{name}.jsonl holds {} teacher-labelled rows ({}). Val and cal must hold human labels only.",
+                teacher.len(),
+                teacher[..teacher.len().min(5)].join(", ")
+            );
+        }
+    }
+    for path in &opts.teacher_data {
+        train.extend(read(path)?);
+    }
+
+    let bundle_path = opts.out.join(BUNDLE_FILE);
+    let current = match bundle_path.exists() {
+        true => Some(ProbeBundle::load(&bundle_path)?),
+        false => None,
+    };
+    let fingerprint = opts.spec.portable_fingerprint()?;
+    if let Some(c) = current.as_ref().filter(|c| c.fingerprint != fingerprint) {
+        bail!(
+            "{} holds probes for {}, not {}. Refresh this model into another --out.",
+            bundle_path.display(),
+            c.model,
+            opts.spec.display_model_id()
+        );
+    }
+
+    let mut candidate = fit_probe_bundle(&opts.spec, &train, &opts.questions, &opts.fit)?;
+    // Questions this fit left out keep their promoted probes.
+    for (qid, probe) in current.iter().flat_map(|c| &c.probes) {
+        candidate
+            .probes
+            .entry(qid.clone())
+            .or_insert_with(|| probe.clone());
+    }
+    fit_temperatures(&mut candidate, &opts.spec, &cal, &opts.questions)?;
+    let candidate_clf = classifier(&opts.spec, Some(&candidate), candidate.strategy);
+    let policy = match opts.target_accuracy {
+        Some(target) => {
+            let cost = CascadeConfig::default().system2_cost_per_call;
+            let fit = CascadeRouter::fit(
+                &cal,
+                &opts.questions,
+                &candidate_clf,
+                target,
+                opts.confidence,
+                cost,
+            )?;
+            fit.policy
+        }
+        None => None,
+    };
+    let candidate_val = val_metrics(&candidate_clf, &val, &opts.questions)?;
+    let current_clf = match &current {
+        Some(c) => classifier(&opts.spec, Some(c), c.strategy),
+        None => classifier(&opts.spec, None, opts.fit.strategy),
+    };
+    let current_val = val_metrics(&current_clf, &val, &opts.questions)?;
+
+    let drop = current_val.accuracy - candidate_val.accuracy;
+    let rise = candidate_val.nll - current_val.nll;
+    let promoted = drop <= opts.max_val_acc_drop + 1e-12 && rise <= opts.max_val_nll_rise + 1e-12;
+    let reason = format!(
+        "{}: val accuracy {:.4} -> {:.4} (allowed drop {}), val NLL {:.4} -> {:.4} (allowed rise {})",
+        if promoted {
+            "promoted"
+        } else {
+            "kept the current probes"
+        },
+        current_val.accuracy,
+        candidate_val.accuracy,
+        opts.max_val_acc_drop,
+        current_val.nll,
+        candidate_val.nll,
+        opts.max_val_nll_rise
+    );
+    let report = RefreshReport {
+        promoted,
+        reason,
+        candidate: candidate_val,
+        current: current_val,
+        gold_rows: candidate.gold_rows,
+        teacher_rows: candidate.teacher_rows,
+        embedded_new: candidate.embedded_new,
+        embedded_cached: candidate.embedded_cached,
+        seconds: start.elapsed().as_secs_f64(),
+    };
+    std::fs::create_dir_all(&opts.out)
+        .with_context(|| format!("Failed to create {}", opts.out.display()))?;
+    if promoted {
+        write_json(&bundle_path, &candidate)?;
+        let policy_path = opts.out.join(POLICY_FILE);
+        match &policy {
+            Some(p) => write_json(&policy_path, p)?,
+            // A policy fitted for the old probes does not hold for the new ones.
+            None if policy_path.exists() => {
+                std::fs::remove_file(&policy_path)?;
+                eprintln!(
+                    "⚠️  Removed {}: it was fitted for the previous probes.",
+                    policy_path.display()
+                );
+            }
+            None => {}
+        }
+    }
+    write_json(&opts.out.join(REPORT_FILE), &report)?;
+    Ok(report)
+}
+
+/// Write through a temporary file, so a promoted file is never left half written.
+fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(value)?)
+        .with_context(|| format!("Failed to write {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("Failed to write {}", path.display()))
+}
+
+fn classifier(
+    spec: &ModelSpec,
+    bundle: Option<&ProbeBundle>,
+    strategy: ChunkStrategy,
+) -> LayaClassifier {
+    let mut cfg = ClassifierConfig::with_model_spec(spec);
+    cfg.chunk_strategy = strategy;
+    cfg.probe = bundle.map(|b| Arc::new(b.clone()));
+    LayaClassifier::new(cfg)
+}
+
+/// Set each probe's temperature to the one in the calibration range that minimizes its NLL on
+/// `cal`, with `lemmata calibrate`'s search, keeping 1 when that does no better.
+fn fit_temperatures(
+    bundle: &mut ProbeBundle,
+    spec: &ModelSpec,
+    cal: &[DataItem],
+    questions: &BTreeMap<String, Question>,
+) -> Result<()> {
+    for probe in bundle.probes.values_mut() {
+        probe.temperature = 1.0;
+    }
+    let probed: BTreeMap<String, Question> = questions
+        .iter()
+        .filter(|(qid, _)| bundle.probes.contains_key(*qid))
+        .map(|(qid, q)| (qid.clone(), q.clone()))
+        .collect();
+    let results = classifier(spec, Some(bundle), bundle.strategy).classify_batch(cal, &probed)?;
+    for (qid, probe) in &mut bundle.probes {
+        let Some(q) = questions.get(qid) else {
+            continue;
+        };
+        let samples: Vec<ValidationSample> = cal
+            .iter()
+            .zip(&results)
+            .filter_map(|(item, (_, res))| {
+                let truth = resolve_ground_truth_for_question(
+                    item.ground_truth.as_ref(),
+                    qid,
+                    q,
+                    questions.len(),
+                )?;
+                Some(ValidationSample {
+                    raw_logits: res.answers.get(qid)?.logits.clone()?,
+                    target_index: target_index(truth, q.qtype, &probe.labels)?,
+                    target_label: String::new(),
+                    option_weights: vec![1.0; probe.labels.len()],
+                })
+            })
+            .collect();
+        if samples.is_empty() {
+            continue;
+        }
+        let nll = |t: f64| compute_bucket_metrics(&samples, t, 10).1;
+        let (t, _, _) = golden_section_search(nll, MIN_TEMPERATURE, MAX_TEMPERATURE, 1e-4, 60);
+        if nll(t) < nll(1.0) {
+            probe.temperature = (t * 1000.0).round() / 1000.0;
+        }
+    }
+    Ok(())
+}
+
+/// One answer judged against its label as `lemmata test` judges it: (true label, predicted
+/// label, correct, probability of the true label).
+fn judge(ans: &DecisionAnswer, truth: &serde_json::Value) -> Option<(String, String, bool, f64)> {
+    let prob = |key: &str| {
+        ans.probabilities
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map_or(0.0, |(_, &p)| p)
+    };
+    match ans.qtype {
+        QuestionType::Choice => {
+            let t = truth.as_str()?;
+            let predicted = ans.choice.as_deref().unwrap_or_default();
+            let correct = predicted.eq_ignore_ascii_case(t);
+            Some((t.to_lowercase(), predicted.to_lowercase(), correct, prob(t)))
+        }
+        QuestionType::Noul => {
+            let t = parse_noul_ground_truth(truth)?;
+            let p = ans.noul.unwrap_or(0.5);
+            let p_true = if t { p } else { 1.0 - p };
+            Some((
+                t.to_string(),
+                (p >= 0.5).to_string(),
+                (p >= 0.5) == t,
+                p_true,
+            ))
+        }
+        QuestionType::Score => {
+            let y = truth
+                .as_f64()
+                .or_else(|| truth.as_str()?.trim().parse().ok())?;
+            let s = ans.score.unwrap_or(0.0);
+            let level = format!("{}", y.round() as i64);
+            let predicted = format!("{}", s.round() as i64);
+            Some((level.clone(), predicted, (s - y).abs() < 0.5, prob(&level)))
+        }
+    }
+}
+
+/// `clf`'s metrics on the labelled answers of `items`.
+fn val_metrics(
+    clf: &LayaClassifier,
+    items: &[DataItem],
+    questions: &BTreeMap<String, Question>,
+) -> Result<ValMetrics> {
+    let results = clf.classify_batch(items, questions)?;
+    // Per question: (true, predicted) labels, correct, NLL, and top probability per answer.
+    type Judged = (Vec<(String, String)>, Vec<bool>, Vec<f64>, Vec<f64>);
+    let mut judged: BTreeMap<&str, Judged> = BTreeMap::new();
+    for (item, (_, res)) in items.iter().zip(&results) {
+        for (qid, q) in questions {
+            let Some(truth) = resolve_ground_truth_for_question(
+                item.ground_truth.as_ref(),
+                qid,
+                q,
+                questions.len(),
+            ) else {
+                continue;
+            };
+            let Some(ans) = res.answers.get(qid) else {
+                continue;
+            };
+            let Some((t, p, correct, p_true)) = judge(ans, truth) else {
+                continue;
+            };
+            let j = judged.entry(qid).or_default();
+            j.0.push((t, p));
+            j.1.push(correct);
+            j.2.push(-p_true.max(P_FLOOR).ln());
+            j.3.push(winning_probability(ans));
+        }
+    }
+    if judged.is_empty() {
+        bail!("The val rows have no labels for the schema's questions.");
+    }
+    let metrics = |pairs: &[(String, String)], correct: &[bool], nll: &[f64], conf: &[f64]| {
+        let n = correct.len().max(1) as f64;
+        let labels = crate::engine::stats::label_stats(pairs);
+        ValMetrics {
+            accuracy: correct.iter().filter(|&&c| c).count() as f64 / n,
+            macro_f1: crate::engine::stats::f1_averages(&labels).0.unwrap_or(0.0),
+            nll: nll.iter().sum::<f64>() / n,
+            ece: calculate_ece(conf, correct, 10),
+            questions: BTreeMap::new(),
+        }
+    };
+    let mut all: Judged = Default::default();
+    let mut per_question = BTreeMap::new();
+    for (qid, (pairs, correct, nll, conf)) in judged {
+        per_question.insert(qid.to_string(), metrics(&pairs, &correct, &nll, &conf));
+        all.1.extend(correct);
+        all.2.extend(nll);
+        all.3.extend(conf);
+    }
+    let mut overall = metrics(&[], &all.1, &all.2, &all.3);
+    overall.macro_f1 =
+        per_question.values().map(|m| m.macro_f1).sum::<f64>() / per_question.len() as f64;
+    overall.questions = per_question;
+    Ok(overall)
 }
