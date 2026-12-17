@@ -2,6 +2,28 @@
 
 All notable changes to lemmata are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.3] - 2026-12-16
+
+### Added
+- Any encoder on the Hugging Face Hub: `lemmata download -c hf:<org>/<repo>` fetches a ModernBERT, DeBERTa-v2/v3, EuroBERT, NeoBERT, or Laya-compatible model into `models/hf/<org>--<repo>`. `-c hf:<org>/<repo>` then works in `classify`, `test`, `report`, `bench`, `compare`, `experiment`, `ensemble`, `info`, and `finetune`.
+- Direct classifier heads: fine-tuning a base encoder without a task head trains one linear head per question on its pooled output, and lemmata serves it natively. `--direct-head` asks for this on any non-Laya model. lemmata refuses to classify with a bare base encoder and prints the command that fine-tunes it.
+- `--max-len` sets the tokens per window, up to 8192 and the model's own limit, for inference and for fine-tuning.
+- Fine-tuning reads long texts the way inference does: `--chunk-strategy head-tail` or `sliding-window` (with `--max-windows`, pooling the windows' logits). It also adds `--class-weights auto|none|<json>`, `--focal-gamma`, `--grad-checkpointing auto|on|off`, and `--head-max-len` for Laya. MLM verbalizer training runs in batches.
+- `--trajectory-format turns|compact|errors-focused` renders agent traces as numbered turns, and `--preprocessor "<cmd>"` pipes items through a command. Both are recorded in dataset and bundle manifests and in the decision-cache key, so the leakage checks compare the text the model sees.
+- Answers read in several windows carry `evidence`: the heaviest windows, the trajectory turns they cover, their share of the pooling weight, their margin for the answer, and an excerpt.
+
+### Changed
+- A fine-tuned model is served with its trained length and chunking (`--chunk-strategy auto`, the new default), and multi-label when it was trained so.
+- `ensemble -c` takes what `compare` takes: checkpoints, `hf:` models, local directories, and `base+adapter`.
+- `finetune verify` and `experiment` check a direct classifier's head against the digest `train.py` records. The decision-cache key covers `--max-len`, head files, and the training manifest.
+
+### Fixed
+- `train.py` restores the trainable weights of the best validation step. It kept the last step's LoRA weights.
+- Masked-LM models honour the length they were fine-tuned at.
+
+### Security
+- `train.py` never runs Python code from an `hf:` repository: transformers loads its tokenizer and model without remote code, and a model type that would need the repository's code is refused. It trains on the commit `lemmata download` fetched.
+
 ## [0.1.2] - 2026-12-16
 
 ### Added
@@ -62,5 +84,7 @@ The first release.
 - `learn` runs every lesson without model downloads, and `guide --samples` writes the sample data and schemas that the recipes use.
 - Prebuilt binaries for Linux (x86_64 glibc and musl, ARM64) and macOS (Intel and Apple Silicon) with build provenance attestations, and a container image on GHCR.
 
+[0.1.3]: https://github.com/arvarik/lemmata/releases/tag/v0.1.3
+[0.1.2]: https://github.com/arvarik/lemmata/releases/tag/v0.1.2
 [0.1.1]: https://github.com/arvarik/lemmata/releases/tag/v0.1.1
 [0.1.0]: https://github.com/arvarik/lemmata/releases/tag/v0.1.0

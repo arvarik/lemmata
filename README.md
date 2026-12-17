@@ -203,6 +203,9 @@ lemmata download --checkpoint multilingual --target-dir models/laya-multilingual
 
 # Verify integrity of downloaded checkpoint files
 lemmata download --verify-only --target-dir models/laya
+
+# Any ModernBERT, DeBERTa-v2/v3, EuroBERT, NeoBERT, or Laya-compatible encoder on the Hub, into models/hf/<org>--<repo>
+lemmata download -c hf:answerdotai/ModernBERT-base
 ```
 
 ### 2. Ingest & Classify Data (`lemmata classify`)
@@ -293,7 +296,7 @@ lemmata info --checkpoint english
 ```
 
 ### 10. Ensembles (`lemmata ensemble`)
-Runs several checkpoints on the same inputs and averages their probabilities with weights (a linear pool). Each model's saved calibration applies first, and lemmata warns about a member without one. The disagreement score is the mutual information between the members (in nats), so a high score flags an item where the models disagree. Without `--checkpoints`, the ensemble uses the installed ones of `english`, `deberta-v3`, and `modernbert-zeroshot`: one per model family, because similar members disagree less.
+Runs several models on the same inputs and averages their probabilities with weights (a linear pool). A member is anything `-c` takes: a checkpoint, `hf:<org>/<repo>`, a local directory, or `base+adapter`. Each model's saved calibration applies first, and lemmata warns about a member without one. The disagreement score is the mutual information between the members (in nats), so a high score flags an item where the models disagree. Without `--checkpoints`, the ensemble uses the installed ones of `english`, `deberta-v3`, and `modernbert-zeroshot`: one per model family, because similar members disagree less.
 
 ```bash
 # Pool the default members and flag the items where they disagree
@@ -556,6 +559,27 @@ lemmata gpu doctor
 lemmata gpu setup
 . ./.env.lemmata
 lemmata finetune run --split-dir splits --schema schema/questions.json -c english --out runs/ft_v1 --auto-eval
+```
+
+#### Any encoder, and long inputs
+
+`-c hf:<org>/<repo>` works wherever `-c` does once `lemmata download -c hf:<org>/<repo>` has fetched it. A base encoder without a task head (such as `answerdotai/ModernBERT-base`) gets one linear head per question on its pooled output (`--direct-head` asks for that on any non-Laya model). lemmata refuses to classify with a bare base encoder and prints the command that fine-tunes it. `train.py` never runs Python code from an `hf:` repository, and trains on the commit `lemmata download` fetched.
+
+`--max-len` (up to 8192 and the model's own limit) sets the tokens per window. For a longer text, `--chunk-strategy` picks what the model reads:
+- `truncate-prefix` reads the start.
+- `head-tail` reads the start and the end.
+- `sliding-window` reads up to `--max-windows` windows and pools their logits.
+
+`train.py` cuts texts the way inference does. A fine-tuned model is then served with its trained length and strategy (`--chunk-strategy auto`, the default), and multi-label when it was trained so. `--grad-checkpointing auto` turns gradient checkpointing on for long inputs. `--class-weights auto` weights the options by inverse frequency (or `none`, or JSON), and `--focal-gamma` adds focal loss.
+
+With more than one window, each JSON answer carries `evidence`: per window, its pooling weight, how far it pushes toward the answer, the trajectory turns it covers, and a short excerpt.
+
+```bash
+lemmata download -c hf:answerdotai/ModernBERT-base
+lemmata finetune run -c hf:answerdotai/ModernBERT-base --split-dir splits --schema schema/outcome.json \
+  --trajectory-format turns --max-len 4096 --chunk-strategy head-tail --class-weights auto --out runs/long
+lemmata classify -c runs/long/artifacts --trajectory-format turns --file runs.jsonl --schema schema/outcome.json --format json
+lemmata ensemble -c deberta-v3,runs/long/artifacts --file runs.jsonl --schema schema/outcome.json --trajectory-format turns
 ```
 
 ### 23. Paired Base-vs-Candidate Experimentation (`lemmata experiment`)
