@@ -497,6 +497,21 @@ pub fn fit_probe_bundle(
     if spec.family == Checkpoint::AutoRoute {
         bail!("A probe reads one model's embeddings. Choose a checkpoint other than route.");
     }
+    // Without an explicit "state", the file reader takes "metadata" for part of the text: the
+    // row would be embedded with its labels, and a teacher row weighed as gold.
+    let misread = |i: &&DataItem| {
+        i.metadata.is_empty()
+            && i.state
+                .get("metadata")
+                .and_then(|m| m.get("label_source"))
+                .is_some()
+    };
+    if let Some(item) = items.iter().find(misread) {
+        bail!(
+            "Row '{}' has its metadata inside its text. Write rows as {{\"id\", \"state\", \"metadata\"}}, as `lemmata dataset` writes them.",
+            item.id
+        );
+    }
     let multi_label_model = crate::engine::ClassifierConfig::with_model_spec(spec).multi_label;
     let wanted: Vec<&String> = match &opts.only {
         Some(ids) => ids.iter().collect(),
@@ -1348,6 +1363,35 @@ mod tests {
             err.contains("multi-label choice questions cannot be probed"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_teacher_row_read_as_text_is_refused() {
+        // `{"id", "text", "metadata"}` without "state": the file reader puts "metadata" in the
+        // state, so the row would be embedded with its labels and weighed as gold.
+        let questions = BTreeMap::from([(
+            "topic".to_string(),
+            Question::new_choice("Topic", vec!["billing".into(), "technical".into()]),
+        )]);
+        let path =
+            std::env::temp_dir().join(format!("lemmata_misread_{}.jsonl", std::process::id()));
+        let row = serde_json::json!({
+            "id": "t1",
+            "text": "refund please",
+            "ground_truth": {"topic": "billing"},
+            "metadata": {"label_source": "teacher:mock:x", "teacher_confidence": {"topic": 0.5}}
+        });
+        std::fs::write(&path, format!("{row}\n")).unwrap();
+        let items =
+            crate::datasource::DataSource::read_items(&crate::datasource::FileSource::new(&path))
+                .unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(items[0].metadata.is_empty());
+        let spec = ModelSpec::from_checkpoint(Checkpoint::English);
+        let err = fit_probe_bundle(&spec, &items, &questions, &ProbeFitOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("'t1'") && err.contains("\"state\""), "{err}");
     }
 
     #[test]
