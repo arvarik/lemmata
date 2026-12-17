@@ -76,8 +76,15 @@ impl Layer {
         })
     }
 
-    /// `x` is (1, seq, d). `cos` and `sin` are (seq, head_dim / 2).
-    fn forward(&self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> candle_core::Result<Tensor> {
+    /// `x` is (batch, seq, d). `cos` and `sin` are (seq, head_dim / 2). `key_bias` is
+    /// (batch, 1, 1, seq): 0 for real tokens, a large negative value for padding.
+    fn forward(
+        &self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        key_bias: Option<&Tensor>,
+    ) -> candle_core::Result<Tensor> {
         let (b, t, _) = x.dims3()?;
         let h = x.apply(&self.input_norm)?;
         let heads = |proj: &Linear, n: usize| -> candle_core::Result<Tensor> {
@@ -92,8 +99,11 @@ impl Layer {
         let groups = self.n_heads / self.n_kv_heads;
         let k = repeat_kv(k, groups)?;
         let v = repeat_kv(v, groups)?;
-        // Bidirectional: every token attends to every token, so there is no mask.
-        let att = (q.matmul(&k.t()?)? * (self.head_dim as f64).powf(-0.5))?;
+        // Bidirectional: every token attends to every real token.
+        let mut att = (q.matmul(&k.t()?)? * (self.head_dim as f64).powf(-0.5))?;
+        if let Some(bias) = key_bias {
+            att = att.broadcast_add(bias)?;
+        }
         let ctx = softmax_last_dim(&att)?
             .matmul(&v)?
             .transpose(1, 2)?
@@ -105,46 +115,41 @@ impl Layer {
     }
 }
 
-/// EuroBERT masked-LM (Llama-style bidirectional encoder), ported from modeling_eurobert.py.
-pub struct EuroBertMlm {
+/// Read and check `dir/config.json`.
+fn read_config(dir: &Path) -> Result<Config> {
+    let path = dir.join("config.json");
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    let cfg: Config = serde_json::from_str(&text)
+        .with_context(|| format!("Malformed EuroBERT config in {}", path.display()))?;
+    if cfg.hidden_act != "silu" {
+        bail!("unsupported hidden_act '{}', expected silu", cfg.hidden_act);
+    }
+    // ponytail: default RoPE only. Port the rope_scaling variants if a checkpoint sets one.
+    if cfg.rope_scaling.is_some() {
+        bail!("rope_scaling is not supported");
+    }
+    Ok(cfg)
+}
+
+/// The bare EuroBERT encoder (`EuroBertModel`): token embeddings, the layers, and the final norm.
+pub struct EuroBert {
     embed_tokens: Embedding,
     layers: Vec<Layer>,
     norm: RmsNorm,
-    lm_head: Linear,
     head_dim: usize,
     rope_theta: f64,
     device: Device,
 }
 
-impl EuroBertMlm {
-    /// Load `dir` (config.json + model.safetensors), F32 on CPU.
-    pub fn load(dir: &Path) -> Result<Self> {
-        let device = crate::model::native::device()?;
-        // SAFETY: the file is memory-mapped read-only and is not modified while lemmata runs.
-        let vb = unsafe {
-            VarBuilder::from_mmaped_safetensors(
-                &[dir.join("model.safetensors")],
-                DType::F32,
-                &device,
-            )?
-        };
-        Self::load_with_vb(dir, vb, device)
+impl EuroBert {
+    /// Load the encoder described by `dir/config.json` from `vb`, which holds the encoder's bare
+    /// tensor names (`embed_tokens.weight`, `layers.0.…`, `norm.weight`).
+    pub fn load_with_vb(dir: &Path, vb: VarBuilder<'_>, device: Device) -> Result<Self> {
+        Self::new(&read_config(dir)?, vb, device)
     }
 
-    /// Load `EuroBertMlm` from `dir/config.json` using a caller-supplied `VarBuilder` (e.g. `PeftBackend`).
-    pub fn load_with_vb(dir: &Path, vb: VarBuilder<'_>, device: Device) -> Result<Self> {
-        let path = dir.join("config.json");
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("Failed to read {}", path.display()))?;
-        let cfg: Config = serde_json::from_str(&text)
-            .with_context(|| format!("Malformed EuroBERT config in {}", path.display()))?;
-        if cfg.hidden_act != "silu" {
-            bail!("unsupported hidden_act '{}', expected silu", cfg.hidden_act);
-        }
-        // ponytail: default RoPE only. Port the rope_scaling variants if a checkpoint sets one.
-        if cfg.rope_scaling.is_some() {
-            bail!("rope_scaling is not supported");
-        }
+    fn new(cfg: &Config, vb: VarBuilder<'_>, device: Device) -> Result<Self> {
         let n_kv_heads = cfg.num_key_value_heads.unwrap_or(cfg.num_attention_heads);
         let head_dim = cfg
             .head_dim
@@ -155,26 +160,17 @@ impl EuroBertMlm {
                 cfg.num_attention_heads
             );
         }
-
-        let model = vb.pp("model");
         let layers = (0..cfg.num_hidden_layers)
-            .map(|i| Layer::load(model.pp(format!("layers.{i}")), &cfg, n_kv_heads, head_dim))
+            .map(|i| Layer::load(vb.pp(format!("layers.{i}")), cfg, n_kv_heads, head_dim))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             embed_tokens: candle_nn::embedding(
                 cfg.vocab_size,
                 cfg.hidden_size,
-                model.pp("embed_tokens"),
+                vb.pp("embed_tokens"),
             )?,
             layers,
-            norm: candle_nn::rms_norm(cfg.hidden_size, cfg.rms_norm_eps, model.pp("norm"))?,
-            // `nn.Linear(hidden, vocab, config.mlp_bias)`, untied from the embeddings.
-            lm_head: candle_nn::linear_b(
-                cfg.hidden_size,
-                cfg.vocab_size,
-                cfg.mlp_bias,
-                vb.pp("lm_head"),
-            )?,
+            norm: candle_nn::rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("norm"))?,
             head_dim,
             rope_theta: cfg.rope_theta,
             device,
@@ -195,6 +191,67 @@ impl EuroBertMlm {
         Ok((angles.cos()?, angles.sin()?))
     }
 
+    /// Final normalized hidden states, (batch, seq, hidden), for `ids` (batch, seq). `mask`
+    /// (batch, seq, F32) is 1 for real tokens and 0 for padding, which no token attends to.
+    pub fn forward(&self, ids: &Tensor, mask: Option<&Tensor>) -> Result<Tensor> {
+        let (b, t) = ids.dims2()?;
+        if t == 0 {
+            bail!("EuroBERT needs at least one token");
+        }
+        let (cos, sin) = self.rope_tables(t)?;
+        let key_bias = mask
+            .map(|m| m.affine(1e9, -1e9)?.reshape((b, 1, 1, t)))
+            .transpose()?;
+        let mut h = self.embed_tokens.forward(ids)?;
+        for layer in &self.layers {
+            h = layer.forward(&h, &cos, &sin, key_bias.as_ref())?;
+        }
+        Ok(self.norm.forward(&h)?)
+    }
+}
+
+/// EuroBERT masked-LM (Llama-style bidirectional encoder), ported from modeling_eurobert.py.
+pub struct EuroBertMlm {
+    model: EuroBert,
+    lm_head: Linear,
+}
+
+impl EuroBertMlm {
+    /// Load `dir` (config.json + model.safetensors), F32 on CPU.
+    pub fn load(dir: &Path) -> Result<Self> {
+        let device = crate::model::native::device()?;
+        // SAFETY: the file is memory-mapped read-only and is not modified while lemmata runs.
+        let vb = unsafe {
+            VarBuilder::from_mmaped_safetensors(
+                &[dir.join("model.safetensors")],
+                DType::F32,
+                &device,
+            )?
+        };
+        Self::load_with_vb(dir, vb, device)
+    }
+
+    /// Load `EuroBertMlm` from `dir/config.json` using a caller-supplied `VarBuilder` (e.g. `PeftBackend`).
+    pub fn load_with_vb(dir: &Path, vb: VarBuilder<'_>, device: Device) -> Result<Self> {
+        let cfg = read_config(dir)?;
+        Ok(Self {
+            model: EuroBert::new(&cfg, vb.pp("model"), device)?,
+            // `nn.Linear(hidden, vocab, config.mlp_bias)`, untied from the embeddings.
+            lm_head: candle_nn::linear_b(
+                cfg.hidden_size,
+                cfg.vocab_size,
+                cfg.mlp_bias,
+                vb.pp("lm_head"),
+            )?,
+        })
+    }
+
+    /// Final normalized hidden states, (seq, hidden), for one unpadded sequence.
+    fn hidden(&self, ids: &[u32]) -> Result<Tensor> {
+        let input = Tensor::new(ids, &self.model.device)?.unsqueeze(0)?;
+        Ok(self.model.forward(&input, None)?.squeeze(0)?)
+    }
+
     /// Masked-LM logits for one unpadded sequence of token ids, at `positions` only.
     /// Returns one vocab-sized row per position, in the order given.
     // ponytail: one sequence per forward pass on CPU. Batch with a padding mask if throughput matters.
@@ -208,21 +265,13 @@ impl EuroBertMlm {
         if positions.is_empty() {
             return Ok(Vec::new());
         }
-        let (cos, sin) = self.rope_tables(ids.len())?;
-        let mut h = self
-            .embed_tokens
-            .forward(&Tensor::new(ids, &self.device)?.unsqueeze(0)?)?;
-        for layer in &self.layers {
-            h = layer.forward(&h, &cos, &sin)?;
-        }
         let idx = Tensor::new(
             positions.iter().map(|&p| p as u32).collect::<Vec<_>>(),
-            &self.device,
+            &self.model.device,
         )?;
         // The vocabulary is 128256 tokens, so the head reads only the requested rows.
         let logits = self
-            .norm
-            .forward(&h.squeeze(0)?)?
+            .hidden(ids)?
             .index_select(&idx, 0)?
             .apply(&self.lm_head)?;
         Ok(logits.to_vec2::<f32>()?)
@@ -230,20 +279,6 @@ impl EuroBertMlm {
 
     /// Mean of the final normalized hidden states over all tokens, for linear probes.
     pub fn mean_hidden(&self, ids: &[u32]) -> Result<Vec<f32>> {
-        if ids.is_empty() {
-            bail!("EuroBERT needs at least one token");
-        }
-        let (cos, sin) = self.rope_tables(ids.len())?;
-        let mut h = self
-            .embed_tokens
-            .forward(&Tensor::new(ids, &self.device)?.unsqueeze(0)?)?;
-        for layer in &self.layers {
-            h = layer.forward(&h, &cos, &sin)?;
-        }
-        Ok(self
-            .norm
-            .forward(&h.squeeze(0)?)?
-            .mean(0)?
-            .to_vec1::<f32>()?)
+        Ok(self.hidden(ids)?.mean(0)?.to_vec1::<f32>()?)
     }
 }
