@@ -19,6 +19,7 @@ use crate::datasource::DataItem;
 use crate::engine::calibrate::CalibrationTuner;
 use crate::engine::cascade::CascadeRouter;
 use crate::engine::classifier::{ClassifierConfig, LayaClassifier};
+use crate::engine::consensus::{ConsensusEngine, EnsembleFit};
 use crate::engine::dataset::{
     DatasetVerifier, DatasetVerifyConfig, TrainedInputsFilter, file_sha256_hex, read_dataset_items,
 };
@@ -58,7 +59,8 @@ fn default_ledger() -> PathBuf {
 
 /// One stage. It runs its `candidates`; with `top_k_from_previous` and `vary`, also each of the
 /// previous stage's best `k` fine-tunes under every combination of `vary`; with
-/// `defer_targets`, a deferral policy on the champion per target accuracy.
+/// `ensemble_top_k`, an ensemble of the best `k` models on val; with `defer_targets`, a deferral
+/// policy on the champion per target accuracy.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Stage {
     pub name: String,
@@ -384,9 +386,14 @@ impl Bench {
         })
     }
 
-    /// The classifier `spec` names: a fine-tune with the calibration it trained with, a stock
-    /// model with temperatures fit on cal.
+    /// The classifier `spec` names: an ensemble file (stage 3), a fine-tune with the calibration
+    /// it trained with, or a stock model with temperatures fit on cal.
     fn classifier(&self, spec: &str) -> Result<LayaClassifier> {
+        if is_ensemble_file(spec) {
+            return Ok(LayaClassifier::new(
+                ConsensusEngine::load(Path::new(spec))?.into_config(),
+            ));
+        }
         let spec = ModelSpec::resolve(spec, None)?;
         let mut cfg = ClassifierConfig::with_model_spec(&spec);
         if !spec.is_custom_or_adapted()
@@ -409,6 +416,11 @@ impl Bench {
 
     /// The most accurate model scored on this val split.
     fn champion(&self, records: &[LedgerRecord]) -> Option<LedgerRecord> {
+        self.ranked(records).into_iter().next()
+    }
+
+    /// The models scored on this val split, most accurate first.
+    fn ranked(&self, records: &[LedgerRecord]) -> Vec<LedgerRecord> {
         let mut scored: Vec<LedgerRecord> = records
             .iter()
             .filter(|r| {
@@ -419,7 +431,7 @@ impl Bench {
             .cloned()
             .collect();
         ledger::sort_records(&mut scored, BoardSort::Accuracy);
-        scored.into_iter().next()
+        scored
     }
 
     fn record(&self, run_id: &str) -> Result<LedgerRecord> {
@@ -455,7 +467,7 @@ const ENCODERS: [(Checkpoint, &str, bool); 8] = [
 /// `climb init`: write a starter plan, and say what is in it. Stage 0 scores the installed
 /// encoders zero-shot; stage 1 fine-tunes the strong ones and `--candidate`s at the shortest
 /// `max_len` that holds the p95 training text; stage 2 tries recipes on the best two; stage 3
-/// fits deferral policies on the champion.
+/// pools the best three into an ensemble and fits deferral policies on the champion.
 pub fn init(o: &InitOptions) -> Result<String> {
     if o.out.exists() && !o.force {
         bail!("{} exists; pass --force to overwrite it", o.out.display());
@@ -683,11 +695,10 @@ pub fn run(opts: &RunOptions) -> Result<ClimbOutcome> {
             println!("{}", delta_line(&cand.id, &rec, champion.as_ref()));
             crate::model::native::release_models();
         }
-        if let Some(k) = stage.ensemble_top_k {
-            println!(
-                "ℹ️  {}: climb does not build ensembles of the top {k} yet; fit one with `lemmata ensemble --fit-weights`",
-                stage.name
-            );
+        if let Some(k) = stage.ensemble_top_k
+            && let Some(why) = ensemble_top_k(&b, opts, &stage.name, k, started)?
+        {
+            return Ok(ClimbOutcome::Stopped(why));
         }
         for &target in &stage.defer_targets {
             if let Some(why) = defer_on_champion(&b, opts, target, started)? {
@@ -892,6 +903,93 @@ fn delta_line(id: &str, rec: &LedgerRecord, champion: Option<&LedgerRecord>) -> 
             acc * 100.0
         ),
     }
+}
+
+/// A stage-3 ensemble file, which climb writes as `climb/<run id>.json` and records by path.
+fn is_ensemble_file(spec: &str) -> bool {
+    spec.ends_with(".json") && Path::new(spec).is_file()
+}
+
+/// Stage 3: the best `k` single models on val pooled into one ensemble, its weights fit on cal
+/// (on val without one), written beside the fine-tunes and scored on val like a candidate.
+/// Returns why to stop, past `--max-hours`.
+fn ensemble_top_k(
+    b: &Bench,
+    opts: &RunOptions,
+    stage: &str,
+    k: usize,
+    started: Instant,
+) -> Result<Option<String>> {
+    let records = ledger::read(&b.plan.ledger)?;
+    let mut top: Vec<LedgerRecord> = Vec::new();
+    for r in b.ranked(&records) {
+        if top.len() < k
+            && !is_ensemble_file(&r.model_spec)
+            && top.iter().all(|t| t.model_spec != r.model_spec)
+        {
+            top.push(r);
+        }
+    }
+    if top.len() < 2 {
+        println!("ℹ️  Fewer than 2 models scored on val: no ensemble to pool");
+        return Ok(None);
+    }
+    let (items, split, sha) = match &b.cal {
+        Some((cal, sha)) => (cal, "cal", sha),
+        None => (&b.val, "val", &b.val_sha),
+    };
+    let ids: Vec<&str> = top.iter().map(|r| r.run_id.as_str()).collect();
+    let id = format!("ensemble_top{}", top.len());
+    let run_id = ledger::content_id(&id, &(&ids, sha));
+    if records.iter().any(|r| r.run_id == run_id) {
+        println!("⏭  {id}: already in the ledger");
+        return Ok(None);
+    }
+    if let Some(h) = opts.max_hours
+        && started.elapsed().as_secs_f64() > h * 3600.0
+    {
+        return Ok(Some(format!("Stopped before {id}: past --max-hours {h}.")));
+    }
+    println!("\n==> {id}: {}", ids.join(" + "));
+    let members: Vec<String> = top.iter().map(|r| r.model_spec.clone()).collect();
+    let specs = members
+        .iter()
+        .map(|m| ModelSpec::resolve(m, None))
+        .collect::<Result<Vec<_>>>()?;
+    let engine = ConsensusEngine::new(specs);
+    let fit = engine.fit_weights(
+        items,
+        &b.questions,
+        &engine.member_results(items, &b.questions)?,
+    )?;
+    let engine = engine.with_weights(fit.weights.clone())?;
+    let path = b
+        .plan
+        .ledger
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("climb")
+        .join(format!("{run_id}.json"));
+    std::fs::create_dir_all(path.parent().context("climb/ has a parent")?)?;
+    let file = engine.to_file(
+        members,
+        Some(EnsembleFit {
+            file_sha256: sha.clone(),
+            labelled_decisions: fit.labelled_decisions,
+            log_loss: fit.log_loss,
+            equal_weights_log_loss: fit.equal_weights_log_loss,
+        }),
+    );
+    std::fs::write(&path, serde_json::to_string_pretty(&file)?)?;
+    let spec = path.to_string_lossy().into_owned();
+    let mut rec = LedgerRecord::new("climb", &run_id, spec.as_str())
+        .with_report(&b.score(&spec)?, &b.plan.rates);
+    rec.split_sha256 = b.val_sha.clone();
+    rec.config = json!({"stage": stage, "ensemble_of": ids, "weights": fit.weights, "weights_fit_on": split});
+    ledger::append(&b.plan.ledger, &rec)?;
+    println!("{}", delta_line(&id, &rec, b.champion(&records).as_ref()));
+    crate::model::native::release_models();
+    Ok(None)
 }
 
 /// Stage 3: a deferral policy for the champion at `target` accuracy, fit on cal (on val without

@@ -370,7 +370,8 @@ fn climb_runs_resumes_stops_at_the_budget_and_finalizes_once() {
     ));
     assert!(out.contains("McNemar"), "{out}");
 
-    // Stage 3 fits a deferral policy on the champion per target; ensembles are not built yet.
+    // Stage 3 pools the best models into an ensemble and fits a deferral policy on the champion
+    // per target.
     let plan3 = write_plan(
         &dir.join("climb3.json"),
         &dir,
@@ -386,7 +387,7 @@ fn climb_runs_resumes_stops_at_the_budget_and_finalizes_once() {
         &["climb", "run", "--plan", &plan3, "--resume"],
     ));
     assert!(
-        out.contains("ensemble --fit-weights") && out.contains("50%"),
+        out.contains("ensemble_top2") && out.contains("50%"),
         "{out}"
     );
     let defer: Vec<Value> = ledger(&ledger_path)
@@ -620,4 +621,83 @@ fn climb_refuses_a_split_that_links_to_the_test_split() {
     refused(&lemmata(&dir, &finalize), "test split");
     let ledger = std::fs::read_to_string(dir.join("runs/ledger.jsonl")).unwrap();
     assert!(!ledger.contains("climb_final"), "{ledger}");
+}
+
+#[test]
+fn climb_pools_the_best_two_into_an_ensemble_scored_on_val() {
+    let dir = workdir("ensemble");
+    let s = splits(&dir);
+    let ledger_path = dir.join("runs/ledger.jsonl");
+    let plan = write_plan(
+        &dir.join("climb.json"),
+        &dir,
+        rates(0.805),
+        serde_json::json!([
+            {"name": "baselines", "candidates": [
+                {"id": "zs_english", "eval": "english"}, {"id": "zs_deberta", "eval": "deberta-v3"}]},
+            {"name": "ensembles", "ensemble_top_k": 2},
+        ]),
+    );
+    let out = ok(&lemmata(&dir, &["climb", "run", "--plan", &plan]));
+    let records = ledger(&ledger_path);
+    let pooled: Vec<&Value> = records
+        .iter()
+        .filter(|r| {
+            r["model_spec"]
+                .as_str()
+                .is_some_and(|m| m.ends_with(".json"))
+        })
+        .collect();
+    assert_eq!(pooled.len(), 1, "{out}\n{records:?}");
+    let r = pooled[0];
+    assert_eq!(
+        (r["kind"].as_str(), r["split_eval"].as_str()),
+        (Some("climb"), Some("val"))
+    );
+    assert_eq!(r["split_sha256"], sha(&s.join("val.jsonl")).as_str());
+    assert!(r["metrics"]["accuracy"].is_number(), "{r}");
+    let file: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join(r["model_spec"].as_str().unwrap())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(file["members"].as_array().unwrap().len(), 2, "{file}");
+    let w: f64 = file["weights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_f64().unwrap())
+        .sum();
+    assert!((w - 1.0).abs() < 1e-9, "{file}");
+    assert!(
+        file["fit"]["labelled_decisions"].as_u64().unwrap() > 0,
+        "{file}"
+    );
+    // A rerun finds it in the ledger.
+    let again = ok(&lemmata(
+        &dir,
+        &["climb", "run", "--plan", &plan, "--resume"],
+    ));
+    assert_eq!(ledger(&ledger_path).len(), records.len(), "{again}");
+    // The ensemble can be finalized on test like any run, its members checked for leakage.
+    let test = s.join("test.jsonl");
+    let run_id = r["run_id"].as_str().unwrap();
+    let fin = ok(&lemmata(
+        &dir,
+        &[
+            "climb",
+            "finalize",
+            "--plan",
+            &plan,
+            "--test",
+            test.to_str().unwrap(),
+            "--run",
+            run_id,
+        ],
+    ));
+    let finals: Vec<Value> = ledger(&ledger_path)
+        .into_iter()
+        .filter(|r| r["kind"] == "climb_final")
+        .collect();
+    assert_eq!(finals.len(), 1, "{fin}");
+    assert_eq!(finals[0]["model_spec"], r["model_spec"], "{fin}");
 }
