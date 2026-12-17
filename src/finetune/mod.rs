@@ -538,7 +538,8 @@ fn copy_or_write_jsonl(src: &Path, items: &[DataItem], dst: &Path) -> Result<()>
     }
 }
 
-fn render_train_py(cuda: CudaBackend) -> String {
+/// `train.py` with its PEP 723 header pointing at the `cuda` wheels.
+pub fn render_train_py(cuda: CudaBackend) -> String {
     match cuda {
         CudaBackend::Cu126 => TRAIN_PY_TEMPLATE.to_string(),
         CudaBackend::Cu129 => TRAIN_PY_TEMPLATE.replace(
@@ -1641,6 +1642,155 @@ pub fn count_jsonl_rows(path: &Path) -> Result<usize> {
         }
     }
     Ok(n)
+}
+
+// ============================================================================
+// On-host training (`lemmata finetune run`)
+// ============================================================================
+
+/// `train.py`'s exit code when a Spot interruption or a signal stopped it at a checkpoint.
+pub const EXIT_INTERRUPTED: i32 = 75;
+
+pub struct RunOptions {
+    pub prepare: PrepareOptions,
+    /// Arguments for `train.py`, such as `--resume`. `run` adds `--local-base-dir`.
+    pub train_args: Vec<String>,
+    /// S3 prefix that checkpoints and artifacts are copied to with `aws s3 sync`.
+    pub s3_backup: Option<String>,
+}
+
+pub enum RunOutcome {
+    /// train.py finished, and the artifact passed verification.
+    Trained {
+        artifacts: PathBuf,
+        report: Box<ArtifactVerificationReport>,
+    },
+    /// train.py stopped at a resumable checkpoint (exit 75).
+    Interrupted { checkpoints: PathBuf },
+}
+
+/// Prepare the bundle, train it with `uv run train.py`, and verify the artifact. The base
+/// weights in `models/` are reused when present, so train.py does not download them again.
+pub fn run(opts: &RunOptions) -> Result<RunOutcome> {
+    let report = prepare_bundle(&opts.prepare)?;
+    let out = &report.out_dir;
+    let base = opts.prepare.checkpoint.local_dir();
+    let base = base
+        .join("model.safetensors")
+        .exists()
+        .then(|| std::path::absolute(&base))
+        .transpose()?;
+    let mut cmd = Command::new("uv");
+    cmd.arg("run").arg(report.bundle_dir.join("train.py"));
+    cmd.args(&opts.train_args);
+    if let Some(dir) = &base {
+        cmd.arg("--local-base-dir").arg(dir);
+    }
+    let mut child = cmd.spawn().map_err(|e| {
+        anyhow!("Cannot run `uv` ({e}). Install it with `lemmata gpu setup` or `curl -LsSf https://astral.sh/uv/install.sh | sh`.")
+    })?;
+    signals::forward_to(child.id());
+    let status = child.wait();
+    signals::restore();
+    let status = status.context("Waiting for train.py failed")?;
+
+    match status.code() {
+        Some(0) => {
+            if let Some(s3) = &opts.s3_backup {
+                s3_sync(
+                    &out.join("artifacts"),
+                    &format!("{}/artifacts", s3.trim_end_matches('/')),
+                );
+            }
+            let verified = verify_artifact(&VerifyArtifactOptions {
+                artifact_dir: out.join("artifacts"),
+                split_dir: opts.prepare.split_dir.clone(),
+                test_file: opts.prepare.forbid_test_file.clone(),
+                schema_path: Some(opts.prepare.schema_path.clone()),
+                base_dir: base,
+            })?;
+            Ok(RunOutcome::Trained {
+                artifacts: out.join("artifacts"),
+                report: Box::new(verified),
+            })
+        }
+        Some(EXIT_INTERRUPTED) => {
+            if let Some(s3) = &opts.s3_backup {
+                s3_sync(
+                    &out.join("checkpoints"),
+                    &format!("{}/checkpoints", s3.trim_end_matches('/')),
+                );
+            }
+            Ok(RunOutcome::Interrupted {
+                checkpoints: out.join("checkpoints"),
+            })
+        }
+        code => bail!("train.py failed (exit {code:?}). Its output is above."),
+    }
+}
+
+/// Copy `dir` to S3 with the AWS CLI. A failed copy warns: the local files are still there.
+fn s3_sync(dir: &Path, dest: &str) {
+    println!("==> aws s3 sync {} {dest}", dir.display());
+    match Command::new("aws")
+        .args(["s3", "sync"])
+        .arg(dir)
+        .arg(dest)
+        .status()
+    {
+        Ok(s) if s.success() => {}
+        Ok(s) => eprintln!(
+            "⚠️  aws s3 sync exited with {s}; the files are still in {}",
+            dir.display()
+        ),
+        Err(e) => eprintln!(
+            "⚠️  Cannot run the AWS CLI ({e}); the files are still in {}",
+            dir.display()
+        ),
+    }
+}
+
+/// While `finetune run` waits for train.py. Ctrl-C reaches train.py directly (same process
+/// group), so lemmata only survives it, to report the checkpoint. A SIGTERM sent to lemmata
+/// alone is passed on, so train.py saves a checkpoint instead of being orphaned.
+#[cfg(unix)]
+mod signals {
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    static CHILD: AtomicI32 = AtomicI32::new(0);
+
+    extern "C" fn on_signal(sig: libc::c_int) {
+        let pid = CHILD.load(Ordering::Relaxed);
+        if sig == libc::SIGTERM && pid > 0 {
+            // SAFETY: kill is async-signal-safe.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+    }
+
+    pub fn forward_to(pid: u32) {
+        CHILD.store(pid as i32, Ordering::Relaxed);
+        let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // SAFETY: the handler only loads an atomic and calls kill, both async-signal-safe.
+        unsafe {
+            libc::signal(libc::SIGINT, handler);
+            libc::signal(libc::SIGTERM, handler);
+        }
+    }
+
+    pub fn restore() {
+        CHILD.store(0, Ordering::Relaxed);
+        // SAFETY: restores the default dispositions.
+        unsafe {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod signals {
+    pub fn forward_to(_pid: u32) {}
+    pub fn restore() {}
 }
 
 #[cfg(test)]

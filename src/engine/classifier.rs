@@ -211,6 +211,20 @@ pub fn confidence_from_probs(probs: &[f64]) -> f64 {
     (1.0 - ent / (k as f64).ln().max(1e-9)).clamp(0.0, 1.0)
 }
 
+/// What `classify` settles about one item before scoring it.
+struct Plan {
+    state_text: String,
+    active_ckpt: Checkpoint,
+    dir: std::path::PathBuf,
+    native: bool,
+    /// Each question's options, and its lexical shortlist when one applies.
+    plans: Vec<(Vec<String>, Option<crate::engine::ShortlistResult>)>,
+    /// The options each question is scored over (the shortlist's, when there is one).
+    plan_options: Vec<Vec<String>>,
+    /// Questions the native model scores in one batch: all but the probed one.
+    batch_index: Vec<usize>,
+}
+
 /// The classifier runner for Laya System 1 decision models.
 pub struct LayaClassifier {
     config: ClassifierConfig,
@@ -398,6 +412,21 @@ impl LayaClassifier {
         state: &serde_json::Value,
         questions: &BTreeMap<String, Question>,
     ) -> Result<DecisionResult> {
+        let plan = self.plan(state, questions)?;
+        let start = Instant::now();
+        let batched = self
+            .score_plans(std::slice::from_ref(&plan), questions)?
+            .remove(0);
+        self.finish(&plan, questions, batched, start)
+    }
+
+    /// Everything `classify` settles before scoring: the checkpoint (its weights loaded), each
+    /// question's options, and which questions the native model scores in one batch.
+    fn plan(
+        &self,
+        state: &serde_json::Value,
+        questions: &BTreeMap<String, Question>,
+    ) -> Result<Plan> {
         if questions.is_empty() {
             bail!("No questions provided for classification");
         }
@@ -429,11 +458,6 @@ impl LayaClassifier {
         if native {
             crate::model::native::shared_with_adapter(active_ckpt, &dir, adir)?;
         }
-        let start = Instant::now();
-
-        let mut total_tokens = 0;
-        let mut answers = BTreeMap::new();
-
         // Each question's options, after the optional lexical shortlist.
         let plans: Vec<(Vec<String>, Option<crate::engine::ShortlistResult>)> = questions
             .values()
@@ -472,28 +496,80 @@ impl LayaClassifier {
             .filter(|(_, qid)| probed(qid).is_none())
             .map(|(i, _)| i)
             .collect();
-        let mut batched: Vec<Option<crate::model::native::Scored>> =
-            (0..questions.len()).map(|_| None).collect();
-        if native {
-            let all: Vec<&Question> = questions.values().collect();
-            let reqs: Vec<crate::model::native::ScoreRequest> = batch_index
-                .iter()
-                .map(|&i| (all[i], &plan_options[i]))
-                .map(|(q, options)| crate::model::native::ScoreRequest {
-                    state: &state_text,
-                    question: q,
-                    options,
-                    strategy: self.config.chunk_strategy,
-                    hypothesis_template: self.config.hypothesis_template.as_deref(),
-                    multi_label: self.config.multi_label,
-                })
-                .collect();
-            let scores = crate::model::native::shared_with_adapter(active_ckpt, &dir, adir)?
-                .score_batch(&reqs)?;
-            for (&i, scored) in batch_index.iter().zip(scores) {
-                batched[i] = Some(scored);
+        Ok(Plan {
+            state_text: state_text.into_owned(),
+            active_ckpt,
+            dir,
+            native,
+            plans,
+            plan_options,
+            batch_index,
+        })
+    }
+
+    /// Raw scores for the batched questions of every plan: one `score_batch` call per checkpoint,
+    /// so a GPU scores all the plans' questions together.
+    fn score_plans(
+        &self,
+        plans: &[Plan],
+        questions: &BTreeMap<String, Question>,
+    ) -> Result<Vec<Vec<Option<crate::model::native::Scored>>>> {
+        let all: Vec<&Question> = questions.values().collect();
+        let mut out: Vec<Vec<Option<crate::model::native::Scored>>> = plans
+            .iter()
+            .map(|_| (0..all.len()).map(|_| None).collect())
+            .collect();
+        let mut ckpts: Vec<Checkpoint> = Vec::new();
+        for p in plans.iter().filter(|p| p.native) {
+            if !ckpts.contains(&p.active_ckpt) {
+                ckpts.push(p.active_ckpt);
             }
         }
+        for ckpt in ckpts {
+            let mut slots = Vec::new();
+            let mut reqs = Vec::new();
+            for (pi, p) in plans.iter().enumerate() {
+                if !p.native || p.active_ckpt != ckpt {
+                    continue;
+                }
+                for &i in &p.batch_index {
+                    slots.push((pi, i));
+                    reqs.push(crate::model::native::ScoreRequest {
+                        state: &p.state_text,
+                        question: all[i],
+                        options: &p.plan_options[i],
+                        strategy: self.config.chunk_strategy,
+                        hypothesis_template: self.config.hypothesis_template.as_deref(),
+                        multi_label: self.config.multi_label,
+                    });
+                }
+            }
+            let model = crate::model::native::shared_with_adapter(
+                ckpt,
+                &self.weights_dir(ckpt),
+                self.adapter_dir(ckpt),
+            )?;
+            for ((pi, i), scored) in slots.into_iter().zip(model.score_batch(&reqs)?) {
+                out[pi][i] = Some(scored);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Temperature, probabilities, and answers for one planned item. `latency_ms` runs from `start`.
+    fn finish(
+        &self,
+        plan: &Plan,
+        questions: &BTreeMap<String, Question>,
+        mut batched: Vec<Option<crate::model::native::Scored>>,
+        start: Instant,
+    ) -> Result<DecisionResult> {
+        let (state_text, active_ckpt, dir, native) =
+            (&plan.state_text, plan.active_ckpt, &plan.dir, plan.native);
+        let (plans, plan_options) = (&plan.plans, &plan.plan_options);
+        let probed = |qid: &str| self.config.probe.as_ref().filter(|p| p.question_id == qid);
+        let mut total_tokens = 0;
+        let mut answers = BTreeMap::new();
 
         for (i, (qid, q)) in questions.iter().enumerate() {
             let (options, shortlist) = &plans[i];
@@ -528,10 +604,10 @@ impl LayaClassifier {
             // Raw logits for the options, pooled across windows for the sliding-window strategy
             let probe = probed(qid);
             let scored = match (probe, batched[i].take()) {
-                (Some(p), _) => self.probe_scores(p, &state_text, q, active_ckpt, native, &dir)?,
+                (Some(p), _) => self.probe_scores(p, state_text, q, active_ckpt, native, dir)?,
                 (None, Some(scored)) => scored,
                 (None, None) => {
-                    self.score_options(&state_text, q, eval_options, active_ckpt, true)?
+                    self.score_options(state_text, q, eval_options, active_ckpt, true)?
                 }
             };
             total_tokens += scored.input_tokens;
@@ -598,7 +674,7 @@ impl LayaClassifier {
                 && qats.std_distance > 1e-6
                 && !qats.class_centroids.is_empty()
             {
-                let feat = crate::engine::features::vectorize_text(&state_text);
+                let feat = crate::engine::features::vectorize_text(state_text);
                 let mut min_dist = f64::INFINITY;
                 for centroid in qats.class_centroids.values() {
                     let dist = crate::engine::ood::euclidean_distance(&feat, centroid);
@@ -828,18 +904,54 @@ impl LayaClassifier {
         })
     }
 
-    /// Classify a collection of DataItems in parallel using Rayon.
+    /// Classify a collection of DataItems: in parallel on the CPU, and in batches of
+    /// `--gpu-batch` items on a GPU.
     pub fn classify_batch(
         &self,
         items: &[DataItem],
         questions: &BTreeMap<String, Question>,
     ) -> Result<Vec<(String, DecisionResult)>> {
+        let size = crate::model::native::batch_size();
+        if crate::model::native::runs_on_gpu() && size > 1 {
+            return self.classify_in_batches(items, questions, size);
+        }
         crate::model::native::map_items(items, |item| {
             let res = self.classify(&item.state, questions)?;
             Ok((item.id.clone(), res))
         })
         .into_iter()
         .collect()
+    }
+
+    /// Classify `size` items at a time, scoring each group's questions in one batched call per
+    /// checkpoint. Each item's `latency_ms` is its share of its group's time.
+    pub fn classify_in_batches(
+        &self,
+        items: &[DataItem],
+        questions: &BTreeMap<String, Question>,
+        size: usize,
+    ) -> Result<Vec<(String, DecisionResult)>> {
+        let mut out = Vec::with_capacity(items.len());
+        for chunk in items.chunks(size.max(1)) {
+            let plans = chunk
+                .iter()
+                .map(|item| self.plan(&item.state, questions))
+                .collect::<Result<Vec<_>>>()?;
+            let t0 = Instant::now();
+            let scores = self.score_plans(&plans, questions)?;
+            // Each item's latency is its share of the batch, so latencies still add up to the run.
+            let share = t0.elapsed() / chunk.len() as u32;
+            for ((item, plan), batched) in chunk.iter().zip(&plans).zip(scores) {
+                let start = Instant::now()
+                    .checked_sub(share)
+                    .unwrap_or_else(Instant::now);
+                out.push((
+                    item.id.clone(),
+                    self.finish(plan, questions, batched, start)?,
+                ));
+            }
+        }
+        Ok(out)
     }
 
     /// Logits for a probed question: the probe applied to the encoder's embedding of the text.

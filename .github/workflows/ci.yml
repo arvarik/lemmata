@@ -73,6 +73,16 @@ jobs:
 
   # Builds and packages the static musl binary exactly as release.yml does, then installs it through
   # install.sh from a local mirror, so a broken installer or a dynamic binary fails before a tag.
+  cuda-build:
+    name: CUDA 12 build (x86_64 Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build with CUDA and check what the binary links
+        run: sh .github/cuda12-build.sh
+
   release-smoke:
     name: Release smoke (static musl + install.sh)
     runs-on: ubuntu-latest

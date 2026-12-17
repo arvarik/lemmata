@@ -20,7 +20,7 @@ pub struct Cli {
     )]
     pub backend: Backend,
 
-    /// Device for native models. `auto` uses the Metal GPU when one is present
+    /// Device for native models. `auto` uses a GPU when one is present: Metal, then CUDA
     #[arg(
         long,
         global = true,
@@ -29,6 +29,18 @@ pub struct Cli {
         default_value_t = DeviceChoice::Auto
     )]
     pub device: DeviceChoice,
+
+    /// Items a GPU scores in one batch (CUDA or Metal; the CPU runs items in parallel instead).
+    /// Measure before raising it: on Apple Metal, 16 ran slower than 1. Each item's `latency_ms`
+    /// is its share of its batch
+    #[arg(
+        long,
+        global = true,
+        env = "LEMMATA_GPU_BATCH",
+        default_value_t = crate::model::native::DEFAULT_BATCH_SIZE as u32,
+        value_parser = clap::value_parser!(u32).range(1..=4096)
+    )]
+    pub gpu_batch: u32,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -147,6 +159,12 @@ pub enum Commands {
         after_help = "Examples:\n  lemmata finetune prepare --split-dir splits --schema schema/questions.json -c english --method lora --out runs/ft_v1\n  lemmata finetune push --run runs/ft_v1 --remote ubuntu@gpu-box:~/ft/ft_v1 --dry-run\n  lemmata finetune verify --artifact runs/ft_v1/artifacts --split-dir splits\n  lemmata finetune merge --adapter runs/ft_v1/artifacts --output models/laya-ft"
     )]
     Finetune(FinetuneArgs),
+
+    /// Check an NVIDIA GPU host, and set it up for fine-tuning
+    #[command(
+        after_help = "Examples:\n  lemmata gpu doctor\n  lemmata gpu setup --dry-run\n  lemmata gpu setup --nvme-dir /opt/dlami/nvme"
+    )]
+    Gpu(GpuArgs),
 
     /// Paired base-vs-candidate statistical experimentation with McNemar mid-p, BCa bootstrap CIs, and zero-leakage guards
     #[command(
@@ -1672,6 +1690,38 @@ pub struct DatasetVerifyArgs {
 }
 
 // ============================================================================
+// GPU Host Commands (`lemmata gpu`)
+// ============================================================================
+
+#[derive(Args, Debug)]
+pub struct GpuArgs {
+    #[command(subcommand)]
+    pub action: GpuCommands,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum GpuCommands {
+    /// Report the GPUs, the driver, lemmata's CUDA support, uv, the Hugging Face CLI, disks, and the EC2 instance
+    Doctor {
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install uv, put the caches on instance storage, and check that lemmata and PyTorch use the GPU
+    Setup {
+        /// Instance storage for the caches (default: the first of /opt/dlami/nvme, /mnt/nvme, /scratch, and /mnt mounted apart from /)
+        #[arg(long)]
+        nvme_dir: Option<PathBuf>,
+        /// Skip installing train.py's Python packages and the PyTorch GPU check
+        #[arg(long)]
+        no_warm_uv: bool,
+        /// Print the steps without running them
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+// ============================================================================
 // External-GPU Fine-Tuning Commands (`lemmata finetune` / `lemmata ft`)
 // ============================================================================
 
@@ -1687,6 +1737,12 @@ pub enum FinetuneCommands {
     #[command(visible_alias = "bundle")]
     Prepare(Box<FinetunePrepareArgs>),
 
+    /// Prepare a bundle, train it with `uv run train.py` on this host's GPU, and verify the result
+    #[command(
+        after_help = "Examples:\n  lemmata finetune run --split-dir splits --schema schema/questions.json -c typed-decisions --out runs/ft_v1\n  lemmata finetune run --split-dir splits --schema schema/questions.json -c english --out runs/ft_v1 --resume"
+    )]
+    Run(Box<FinetuneRunArgs>),
+
     /// Run 5-layer local integrity & zero-leakage verification on a pulled fine-tuning artifact
     Verify(FinetuneVerifyArgs),
 
@@ -1698,6 +1754,48 @@ pub enum FinetuneCommands {
 
     /// Pull adapter weights, calibration, and manifests back from an SSH host or S3 URI
     Pull(FinetuneSyncArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct FinetuneRunArgs {
+    #[command(flatten)]
+    pub prepare: FinetunePrepareArgs,
+
+    /// Resume from the last checkpoint in `<out>/checkpoints`
+    #[arg(long)]
+    pub resume: bool,
+
+    /// Train 3 steps on a tiny slice to check the pipeline
+    #[arg(long)]
+    pub smoke_test: bool,
+
+    /// Train on the CPU even when a GPU is present
+    #[arg(long)]
+    pub cpu: bool,
+
+    /// Also write the merged full weights (`model.safetensors`)
+    #[arg(long)]
+    pub merge_full: bool,
+
+    /// Validate every N steps (default: train.py's, once per epoch)
+    #[arg(long)]
+    pub eval_steps: Option<usize>,
+
+    /// Stop after this many validations without improvement (default: train.py's, 3)
+    #[arg(long)]
+    pub patience: Option<usize>,
+
+    /// Shell command train.py runs after saving each resumable checkpoint
+    #[arg(long)]
+    pub on_checkpoint_cmd: Option<String>,
+
+    /// After verification, run `lemmata report` with the fine-tuned model on `val.jsonl`
+    #[arg(long)]
+    pub auto_eval: bool,
+
+    /// Copy checkpoints and artifacts to this S3 prefix with the AWS CLI (`s3://bucket/run`)
+    #[arg(long)]
+    pub s3_backup: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -1792,9 +1890,10 @@ pub struct FinetunePrepareArgs {
     #[arg(long)]
     pub multi_label: bool,
 
-    /// PyTorch wheel index target written into PEP 723 metadata (`cu126`, `cu129`, or `cpu`; `cu128` selects `cu129`)
-    #[arg(long, default_value = "cu126")]
-    pub cuda: String,
+    /// PyTorch wheel index target written into PEP 723 metadata (`cu126`, `cu129`, or `cpu`; `cu128` selects `cu129`).
+    /// Default: `cu126`; `finetune run` picks it from the GPU it finds
+    #[arg(long)]
+    pub cuda: Option<String>,
 
     /// Random seed for reproducible training
     #[arg(long, default_value_t = 42)]

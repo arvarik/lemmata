@@ -151,7 +151,7 @@ fn test_mlm_verbalizer_contrast_scoring_works_without_custom_hypothesis_template
 #[test]
 fn test_downloader_verify_checkpoint_no_false_positive_on_missing_dir() {
     let dl = Downloader {
-        cli_binary: "hf".into(),
+        cli: lemmata::model::HfCli::named("hf"),
     };
 
     let rep = dl

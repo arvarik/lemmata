@@ -30,6 +30,10 @@ tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-
 sha2 = "0.11.3"
 hmac = "0.13.0"
 
+# `finetune run` passes SIGTERM on to train.py. libc is already in the dependency tree.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 # On macOS, Accelerate runs candle's CPU matrix multiplies, and Metal runs models on the GPU.
 [target.'cfg(target_os = "macos")'.dependencies]
 candle-core = { version = "0.11.1", features = ["accelerate", "metal"] }

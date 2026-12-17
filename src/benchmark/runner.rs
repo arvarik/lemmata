@@ -66,11 +66,12 @@ impl BenchmarkRunner {
 
         if !self.silent {
             println!(
-                "🚀 Preparing benchmark: {} items, {} questions, {} iterations (warmup: {})",
+                "🚀 Preparing benchmark: {} items, {} questions, {} iterations (warmup: {}) on {}",
                 items.len(),
                 questions.len(),
                 iterations,
-                self.warmup_runs
+                self.warmup_runs,
+                crate::model::native::device_label()
             );
         }
 

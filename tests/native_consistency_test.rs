@@ -83,6 +83,17 @@ fn native_answers_do_not_depend_on_how_they_are_computed() {
         {
             same(&format!("{name}/batch"), single, r);
         }
+        // A GPU scores items in groups: one forward call covers every question of every item.
+        let grouped = clf.classify_in_batches(&items, &questions, 2).unwrap();
+        assert_eq!(
+            grouped.len(),
+            items.len(),
+            "{name}/grouped: one result per item"
+        );
+        for ((id, r), (item, single)) in grouped.iter().zip(items.iter().zip(&first)) {
+            assert_eq!(id, &item.id, "{name}/grouped: item order");
+            same(&format!("{name}/grouped"), single, r);
+        }
 
         // 3. A question alone gets the same answer as with the other questions.
         for (qid, q) in &questions {
