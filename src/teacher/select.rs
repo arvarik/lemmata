@@ -145,7 +145,7 @@ pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
         None => None,
         Some(arg) => {
             let path = Path::new(arg);
-            let engine = if path.is_file() && path.extension().is_some_and(|e| e == "json") {
+            let engine = if ConsensusEngine::is_ensemble_file(path) {
                 ConsensusEngine::load(path)?
             } else {
                 ConsensusEngine::new(ModelSpec::parse_list(arg)?)
