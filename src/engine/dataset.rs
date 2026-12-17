@@ -1532,14 +1532,20 @@ fn canonicalize_gt_value(
     if raw_val.is_null() {
         return Ok(None);
     }
+    let vmap = config.value_map.get(qid);
+    let question = config.schema.as_ref().and_then(|s| s.get(qid));
+    // "none" or "n/a" marks a missing label, unless the question has an option by that name.
     if let serde_json::Value::String(ref s) = raw_val
         && is_nullish_str(s)
+        && !question.is_some_and(|q| {
+            q.render_options().iter().any(|o| {
+                let key = o.split(':').next().unwrap_or(o);
+                key.trim().eq_ignore_ascii_case(s.trim())
+            })
+        })
     {
         return Ok(None);
     }
-
-    let vmap = config.value_map.get(qid);
-    let question = config.schema.as_ref().and_then(|s| s.get(qid));
 
     let hf_names = src_col_hint
         .and_then(|c| hf_class_labels.get(c))

@@ -18,6 +18,7 @@ All notable changes to lemmata are listed here. The format follows [Keep a Chang
 - `finetune verify` and `experiment` check a direct classifier's head against the digest `train.py` records. The decision-cache key covers `--max-len`, head files, and the training manifest.
 
 ### Fixed
+- `dataset import` and `dataset split` keep a label named `none`, `null`, `nan`, or `n/a` when the question has an option by that name. They dropped it as a missing label, so that class was never trained or tested.
 - `train.py` restores the trainable weights of the best validation step. It kept the last step's LoRA weights.
 - Masked-LM models honour the length they were fine-tuned at.
 

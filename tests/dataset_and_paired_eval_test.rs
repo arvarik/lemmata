@@ -1581,3 +1581,39 @@ fn regression_paired_eval_custom_temperature_score_pwin_and_layer4_base_header()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn a_label_named_none_is_kept_when_the_schema_has_that_option() {
+    let tmp = TempTestDir::new("none_label");
+    let src = tmp.path.join("rows.jsonl");
+    let row = r#"{"id": "a", "state": "The task finished.", "ground_truth": {"cause": "none", "dept": "None"}}"#;
+    std::fs::write(&src, format!("{row}\n")).unwrap();
+    let schema: BTreeMap<String, Question> = serde_json::from_value(serde_json::json!({
+        "cause": {"type": "choice", "instructions": "What stopped the agent?",
+                  "criteria": {"none": "nothing stopped it", "timeout": "a command timed out"}},
+        "dept": {"type": "choice", "instructions": "Which team?",
+                 "criteria": {"billing": "invoices", "technical": "bugs"}}
+    }))
+    .unwrap();
+    let cfg = ImportConfig {
+        schema: Some(schema),
+        id_col: None,
+        text_col: None,
+        state_cols: vec![],
+        meta_cols: vec![],
+        label_map: BTreeMap::new(),
+        value_map: BTreeMap::new(),
+        int_labels_from_schema: false,
+        score_offset: 0,
+        multi_label_sep: None,
+        normalize_nfc: false,
+        clean_email: false,
+        drop_empty: true,
+        strict: false,
+    };
+    let (items, _) = DatasetImporter::import(&cfg, &ImportSource::File(src), None).unwrap();
+    let gt = items[0].ground_truth.as_ref().unwrap();
+    // "none" is an option of `cause`, so it is a label; for `dept` it still means "no label".
+    assert_eq!(gt.get("cause"), Some(&serde_json::json!("none")), "{gt:?}");
+    assert_eq!(gt.get("dept"), None, "{gt:?}");
+}
