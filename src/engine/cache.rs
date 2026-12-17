@@ -158,9 +158,10 @@ pub fn fingerprint(classifier: &LayaClassifier) -> Result<String> {
     }
     // CPU, Metal, and CUDA kernels round differently, so each device keeps its own entries.
     h.update(format!(
-        "{:?}|device={}",
+        "{:?}|device={}|max_len={:?}",
         native::backend(),
-        native::device_label()
+        native::device_label(),
+        native::max_len_override()
     ));
     h.update(serde_json::to_vec(cfg)?);
     if let Some(probe) = &cfg.probe {
@@ -203,6 +204,17 @@ pub fn fingerprint(classifier: &LayaClassifier) -> Result<String> {
         }
         if let Ok(st_sha) = sha256_file(&adir.join("adapter_model.safetensors")) {
             h.update(format!("|adapter_st:{st_sha}"));
+        }
+        // A direct classifier's heads, and the run (its length and windows, and the digests of
+        // full fine-tuned weights).
+        for file in [
+            "direct_head.safetensors",
+            "lemmata_head_config.json",
+            "training_manifest.json",
+        ] {
+            if let Ok(sha) = sha256_file(&adir.join(file)) {
+                h.update(format!("|{file}:{sha}"));
+            }
         }
         let cal_file = adir.join(crate::engine::model_calibration::MODEL_CALIBRATION_FILENAME);
         if let Ok(cal_bytes) = std::fs::read(&cal_file) {

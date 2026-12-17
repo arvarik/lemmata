@@ -149,7 +149,11 @@ impl ClassifierConfig {
             qats_profile: None,
             cost_weights: BTreeMap::new(),
             hypothesis_template: None,
-            chunk_strategy: crate::model::ChunkStrategy::default(),
+            // Slice long text the way the model was fine-tuned.
+            chunk_strategy: crate::model::adapter::TrainingManifest::load_opt(&active_dir)
+                .and_then(|m| m.chunking)
+                .map(|c| c.strategy)
+                .unwrap_or_default(),
             shortlist_k: 0,
             probe: None,
         };
@@ -2296,5 +2300,31 @@ impl DecisionModel for LayaClassifier {
         questions: &BTreeMap<String, Question>,
     ) -> Result<DecisionResult> {
         LayaClassifier::classify(self, state, questions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fine_tuned_model_slices_long_text_the_way_it_was_trained() {
+        let dir =
+            std::env::temp_dir().join(format!("lemmata-trained-chunking-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("training_manifest.json"),
+            r#"{"manifest_version": "1", "run_id": "t", "status": "completed",
+                "chunking": {"strategy": "sliding-window", "max_windows": 4}}"#,
+        )
+        .unwrap();
+        let spec = crate::model::ModelSpec {
+            family: Checkpoint::English,
+            model_dir: Some(dir.clone()),
+            adapter_dir: None,
+        };
+        let strategy = ClassifierConfig::with_model_spec(&spec).chunk_strategy;
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(strategy, crate::model::ChunkStrategy::SlidingWindow);
     }
 }

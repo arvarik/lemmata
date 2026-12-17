@@ -37,6 +37,7 @@ fn main() -> Result<()> {
     lemmata::model::native::set_backend(cli.backend);
     lemmata::model::native::set_device(cli.device);
     lemmata::model::native::set_batch_size(cli.gpu_batch as usize);
+    lemmata::model::native::set_max_len(cli.max_len.map(|n| n as usize));
     lemmata::datasource::trajectory::set_item_transform(
         lemmata::datasource::trajectory::ItemTransform {
             format: cli.trajectory_format,
@@ -121,6 +122,16 @@ fn log_status(quiet: bool, msg: impl std::fmt::Display) {
 
 fn parse_checkpoint(s: &str) -> Result<Checkpoint> {
     Checkpoint::from_str(s).map_err(|e| anyhow::anyhow!(e))
+}
+
+/// `--chunk-strategy`. `auto` (None) keeps the strategy a fine-tuned model was trained with.
+fn chunk_strategy_arg(arg: &str) -> Result<Option<lemmata::model::ChunkStrategy>> {
+    if arg.trim().eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    arg.parse()
+        .map(Some)
+        .map_err(|e: String| anyhow::anyhow!(e))
 }
 
 fn resolve_model_spec(checkpoint: &str, adapter: Option<&std::path::Path>) -> Result<ModelSpec> {
@@ -392,16 +403,15 @@ fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
         return Ok(());
     }
 
-    let chunk_strategy = args
-        .chunk_strategy
-        .parse::<lemmata::model::ChunkStrategy>()
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
     let mut config = ClassifierConfig::with_model_spec(&spec);
     config.multi_label = args.multi_label;
     config.multi_label_threshold = args.multi_label_threshold;
     config.escalate_threshold = args.escalate_threshold;
     config.hypothesis_template = args.hypothesis_template.clone();
-    config.chunk_strategy = chunk_strategy;
+    if let Some(s) = chunk_strategy {
+        config.chunk_strategy = s;
+    }
     config.shortlist_k = args.shortlist_k;
     if let Some(path) = &args.probe {
         config.probe = Some(std::sync::Arc::new(lemmata::engine::Probe::load(path)?));
@@ -637,10 +647,7 @@ fn format_answer_value(ans: &lemmata::model::DecisionAnswer, sep: &str) -> Strin
 }
 
 fn handle_compare(args: CompareArgs) -> Result<()> {
-    let chunk_strategy = args
-        .chunk_strategy
-        .parse::<lemmata::model::ChunkStrategy>()
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
     let mut questions =
         load_questions_or_inline(args.schema.as_deref(), "Classify the topic or sentiment")?;
     if let Some(tpl) = &args.hypothesis_template {
@@ -732,13 +739,12 @@ fn handle_test(args: TestArgs) -> Result<()> {
         args.allow_leakage,
     )?;
 
-    let chunk_strategy = args
-        .chunk_strategy
-        .parse::<lemmata::model::ChunkStrategy>()
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
     let mut cfg = ClassifierConfig::with_model_spec(&spec);
     cfg.hypothesis_template = args.hypothesis_template.clone();
-    cfg.chunk_strategy = chunk_strategy;
+    if let Some(s) = chunk_strategy {
+        cfg.chunk_strategy = s;
+    }
     cfg.shortlist_k = args.shortlist_k;
     if let Some(path) = &args.probe {
         cfg.probe = Some(std::sync::Arc::new(lemmata::engine::Probe::load(path)?));
@@ -2149,10 +2155,7 @@ fn handle_probe_fit(args: lemmata::cli::ProbeFitArgs) -> Result<()> {
     if checkpoint == Checkpoint::AutoRoute {
         bail!("A probe reads one model's embeddings. Choose a checkpoint other than route.");
     }
-    let strategy = args
-        .chunk_strategy
-        .parse::<lemmata::model::ChunkStrategy>()
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let strategy = chunk_strategy_arg(&args.chunk_strategy)?.unwrap_or_default();
     let questions = load_questions_from_file(&args.schema)?;
     let qid = match &args.question {
         Some(q) => q.clone(),
@@ -2347,14 +2350,13 @@ fn handle_report(args: ReportArgs) -> Result<()> {
         args.allow_leakage,
     )?;
 
-    let chunk_strategy = args
-        .chunk_strategy
-        .parse::<lemmata::model::ChunkStrategy>()
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
     let mut cfg = ClassifierConfig::with_model_spec(&spec);
     cfg.escalate_threshold = args.escalate_threshold;
     cfg.hypothesis_template = args.hypothesis_template.clone();
-    cfg.chunk_strategy = chunk_strategy;
+    if let Some(s) = chunk_strategy {
+        cfg.chunk_strategy = s;
+    }
     cfg.shortlist_k = args.shortlist_k;
     if let Some(path) = &args.probe {
         cfg.probe = Some(std::sync::Arc::new(lemmata::engine::Probe::load(path)?));
@@ -2683,10 +2685,7 @@ fn handle_dataset(args: DatasetArgs) -> Result<()> {
         DatasetCommands::Verify(ver) => {
             let questions = load_questions_from_file(&ver.schema)?;
             let checkpoint = parse_checkpoint(&ver.checkpoint)?;
-            let chunk_strategy = ver
-                .chunk_strategy
-                .parse::<lemmata::model::ChunkStrategy>()
-                .map_err(|e| anyhow::anyhow!(e))?;
+            let chunk_strategy = chunk_strategy_arg(&ver.chunk_strategy)?.unwrap_or_default();
             let cfg = DatasetVerifyConfig {
                 checkpoint,
                 chunk_strategy,
@@ -3131,10 +3130,7 @@ fn handle_experiment(args: ExperimentArgs) -> Result<()> {
         None => None,
     };
 
-    let chunk_strategy = args
-        .chunk_strategy
-        .parse::<lemmata::model::ChunkStrategy>()
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
     let calibration_mode = args.calibration_mode.parse::<CalibrationMode>()?;
     let slice_by = match &args.slice_by {
         Some(s) => Some(
@@ -3146,7 +3142,9 @@ fn handle_experiment(args: ExperimentArgs) -> Result<()> {
 
     let configure_cls = |spec: &ModelSpec| -> LayaClassifier {
         let mut cfg = ClassifierConfig::with_model_spec(spec);
-        cfg.chunk_strategy = chunk_strategy;
+        if let Some(s) = chunk_strategy {
+            cfg.chunk_strategy = s;
+        }
         cfg.hypothesis_template = args.hypothesis_template.clone();
         cfg.shortlist_k = args.shortlist_k;
         cfg.multi_label = args.multi_label;

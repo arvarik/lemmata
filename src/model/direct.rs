@@ -53,11 +53,15 @@ pub fn is_direct_classifier(dir: &Path) -> bool {
 pub fn direct_max_len(manifest: Option<&Value>, config: &Value) -> usize {
     let trained = manifest
         .and_then(|m| m.pointer("/base_model/max_len"))
-        .and_then(Value::as_u64);
-    let limit = ["max_position_embeddings", "max_length"]
-        .iter()
-        .find_map(|k| config.get(*k).and_then(Value::as_u64));
-    trained.or(limit.map(|n| n.min(512))).unwrap_or(512) as usize
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let limit = super::native::position_limit(config).unwrap_or(512);
+    super::native::window_len(
+        super::native::max_len_override(),
+        trained,
+        limit.min(512),
+        limit,
+    )
 }
 
 #[derive(Deserialize)]

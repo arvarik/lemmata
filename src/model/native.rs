@@ -26,6 +26,7 @@ use super::{Checkpoint, ChunkStrategy, Question, QuestionType, pool_window_logit
 /// Upstream `build_sequence` keeps at most this many tokens per option text.
 const MAX_OPTION_TOKENS: usize = 48;
 /// Both NLI fine-tunes were trained at 512 tokens (`model_max_length` in tokenizer_config.json).
+/// `--max-len` or a fine-tuned length goes past it.
 const DEFAULT_NLI_MAX_LEN: usize = 512;
 
 /// Where option logits come from.
@@ -128,6 +129,50 @@ pub fn set_batch_size(n: usize) {
 
 pub fn batch_size() -> usize {
     BATCH_SIZE.load(Ordering::Relaxed)
+}
+
+static MAX_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Tokens every model reads per window (`--max-len`), over trained lengths and defaults.
+pub fn set_max_len(n: Option<usize>) {
+    MAX_LEN.store(n.unwrap_or(0), Ordering::Relaxed);
+}
+
+pub fn max_len_override() -> Option<usize> {
+    Some(MAX_LEN.load(Ordering::Relaxed)).filter(|&n| n > 0)
+}
+
+/// Tokens per window: `--max-len`, else the length the model was fine-tuned at, else `default`,
+/// and never more than `limit`, the positions the model can read.
+pub(super) fn window_len(
+    asked: Option<usize>,
+    trained: Option<usize>,
+    default: usize,
+    limit: usize,
+) -> usize {
+    if let Some(n) = asked.filter(|&n| n > limit) {
+        eprintln!("⚠️  --max-len {n} is past this model's {limit} positions; it reads {limit}");
+    }
+    asked.or(trained).unwrap_or(default).min(limit)
+}
+
+/// Positions a model can read: its position table, or 4096 for DeBERTa-v2 without absolute
+/// positions (relative attention only).
+/// The sliding-window cap a model was fine-tuned with (0: none).
+fn trained_max_windows(manifest: Option<&super::adapter::TrainingManifest>) -> usize {
+    manifest
+        .and_then(|m| m.chunking.as_ref())
+        .map_or(0, |c| c.max_windows)
+}
+
+pub(super) fn position_limit(cfg: &serde_json::Value) -> Option<usize> {
+    if cfg.get("position_biased_input").and_then(|v| v.as_bool()) == Some(false) {
+        return Some(4096);
+    }
+    ["max_position_embeddings", "max_length"]
+        .iter()
+        .find_map(|k| cfg.get(*k)?.as_u64())
+        .map(|n| n as usize)
 }
 
 /// Padded tokens one forward pass may hold. Larger batches run in several passes, so memory
@@ -416,14 +461,14 @@ impl NativeModel {
         let windows: Vec<Vec<f32>> = match self {
             Self::Laya(m) => {
                 let ids = m.encode(&text.replace(&m.mask_token, " "))?;
-                state_windows(&ids, m.max_len.saturating_sub(2), strategy)
+                state_windows_capped(&ids, m.max_len.saturating_sub(2), strategy, m.max_windows)
                     .iter()
                     .map(|w| mean_hidden(&m.encoder, &m.device, &framed(m.cls_id, w, m.sep_id)))
                     .collect::<Result<_>>()?
             }
             Self::Nli(m) => {
                 let ids = m.encode(text)?;
-                state_windows(&ids, m.max_len.saturating_sub(2), strategy)
+                state_windows_capped(&ids, m.max_len.saturating_sub(2), strategy, m.max_windows)
                     .iter()
                     .map(|w| m.mean_hidden(&framed(m.cls_id, w, m.sep_id)))
                     .collect::<Result<_>>()?
@@ -431,7 +476,7 @@ impl NativeModel {
             Self::Mlm(m) => {
                 let ids = m.encode(text)?;
                 let room = m.max_len.saturating_sub(m.prefix.len() + m.suffix.len());
-                state_windows(&ids, room, strategy)
+                state_windows_capped(&ids, room, strategy, m.max_windows)
                     .iter()
                     .map(|w| {
                         m.encoder
@@ -602,6 +647,8 @@ pub struct LayaModel {
     scorer_out: Linear,
     max_len: usize,
     head_max_len: usize,
+    /// Sliding windows per text the model was fine-tuned with (0: no limit).
+    max_windows: usize,
     cls_id: u32,
     sep_id: u32,
     mask_id: u32,
@@ -723,10 +770,14 @@ impl LayaModel {
         let manifest = adapter_dir
             .and_then(super::adapter::TrainingManifest::load_opt)
             .or_else(|| super::adapter::TrainingManifest::load_opt(dir));
-        let max_len = manifest
-            .as_ref()
-            .and_then(|m| m.base_model.max_len)
-            .unwrap_or(json_usize(&agent_cfg, "max_len")?);
+        let default = json_usize(&agent_cfg, "max_len")?;
+        let max_len = window_len(
+            max_len_override(),
+            manifest.as_ref().and_then(|m| m.base_model.max_len),
+            default,
+            position_limit(&enc_raw).unwrap_or(default),
+        );
+        let max_windows = trained_max_windows(manifest.as_ref());
         let head_max_len = manifest
             .as_ref()
             .and_then(|m| m.base_model.head_max_len)
@@ -742,6 +793,7 @@ impl LayaModel {
             scorer_out,
             max_len,
             head_max_len,
+            max_windows,
             cls_id,
             sep_id,
             mask_id,
@@ -1004,7 +1056,12 @@ impl LayaModel {
             let q = req.question;
             let (prefix, markers) = self.build_prefix(q.qtype, &q.instructions, req.options)?;
             let state_ids = self.encode(&req.state.replace(&self.mask_token, " "))?;
-            for window in state_windows(&state_ids, self.state_room(prefix.len()), req.strategy) {
+            for window in state_windows_capped(
+                &state_ids,
+                self.state_room(prefix.len()),
+                req.strategy,
+                self.max_windows,
+            ) {
                 let (ids, m) = self.with_state(&prefix, &markers, &window);
                 if m.len() != req.options.len() {
                     bail!(
@@ -1130,6 +1187,7 @@ pub struct NliModel {
     sep_id: u32,
     pad_id: u32,
     max_len: usize,
+    max_windows: usize,
     device: Device,
 }
 
@@ -1207,19 +1265,21 @@ impl NliModel {
             p.verify_all_consumed()?;
         }
 
-        let manifest_max_len = adapter_dir
+        let manifest = adapter_dir
             .and_then(super::adapter::TrainingManifest::load_opt)
-            .or_else(|| super::adapter::TrainingManifest::load_opt(dir))
-            .and_then(|m| m.base_model.max_len);
-
-        let max_len = manifest_max_len.unwrap_or_else(|| {
-            tok_cfg
-                .get("model_max_length")
-                .and_then(|v| v.as_u64())
-                .map_or(DEFAULT_NLI_MAX_LEN, |n| {
-                    (n as usize).min(DEFAULT_NLI_MAX_LEN)
-                })
-        });
+            .or_else(|| super::adapter::TrainingManifest::load_opt(dir));
+        let default = tok_cfg
+            .get("model_max_length")
+            .and_then(|v| v.as_u64())
+            .map_or(DEFAULT_NLI_MAX_LEN, |n| {
+                (n as usize).min(DEFAULT_NLI_MAX_LEN)
+            });
+        let max_len = window_len(
+            max_len_override(),
+            manifest.as_ref().and_then(|m| m.base_model.max_len),
+            default,
+            position_limit(&cfg).unwrap_or(default),
+        );
 
         Ok(Self {
             backbone,
@@ -1229,6 +1289,7 @@ impl NliModel {
             sep_id: special("sep_token")?,
             pad_id: special("pad_token")?,
             max_len,
+            max_windows: trained_max_windows(manifest.as_ref()),
             tokenizer,
             device,
         })
@@ -1377,7 +1438,7 @@ impl NliModel {
             let longest = hyp_ids.iter().map(Vec::len).max().unwrap_or(0);
             let text = self.encode(req.state)?;
             let room = self.max_len.saturating_sub(longest + 3);
-            let windows = state_windows(&text, room, req.strategy);
+            let windows = state_windows_capped(&text, room, req.strategy, self.max_windows);
             for window in &windows {
                 pairs.extend(hyp_ids.iter().map(|h| self.join(window, h)));
             }
@@ -1441,7 +1502,8 @@ fn nli_calls(windows_and_hyps: &[(usize, usize)], gpu: bool) -> Vec<std::ops::Ra
 
 /// Longest label, in tokens, that the masked-LM scorer fills in.
 const MAX_LABEL_TOKENS: usize = 8;
-/// Masked-LM context cap. candle builds the full attention matrix, which needs gigabytes at 8k.
+/// Masked-LM default context; `--max-len` or a fine-tuned length goes past it. candle builds the
+/// full attention matrix, which needs gigabytes at 8k.
 const MLM_MAX_LEN: usize = 2048;
 
 enum MlmEncoder {
@@ -1475,6 +1537,7 @@ pub struct MlmModel {
     prefix: Vec<u32>,
     suffix: Vec<u32>,
     max_len: usize,
+    max_windows: usize,
     /// Content-free label scores per (question, labels), for contextual calibration.
     priors: Mutex<HashMap<String, Vec<f64>>>,
 }
@@ -1526,14 +1589,20 @@ impl MlmModel {
         if let Some(p) = peft {
             p.verify_all_consumed()?;
         }
-        let positions = ["max_position_embeddings", "max_length"]
-            .iter()
-            .find_map(|k| cfg.get(*k).and_then(|v| v.as_u64()))
-            .unwrap_or(512) as usize;
+        let positions = position_limit(&cfg).unwrap_or(512);
+        let manifest = adapter_dir
+            .and_then(super::adapter::TrainingManifest::load_opt)
+            .or_else(|| super::adapter::TrainingManifest::load_opt(dir));
         Ok(Self {
             prefix: with[..start].to_vec(),
             suffix: with[start + bare.len()..].to_vec(),
-            max_len: positions.min(MLM_MAX_LEN),
+            max_len: window_len(
+                max_len_override(),
+                manifest.as_ref().and_then(|m| m.base_model.max_len),
+                positions.min(MLM_MAX_LEN),
+                positions,
+            ),
+            max_windows: trained_max_windows(manifest.as_ref()),
             priors: Mutex::default(),
             tokenizer,
             encoder,
@@ -1671,7 +1740,8 @@ impl MlmModel {
         let state = self.encode(req.state)?;
         let mut input_tokens = 0;
         let mut per_window = Vec::new();
-        for window in state_windows(&state, self.max_len.saturating_sub(overhead), req.strategy) {
+        let room = self.max_len.saturating_sub(overhead);
+        for window in state_windows_capped(&state, room, req.strategy, self.max_windows) {
             let (lp, tokens) = self.label_log_probs(&window, &question, &end, &labels)?;
             input_tokens += tokens;
             per_window.push(lp.iter().zip(&prior).map(|(l, p)| l - p).collect());
@@ -1795,6 +1865,33 @@ mod tests {
         } else {
             assert!(err.contains("x86_64 Linux only"), "{err}");
         }
+    }
+
+    #[test]
+    fn window_len_takes_max_len_then_the_trained_length_then_the_default() {
+        // (--max-len, trained, default, limit) -> tokens per window
+        assert_eq!(window_len(None, None, 512, 8192), 512);
+        assert_eq!(window_len(None, Some(4096), 512, 8192), 4096);
+        assert_eq!(window_len(Some(1024), Some(4096), 512, 8192), 1024);
+        // Never past the model's positions.
+        assert_eq!(window_len(Some(8192), None, 512, 4096), 4096);
+        assert_eq!(window_len(None, Some(8192), 2048, 4096), 4096);
+    }
+
+    #[test]
+    fn deberta_without_absolute_positions_reads_past_its_position_table() {
+        let deberta =
+            serde_json::json!({"max_position_embeddings": 512, "position_biased_input": false});
+        assert_eq!(position_limit(&deberta), Some(4096));
+        assert_eq!(
+            position_limit(&serde_json::json!({"max_position_embeddings": 8192})),
+            Some(8192)
+        );
+        assert_eq!(
+            position_limit(&serde_json::json!({"max_length": 4096})),
+            Some(4096)
+        );
+        assert_eq!(position_limit(&serde_json::json!({})), None);
     }
 
     #[test]

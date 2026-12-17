@@ -42,6 +42,17 @@ pub struct Cli {
     )]
     pub gpu_batch: u32,
 
+    /// Tokens the model reads per window, up to 8192 and the model's own limit. Overrides a
+    /// fine-tuned model's trained length and the defaults (512 for NLI, 2048 for masked LMs).
+    /// With `finetune prepare` or `finetune run`, the length to train at
+    #[arg(
+        long,
+        global = true,
+        env = "LEMMATA_MAX_LEN",
+        value_parser = clap::value_parser!(u32).range(16..=8192)
+    )]
+    pub max_len: Option<u32>,
+
     /// Render agent-trajectory states (`messages`, `turns`, `steps`, or `trajectory` arrays)
     /// as indexed turns, `[T01 USER] ...`, wherever items load. Off by default
     #[arg(long, global = true, value_enum, env = "LEMMATA_TRAJECTORY_FORMAT")]
@@ -381,8 +392,9 @@ pub struct ClassifyArgs {
     #[arg(long)]
     pub hypothesis_template: Option<String>,
 
-    /// Long-context adaptation strategy when input exceeds checkpoint window (truncate-prefix, head-tail, sliding-window)
-    #[arg(long, default_value = "truncate")]
+    /// Long text: auto (the strategy a fine-tuned model was trained with, else truncate-prefix),
+    /// truncate-prefix, head-tail, or sliding-window
+    #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
 
     /// Keep only the top-k options by lexical match (hashed word features and a synonym table) before model scoring (0 = disabled)
@@ -431,8 +443,9 @@ pub struct CompareArgs {
     #[arg(long)]
     pub hypothesis_template: Option<String>,
 
-    /// Long-context adaptation strategy when input exceeds checkpoint window (truncate-prefix, head-tail, sliding-window)
-    #[arg(long, default_value = "truncate")]
+    /// Long text: auto (the strategy a fine-tuned model was trained with, else truncate-prefix),
+    /// truncate-prefix, head-tail, or sliding-window
+    #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
 
     /// Keep only the top-k options by lexical match (hashed word features and a synonym table) before model scoring (0 = disabled)
@@ -520,8 +533,9 @@ pub struct TestArgs {
     #[arg(long)]
     pub slice_by: Option<String>,
 
-    /// Long-context adaptation strategy when input exceeds checkpoint window (truncate-prefix, head-tail, sliding-window)
-    #[arg(long, default_value = "truncate")]
+    /// Long text: auto (the strategy a fine-tuned model was trained with, else truncate-prefix),
+    /// truncate-prefix, head-tail, or sliding-window
+    #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
 
     /// Keep only the top-k options by lexical match (hashed word features and a synonym table) before model scoring (0 = disabled)
@@ -1301,8 +1315,9 @@ pub struct ReportArgs {
     #[arg(long)]
     pub hypothesis_template: Option<String>,
 
-    /// Long-context adaptation strategy when input exceeds checkpoint window (truncate-prefix, head-tail, sliding-window)
-    #[arg(long, default_value = "truncate")]
+    /// Long text: auto (the strategy a fine-tuned model was trained with, else truncate-prefix),
+    /// truncate-prefix, head-tail, or sliding-window
+    #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
 
     /// Keep only the top-k options by lexical match before model scoring (0 = disabled)
@@ -1453,8 +1468,9 @@ pub struct ProbeFitArgs {
     )]
     pub checkpoint: String,
 
-    /// Long-context adaptation strategy when input exceeds checkpoint window (truncate-prefix, head-tail, sliding-window)
-    #[arg(long, default_value = "truncate")]
+    /// Long text: auto (the strategy a fine-tuned model was trained with, else truncate-prefix),
+    /// truncate-prefix, head-tail, or sliding-window
+    #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
 
     /// File to write the probe to
@@ -1668,8 +1684,9 @@ pub struct DatasetVerifyArgs {
     )]
     pub checkpoint: String,
 
-    /// Long-context chunking strategy (`truncate`, `head-tail`, `sliding-window`)
-    #[arg(long, default_value = "truncate")]
+    /// Long text: auto (the strategy a fine-tuned model was trained with, else truncate-prefix),
+    /// truncate-prefix, head-tail, or sliding-window
+    #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
 
     /// Validate ground-truth targets under multi-label semantics
@@ -2103,8 +2120,9 @@ pub struct ExperimentArgs {
     #[arg(short, long, default_value_t = 1)]
     pub iterations: usize,
 
-    /// Long-context chunking strategy (`truncate`, `head-tail`, `sliding-window`)
-    #[arg(long, default_value = "truncate")]
+    /// Long text: auto (the strategy a fine-tuned model was trained with, else truncate-prefix),
+    /// truncate-prefix, head-tail, or sliding-window
+    #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
 
     /// Custom NLI hypothesis or MLM verbalizer template

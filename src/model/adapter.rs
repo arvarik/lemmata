@@ -246,6 +246,14 @@ pub struct ArtifactDigests {
     pub calibration_sha256: Option<String>,
 }
 
+/// `chunking` in `training_manifest.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrainedChunking {
+    pub strategy: super::ChunkStrategy,
+    #[serde(default)]
+    pub max_windows: usize,
+}
+
 /// Cryptographic provenance, hyperparameters, and metrics emitted by `train.py`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrainingManifest {
@@ -272,6 +280,9 @@ pub struct TrainingManifest {
     pub environment: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub artifacts: ArtifactDigests,
+    /// How train.py sliced long text; inference slices the same way.
+    #[serde(default)]
+    pub chunking: Option<TrainedChunking>,
 }
 
 impl TrainingManifest {
