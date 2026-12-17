@@ -661,7 +661,7 @@ lemmata experiment --base english --candidate runs/ft_latest/artifacts --split-d
 ```
 
 ### 25. Hill-Climbing and the Run Ledger (`lemmata climb`)
-Each successful `finetune run`, `probe fit`, `ensemble --fit-weights`, `defer fit`, and `climb` candidate appends one JSON line to `runs/ledger.jsonl` (`--ledger <path>` for another file, `--no-ledger` for none). A record holds the run id, kind, model spec, settings, the split it was scored on and that file's SHA-256, val metrics (accuracy, macro-F1, NLL, ECE, AURC, p50/p95 latency), the cascade cost, and for a fine-tune the GPU, wall time, and training cost. Appends take a file lock, so parallel runs never interleave lines.
+Each successful `finetune run`, `probe fit`, `probe refresh` (or `teacher refresh`), `ensemble --fit-weights`, `defer fit`, `teacher label`, each round of `teacher round`, and `climb` candidate appends one JSON line to `runs/ledger.jsonl` (`--ledger <path>` for another file, `--no-ledger` for none). A record holds the run id, kind, model spec, settings, the split it was scored on and that file's SHA-256, val metrics (accuracy, macro-F1, NLL, ECE, AURC, p50/p95 latency), the cascade cost, and for a fine-tune the GPU, wall time, and training cost. Appends take a file lock, so parallel runs never interleave lines.
 
 Costs use `--gpu-hourly-usd` (env `LEMMATA_GPU_HOURLY_USD`, default $0.805, an AWS g6.xlarge on demand):
 - System 1 per 1k items: `avg_latency_secs * gpu_hourly / 3600 * 1000` (20 ms an item on the L4: $0.0045).
@@ -683,6 +683,7 @@ lemmata climb run --plan climb.json --budget-usd 10 --max-hours 2
 lemmata climb board --pareto --format md          # runs no other run beats on accuracy, $/1k correct, and p95
 lemmata climb diff <run_a> <run_b>                # paired flips, McNemar, and bootstrap CIs on val
 lemmata climb finalize --test splits/test.jsonl   # the champion on test, once, recorded as climb_final
+```
 
 ### 26. Teacher LLM Labelling (`lemmata teacher`)
 `teacher select` queues the unlabeled items System 1 is least sure of. An item is flagged when its deferral risk `1 − min_q max_c p_c` passes the `--policy` threshold (0.45 without one), its `--conformal` prediction set holds more than one label or none, the `--ensemble` models disagree (mutual information above 0.15 nats), or the `--ood` profile calls it out of distribution. Items with more flags come first, then higher risk, then pool order. A near-duplicate (MinHash Jaccard at or above `--near-dup-threshold`, 0.85) of a higher-ranked item is dropped, and `--max-queries` caps the queue. Each queue line carries `system1_priors` and `escalation_reasons`.
@@ -713,6 +714,36 @@ lemmata teacher label --queue runs/teacher/r1_queue.jsonl --schema schema/questi
 lemmata teacher label --queue runs/teacher/r1_queue.jsonl --schema schema/questions.json \
   --teacher 'vllm:http://localhost:8000/v1|Qwen/Qwen3-32B' --output runs/teacher/r1_labeled.jsonl
 ```
+
+`--ensemble` also takes an ensemble file from `ensemble --export-ensemble`, with its own members, weights, and disagreement threshold. `teacher label` records a `teacher_label` run in the ledger (items sent, accepted, rejected, cost, tokens, audit accuracy).
+
+#### The flywheel (`lemmata teacher round`, `lemmata teacher refresh`)
+`teacher refresh` is `probe refresh` (Tier 1): the same arguments and files, and a `teacher_refresh` ledger record with the candidate's and the current bundle's val metrics and whether it was promoted.
+
+`teacher round` runs whole rounds. Round k writes `<--out>/round_k/`:
+1. `queue.jsonl`: `teacher select` with the current system, its probes, and its deferral policy, over the pool minus the rows queued in earlier rounds (`--max-queries-per-round`).
+2. `labeled.jsonl`: `teacher label`. `--audit-val-sample N` audits the teacher on N gold val rows before round 1 labels anything (`--min-teacher-val-acc`); later rounds read the cached audit. `--max-teacher-usd` caps the teacher's cost over all rounds.
+3. `train_merged.jsonl`: the gold `train.jsonl`, then every accepted teacher row so far whose state no gold row has (`teacher_rows.jsonl`). `round.json` records both row counts and SHA-256s.
+4. Tier 1 (`--tier 1`, the default, or `both`): refresh the probes on the merged rows into `tier1/` (embeddings cached in `<--out>/embeddings.safetensors`).
+5. Tier 2 (`--tier 2` or `both`): `finetune run` of `-c` on `train_merged.jsonl` with `--distill-alpha`, `--distill-temp`, and `--teacher-weight`, val and cal from the split, into `tier2/`, then the 5-layer verification. `--smoke-test` and `--cpu` pass through.
+6. A candidate replaces the current system only if val accuracy does not drop and val NLL does not rise (the `probe refresh` gate with its defaults). With `--target-accuracy`, the deferral policy is refit on cal for the system the round ends with (`defer_policy.json`).
+7. A `teacher_round` ledger record, after the round's `teacher_label` and `teacher_refresh` records: rows, val accuracy, certified System 1 coverage, deferral rate, teacher and training cost, and $/1k correct.
+
+The rounds stop early when the budget is spent or no pool row is left. `round.json` is written after each step, so a rerun skips the complete rounds and picks a round up after its last finished step: an interrupted Tier 2 fine-tune exits 75, and the same command resumes it from its checkpoint without paying the teacher again. A different pool, split, schema, or starting model needs another `--out`. `test.jsonl` only keeps its rows out of the queue: no round trains or scores on it, and Tier 2 hands it to `finetune` only as the overlap guard.
+
+```bash
+lemmata teacher round --unlabeled pool.jsonl --split-dir splits --schema schema/questions.json -c english \
+  --teacher anthropic:claude-opus-5-5 --tier both --rounds 3 --max-queries-per-round 250 --max-teacher-usd 15 \
+  --audit-val-sample 30 --min-teacher-val-acc 0.8 --target-accuracy 0.95 --out runs/teacher_flywheel
+```
+
+Each run prints the flywheel, one row per round from the starting system. This one is from the test fixture (2 gold train rows, 8 val, 16 cal, CPU), whose mock teacher flips its labels in round 2, so the gate keeps the round 1 probes:
+
+| Round | Gold + Teacher rows | Student val acc | Certified S1 coverage (50% target) | Deferral rate | Total $/1k correct |
+|---|---|---|---|---|---|
+| R0 (base) | 2 + 0 | 62.5% | 0.0% | 100.0% | $5.1685 |
+| R1 (tier 1 probe) | 2 + 10 | 87.5% | 100.0% | 0.0% | $0.1366 |
+| R2 (kept) | 2 + 20 | 87.5% | 100.0% | 0.0% | $0.1417 |
 
 ## 📄 License
 

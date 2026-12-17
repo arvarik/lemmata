@@ -103,8 +103,7 @@ struct Flywheel<'a> {
 pub fn run(a: &TeacherRoundArgs, max_len: Option<u32>) -> Result<ControlFlow<PathBuf, Vec<Round>>> {
     let questions = crate::load_questions_from_file(&a.schema)?;
     let split = |name: &str| a.split_dir.join(format!("{name}.jsonl"));
-    let mut items = Vec::new();
-    for name in ["val", "cal"] {
+    let held_out = |name: &str| -> Result<Vec<DataItem>> {
         let path = split(name);
         if !path.exists() {
             bail!(
@@ -112,9 +111,11 @@ pub fn run(a: &TeacherRoundArgs, max_len: Option<u32>) -> Result<ControlFlow<Pat
                 path.display()
             );
         }
-        items.push(read_dataset_items(&path, &questions)?);
-        super::ensure_gold_only(items.last().context("pushed")?, &path)?;
-    }
+        let items = read_dataset_items(&path, &questions)?;
+        super::ensure_gold_only(&items, &path)?;
+        Ok(items)
+    };
+    let (val, cal) = (held_out("val")?, held_out("cal")?);
     let train = split("train");
     let gold = read_dataset_items(&train, &questions)?;
     let start = match &a.adapter {
@@ -130,15 +131,15 @@ pub fn run(a: &TeacherRoundArgs, max_len: Option<u32>) -> Result<ControlFlow<Pat
         &split("cal"),
         &split("test"),
     ] {
-        shas.push(match path.exists() {
-            true => file_sha256_hex(path)?,
-            false => String::new(),
+        shas.push(if path.exists() {
+            file_sha256_hex(path)?
+        } else {
+            String::new()
         });
     }
-    let cal = items.pop().context("pushed")?;
     let fw = Flywheel {
         a,
-        val: items.pop().context("pushed")?,
+        val,
         cal,
         val_sha: shas[3].clone(),
         inputs: content_id("flywheel", &(&start, &shas)),
