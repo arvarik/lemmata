@@ -515,6 +515,7 @@ impl LayaClassifier {
         questions: &BTreeMap<String, Question>,
     ) -> Result<Vec<Vec<Option<crate::model::native::Scored>>>> {
         let all: Vec<&Question> = questions.values().collect();
+        let ids: Vec<&str> = questions.keys().map(String::as_str).collect();
         let mut out: Vec<Vec<Option<crate::model::native::Scored>>> = plans
             .iter()
             .map(|_| (0..all.len()).map(|_| None).collect())
@@ -537,6 +538,7 @@ impl LayaClassifier {
                     reqs.push(crate::model::native::ScoreRequest {
                         state: &p.state_text,
                         question: all[i],
+                        question_id: Some(ids[i]),
                         options: &p.plan_options[i],
                         strategy: self.config.chunk_strategy,
                         hypothesis_template: self.config.hypothesis_template.as_deref(),
@@ -1082,6 +1084,7 @@ impl LayaClassifier {
             return native::shared_with_adapter(ckpt, &dir, adir)?.score(&native::ScoreRequest {
                 state: state_text,
                 question: q,
+                question_id: None,
                 options,
                 strategy,
                 hypothesis_template: self.config.hypothesis_template.as_deref(),

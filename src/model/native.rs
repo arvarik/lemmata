@@ -134,7 +134,7 @@ const MAX_PASS_TOKENS: usize = 16 * 1024;
 
 /// `run` over `seqs` in groups that keep `count x longest` under MAX_PASS_TOKENS. Groups are
 /// cut from the sequences sorted by length, so a pass pads little. Results keep input order.
-fn in_passes<S: Clone, R>(
+pub(super) fn in_passes<S: Clone, R>(
     seqs: &[S],
     len: impl Fn(&S) -> usize,
     mut run: impl FnMut(&[S]) -> Result<Vec<R>>,
@@ -315,15 +315,23 @@ pub fn shared_with_adapter(
         return Ok(m.clone());
     }
     let started = Instant::now();
-    let model = match ckpt {
-        Checkpoint::English | Checkpoint::Multilingual | Checkpoint::TypedDecisions => {
-            LayaModel::load_with_adapter(dir, adapter_dir).map(|m| NativeModel::Laya(Box::new(m)))
+    // A direct classifier brings its own heads, so it runs on any base encoder.
+    let model = if let Some(adir) = adapter_dir.filter(|a| super::direct::is_direct_classifier(a))
+    {
+        super::direct::DirectModel::load(dir, adir).map(|m| NativeModel::Direct(Box::new(m)))
+    } else {
+        match ckpt {
+            Checkpoint::English | Checkpoint::Multilingual | Checkpoint::TypedDecisions => {
+                LayaModel::load_with_adapter(dir, adapter_dir)
+                    .map(|m| NativeModel::Laya(Box::new(m)))
+            }
+            Checkpoint::EuroBert | Checkpoint::NeoBert => {
+                MlmModel::load_with_adapter(ckpt, dir, adapter_dir)
+                    .map(|m| NativeModel::Mlm(Box::new(m)))
+            }
+            _ => NliModel::load_with_adapter(dir, adapter_dir)
+                .map(|m| NativeModel::Nli(Box::new(m))),
         }
-        Checkpoint::EuroBert | Checkpoint::NeoBert => {
-            MlmModel::load_with_adapter(ckpt, dir, adapter_dir)
-                .map(|m| NativeModel::Mlm(Box::new(m)))
-        }
-        _ => NliModel::load_with_adapter(dir, adapter_dir).map(|m| NativeModel::Nli(Box::new(m))),
     }
     .with_context(|| {
         match adapter_dir {
@@ -370,6 +378,9 @@ pub fn release_models() {
 pub struct ScoreRequest<'a> {
     pub state: &'a str,
     pub question: &'a Question,
+    /// The question's id in the schema, when the caller knows it. A direct classifier picks the
+    /// question's head by it.
+    pub question_id: Option<&'a str>,
     pub options: &'a [String],
     pub strategy: ChunkStrategy,
     pub hypothesis_template: Option<&'a str>,
@@ -387,6 +398,8 @@ pub enum NativeModel {
     Laya(Box<LayaModel>),
     Nli(Box<NliModel>),
     Mlm(Box<MlmModel>),
+    /// A fine-tuned encoder with one linear head per question (`direct_classifier`).
+    Direct(Box<super::direct::DirectModel>),
 }
 
 impl NativeModel {
@@ -423,6 +436,7 @@ impl NativeModel {
                     })
                     .collect::<Result<_>>()?
             }
+            Self::Direct(m) => m.window_embeddings(text, strategy)?,
         };
         let n = windows.len().max(1) as f32;
         let mut mean = vec![0.0; windows.first().map_or(0, Vec::len)];
@@ -440,6 +454,7 @@ impl NativeModel {
             Self::Laya(m) => m.score_batch(reqs),
             Self::Nli(m) => m.score_batch(reqs),
             Self::Mlm(m) => reqs.iter().map(|r| m.score(r)).collect(),
+            Self::Direct(m) => m.score_batch(reqs),
         }
     }
 }
@@ -492,7 +507,7 @@ pub fn state_windows_capped(
     }
 }
 
-fn framed(first: u32, body: &[u32], last: u32) -> Vec<u32> {
+pub(super) fn framed(first: u32, body: &[u32], last: u32) -> Vec<u32> {
     let mut ids = Vec::with_capacity(body.len() + 2);
     ids.push(first);
     ids.extend_from_slice(body);
@@ -511,7 +526,7 @@ fn mean_hidden(encoder: &ModernBert, device: &Device, ids: &[u32]) -> Result<Vec
         .to_vec1::<f32>()?)
 }
 
-fn pool(per_window: Vec<Vec<f64>>) -> Vec<f64> {
+pub(super) fn pool(per_window: Vec<Vec<f64>>) -> Vec<f64> {
     if per_window.len() == 1 {
         per_window.into_iter().next().unwrap_or_default()
     } else {
@@ -601,7 +616,7 @@ pub fn load_tokenizer(path: &Path) -> Result<Tokenizer> {
     Ok(tokenizer)
 }
 
-fn read_json(path: &Path) -> Result<serde_json::Value> {
+pub(super) fn read_json(path: &Path) -> Result<serde_json::Value> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read {}", path.display()))?;
     serde_json::from_str(&text).with_context(|| format!("Malformed JSON in {}", path.display()))
@@ -615,7 +630,7 @@ fn json_usize(v: &serde_json::Value, key: &str) -> Result<usize> {
 }
 
 /// Map a transformers ModernBERT config (v4 or v5 rope keys) to candle's config.
-fn encoder_config(raw: &serde_json::Value) -> Result<EncoderConfig> {
+pub(super) fn encoder_config(raw: &serde_json::Value) -> Result<EncoderConfig> {
     let rope = |kind: &str, legacy: &str, default: f64| {
         raw.pointer(&format!("/rope_parameters/{kind}/rope_theta"))
             .or_else(|| raw.get(legacy))

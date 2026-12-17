@@ -1,6 +1,7 @@
 pub mod adapter;
 pub mod checkpoint;
 pub mod chunking;
+pub mod direct;
 pub mod downloader;
 pub mod eurobert;
 pub mod head_dispatch;
