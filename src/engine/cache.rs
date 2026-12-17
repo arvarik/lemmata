@@ -215,6 +215,7 @@ pub fn fingerprint(classifier: &LayaClassifier) -> Result<String> {
             ));
         }
         if let Some(parent) = file.parent() {
+            hash_run_files(&mut h, parent);
             let cal_file =
                 parent.join(crate::engine::model_calibration::MODEL_CALIBRATION_FILENAME);
             if let Ok(cal_bytes) = std::fs::read(&cal_file) {
@@ -230,17 +231,7 @@ pub fn fingerprint(classifier: &LayaClassifier) -> Result<String> {
         if let Ok(st_sha) = sha256_file(&adir.join("adapter_model.safetensors")) {
             h.update(format!("|adapter_st:{st_sha}"));
         }
-        // A direct classifier's heads, and the run (its length and windows, and the digests of
-        // full fine-tuned weights).
-        for file in [
-            "direct_head.safetensors",
-            "lemmata_head_config.json",
-            "training_manifest.json",
-        ] {
-            if let Ok(sha) = sha256_file(&adir.join(file)) {
-                h.update(format!("|{file}:{sha}"));
-            }
-        }
+        hash_run_files(&mut h, adir);
         let cal_file = adir.join(crate::engine::model_calibration::MODEL_CALIBRATION_FILENAME);
         if let Ok(cal_bytes) = std::fs::read(&cal_file) {
             h.update(b"|adapter_cal:");
@@ -248,6 +239,20 @@ pub fn fingerprint(classifier: &LayaClassifier) -> Result<String> {
         }
     }
     Ok(to_hex(&h.finalize()))
+}
+
+/// A direct classifier's heads, and the run (its length and windows, and the digests of full
+/// fine-tuned weights): a model retrained in place keeps its weights' header, not these.
+fn hash_run_files(h: &mut Sha256, dir: &Path) {
+    for file in [
+        "direct_head.safetensors",
+        "lemmata_head_config.json",
+        "training_manifest.json",
+    ] {
+        if let Ok(sha) = crate::model::sha256_file(&dir.join(file)) {
+            h.update(format!("|{file}:{sha}"));
+        }
+    }
 }
 
 /// One saved cache file: its model fingerprint, decision count, and size in bytes.

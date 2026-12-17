@@ -619,6 +619,25 @@ fn write_tiny_laya_checkpoint(dir: &Path) {
 }
 
 #[test]
+fn retraining_a_model_folder_in_place_changes_the_cache_fingerprint() {
+    // A retrain keeps the weights' header, so the run's own files must move the fingerprint.
+    let dir = unique_temp_dir("retrain_fp");
+    write_tiny_laya_checkpoint(&dir);
+    let fp = || {
+        let spec = ModelSpec::resolve(dir.to_str().unwrap(), None).unwrap();
+        fingerprint(&LayaClassifier::with_model_spec(&spec)).unwrap()
+    };
+    let first = fp();
+    std::fs::write(dir.join("training_manifest.json"), r#"{"run_id":"a"}"#).unwrap();
+    let trained = fp();
+    std::fs::write(dir.join("training_manifest.json"), r#"{"run_id":"b"}"#).unwrap();
+    let retrained = fp();
+    assert_ne!(first, trained);
+    assert_ne!(trained, retrained);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn laya_live_peft_adapter_matches_merged_checkpoint_and_resets_temperatures() {
     let tmp = unique_temp_dir("laya_merge_roundtrip");
     let base_dir = tmp.join("tiny_laya");
