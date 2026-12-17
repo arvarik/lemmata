@@ -52,8 +52,8 @@ pub struct RefreshOptions {
     pub out: PathBuf,
 }
 
-/// Accuracy, macro-F1, NLL, and ECE on val, over every (item, question) pair with a label, and
-/// per question in `questions`.
+/// Accuracy, NLL, and ECE on val over every (item, question) pair with a label, macro-F1 as the
+/// mean of the questions' macro-F1, and each question's metrics in `questions`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ValMetrics {
     pub accuracy: f64,
@@ -133,12 +133,21 @@ pub fn refresh(opts: &RefreshOptions) -> Result<RefreshReport> {
     }
 
     let mut candidate = fit_probe_bundle(&opts.spec, &train, &opts.questions, &opts.fit)?;
-    // Questions this fit left out keep their promoted probes.
-    for (qid, probe) in current.iter().flat_map(|c| &c.probes) {
-        candidate
-            .probes
-            .entry(qid.clone())
-            .or_insert_with(|| probe.clone());
+    // Questions this fit left out keep their promoted probes, if they read text chunked the same way.
+    if let Some(c) = &current {
+        for (qid, probe) in &c.probes {
+            if candidate.probes.contains_key(qid) {
+                continue;
+            }
+            if c.strategy == candidate.strategy {
+                candidate.probes.insert(qid.clone(), probe.clone());
+            } else {
+                eprintln!(
+                    "⚠️  Dropping the '{qid}' probe: it reads text chunked by {}, and this refresh by {}.",
+                    c.strategy, candidate.strategy
+                );
+            }
+        }
     }
     fit_temperatures(&mut candidate, &opts.spec, &cal, &opts.questions)?;
     let candidate_clf = classifier(&opts.spec, Some(&candidate), candidate.strategy);
@@ -241,8 +250,11 @@ fn fit_temperatures(
     cal: &[DataItem],
     questions: &BTreeMap<String, Question>,
 ) -> Result<()> {
-    for probe in bundle.probes.values_mut() {
-        probe.temperature = 1.0;
+    // Probes for questions outside the schema keep their temperatures.
+    for (qid, probe) in &mut bundle.probes {
+        if questions.contains_key(qid) {
+            probe.temperature = 1.0;
+        }
     }
     let probed: BTreeMap<String, Question> = questions
         .iter()

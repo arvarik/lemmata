@@ -1321,6 +1321,36 @@ mod tests {
     }
 
     #[test]
+    fn a_multi_label_choice_question_is_refused_with_a_reason() {
+        let questions = BTreeMap::from([(
+            "topics".to_string(),
+            Question::new_choice("Topics", vec!["billing".into(), "technical".into()]),
+        )]);
+        let items: Vec<DataItem> = (0..12)
+            .map(|i| {
+                let mut item = DataItem::new(format!("i{i}"), serde_json::json!("text"), "t");
+                item.ground_truth = Some(BTreeMap::from([(
+                    "topics".to_string(),
+                    serde_json::json!(["billing", "technical"]),
+                )]));
+                item
+            })
+            .collect();
+        let opts = ProbeFitOptions {
+            only: Some(vec!["topics".into()]),
+            ..ProbeFitOptions::default()
+        };
+        let spec = ModelSpec::from_checkpoint(Checkpoint::English);
+        let err = fit_probe_bundle(&spec, &items, &questions, &opts)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("multi-label choice questions cannot be probed"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn a_bundle_round_trips_through_its_file() {
         let noul = Probe {
             question_id: "n".into(),
