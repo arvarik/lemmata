@@ -657,19 +657,29 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
             .forbid_test_file
             .clone()
             .or_else(|| Some(sdir.join("test.jsonl")).filter(|p| p.exists()));
-        let ds_manifest_id = std::fs::read_to_string(sdir.join("dataset_manifest.json"))
+        let ds_manifest = std::fs::read_to_string(sdir.join("dataset_manifest.json"))
             .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .and_then(|v| {
-                v.get("split_id")
-                    .and_then(|x| x.as_str())
-                    .map(String::from)
-                    .or_else(|| {
-                        v.get("source_sha256")
-                            .and_then(|x| x.as_str())
-                            .map(|s| s[..s.len().min(16)].to_string())
-                    })
-            });
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        if let Some(cmd) = ds_manifest
+            .as_ref()
+            .and_then(|v| v.pointer("/preprocessor/command")?.as_str())
+            && item_transform().preprocessor.is_some()
+        {
+            bail!(
+                "{} was split with --preprocessor `{cmd}`, so its files already hold its output: drop --preprocessor here, or split the raw data without it",
+                sdir.display()
+            );
+        }
+        let ds_manifest_id = ds_manifest.and_then(|v| {
+            v.get("split_id")
+                .and_then(|x| x.as_str())
+                .map(String::from)
+                .or_else(|| {
+                    v.get("source_sha256")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s[..s.len().min(16)].to_string())
+                })
+        });
         (tr, vl, cl, ts, ds_manifest_id)
     } else {
         let tr = opts.train_file.clone().ok_or_else(|| {
