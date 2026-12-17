@@ -176,10 +176,6 @@ fn load_questions_or_inline(
     }
 }
 
-fn item_text(item: &DataItem) -> Result<String> {
-    Ok(item.state_text().into_owned())
-}
-
 fn apply_calibrated_config(
     config: &mut ClassifierConfig,
     cfg_path: &std::path::Path,
@@ -436,7 +432,7 @@ fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
     let mut miss_texts = Vec::new();
 
     for (idx, item) in items.iter().enumerate() {
-        let text = item_text(item)?;
+        let text = DecisionCache::item_text(item);
         if let Some(res) = cache.as_mut().and_then(|c| c.lookup(&text, &schema_hash)) {
             raw_slots[idx] = Some((item.id.clone(), res));
         } else {

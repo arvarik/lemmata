@@ -343,6 +343,7 @@ mod tests {
                 probabilities: BTreeMap::new(),
                 act_probability: Some(0.04),
                 logits: None,
+                evidence: None,
             },
         );
 

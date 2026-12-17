@@ -210,6 +210,31 @@ pub struct DecisionAnswer {
     /// because probabilities lose the logsumexp term.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logits: Option<Vec<f64>>,
+    /// The windows that weighed most in the answer, at most 3 by weight, when the state was read
+    /// in several windows (sliding windows over a long text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Vec<Evidence>>,
+}
+
+/// One window of a state read in several windows: where it is, how much the window pooling
+/// weighed it, and how strongly its own logits back the answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Evidence {
+    /// The window's position among the state's windows, from 0.
+    pub window_idx: usize,
+    /// Ids of the item's evidence units (trajectory turns) that the window overlaps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_ids: Vec<String>,
+    /// Byte offsets `[start, end)` of the window in the state text, as in `EvidenceUnit::char_span`.
+    pub char_span: [usize; 2],
+    /// The window's pooling weight. The weights of all the state's windows sum to 1.
+    pub weight: f64,
+    /// `z[winner] - max(z[j], j != winner)` over the window's logits `z`, where the winner is the
+    /// top option of the pooled logits. Negative when the window favours another option.
+    pub margin_delta: f64,
+    /// Up to 160 characters of the window, from the start of the last error unit that starts in
+    /// it, else of the first unit that starts in it, else from the window's start.
+    pub excerpt: String,
 }
 
 /// The overall response for a single state input across all questions.
