@@ -315,13 +315,7 @@ impl Default for ProbeFitOptions {
     }
 }
 
-/// Whether a teacher labelled `item` (`metadata.label_source` starts with `teacher`).
-pub fn is_teacher_row(item: &DataItem) -> bool {
-    item.metadata
-        .get("label_source")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|s| s.starts_with("teacher"))
-}
+pub use crate::finetune::is_teacher_row;
 
 /// The weight of `item`'s label for `qid` in a probe's loss: 1 for a human (gold) label, and
 /// `teacher_weight × metadata.teacher_confidence[qid]` for a teacher's (the confidence counts
@@ -496,21 +490,6 @@ pub fn fit_probe_bundle(
     }
     if spec.family == Checkpoint::AutoRoute {
         bail!("A probe reads one model's embeddings. Choose a checkpoint other than route.");
-    }
-    // Without an explicit "state", the file reader takes "metadata" for part of the text: the
-    // row would be embedded with its labels, and a teacher row weighed as gold.
-    let misread = |i: &&DataItem| {
-        i.metadata.is_empty()
-            && i.state
-                .get("metadata")
-                .and_then(|m| m.get("label_source"))
-                .is_some()
-    };
-    if let Some(item) = items.iter().find(misread) {
-        bail!(
-            "Row '{}' has its metadata inside its text. Write rows as {{\"id\", \"state\", \"metadata\"}}, as `lemmata dataset` writes them.",
-            item.id
-        );
     }
     let multi_label_model = crate::engine::ClassifierConfig::with_model_spec(spec).multi_label;
     let wanted: Vec<&String> = match &opts.only {
@@ -1366,13 +1345,9 @@ mod tests {
     }
 
     #[test]
-    fn a_teacher_row_read_as_text_is_refused() {
-        // `{"id", "text", "metadata"}` without "state": the file reader puts "metadata" in the
-        // state, so the row would be embedded with its labels and weighed as gold.
-        let questions = BTreeMap::from([(
-            "topic".to_string(),
-            Question::new_choice("Topic", vec!["billing".into(), "technical".into()]),
-        )]);
+    fn a_text_row_keeps_its_metadata_out_of_its_text() {
+        // `{"id", "text", "metadata"}` without "state": the reader must not embed the teacher's
+        // labels as text, and the row must weigh as a teacher row.
         let path =
             std::env::temp_dir().join(format!("lemmata_misread_{}.jsonl", std::process::id()));
         let row = serde_json::json!({
@@ -1386,12 +1361,12 @@ mod tests {
             crate::datasource::DataSource::read_items(&crate::datasource::FileSource::new(&path))
                 .unwrap();
         let _ = std::fs::remove_file(&path);
-        assert!(items[0].metadata.is_empty());
-        let spec = ModelSpec::from_checkpoint(Checkpoint::English);
-        let err = fit_probe_bundle(&spec, &items, &questions, &ProbeFitOptions::default())
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("'t1'") && err.contains("\"state\""), "{err}");
+        assert!(
+            items[0].state.get("metadata").is_none(),
+            "{:?}",
+            items[0].state
+        );
+        assert!((sample_weight(&items[0], "topic", 0.7) - 0.35).abs() < 1e-12);
     }
 
     #[test]
