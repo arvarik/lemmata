@@ -449,6 +449,19 @@ impl NativeModel {
 /// Head+tail keeps the first quarter and the last three quarters of the budget, as in
 /// Sun et al. 2019 (128 + 382 of 510). Sliding windows overlap by a third and are pooled.
 pub fn state_windows(state: &[u32], room: usize, strategy: ChunkStrategy) -> Vec<Vec<u32>> {
+    state_windows_capped(state, room, strategy, 0)
+}
+
+/// [`state_windows`] with at most `max_windows` sliding windows (0: no limit). When more are
+/// needed, `max_windows` windows are spread evenly from the start to the end, so the head and
+/// the tail are always kept. `train.py` slices with the same rules; the
+/// `tests/fixtures/chunking_parity.json` fixture holds both to them.
+pub fn state_windows_capped(
+    state: &[u32],
+    room: usize,
+    strategy: ChunkStrategy,
+    max_windows: usize,
+) -> Vec<Vec<u32>> {
     let n = state.len();
     if n <= room || room == 0 {
         return vec![state[..n.min(room)].to_vec()];
@@ -461,16 +474,20 @@ pub fn state_windows(state: &[u32], room: usize, strategy: ChunkStrategy) -> Vec
         }
         ChunkStrategy::SlidingWindow => {
             let step = (room * 2 / 3).max(1);
-            let mut windows = Vec::new();
-            let mut start = 0;
-            loop {
-                let end = (start + room).min(n);
-                windows.push(state[start..end].to_vec());
-                if end == n {
-                    return windows;
-                }
-                start += step;
+            let mut starts = vec![0];
+            while starts[starts.len() - 1] + room < n {
+                starts.push(starts[starts.len() - 1] + step);
             }
+            if max_windows > 0 && starts.len() > max_windows {
+                let last = n - room;
+                starts = (0..max_windows)
+                    .map(|i| i * last / (max_windows - 1).max(1))
+                    .collect();
+            }
+            starts
+                .into_iter()
+                .map(|s| state[s..(s + room).min(n)].to_vec())
+                .collect()
         }
     }
 }
