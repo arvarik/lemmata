@@ -522,8 +522,10 @@ fn audit(
     Ok(result)
 }
 
-/// Up to `n` gold rows, one per stratum (the rows' joint gold labels) in turn. The strata are
-/// shuffled with a fixed seed, so the same val file gives the same sample and the cache hits.
+/// Up to `n` gold rows, one per stratum (the rows' joint gold labels) in turn, so every stratum
+/// gets an equal share. The strata, and the rows in each, are shuffled with a fixed seed: with
+/// more strata than `n`, any can be drawn, and the same val file gives the same sample, so the
+/// cache hits.
 fn stratified_sample(val: &[DataItem], n: usize) -> Vec<DataItem> {
     let mut strata: BTreeMap<String, Vec<&DataItem>> = BTreeMap::new();
     for item in val
@@ -537,10 +539,12 @@ fn stratified_sample(val: &[DataItem], n: usize) -> Vec<DataItem> {
     for rows in strata.values_mut() {
         rng.shuffle(rows);
     }
+    let mut strata: Vec<_> = strata.into_values().collect();
+    rng.shuffle(&mut strata);
     let mut sample = Vec::new();
     for round in 0.. {
         let before = sample.len();
-        for rows in strata.values() {
+        for rows in &strata {
             if sample.len() < n
                 && let Some(item) = rows.get(round)
             {
@@ -1102,6 +1106,40 @@ mod tests {
             .unwrap_err(),
             ["missing_confidence:escalate", "missing_confidence:urgency"]
         );
+    }
+
+    #[test]
+    fn the_audit_sample_reaches_the_strata_that_sort_last() {
+        // 40 strata of 2 rows each, and 30 rows to draw.
+        let val: Vec<DataItem> = (0..80)
+            .map(|i| {
+                let gold = BTreeMap::from([("dept".to_string(), json!(format!("o{:02}", i % 40)))]);
+                DataItem::new(format!("v{i}"), json!(format!("text {i}")), "val")
+                    .with_ground_truth(gold)
+            })
+            .collect();
+        let strata = |sample: &[DataItem]| -> BTreeSet<String> {
+            sample
+                .iter()
+                .map(|i| {
+                    i.ground_truth.as_ref().unwrap()["dept"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect()
+        };
+        let sample = stratified_sample(&val, 30);
+        // One row from each of 30 strata, and not only from the 30 that sort first.
+        assert_eq!((sample.len(), strata(&sample).len()), (30, 30));
+        assert!(
+            strata(&sample).iter().any(|s| s.as_str() >= "o30"),
+            "{:?}",
+            strata(&sample)
+        );
+        // Seeded: the same val rows give the same sample, so the audit cache hits.
+        let ids = |s: &[DataItem]| s.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&stratified_sample(&val, 30)), ids(&sample));
     }
 
     #[test]
