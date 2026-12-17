@@ -709,3 +709,77 @@ fn test_classify_receipts_append_and_verify() {
     assert_eq!(report["valid_receipts"], 7);
     assert_eq!(report["chain_intact"], true);
 }
+
+#[test]
+fn ensemble_takes_model_specs_like_compare() {
+    let bin = env!("CARGO_BIN_EXE_lemmata");
+    let dir = std::env::temp_dir().join(format!("lemmata_ens_spec_{}", std::process::id()));
+    let custom = dir.join("my-laya");
+    std::fs::create_dir_all(&custom).unwrap();
+    std::fs::write(custom.join("rl_agent_config.json"), "{}").unwrap();
+    std::fs::write(custom.join("config.json"), r#"{"vocab_size": 1000}"#).unwrap();
+    let members = format!("english,{}", custom.display());
+    let out = Command::new(bin)
+        .env("LEMMATA_BACKEND", "mock")
+        .args(["ensemble", "-c", &members])
+        .args([
+            "-f",
+            "data/customer_support.jsonl",
+            "-s",
+            "schema/questions.json",
+        ])
+        .arg("--json")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let results: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let question = results[0]["questions"].as_object().unwrap().values().next();
+    let votes = question.unwrap()["checkpoint_votes"].as_object().unwrap();
+    assert!(
+        votes.keys().any(|k| k.starts_with("local:my-laya")),
+        "{votes:?}"
+    );
+}
+
+#[test]
+fn serving_warns_when_items_are_transformed_unlike_training() {
+    let bin = env!("CARGO_BIN_EXE_lemmata");
+    let dir = std::env::temp_dir().join(format!("lemmata_transform_{}", std::process::id()));
+    let model = dir.join("ft-turns");
+    std::fs::create_dir_all(&model).unwrap();
+    std::fs::write(model.join("rl_agent_config.json"), "{}").unwrap();
+    std::fs::write(model.join("config.json"), r#"{"vocab_size": 1000}"#).unwrap();
+    let manifest = r#"{"run_id": "r", "preprocessor": {"trajectory_format": "turns", "max_tool_chars": 2000}}"#;
+    std::fs::write(model.join("training_manifest.json"), manifest).unwrap();
+    let classify = |extra: &[&str]| {
+        let out = Command::new(bin)
+            .env("LEMMATA_BACKEND", "mock")
+            .args([
+                "classify",
+                "-c",
+                model.to_str().unwrap(),
+                "-s",
+                "schema/questions.json",
+            ])
+            .args(extra)
+            .arg("Refund my invoice")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let bare = classify(&[]);
+    let same = classify(&["--trajectory-format", "turns"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(bare.contains("--trajectory-format"), "{bare}");
+    assert!(!same.contains("--trajectory-format"), "{same}");
+}

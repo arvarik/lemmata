@@ -123,6 +123,7 @@ fn make_synthetic_answer(
         probabilities: prob_map,
         act_probability: Some(1.0 - confidence),
         logits: Some(raw_logits),
+        evidence: None,
     }
 }
 
@@ -1346,6 +1347,7 @@ fn regression_paired_eval_custom_temperature_score_pwin_and_layer4_base_header()
                 probabilities: BTreeMap::new(),
                 act_probability: None,
                 logits: Some(vec![6.0, 0.0, 6.0]),
+                evidence: None,
             },
         );
         answers.insert(
@@ -1360,6 +1362,7 @@ fn regression_paired_eval_custom_temperature_score_pwin_and_layer4_base_header()
                 probabilities: BTreeMap::new(),
                 act_probability: None,
                 logits: Some(vec![0.0, 2.0]),
+                evidence: None,
             },
         );
         let dec = DecisionResult {
@@ -1552,5 +1555,70 @@ fn regression_paired_eval_custom_temperature_score_pwin_and_layer4_base_header()
         .is_err()
     );
 
+    // Case E: a direct classifier's head that does not match its digest -> error
+    write_min_st(&art_dir.join("adapter_model.safetensors"), b"{}");
+    std::fs::write(art_dir.join("direct_head.safetensors"), b"head v1").unwrap();
+    write_tm("completed", &real_base_hdr, &cal_sha);
+    let mut tm: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(art_dir.join("training_manifest.json")).unwrap(),
+    )
+    .unwrap();
+    tm["artifacts"]["direct_head_sha256"] = json!("0".repeat(64));
+    std::fs::write(art_dir.join("training_manifest.json"), tm.to_string()).unwrap();
+    let head_err = lemmata::engine::verify_experiment_provenance_with_base_dir(
+        &items,
+        None,
+        &schema,
+        Some("convaiinnovations/laya"),
+        None,
+        Some(&art_dir),
+        Some(&base_dir),
+        false,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(head_err.contains("direct_head.safetensors"), "{head_err}");
+
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn a_label_named_none_is_kept_when_the_schema_has_that_option() {
+    let tmp = TempTestDir::new("none_label");
+    let src = tmp.path.join("rows.jsonl");
+    let row = r#"{"id": "a", "state": "The task finished.", "ground_truth": {"cause": "none", "dept": "None"}}"#;
+    std::fs::write(&src, format!("{row}\n")).unwrap();
+    let schema: BTreeMap<String, Question> = serde_json::from_value(serde_json::json!({
+        "cause": {"type": "choice", "instructions": "What stopped the agent?",
+                  "criteria": {"none": "nothing stopped it", "timeout": "a command timed out"}},
+        "dept": {"type": "choice", "instructions": "Which team?",
+                 "criteria": {"billing": "invoices", "technical": "bugs"}}
+    }))
+    .unwrap();
+    let cfg = ImportConfig {
+        schema: Some(schema),
+        id_col: None,
+        text_col: None,
+        state_cols: vec![],
+        meta_cols: vec![],
+        label_map: BTreeMap::new(),
+        value_map: BTreeMap::new(),
+        int_labels_from_schema: false,
+        score_offset: 0,
+        multi_label_sep: None,
+        normalize_nfc: false,
+        clean_email: false,
+        drop_empty: true,
+        strict: false,
+    };
+    let schema = cfg.schema.clone().unwrap();
+    let (items, _) = DatasetImporter::import(&cfg, &ImportSource::File(src.clone()), None).unwrap();
+    // Split, verify, and experiment read their files with the schema too.
+    let read = lemmata::engine::dataset::read_dataset_items(&src, &schema).unwrap();
+    for item in [&items[0], &read[0]] {
+        let gt = item.ground_truth.as_ref().unwrap();
+        // "none" is an option of `cause`, so it is a label; for `dept` it still means "no label".
+        assert_eq!(gt.get("cause"), Some(&serde_json::json!("none")), "{gt:?}");
+        assert_eq!(gt.get("dept"), None, "{gt:?}");
+    }
 }

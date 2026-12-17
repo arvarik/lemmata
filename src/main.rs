@@ -26,7 +26,9 @@ use lemmata::engine::{
     StatsEngine, compute_schema_hash, infer_base_checkpoint_from_artifact, parse_cost_weights,
     parse_key_val_pairs, parse_value_map_specs, read_dataset_items,
 };
-use lemmata::model::{Checkpoint, Downloader, HierarchicalSchema, ModelSpec, inspect_safetensors};
+use lemmata::model::{
+    Checkpoint, Downloader, HfRepo, HierarchicalSchema, ModelSpec, inspect_safetensors,
+};
 use lemmata::{
     create_inline_question, load_questions_from_file, resolve_data_source,
     resolve_data_source_filtered,
@@ -37,6 +39,14 @@ fn main() -> Result<()> {
     lemmata::model::native::set_backend(cli.backend);
     lemmata::model::native::set_device(cli.device);
     lemmata::model::native::set_batch_size(cli.gpu_batch as usize);
+    lemmata::model::native::set_max_len(cli.max_len.map(|n| n as usize));
+    lemmata::datasource::trajectory::set_item_transform(
+        lemmata::datasource::trajectory::ItemTransform {
+            format: cli.trajectory_format,
+            max_tool_chars: cli.max_tool_chars,
+            preprocessor: cli.preprocessor.clone().filter(|c| !c.trim().is_empty()),
+        },
+    );
     if let Err(e) = run(cli) {
         if let Some(io_err) = e.downcast_ref::<std::io::Error>()
             && io_err.kind() == std::io::ErrorKind::BrokenPipe
@@ -71,7 +81,7 @@ fn run(cli: Cli) -> Result<()> {
         },
         Commands::Report(args) => handle_report(args),
         Commands::Dataset(args) => handle_dataset(args),
-        Commands::Finetune(args) => handle_finetune(args),
+        Commands::Finetune(args) => handle_finetune(args, cli.max_len),
         Commands::Gpu(args) => handle_gpu(args),
         Commands::Experiment(args) => handle_experiment(args),
         Commands::Learn(args) => handle_learn(args),
@@ -114,6 +124,16 @@ fn log_status(quiet: bool, msg: impl std::fmt::Display) {
 
 fn parse_checkpoint(s: &str) -> Result<Checkpoint> {
     Checkpoint::from_str(s).map_err(|e| anyhow::anyhow!(e))
+}
+
+/// `--chunk-strategy`. `auto` (None) keeps the strategy a fine-tuned model was trained with.
+fn chunk_strategy_arg(arg: &str) -> Result<Option<lemmata::model::ChunkStrategy>> {
+    if arg.trim().eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    arg.parse()
+        .map(Some)
+        .map_err(|e: String| anyhow::anyhow!(e))
 }
 
 fn resolve_model_spec(checkpoint: &str, adapter: Option<&std::path::Path>) -> Result<ModelSpec> {
@@ -169,10 +189,6 @@ fn load_questions_or_inline(
     }
 }
 
-fn item_text(item: &DataItem) -> Result<String> {
-    Ok(item.state_text().into_owned())
-}
-
 fn apply_calibrated_config(
     config: &mut ClassifierConfig,
     cfg_path: &std::path::Path,
@@ -218,6 +234,19 @@ fn apply_calibrated_config(
 
 fn handle_download(args: DownloadArgs) -> Result<()> {
     let download_all = args.all || args.checkpoint.eq_ignore_ascii_case("all");
+    if !download_all && let Some(hf) = HfRepo::parse(&args.checkpoint)? {
+        let dir = if args.target_dir == std::path::Path::new("models/laya") {
+            hf.local_dir()
+        } else {
+            args.target_dir.clone()
+        };
+        if args.verify_only {
+            hf.verify_download(&dir)?;
+            println!("✅ {hf} in {} has what lemmata reads", dir.display());
+            return Ok(());
+        }
+        return Downloader::detect()?.download_hf(&hf, &dir, args.dry_run);
+    }
     let checkpoints: Vec<Checkpoint> = if download_all {
         Checkpoint::downloadable_checkpoints().to_vec()
     } else {
@@ -339,10 +368,12 @@ fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
     let inline_text = args.text.as_deref().or(args.positional_text.as_deref());
 
     let source: Box<dyn DataSource> = if let Some(url_str) = &args.url {
-        Box::new(lemmata::datasource::WebSource::new(
-            vec![url_str.clone()],
-            lemmata::datasource::ScrapeOptions::default(),
-        ))
+        Box::new(lemmata::datasource::trajectory::Prepared(Box::new(
+            lemmata::datasource::WebSource::new(
+                vec![url_str.clone()],
+                lemmata::datasource::ScrapeOptions::default(),
+            ),
+        )))
     } else {
         resolve_data_source_filtered(
             &args.data_dir,
@@ -383,16 +414,15 @@ fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
         return Ok(());
     }
 
-    let chunk_strategy = args
-        .chunk_strategy
-        .parse::<lemmata::model::ChunkStrategy>()
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
     let mut config = ClassifierConfig::with_model_spec(&spec);
-    config.multi_label = args.multi_label;
+    config.multi_label |= args.multi_label;
     config.multi_label_threshold = args.multi_label_threshold;
     config.escalate_threshold = args.escalate_threshold;
     config.hypothesis_template = args.hypothesis_template.clone();
-    config.chunk_strategy = chunk_strategy;
+    if let Some(s) = chunk_strategy {
+        config.chunk_strategy = s;
+    }
     config.shortlist_k = args.shortlist_k;
     if let Some(path) = &args.probe {
         config.probe = Some(std::sync::Arc::new(lemmata::engine::Probe::load(path)?));
@@ -427,7 +457,7 @@ fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
     let mut miss_texts = Vec::new();
 
     for (idx, item) in items.iter().enumerate() {
-        let text = item_text(item)?;
+        let text = DecisionCache::item_text(item);
         if let Some(res) = cache.as_mut().and_then(|c| c.lookup(&text, &schema_hash)) {
             raw_slots[idx] = Some((item.id.clone(), res));
         } else {
@@ -628,10 +658,7 @@ fn format_answer_value(ans: &lemmata::model::DecisionAnswer, sep: &str) -> Strin
 }
 
 fn handle_compare(args: CompareArgs) -> Result<()> {
-    let chunk_strategy = args
-        .chunk_strategy
-        .parse::<lemmata::model::ChunkStrategy>()
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
     let mut questions =
         load_questions_or_inline(args.schema.as_deref(), "Classify the topic or sentiment")?;
     if let Some(tpl) = &args.hypothesis_template {
@@ -723,13 +750,12 @@ fn handle_test(args: TestArgs) -> Result<()> {
         args.allow_leakage,
     )?;
 
-    let chunk_strategy = args
-        .chunk_strategy
-        .parse::<lemmata::model::ChunkStrategy>()
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
     let mut cfg = ClassifierConfig::with_model_spec(&spec);
     cfg.hypothesis_template = args.hypothesis_template.clone();
-    cfg.chunk_strategy = chunk_strategy;
+    if let Some(s) = chunk_strategy {
+        cfg.chunk_strategy = s;
+    }
     cfg.shortlist_k = args.shortlist_k;
     if let Some(path) = &args.probe {
         cfg.probe = Some(std::sync::Arc::new(lemmata::engine::Probe::load(path)?));
@@ -923,7 +949,13 @@ fn checkpoint_domain_summary(ckpt: Checkpoint) -> &'static str {
 }
 
 fn handle_info(args: InfoArgs) -> Result<()> {
-    if let Some(dir) = &args.inspect_dir {
+    // An hf: spec or a model directory: inspect what it resolves to.
+    let resolved = (!args.checkpoint.eq_ignore_ascii_case("all")
+        && Checkpoint::from_str(&args.checkpoint).is_err())
+    .then(|| ModelSpec::locate(&args.checkpoint, None))
+    .transpose()?
+    .map(|spec| spec.active_config_dir());
+    if let Some(dir) = args.inspect_dir.as_ref().or(resolved.as_ref()) {
         let spec = lemmata::model::inspect_model_directory(dir)?;
         if args.json {
             println!("{}", serde_json::to_string_pretty(&spec)?);
@@ -1482,13 +1514,8 @@ fn handle_schema_optimize(args: SchemaOptimizeArgs) -> Result<()> {
 
 fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
     use lemmata::model::native::{Backend, backend, native_available};
-    let checkpoints: Vec<Checkpoint> = match &args.checkpoints {
-        Some(list) => list
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(parse_checkpoint)
-            .collect::<Result<_>>()?,
+    let members: Vec<ModelSpec> = match &args.checkpoints {
+        Some(list) => ModelSpec::parse_list(list)?,
         None => {
             let families = [
                 Checkpoint::English,
@@ -1505,27 +1532,22 @@ fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
                     installed.len()
                 );
             }
-            installed
+            installed.into_iter().map(ModelSpec::from).collect()
         }
     };
-    if checkpoints.is_empty() {
-        bail!("At least one checkpoint must be specified for the ensemble");
-    }
+    let engine = ConsensusEngine::new(members.clone());
     if backend() != Backend::Mock {
-        for &c in &checkpoints {
-            if lemmata::engine::load_checkpoint_calibration(c).is_none() {
+        for (spec, name) in members.iter().zip(engine.member_names()) {
+            if lemmata::engine::load_checkpoint_calibration_from(&spec.active_config_dir())
+                .is_none()
+            {
                 eprintln!(
-                    "⚠️  {c} has no saved calibration, so its probabilities may be over-confident. Run `lemmata calibrate -c {} --persist-to-model` on labelled data.",
-                    c.repo_id()
+                    "⚠️  {name} has no saved calibration, so its probabilities may be over-confident. Run `lemmata calibrate -c <model> --persist-to-model` on labelled data."
                 );
             }
         }
     }
-    let ckpt_list = checkpoints
-        .iter()
-        .map(|c| c.repo_id())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let ckpt_list = engine.member_names().join(", ");
 
     let questions = load_questions_or_inline(args.schema.as_deref(), "Classify topic")?;
     let items = resolve_data_source(
@@ -1541,7 +1563,7 @@ fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
         return Ok(());
     }
 
-    let mut engine = ConsensusEngine::new(checkpoints).with_threshold(args.disagreement_threshold);
+    let mut engine = engine.with_threshold(args.disagreement_threshold);
     if let Some(w_str) = &args.weights {
         let weights: Vec<f64> = w_str
             .split(',')
@@ -1550,7 +1572,9 @@ fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
         engine = engine.with_weights(weights)?;
     }
     if let Some(path) = &args.fit_weights {
-        let labelled = lemmata::datasource::FileSource::new(path).read_items()?;
+        let labelled = lemmata::datasource::trajectory::prepare_items(
+            lemmata::datasource::FileSource::new(path).read_items()?,
+        )?;
         let members = engine.member_results(&labelled, &questions)?;
         let fit = engine.fit_weights(&labelled, &questions, &members)?;
         eprintln!(
@@ -1678,7 +1702,9 @@ fn handle_cache(args: CacheArgs) -> Result<()> {
 fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
     let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
     let questions = load_questions_from_file(&args.schema)?;
-    let items = lemmata::datasource::FileSource::new(&args.val_data).read_items()?;
+    let items = lemmata::datasource::trajectory::prepare_items(
+        lemmata::datasource::FileSource::new(&args.val_data).read_items()?,
+    )?;
     let classifier = LayaClassifier::with_model_spec(&spec);
     log_status(
         args.json,
@@ -2136,10 +2162,7 @@ fn handle_probe_fit(args: lemmata::cli::ProbeFitArgs) -> Result<()> {
     if checkpoint == Checkpoint::AutoRoute {
         bail!("A probe reads one model's embeddings. Choose a checkpoint other than route.");
     }
-    let strategy = args
-        .chunk_strategy
-        .parse::<lemmata::model::ChunkStrategy>()
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let strategy = chunk_strategy_arg(&args.chunk_strategy)?.unwrap_or_default();
     let questions = load_questions_from_file(&args.schema)?;
     let qid = match &args.question {
         Some(q) => q.clone(),
@@ -2334,14 +2357,13 @@ fn handle_report(args: ReportArgs) -> Result<()> {
         args.allow_leakage,
     )?;
 
-    let chunk_strategy = args
-        .chunk_strategy
-        .parse::<lemmata::model::ChunkStrategy>()
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
     let mut cfg = ClassifierConfig::with_model_spec(&spec);
     cfg.escalate_threshold = args.escalate_threshold;
     cfg.hypothesis_template = args.hypothesis_template.clone();
-    cfg.chunk_strategy = chunk_strategy;
+    if let Some(s) = chunk_strategy {
+        cfg.chunk_strategy = s;
+    }
     cfg.shortlist_k = args.shortlist_k;
     if let Some(path) = &args.probe {
         cfg.probe = Some(std::sync::Arc::new(lemmata::engine::Probe::load(path)?));
@@ -2670,10 +2692,7 @@ fn handle_dataset(args: DatasetArgs) -> Result<()> {
         DatasetCommands::Verify(ver) => {
             let questions = load_questions_from_file(&ver.schema)?;
             let checkpoint = parse_checkpoint(&ver.checkpoint)?;
-            let chunk_strategy = ver
-                .chunk_strategy
-                .parse::<lemmata::model::ChunkStrategy>()
-                .map_err(|e| anyhow::anyhow!(e))?;
+            let chunk_strategy = chunk_strategy_arg(&ver.chunk_strategy)?.unwrap_or_default();
             let cfg = DatasetVerifyConfig {
                 checkpoint,
                 chunk_strategy,
@@ -2734,12 +2753,14 @@ fn handle_gpu(args: GpuArgs) -> Result<()> {
     }
 }
 
-/// `finetune prepare` options from its arguments, with the wheels already chosen.
+/// `finetune prepare` options from its arguments and the global `--max-len`, with the wheels
+/// already chosen.
 fn prepare_options(
     prep: &lemmata::cli::FinetunePrepareArgs,
     cuda: lemmata::finetune::CudaBackend,
+    max_len: Option<u32>,
 ) -> Result<lemmata::finetune::PrepareOptions> {
-    let checkpoint = parse_checkpoint(&prep.checkpoint)?;
+    let model = ModelSpec::locate(&prep.checkpoint, None)?;
     let method = prep.method.parse::<lemmata::finetune::FinetuneMethod>()?;
     Ok(lemmata::finetune::PrepareOptions {
         split_dir: prep.split_dir.clone(),
@@ -2748,7 +2769,9 @@ fn prepare_options(
         cal_file: prep.cal.clone(),
         forbid_test_file: prep.forbid_test.clone(),
         schema_path: prep.schema.clone(),
-        checkpoint,
+        model,
+        hf: HfRepo::parse(&prep.checkpoint)?,
+        direct_head: prep.direct_head,
         method,
         rank: prep.rank,
         alpha: prep.alpha,
@@ -2763,6 +2786,13 @@ fn prepare_options(
         neftune_alpha: prep.neftune_alpha,
         rdrop_alpha: prep.rdrop_alpha,
         multi_label: prep.multi_label,
+        max_len: max_len.map(|n| n as usize),
+        head_max_len: prep.head_max_len.map(|n| n as usize),
+        chunk_strategy: prep.chunk_strategy,
+        max_windows: prep.max_windows as usize,
+        class_weights: prep.class_weights.clone(),
+        focal_gamma: prep.focal_gamma,
+        grad_checkpointing: prep.grad_checkpointing.clone(),
         cuda,
         seed: prep.seed,
         create_tar: prep.tar,
@@ -2771,7 +2801,7 @@ fn prepare_options(
 }
 
 /// `finetune run`: train on this host, then verify, and print what to run next.
-fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs) -> Result<()> {
+fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>) -> Result<()> {
     let prep = &run.prepare;
     let cuda = match &prep.cuda {
         Some(c) => c.parse::<lemmata::finetune::CudaBackend>()?,
@@ -2806,7 +2836,7 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs) -> Result<()> {
         train_args.extend(["--on-checkpoint-cmd".into(), cmd.clone()]);
     }
     let opts = lemmata::finetune::RunOptions {
-        prepare: prepare_options(prep, cuda)?,
+        prepare: prepare_options(prep, cuda, max_len)?,
         train_args,
         s3_backup: run.s3_backup.clone(),
     };
@@ -2819,7 +2849,7 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs) -> Result<()> {
                     report.errors.join("; ")
                 );
             }
-            let ckpt = parse_checkpoint(&prep.checkpoint)?.short_name();
+            let ckpt = prep.checkpoint.trim();
             let (art, schema) = (artifacts.display(), prep.schema.display());
             if run.auto_eval {
                 let val = prep
@@ -2834,7 +2864,20 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs) -> Result<()> {
                             "\n==> Report on {} (training chose its best step on these rows, so the numbers flatter the model; `lemmata experiment` on the test split is the real check)",
                             val.display()
                         );
-                        let status = std::process::Command::new(std::env::current_exe()?)
+                        // The report scores the text the model trained on.
+                        let mut report = std::process::Command::new(std::env::current_exe()?);
+                        let t = lemmata::datasource::trajectory::item_transform();
+                        if let Some(f) = t
+                            .format
+                            .and_then(|f| clap::ValueEnum::to_possible_value(&f))
+                        {
+                            report.env("LEMMATA_TRAJECTORY_FORMAT", f.get_name());
+                        }
+                        report.env("LEMMATA_MAX_TOOL_CHARS", t.max_tool_chars.to_string());
+                        if let Some(cmd) = &t.preprocessor {
+                            report.env("LEMMATA_PREPROCESSOR", cmd);
+                        }
+                        let status = report
                             .args(["report", "-c", ckpt, "--allow-leakage", "--adapter"])
                             .arg(&artifacts)
                             .arg("--file")
@@ -2854,7 +2897,10 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs) -> Result<()> {
                 lemmata::finetune::verified_summary(&report)
             );
             println!("  lemmata classify -c {ckpt} --adapter {art} --schema {schema} \"<text>\"");
-            if let Some(dir) = &prep.split_dir {
+            // A base encoder without a task head has no baseline to compare against.
+            if let Some(dir) = &prep.split_dir
+                && ModelSpec::resolve(ckpt, None).is_ok()
+            {
                 println!(
                     "  lemmata experiment --base {ckpt} --candidate {art} --split-dir {} --schema {schema}",
                     dir.display()
@@ -2894,7 +2940,7 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs) -> Result<()> {
     }
 }
 
-fn handle_finetune(args: FinetuneArgs) -> Result<()> {
+fn handle_finetune(args: FinetuneArgs, max_len: Option<u32>) -> Result<()> {
     match args.action {
         FinetuneCommands::Prepare(prep) => {
             let cuda = prep
@@ -2902,7 +2948,7 @@ fn handle_finetune(args: FinetuneArgs) -> Result<()> {
                 .as_deref()
                 .unwrap_or("cu126")
                 .parse::<lemmata::finetune::CudaBackend>()?;
-            let opts = prepare_options(&prep, cuda)?;
+            let opts = prepare_options(&prep, cuda, max_len)?;
             let report = lemmata::finetune::prepare_bundle(&opts)?;
             if prep.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -2933,7 +2979,7 @@ fn handle_finetune(args: FinetuneArgs) -> Result<()> {
             }
             Ok(())
         }
-        FinetuneCommands::Run(run) => handle_finetune_run(*run),
+        FinetuneCommands::Run(run) => handle_finetune_run(*run, max_len),
         FinetuneCommands::Verify(ver) => {
             let opts = lemmata::finetune::VerifyArtifactOptions {
                 artifact_dir: ver.artifact,
@@ -3099,16 +3145,13 @@ fn handle_experiment(args: ExperimentArgs) -> Result<()> {
         load_schema_or_default(None)?
     };
 
-    let test_items = read_dataset_items(&test_path)?;
+    let test_items = read_dataset_items(&test_path, &questions)?;
     let cal_items = match &cal_path {
-        Some(cp) => Some(read_dataset_items(cp)?),
+        Some(cp) => Some(read_dataset_items(cp, &questions)?),
         None => None,
     };
 
-    let chunk_strategy = args
-        .chunk_strategy
-        .parse::<lemmata::model::ChunkStrategy>()
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
     let calibration_mode = args.calibration_mode.parse::<CalibrationMode>()?;
     let slice_by = match &args.slice_by {
         Some(s) => Some(
@@ -3120,10 +3163,12 @@ fn handle_experiment(args: ExperimentArgs) -> Result<()> {
 
     let configure_cls = |spec: &ModelSpec| -> LayaClassifier {
         let mut cfg = ClassifierConfig::with_model_spec(spec);
-        cfg.chunk_strategy = chunk_strategy;
+        if let Some(s) = chunk_strategy {
+            cfg.chunk_strategy = s;
+        }
         cfg.hypothesis_template = args.hypothesis_template.clone();
         cfg.shortlist_k = args.shortlist_k;
-        cfg.multi_label = args.multi_label;
+        cfg.multi_label |= args.multi_label;
         cfg.multi_label_threshold = args.multi_label_threshold;
         LayaClassifier::new(cfg)
     };

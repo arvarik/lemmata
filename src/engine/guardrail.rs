@@ -474,6 +474,7 @@ mod tests {
                 confidence: 0.9,
                 act_probability: Some(0.1),
                 logits: None,
+                evidence: None,
             };
         let mut answers = BTreeMap::new();
         answers.insert("department".into(), make_ans(Some("sales"), None, None));

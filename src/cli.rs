@@ -42,6 +42,37 @@ pub struct Cli {
     )]
     pub gpu_batch: u32,
 
+    /// Tokens the model reads per window, up to 8192 and the model's own limit. Overrides a
+    /// fine-tuned model's trained length and the defaults (512 for NLI, 2048 for masked LMs).
+    /// With `finetune prepare` or `finetune run`, the length to train at
+    #[arg(
+        long,
+        global = true,
+        env = "LEMMATA_MAX_LEN",
+        value_parser = clap::value_parser!(u32).range(16..=8192)
+    )]
+    pub max_len: Option<u32>,
+
+    /// Render agent-trajectory states (`messages`, `turns`, `steps`, or `trajectory` arrays)
+    /// as indexed turns, `[T01 USER] ...`, wherever items load. Off by default
+    #[arg(long, global = true, value_enum, env = "LEMMATA_TRAJECTORY_FORMAT")]
+    pub trajectory_format: Option<crate::datasource::trajectory::TrajectoryFormat>,
+
+    /// Characters kept from each tool output with --trajectory-format, head and tail (0 keeps all)
+    #[arg(
+        long,
+        global = true,
+        env = "LEMMATA_MAX_TOOL_CHARS",
+        default_value_t = crate::datasource::trajectory::DEFAULT_MAX_TOOL_CHARS
+    )]
+    pub max_tool_chars: usize,
+
+    /// Shell command that rewrites items wherever they load, after --trajectory-format: DataItem
+    /// JSONL on stdin, the same items in the same order on stdout (only `state` and
+    /// `evidence_units` may change). Its SHA-256 goes into manifests and the cache fingerprint
+    #[arg(long, global = true, env = "LEMMATA_PREPROCESSOR")]
+    pub preprocessor: Option<String>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -305,7 +336,8 @@ pub struct ClassifyArgs {
     #[arg(short = 'n', long)]
     pub limit: Option<usize>,
 
-    /// Enable multi-label classification using independent sigmoid scoring
+    /// Enable multi-label classification using independent sigmoid scoring (on by itself for a
+    /// model fine-tuned multi-label)
     #[arg(long)]
     pub multi_label: bool,
 
@@ -361,8 +393,9 @@ pub struct ClassifyArgs {
     #[arg(long)]
     pub hypothesis_template: Option<String>,
 
-    /// Long-context adaptation strategy when input exceeds checkpoint window (truncate-prefix, head-tail, sliding-window)
-    #[arg(long, default_value = "truncate")]
+    /// Long text: auto (the strategy a fine-tuned model was trained with, else truncate-prefix),
+    /// truncate-prefix, head-tail, or sliding-window
+    #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
 
     /// Keep only the top-k options by lexical match (hashed word features and a synonym table) before model scoring (0 = disabled)
@@ -411,8 +444,9 @@ pub struct CompareArgs {
     #[arg(long)]
     pub hypothesis_template: Option<String>,
 
-    /// Long-context adaptation strategy when input exceeds checkpoint window (truncate-prefix, head-tail, sliding-window)
-    #[arg(long, default_value = "truncate")]
+    /// Long text: auto (the strategy a fine-tuned model was trained with, else truncate-prefix),
+    /// truncate-prefix, head-tail, or sliding-window
+    #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
 
     /// Keep only the top-k options by lexical match (hashed word features and a synonym table) before model scoring (0 = disabled)
@@ -500,8 +534,9 @@ pub struct TestArgs {
     #[arg(long)]
     pub slice_by: Option<String>,
 
-    /// Long-context adaptation strategy when input exceeds checkpoint window (truncate-prefix, head-tail, sliding-window)
-    #[arg(long, default_value = "truncate")]
+    /// Long text: auto (the strategy a fine-tuned model was trained with, else truncate-prefix),
+    /// truncate-prefix, head-tail, or sliding-window
+    #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
 
     /// Keep only the top-k options by lexical match (hashed word features and a synonym table) before model scoring (0 = disabled)
@@ -765,7 +800,9 @@ pub struct SchemaInferArgs {
 
 #[derive(Args, Debug)]
 pub struct EnsembleArgs {
-    /// Comma-separated checkpoints. Default: the installed ones of english, deberta-v3, and modernbert-zeroshot, one per model family
+    /// Comma-separated models: checkpoints, `hf:<org>/<repo>`, local dirs, or base+adapter
+    /// (`deberta-v3+runs/ft1/artifacts`). Default: the installed ones of english, deberta-v3, and
+    /// modernbert-zeroshot, one per model family
     #[arg(
         short,
         long,
@@ -1281,8 +1318,9 @@ pub struct ReportArgs {
     #[arg(long)]
     pub hypothesis_template: Option<String>,
 
-    /// Long-context adaptation strategy when input exceeds checkpoint window (truncate-prefix, head-tail, sliding-window)
-    #[arg(long, default_value = "truncate")]
+    /// Long text: auto (the strategy a fine-tuned model was trained with, else truncate-prefix),
+    /// truncate-prefix, head-tail, or sliding-window
+    #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
 
     /// Keep only the top-k options by lexical match before model scoring (0 = disabled)
@@ -1433,8 +1471,9 @@ pub struct ProbeFitArgs {
     )]
     pub checkpoint: String,
 
-    /// Long-context adaptation strategy when input exceeds checkpoint window (truncate-prefix, head-tail, sliding-window)
-    #[arg(long, default_value = "truncate")]
+    /// Long text: auto (the strategy a fine-tuned model was trained with, else truncate-prefix),
+    /// truncate-prefix, head-tail, or sliding-window
+    #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
 
     /// File to write the probe to
@@ -1648,8 +1687,9 @@ pub struct DatasetVerifyArgs {
     )]
     pub checkpoint: String,
 
-    /// Long-context chunking strategy (`truncate`, `head-tail`, `sliding-window`)
-    #[arg(long, default_value = "truncate")]
+    /// Long text: auto (the strategy a fine-tuned model was trained with, else truncate-prefix),
+    /// truncate-prefix, head-tail, or sliding-window
+    #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
 
     /// Validate ground-truth targets under multi-label semantics
@@ -1824,7 +1864,7 @@ pub struct FinetunePrepareArgs {
     #[arg(short, long)]
     pub schema: PathBuf,
 
-    /// Base checkpoint to fine-tune (`english`, `multilingual`, `typed-decisions`, `modernbert-zeroshot`, `modernbert-nli`, `deberta-v3`, `eurobert`, `neobert`)
+    /// Base checkpoint to fine-tune (`english`, `multilingual`, `typed-decisions`, `modernbert-zeroshot`, `modernbert-nli`, `deberta-v3`, `eurobert`, `neobert`), or a downloaded `hf:<org>/<repo>`
     #[arg(
         short,
         long,
@@ -1833,6 +1873,37 @@ pub struct FinetunePrepareArgs {
         default_value = "english"
     )]
     pub checkpoint: String,
+
+    /// Train one linear head per question on the encoder's pooled output instead of the base's
+    /// own head (NLI or MLM). Any non-Laya backbone; automatic for a base encoder without a task head
+    #[arg(long)]
+    pub direct_head: bool,
+
+    /// Laya only: tokens for the question-and-options head input (default: the checkpoint's head budget)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=8192))]
+    pub head_max_len: Option<u32>,
+
+    /// How a training text longer than `--max-len` is cut: truncate-prefix, head-tail, or
+    /// sliding-window (direct heads read up to `--max-windows` windows)
+    #[arg(long, default_value = "truncate-prefix")]
+    pub chunk_strategy: crate::model::ChunkStrategy,
+
+    /// Windows per text with `--chunk-strategy sliding-window`
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=64))]
+    pub max_windows: u32,
+
+    /// Per-option loss weights: `auto` (inverse frequency in train.jsonl), `none`, or a JSON file
+    /// or inline JSON object `{"question_id": {"option": weight}}`
+    #[arg(long, default_value = "none")]
+    pub class_weights: String,
+
+    /// Focal-loss gamma (0 = plain cross-entropy)
+    #[arg(long, default_value_t = 0.0)]
+    pub focal_gamma: f64,
+
+    /// Gradient checkpointing: `auto` (on for long `--max-len`), `on`, or `off`
+    #[arg(long, default_value = "auto", value_parser = ["auto", "on", "off"])]
+    pub grad_checkpointing: String,
 
     /// Fine-tuning adaptation strategy: `lora` (rsLoRA), `dora`, or `full`
     #[arg(long, default_value = "lora")]
@@ -2083,8 +2154,9 @@ pub struct ExperimentArgs {
     #[arg(short, long, default_value_t = 1)]
     pub iterations: usize,
 
-    /// Long-context chunking strategy (`truncate`, `head-tail`, `sliding-window`)
-    #[arg(long, default_value = "truncate")]
+    /// Long text: auto (the strategy a fine-tuned model was trained with, else truncate-prefix),
+    /// truncate-prefix, head-tail, or sliding-window
+    #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
 
     /// Custom NLI hypothesis or MLM verbalizer template

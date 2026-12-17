@@ -13,12 +13,14 @@ use comfy_table::{Cell, Color, Table};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::datasource::trajectory::{PreprocessorRecord, item_transform, prepare_items};
 use crate::datasource::{DataItem, DataSource, FileSource};
 use crate::engine::compute_schema_hash;
 use crate::engine::metrics::resolve_ground_truth_for_question;
 use crate::model::{
-    Checkpoint, MergeReport, ModelSpec, Question, TRAINING_MANIFEST_VERSION, TrainingManifest,
-    merge_adapter_to_dir, safetensors_header_sha256, sha256_file,
+    Checkpoint, ChunkStrategy, HfRepo, MergeReport, ModelSpec, Question, QuestionType,
+    TRAINING_MANIFEST_VERSION, TrainingManifest, is_base_encoder, merge_adapter_to_dir,
+    safetensors_header_sha256, sha256_file,
 };
 
 /// Embedded PEP 723 self-bootstrapping training script (`uv run train.py`).
@@ -336,11 +338,27 @@ pub struct ParadigmPeftDefaults {
     pub default_lr_head: f64,
 }
 
-/// Return the native paradigm identifier and exact PEFT target modules for `ckpt`.
+/// Return the paradigm identifier and exact PEFT target modules for `ckpt`: its native head, or
+/// with `direct` one linear head per question on the pooled encoder (train.py's
+/// `DIRECT_LORA_TARGETS`, keyed by [`Checkpoint::model_type`]).
 pub fn peft_defaults_for(
     ckpt: Checkpoint,
     unfreeze_laya_head: bool,
+    direct: bool,
 ) -> Result<ParadigmPeftDefaults> {
+    if direct {
+        if ckpt.model_type() == "laya" {
+            bail!(
+                "{ckpt} is a Laya checkpoint with its own joint decision head; direct heads need a bare encoder (modernbert, deberta-v3, eurobert, neobert, or an hf:<org>/<repo> encoder)"
+            );
+        }
+        // The encoder layers the native paradigm adapts; the base's own head is not used.
+        return Ok(ParadigmPeftDefaults {
+            paradigm: "direct_classifier",
+            modules_to_save: Vec::new(),
+            ..peft_defaults_for(ckpt, false, false)?
+        });
+    }
     let s = |list: &[&str]| list.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
     match ckpt {
         Checkpoint::English | Checkpoint::Multilingual | Checkpoint::TypedDecisions => {
@@ -429,7 +447,11 @@ pub struct PrepareOptions {
     pub cal_file: Option<PathBuf>,
     pub forbid_test_file: Option<PathBuf>,
     pub schema_path: PathBuf,
-    pub checkpoint: Checkpoint,
+    /// The base: a checkpoint slug, or an `hf:` download (`model_dir`) named by `hf`.
+    pub model: ModelSpec,
+    pub hf: Option<HfRepo>,
+    /// Train direct-classifier heads even when the base has a paradigm of its own.
+    pub direct_head: bool,
     pub method: FinetuneMethod,
     pub rank: usize,
     pub alpha: f64,
@@ -444,6 +466,17 @@ pub struct PrepareOptions {
     pub neftune_alpha: f64,
     pub rdrop_alpha: f64,
     pub multi_label: bool,
+    /// Tokens per training window; `None` keeps the paradigm's default.
+    pub max_len: Option<usize>,
+    /// Laya's option-head budget; `None` keeps the checkpoint's.
+    pub head_max_len: Option<usize>,
+    pub chunk_strategy: ChunkStrategy,
+    pub max_windows: usize,
+    /// `auto`, `none`, a JSON file, or inline JSON `{question_id: {option: weight}}`.
+    pub class_weights: String,
+    pub focal_gamma: f64,
+    /// `auto`, `on`, or `off`.
+    pub grad_checkpointing: String,
     pub cuda: CudaBackend,
     pub seed: u64,
     pub create_tar: bool,
@@ -472,6 +505,12 @@ pub struct BundleManifest {
     pub expected_test_file_sha256: Option<String>,
     pub method: serde_json::Value,
     pub hyperparameters: serde_json::Value,
+    /// How train.py cuts long texts: `{"strategy", "max_windows"}`.
+    #[serde(default)]
+    pub chunking: serde_json::Value,
+    /// `--trajectory-format` / `--preprocessor` behind the split files (`null` if neither).
+    #[serde(default)]
+    pub preprocessor: Option<PreprocessorRecord>,
 }
 
 /// Summary returned by `prepare_bundle`.
@@ -523,10 +562,12 @@ fn write_canonical_jsonl(items: &[DataItem], dst: &Path) -> Result<()> {
 }
 
 fn copy_or_write_jsonl(src: &Path, items: &[DataItem], dst: &Path) -> Result<()> {
-    if src
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
+    // Transformed items differ from the source bytes: train.py must read the served text.
+    if !item_transform().is_active()
+        && src
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
     {
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
@@ -553,7 +594,13 @@ pub fn render_train_py(cuda: CudaBackend) -> String {
     }
 }
 
-fn render_run_md(run_id: &str, ckpt: Checkpoint, method: FinetuneMethod, out_dir: &Path) -> String {
+fn render_run_md(
+    run_id: &str,
+    repo: &str,
+    backbone: &str,
+    method: FinetuneMethod,
+    out_dir: &Path,
+) -> String {
     let out_disp = out_dir.display();
     format!(
         "# Lemmata Fine-Tuning Bundle: `{run_id}`\n\n\
@@ -580,8 +627,6 @@ fn render_run_md(run_id: &str, ckpt: Checkpoint, method: FinetuneMethod, out_dir
          lemmata finetune verify --artifact {out_disp}/artifacts\n\
          lemmata classify --adapter {out_disp}/artifacts \"Sample text\" --schema {out_disp}/bundle/schema.json\n\
          ```\n",
-        repo = ckpt.repo_id(),
-        backbone = ckpt.backbone(),
         method = method.as_str(),
     )
 }
@@ -601,9 +646,113 @@ fn dir_files_bytes_recursive(dir: &Path) -> u64 {
     sum
 }
 
+/// The longest input `dir`'s position table covers, read as train.py's `position_limit` reads
+/// it: the encoder's own config.json, `max_position_embeddings` or NeoBERT's `max_length`.
+/// `None` when the base is not on this machine.
+fn position_limit(dir: &Path) -> Option<usize> {
+    let encoder = dir.join("encoder/config.json");
+    let cfg = if encoder.exists() {
+        encoder
+    } else {
+        dir.join("config.json")
+    };
+    let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(cfg).ok()?).ok()?;
+    ["max_position_embeddings", "max_length"]
+        .iter()
+        .find_map(|k| cfg[k].as_u64())
+        .map(|n| n as usize)
+}
+
+/// `--class-weights` as the bundle records it: `"auto"`, `"none"`, or the
+/// `{question_id: {option: weight}}` object (from a file or inline), each option named as train.py
+/// reads ground truth: a choice's key or text, a score level's number, a noul's true/false.
+fn parse_class_weights(
+    spec: &str,
+    questions: &BTreeMap<String, Question>,
+) -> Result<serde_json::Value> {
+    let spec = spec.trim();
+    if spec.eq_ignore_ascii_case("auto") || spec.eq_ignore_ascii_case("none") {
+        return Ok(spec.to_lowercase().into());
+    }
+    let raw = if spec.starts_with('{') {
+        spec.to_string()
+    } else {
+        std::fs::read_to_string(spec).with_context(|| {
+            format!(
+                "--class-weights takes auto, none, a JSON file, or inline JSON; cannot read {spec}"
+            )
+        })?
+    };
+    let weights: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw)
+        .context("--class-weights JSON must be an object {question_id: {option: weight}}")?;
+    for (qid, options) in &weights {
+        let q = questions
+            .get(qid)
+            .ok_or_else(|| anyhow!("--class-weights: '{qid}' is not a question in the schema"))?;
+        let options = options.as_object().ok_or_else(|| {
+            anyhow!("--class-weights: '{qid}' needs an object {{option: weight}}")
+        })?;
+        let rendered = q.render_options();
+        for (name, w) in options {
+            let n = name.trim().to_lowercase();
+            let known = match q.qtype {
+                QuestionType::Choice => rendered.iter().any(|o| {
+                    let key = o.split(':').next().unwrap_or(o).trim();
+                    o.to_lowercase() == n || key.to_lowercase() == n
+                }),
+                QuestionType::Score => n
+                    .parse::<f64>()
+                    .is_ok_and(|v| v.round() >= 0.0 && v.round() < rendered.len() as f64),
+                QuestionType::Noul => {
+                    matches!(n.as_str(), "true" | "false" | "yes" | "no" | "1" | "0")
+                }
+            };
+            if !known {
+                bail!(
+                    "--class-weights: '{name}' is not an option of '{qid}' (options: {})",
+                    rendered.join(" | ")
+                );
+            }
+            if !w.as_f64().is_some_and(|w| w.is_finite() && w >= 0.0) {
+                bail!("--class-weights: '{qid}' option '{name}' needs a weight >= 0, not {w}");
+            }
+        }
+    }
+    Ok(weights.into())
+}
+
 /// Validate dataset splits, check zero train/test overlap, and generate a portable GPU bundle.
 pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
-    let defaults = peft_defaults_for(opts.checkpoint, opts.unfreeze_laya_head)?;
+    let ckpt = opts.model.family;
+    if opts.model.adapter_dir.is_some() || (opts.model.model_dir.is_some() && opts.hf.is_none()) {
+        bail!("finetune trains a checkpoint slug or a downloaded hf:<org>/<repo>");
+    }
+    // What train.py downloads (`repo_id`, `local_subdir`), and how lemmata names the base.
+    let (slug, repo_id, local_subdir) = match &opts.hf {
+        Some(hf) => (hf.to_string(), hf.repo_id(), hf.local_subdir()),
+        None => (
+            ckpt.short_name().to_string(),
+            ckpt.repo_id().to_string(),
+            ckpt.local_subdir().to_string(),
+        ),
+    };
+    let base_dir = opts.model.base_weights_dir();
+    // The commit `lemmata download -c hf:` fetched, so a GPU host trains on the same files.
+    let hf_revision = opts
+        .hf
+        .as_ref()
+        .and_then(|_| {
+            std::fs::read_to_string(
+                base_dir.join(".cache/huggingface/download/config.json.metadata"),
+            )
+            .ok()
+        })
+        .and_then(|meta| meta.lines().next().map(str::to_string))
+        .filter(|c| c.len() == 40 && c.chars().all(|ch| ch.is_ascii_hexdigit()));
+    // A base encoder has no head to train, so it gets direct heads.
+    let direct = opts.direct_head || is_base_encoder(&base_dir);
+    let defaults = peft_defaults_for(ckpt, opts.unfreeze_laya_head, direct)?;
+    let laya = defaults.paradigm == "laya_joint_decision";
     if opts.rank == 0 && opts.method != FinetuneMethod::Full {
         bail!("LoRA/DoRA rank (--rank) must be >= 1");
     }
@@ -622,8 +771,51 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         );
     }
 
+    let position_limit = position_limit(&base_dir);
+    let max_len = match opts.max_len {
+        Some(n) if !(1..=8192).contains(&n) => bail!("--max-len must be 1 to 8192, not {n}"),
+        Some(n) => match position_limit {
+            Some(limit) if n > limit => bail!(
+                "--max-len {n} is more than {slug} reads: its config.json has {limit} positions"
+            ),
+            _ => n,
+        },
+        None => match defaults.paradigm {
+            "nli_cross_encoder" => ckpt.context_window().min(512),
+            "mlm_cloze" => ckpt.context_window().min(2048),
+            "direct_classifier" => 512,
+            _ => ckpt.context_window(),
+        }
+        .min(position_limit.unwrap_or(usize::MAX)),
+    };
+    let head_budget = match opts.head_max_len {
+        Some(_) if !laya => bail!(
+            "--head-max-len sets a Laya checkpoint's option-head budget, and {slug} is not Laya"
+        ),
+        Some(n) if n == 0 || n >= max_len => {
+            bail!(
+                "--head-max-len must be 1 to {} (below --max-len), not {n}",
+                max_len - 1
+            )
+        }
+        Some(n) => n,
+        None => ckpt.head_budget(),
+    };
+    if !(opts.focal_gamma.is_finite() && opts.focal_gamma >= 0.0) {
+        bail!("--focal-gamma must be >= 0, not {}", opts.focal_gamma);
+    }
+    if opts.max_windows == 0 {
+        bail!("--max-windows must be >= 1");
+    }
+    if !matches!(opts.grad_checkpointing.as_str(), "auto" | "on" | "off") {
+        bail!(
+            "--grad-checkpointing must be auto, on, or off, not '{}'",
+            opts.grad_checkpointing
+        );
+    }
+    let class_weights = parse_class_weights(&opts.class_weights, &questions)?;
+
     let mut warnings = Vec::new();
-    let head_budget = opts.checkpoint.head_budget();
     for (qid, q) in &questions {
         match q.validate(qid, head_budget) {
             Ok(w) => warnings.extend(w),
@@ -651,19 +843,29 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
             .forbid_test_file
             .clone()
             .or_else(|| Some(sdir.join("test.jsonl")).filter(|p| p.exists()));
-        let ds_manifest_id = std::fs::read_to_string(sdir.join("dataset_manifest.json"))
+        let ds_manifest = std::fs::read_to_string(sdir.join("dataset_manifest.json"))
             .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .and_then(|v| {
-                v.get("split_id")
-                    .and_then(|x| x.as_str())
-                    .map(String::from)
-                    .or_else(|| {
-                        v.get("source_sha256")
-                            .and_then(|x| x.as_str())
-                            .map(|s| s[..s.len().min(16)].to_string())
-                    })
-            });
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        if let Some(cmd) = ds_manifest
+            .as_ref()
+            .and_then(|v| v.pointer("/preprocessor/command")?.as_str())
+            && item_transform().preprocessor.is_some()
+        {
+            bail!(
+                "{} was split with --preprocessor `{cmd}`, so its files already hold its output: drop --preprocessor here, or split the raw data without it",
+                sdir.display()
+            );
+        }
+        let ds_manifest_id = ds_manifest.and_then(|v| {
+            v.get("split_id")
+                .and_then(|x| x.as_str())
+                .map(String::from)
+                .or_else(|| {
+                    v.get("source_sha256")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s[..s.len().min(16)].to_string())
+                })
+        });
         (tr, vl, cl, ts, ds_manifest_id)
     } else {
         let tr = opts.train_file.clone().ok_or_else(|| {
@@ -745,27 +947,50 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
     }
 
     // Build leakage filter across train ∪ val ∪ cal and check locked test split BEFORE bundling!
-    let mut filter = TrainedInputsFilter::from_items(&train_items);
-    filter.extend_from(&TrainedInputsFilter::from_items(&val_items));
-    if let Some(ref ci) = cal_items {
-        filter.extend_from(&TrainedInputsFilter::from_items(ci));
+    // With --trajectory-format / --preprocessor it hashes the text before and after the rewrite,
+    // so a nondeterministic preprocessor cannot hide a test row; the bundle holds the rewrite.
+    let filter_of = |sets: [Option<&[DataItem]>; 3]| {
+        let mut f = TrainedInputsFilter::default();
+        for set in sets.into_iter().flatten() {
+            f.extend_from(&TrainedInputsFilter::from_items(set));
+        }
+        f
+    };
+    let mut filter = filter_of([Some(&train_items), Some(&val_items), cal_items.as_deref()]);
+    let transformed = item_transform().is_active();
+    let train_items = prepare_items(train_items)?;
+    let val_items = prepare_items(val_items)?;
+    let cal_items = cal_items.map(prepare_items).transpose()?;
+    if transformed {
+        filter.extend_from(&filter_of([
+            Some(&train_items),
+            Some(&val_items),
+            cal_items.as_deref(),
+        ]));
     }
 
     let expected_test_file_sha256 = if let Some(ref ts) = test_src {
+        let check = |test_items: &[DataItem]| -> Result<()> {
+            let leak = filter.check_items(test_items);
+            if leak.has_leakage() {
+                bail!(
+                    "Preflight leakage check FAILED before bundle creation: {} exact and {} normalized state collisions found between train/val/cal and test split {} (e.g. {:?}). Re-run `lemmata dataset split`.",
+                    leak.exact_leaked_ids.len(),
+                    leak.normalized_leaked_ids.len(),
+                    ts.display(),
+                    leak.exact_leaked_ids
+                        .iter()
+                        .chain(&leak.normalized_leaked_ids)
+                        .take(5)
+                        .collect::<Vec<_>>()
+                );
+            }
+            Ok(())
+        };
         let test_items = FileSource::new(ts).read_items()?;
-        let leak = filter.check_items(&test_items);
-        if leak.has_leakage() {
-            bail!(
-                "Preflight leakage check FAILED before bundle creation: {} exact and {} normalized state collisions found between train/val/cal and test split {} (e.g. {:?}). Re-run `lemmata dataset split`.",
-                leak.exact_leaked_ids.len(),
-                leak.normalized_leaked_ids.len(),
-                ts.display(),
-                leak.exact_leaked_ids
-                    .iter()
-                    .chain(&leak.normalized_leaked_ids)
-                    .take(5)
-                    .collect::<Vec<_>>()
-            );
+        check(&test_items)?;
+        if transformed {
+            check(&prepare_items(test_items)?)?;
         }
         Some(sha256_file(ts)?)
     } else {
@@ -849,28 +1074,35 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         })
         .collect();
 
-    let local_base_st = opts.checkpoint.local_dir().join("model.safetensors");
+    let local_base_st = base_dir.join("model.safetensors");
     let local_base_header_sha256 = local_base_st
         .exists()
         .then(|| safetensors_header_sha256(&local_base_st))
         .transpose()?;
 
     // Deterministic short hash over config + train sha for reproducible run IDs
-    let id_seed = format!(
+    let mut id_seed = format!(
         "{}|{}|{}|{}",
-        opts.checkpoint.repo_id(),
+        repo_id,
         opts.method.as_str(),
         splits_map["train"].file_sha256,
         opts.seed
     );
+    if direct {
+        id_seed.push_str("|direct_classifier");
+    }
     let id_hex: String = Sha256::digest(id_seed.as_bytes())
         .iter()
         .take(4)
         .map(|b| format!("{b:02x}"))
         .collect();
+    let name = match &opts.hf {
+        Some(hf) => hf.repo.to_lowercase(),
+        None => ckpt.short_name().to_string(),
+    };
     let run_id = format!(
         "ft_{}_{}",
-        opts.checkpoint.short_name().replace('-', "_"),
+        name.replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
         id_hex
     );
 
@@ -879,25 +1111,21 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         FinetuneMethod::Lora | FinetuneMethod::Dora => defaults.default_lr_lora,
     });
 
-    let default_max_len = match defaults.paradigm {
-        "nli_cross_encoder" => opts.checkpoint.context_window().min(512),
-        "mlm_cloze" => opts.checkpoint.context_window().min(2048),
-        _ => opts.checkpoint.context_window(),
-    };
-
     let bundle_manifest = BundleManifest {
         manifest_version: TRAINING_MANIFEST_VERSION.to_string(),
         run_id: run_id.clone(),
         created_by_lemmata_version: env!("CARGO_PKG_VERSION").to_string(),
         split_id,
         base_model: serde_json::json!({
-            "checkpoint_slug": opts.checkpoint.short_name(),
-            "repo_id": opts.checkpoint.repo_id(),
-            "local_subdir": opts.checkpoint.local_subdir(),
+            "checkpoint_slug": slug,
+            "repo_id": repo_id,
+            "hf_revision": hf_revision,
+            "local_subdir": local_subdir,
             "paradigm": defaults.paradigm,
+            "model_type": ckpt.model_type(),
             "local_base_header_sha256": local_base_header_sha256,
-            "max_len": default_max_len,
-            "head_max_len": opts.checkpoint.head_budget(),
+            "max_len": max_len,
+            "head_max_len": head_budget,
         }),
         schema: serde_json::json!({
             "schema_sha256": schema_sha256,
@@ -934,7 +1162,15 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
             "rdrop_alpha": opts.rdrop_alpha,
             "multi_label": opts.multi_label,
             "cuda_wheel": opts.cuda.as_str(),
+            "class_weights": class_weights,
+            "focal_gamma": opts.focal_gamma,
+            "grad_checkpointing": opts.grad_checkpointing,
         }),
+        chunking: serde_json::json!({
+            "strategy": opts.chunk_strategy.as_str(),
+            "max_windows": opts.max_windows,
+        }),
+        preprocessor: item_transform().record(),
     };
 
     std::fs::write(
@@ -954,7 +1190,17 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
 
     std::fs::write(
         bundle_dir.join("RUN.md"),
-        render_run_md(&run_id, opts.checkpoint, opts.method, &opts.out_dir),
+        render_run_md(
+            &run_id,
+            &repo_id,
+            if opts.hf.is_some() {
+                ckpt.model_type()
+            } else {
+                ckpt.backbone()
+            },
+            opts.method,
+            &opts.out_dir,
+        ),
     )?;
 
     let tar_path = if opts.create_tar {
@@ -984,7 +1230,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         out_dir: opts.out_dir.clone(),
         bundle_dir,
         tar_path,
-        checkpoint: opts.checkpoint.repo_id().to_string(),
+        checkpoint: repo_id,
         paradigm: defaults.paradigm.to_string(),
         method: opts.method.as_str().to_string(),
         train_rows: train_items.len(),
@@ -1108,32 +1354,44 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
         }
     }
 
-    if let Some(expected_cal_sha) = &manifest.artifacts.calibration_sha256 {
-        let cal_path = adir.join("lemmata_calibration.json");
-        if !cal_path.exists() {
+    for (key, file, expected) in [
+        (
+            "calibration_sha256",
+            "lemmata_calibration.json",
+            &manifest.artifacts.calibration_sha256,
+        ),
+        (
+            "direct_head_sha256",
+            "direct_head.safetensors",
+            &manifest.artifacts.direct_head_sha256,
+        ),
+    ] {
+        let Some(expected) = expected else { continue };
+        let path = adir.join(file);
+        if !path.exists() {
             errors.push(format!(
-                "Manifest records calibration_sha256, but {} is missing",
-                cal_path.display()
+                "Manifest records {key}, but {} is missing",
+                path.display()
             ));
         } else {
-            let actual_cal_sha = sha256_file(&cal_path)?;
-            if &actual_cal_sha != expected_cal_sha {
+            let actual = sha256_file(&path)?;
+            if &actual != expected {
                 errors.push(format!(
-                    "lemmata_calibration.json SHA-256 mismatch: expected {expected_cal_sha}, got {actual_cal_sha}"
+                    "{file} SHA-256 mismatch: expected {expected}, got {actual}"
                 ));
             }
         }
     }
 
     // Layer 2: Base Checkpoint Header SHA-256 Compatibility Check
-    let resolved_ckpt = Checkpoint::from_str(&manifest.base_model.checkpoint_slug)
-        .or_else(|_| Checkpoint::from_str(&manifest.base_model.repo_id))
-        .ok();
     let base_st = opts
         .base_dir
-        .as_ref()
-        .map(|d| d.join("model.safetensors"))
-        .or_else(|| resolved_ckpt.map(|c| c.local_dir().join("model.safetensors")));
+        .clone()
+        .or_else(|| {
+            let bm = &manifest.base_model;
+            downloaded_base_dir(&bm.checkpoint_slug, &bm.repo_id)
+        })
+        .map(|d| d.join("model.safetensors"));
 
     let base_header_verified = if let Some(bst) = base_st.filter(|p| p.exists()) {
         if let Some(remote_hdr) = &manifest.base_model.remote_base_header_sha256 {
@@ -1174,6 +1432,8 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
         None
     };
 
+    errors.extend(transform_mismatch(&adir));
+
     // Layer 4 & Layer 5: Split File Hash Guard + Row-Level Binary Search (`trained_inputs.sha256.bin`)
     let effective_test_file = opts.test_file.clone().or_else(|| {
         opts.split_dir
@@ -1199,7 +1459,8 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
             bail!("Test file does not exist: {}", test_path.display());
         }
         let test_sha = sha256_file(test_path)?;
-        let test_items = FileSource::new(test_path).read_items()?;
+        // train.py hashed the served text, so hash the test rows the same way.
+        let test_items = prepare_items(FileSource::new(test_path).read_items()?)?;
         let test_merkle = compute_state_merkle(&test_items);
         let dp = &manifest.dataset_provenance;
         let mut split_collision = false;
@@ -1279,6 +1540,26 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
         leaked_item_ids,
         errors,
         warnings,
+    })
+}
+
+/// An error when this run's `--trajectory-format` / `--preprocessor` differ from the ones
+/// `artifact_dir` was trained with (the `preprocessor` that train.py copies from the bundle into
+/// `training_manifest.json`). The leakage checks hash the served text, so they would miss every
+/// overlap. Artifacts without that field are not checked.
+pub fn transform_mismatch(artifact_dir: &Path) -> Option<String> {
+    let bytes = std::fs::read(artifact_dir.join("training_manifest.json")).ok()?;
+    let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let trained: Option<PreprocessorRecord> =
+        serde_json::from_value(manifest.get("preprocessor")?.clone()).ok()?;
+    let serving = item_transform().record();
+    let show = |r: &Option<PreprocessorRecord>| serde_json::to_string(r).unwrap_or_default();
+    (trained != serving).then(|| {
+        format!(
+            "Items were transformed with {} for training but with {} now: pass the same --trajectory-format, --max-tool-chars, and --preprocessor, or the model reads text unlike its training text and the leakage checks compare different text",
+            show(&trained),
+            show(&serving)
+        )
     })
 }
 
@@ -1719,7 +2000,7 @@ pub fn run(opts: &RunOptions) -> Result<RunOutcome> {
         println!("==> Restoring checkpoints from {s3}/checkpoints (none here)");
         s3_sync(format!("{s3}/checkpoints").as_ref(), checkpoints.as_ref());
     }
-    let base = opts.prepare.checkpoint.local_dir();
+    let base = opts.prepare.model.base_weights_dir();
     let base = base
         .join("model.safetensors")
         .exists()
@@ -1847,9 +2128,34 @@ mod signals {
     pub fn restore() {}
 }
 
+/// Where `lemmata download` keeps a run's base model: `models/hf/<org>--<repo>` for an `hf:`
+/// base, else the built-in checkpoint's directory.
+fn downloaded_base_dir(slug: &str, repo_id: &str) -> Option<PathBuf> {
+    if let Ok(Some(hf)) = HfRepo::parse(slug) {
+        return Some(hf.local_dir());
+    }
+    Checkpoint::from_str(slug)
+        .or_else(|_| Checkpoint::from_str(repo_id))
+        .ok()
+        .map(|c| c.local_dir())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_finds_an_hf_base_where_lemmata_download_put_it() {
+        assert_eq!(
+            downloaded_base_dir("hf:acme/enc-base", "acme/enc-base"),
+            Some(PathBuf::from("models/hf/acme--enc-base"))
+        );
+        assert_eq!(
+            downloaded_base_dir("eurobert", "EuroBERT/EuroBERT-210m"),
+            Some(Checkpoint::EuroBert.local_dir())
+        );
+        assert_eq!(downloaded_base_dir("hf:../x", ""), None);
+    }
 
     #[test]
     fn the_summary_names_skipped_verification_layers() {
@@ -1895,5 +2201,62 @@ mod tests {
         let cpu = render_train_py(CudaBackend::Cpu);
         assert!(!cpu.contains(linux_cuda));
         assert!(cpu.contains(r#"{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }"#));
+    }
+
+    // train.py trains a direct classifier with its own LoRA targets when a bundle names none, so
+    // the bundle's targets must be the same lists, keyed by the base's config.json model_type.
+    #[test]
+    fn direct_heads_train_the_encoder_layers_train_py_names() {
+        let start = TRAIN_PY_TEMPLATE.find("DIRECT_LORA_TARGETS = {").unwrap();
+        let block = &TRAIN_PY_TEMPLATE[start..];
+        let block = &block[block.find('{').unwrap()..=block.find("\n}").unwrap() + 1];
+        let block: String = block.split_whitespace().collect();
+        let py: BTreeMap<String, Vec<String>> =
+            serde_json::from_str(&block.replace(",]", "]").replace(",}", "}")).unwrap();
+        let direct = [
+            Checkpoint::ModernBertZeroShot,
+            Checkpoint::ModernBertNli,
+            Checkpoint::DebertaV3ZeroShot,
+            Checkpoint::EuroBert,
+            Checkpoint::NeoBert,
+        ];
+        for ckpt in direct {
+            let d = peft_defaults_for(ckpt, false, true).unwrap();
+            assert_eq!(d.paradigm, "direct_classifier");
+            assert_eq!(d.target_modules, py[ckpt.model_type()], "{ckpt}");
+            assert!(d.modules_to_save.is_empty(), "{ckpt}");
+        }
+        let names: BTreeSet<_> = direct.iter().map(|c| c.model_type().to_string()).collect();
+        assert_eq!(names, py.keys().cloned().collect());
+        let laya = peft_defaults_for(Checkpoint::English, false, true).unwrap_err();
+        assert!(laya.to_string().contains("Laya"), "{laya}");
+        assert_eq!(Checkpoint::Multilingual.model_type(), "laya");
+        assert_eq!(
+            peft_defaults_for(Checkpoint::EuroBert, false, false)
+                .unwrap()
+                .paradigm,
+            "mlm_cloze"
+        );
+    }
+
+    // The leakage hashes cover served text, so serving other text than training must be flagged.
+    // Unit tests never call `set_item_transform`, so this process serves raw items.
+    #[test]
+    fn transform_mismatch_flags_artifacts_trained_on_other_text() {
+        let dir = std::env::temp_dir().join(format!("lemmata_transform_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let check = |preprocessor: Option<serde_json::Value>| {
+            let mut manifest = serde_json::json!({ "run_id": "r" });
+            if let Some(p) = preprocessor {
+                manifest["preprocessor"] = p;
+            }
+            std::fs::write(dir.join("training_manifest.json"), manifest.to_string()).unwrap();
+            transform_mismatch(&dir)
+        };
+        assert_eq!(check(None), None);
+        assert_eq!(check(Some(serde_json::Value::Null)), None);
+        let turns = serde_json::json!({ "trajectory_format": "turns", "max_tool_chars": 2000 });
+        assert!(check(Some(turns)).unwrap().contains("--trajectory-format"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

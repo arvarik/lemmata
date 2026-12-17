@@ -16,6 +16,21 @@ pub fn state_to_text(state: &serde_json::Value) -> Cow<'_, str> {
     }
 }
 
+/// A labelled span of an item's state text, such as one trajectory turn, for evidence attribution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceUnit {
+    /// Turn id, such as `"T03"`.
+    pub id: String,
+    /// What the span is: `"user"`, `"assistant"`, `"tool:bash"`, ...
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The turn carries an error: an `error` field, `is_error`, or a non-zero exit code.
+    #[serde(default)]
+    pub error: bool,
+    /// Byte offsets `[start, end)` into the final state text (`DataItem::state_text`).
+    pub char_span: [usize; 2],
+}
+
 /// A standardized item ingested from any data source for Laya classification.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DataItem {
@@ -35,6 +50,11 @@ pub struct DataItem {
 
     /// Origin identifier (e.g. file path, stream partition, URI).
     pub source_uri: String,
+
+    /// Labelled spans of the state text (trajectory turns), from `--trajectory-format` or a
+    /// `--preprocessor`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_units: Vec<EvidenceUnit>,
 }
 
 impl DataItem {
@@ -49,6 +69,7 @@ impl DataItem {
             ground_truth: None,
             metadata: BTreeMap::new(),
             source_uri: source_uri.into(),
+            evidence_units: Vec::new(),
         }
     }
 

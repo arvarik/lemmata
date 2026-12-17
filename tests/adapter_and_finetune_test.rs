@@ -15,8 +15,8 @@ use lemmata::finetune::{
 };
 use lemmata::model::native::LayaModel;
 use lemmata::model::{
-    Checkpoint, ModelSpec, PeftBackend, Question, QuestionType, TRAINING_MANIFEST_VERSION,
-    merge_adapter_to_dir, safetensors_header_sha256, sha256_file,
+    Checkpoint, ChunkStrategy, HfRepo, ModelSpec, PeftBackend, Question, QuestionType,
+    TRAINING_MANIFEST_VERSION, merge_adapter_to_dir, safetensors_header_sha256, sha256_file,
 };
 
 fn unique_temp_dir(tag: &str) -> PathBuf {
@@ -326,6 +326,75 @@ fn peft_verify_all_consumed_rejects_mismatched_architecture() {
         "unexpected error: {err}"
     );
     assert!(err.contains("query_proj"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn peft_adapter_on_a_bare_encoder_folds_onto_prefixed_base_weights() {
+    // A direct classifier trains LoRA on `AutoModel` (the bare encoder), so its keys say
+    // `layers.0…` while the base checkpoint stores `model.layers.0…`.
+    let tmp = unique_temp_dir("peft_bare_encoder");
+    let base_dir = tmp.join("base");
+    let adapter_dir = tmp.join("adapter");
+    std::fs::create_dir_all(&base_dir).unwrap();
+    std::fs::create_dir_all(&adapter_dir).unwrap();
+
+    let dev = Device::Cpu;
+    let w: Vec<f32> = (0..8).map(|i| i as f32 * 0.5).collect();
+    let mut base_tensors = HashMap::new();
+    base_tensors.insert(
+        "model.layers.0.attn.Wo.weight".to_string(),
+        Tensor::from_vec(w.clone(), (2, 4), &dev).unwrap(),
+    );
+    base_tensors.insert(
+        "lm_head.weight".to_string(),
+        Tensor::ones((3, 2), DType::F32, &dev).unwrap(),
+    );
+    let base_st = base_dir.join("model.safetensors");
+    candle_core::safetensors::save(&base_tensors, &base_st).unwrap();
+
+    let a = [1.0f32, 0.0, 2.0, -1.0];
+    let b = [0.5f32, -2.0];
+    let mut ad_tensors = HashMap::new();
+    ad_tensors.insert(
+        "base_model.model.layers.0.attn.Wo.lora_A.weight".to_string(),
+        Tensor::from_vec(a.to_vec(), (1, 4), &dev).unwrap(),
+    );
+    ad_tensors.insert(
+        "base_model.model.layers.0.attn.Wo.lora_B.weight".to_string(),
+        Tensor::from_vec(b.to_vec(), (2, 1), &dev).unwrap(),
+    );
+    candle_core::safetensors::save(&ad_tensors, adapter_dir.join("adapter_model.safetensors"))
+        .unwrap();
+    std::fs::write(
+        adapter_dir.join("adapter_config.json"),
+        r#"{"peft_type": "LORA", "r": 1, "lora_alpha": 2.0}"#,
+    )
+    .unwrap();
+
+    let peft = Arc::new(PeftBackend::open_under(&base_st, &adapter_dir, "model.").unwrap());
+    let got = peft
+        .into_var_builder(DType::F32, &dev)
+        .get((2, 4), "layers.0.attn.Wo.weight")
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+    // scale = alpha / r = 2
+    let want: Vec<f32> = (0..8).map(|i| w[i] + 2.0 * b[i / 4] * a[i % 4]).collect();
+    assert_close(&got, &want, 1e-6);
+    peft.verify_all_consumed().unwrap();
+
+    // Without the prefix, the model asks for `model.layers.0…` and the LoRA never applies.
+    let plain = Arc::new(PeftBackend::open(&base_st, &adapter_dir).unwrap());
+    let _ = plain
+        .into_var_builder(DType::F32, &dev)
+        .get((2, 4), "model.layers.0.attn.Wo.weight")
+        .unwrap();
+    let err = plain.verify_all_consumed().unwrap_err().to_string();
+    assert!(err.contains("Adapter architecture mismatch"), "{err}");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -786,7 +855,7 @@ fn finetune_prepare_train_py_validation_and_five_layer_verify_leakage_guards() {
     );
 
     // 1. Check NeoBERT & DeBERTa PEFT target modules accuracy
-    let neo = peft_defaults_for(Checkpoint::NeoBert, false).unwrap();
+    let neo = peft_defaults_for(Checkpoint::NeoBert, false, false).unwrap();
     assert_eq!(neo.target_modules, vec!["qkv", "wo", "w12", "w3"]);
     assert!(neo.modules_to_save.is_empty());
 
@@ -798,7 +867,9 @@ fn finetune_prepare_train_py_validation_and_five_layer_verify_leakage_guards() {
         cal_file: None,
         forbid_test_file: None,
         schema_path: schema_path.clone(),
-        checkpoint: Checkpoint::English,
+        model: ModelSpec::from_checkpoint(Checkpoint::English),
+        hf: None,
+        direct_head: false,
         method: FinetuneMethod::Lora,
         rank: 16,
         alpha: 32.0,
@@ -813,6 +884,13 @@ fn finetune_prepare_train_py_validation_and_five_layer_verify_leakage_guards() {
         neftune_alpha: 5.0,
         rdrop_alpha: 0.0,
         multi_label: false,
+        max_len: None,
+        head_max_len: None,
+        chunk_strategy: ChunkStrategy::TruncatePrefix,
+        max_windows: 4,
+        class_weights: "none".into(),
+        focal_gamma: 0.0,
+        grad_checkpointing: "auto".into(),
         cuda: CudaBackend::Cu126,
         seed: 42,
         create_tar: true,
@@ -1039,6 +1117,39 @@ fn finetune_prepare_train_py_validation_and_five_layer_verify_leakage_guards() {
         .is_ok()
     );
 
+    // 4b. A direct classifier's head is held to its recorded digest too.
+    std::fs::write(artifacts_dir.join("direct_head.safetensors"), b"head v1").unwrap();
+    let mut tampered = manifest.clone();
+    tampered["artifacts"]["direct_head_sha256"] = json!("0".repeat(64));
+    std::fs::write(
+        artifacts_dir.join("training_manifest.json"),
+        serde_json::to_string_pretty(&tampered).unwrap(),
+    )
+    .unwrap();
+    let head_rep = verify_artifact(&VerifyArtifactOptions {
+        artifact_dir: artifacts_dir.clone(),
+        split_dir: Some(splits_dir.clone()),
+        test_file: None,
+        schema_path: Some(schema_path.clone()),
+        base_dir: Some(base_dir.clone()),
+    })
+    .unwrap();
+    assert!(!head_rep.valid);
+    assert!(
+        head_rep
+            .errors
+            .iter()
+            .any(|e| e.contains("direct_head.safetensors")),
+        "{:?}",
+        head_rep.errors
+    );
+    std::fs::write(
+        artifacts_dir.join("training_manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::remove_file(artifacts_dir.join("direct_head.safetensors")).unwrap();
+
     // 5. `push` & `pull --dry-run` checks (SSH rsync + S3)
     let push_ssh = push_bundle(&out_dir, "ubuntu@gpu-box:~/runs/r1", true).unwrap();
     assert_eq!(push_ssh.program, "rsync");
@@ -1087,7 +1198,9 @@ fn regression_preserve_order_state_parity_merge_force_and_nli_max_len() {
         cal_file: None,
         forbid_test_file: None,
         schema_path: schema_path.clone(),
-        checkpoint: Checkpoint::ModernBertZeroShot,
+        model: ModelSpec::from_checkpoint(Checkpoint::ModernBertZeroShot),
+        hf: None,
+        direct_head: false,
         method: FinetuneMethod::Lora,
         rank: 8,
         alpha: 16.0,
@@ -1102,6 +1215,13 @@ fn regression_preserve_order_state_parity_merge_force_and_nli_max_len() {
         neftune_alpha: 0.0,
         rdrop_alpha: 0.0,
         multi_label: false,
+        max_len: None,
+        head_max_len: None,
+        chunk_strategy: ChunkStrategy::TruncatePrefix,
+        max_windows: 4,
+        class_weights: "none".into(),
+        focal_gamma: 0.0,
+        grad_checkpointing: "auto".into(),
         cuda: CudaBackend::Cpu,
         seed: 7,
         create_tar: false,
@@ -1245,5 +1365,272 @@ fn regression_preserve_order_state_parity_merge_force_and_nli_max_len() {
     let st_rep_f32 = lemmata::model::inspect_safetensors(&merged_out).unwrap();
     assert!(st_rep_f32.dtypes.contains_key("F32") && !st_rep_f32.dtypes.contains_key("BF16"));
 
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A safetensors file that names these tensors and holds no data: enough for header reads.
+fn header_only_safetensors(path: &Path, names: &[&str]) {
+    let entry = json!({"dtype": "F32", "shape": [0], "data_offsets": [0, 0]});
+    let header: serde_json::Map<String, serde_json::Value> = names
+        .iter()
+        .map(|n| (n.to_string(), entry.clone()))
+        .collect();
+    let header = serde_json::Value::Object(header).to_string();
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend(header.as_bytes());
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn finetune_prepare_writes_direct_heads_hf_bases_and_long_context_options() {
+    let tmp = unique_temp_dir("direct_hf_bundle");
+    let splits_dir = tmp.join("splits");
+    std::fs::create_dir_all(&splits_dir).unwrap();
+    let mut schema = BTreeMap::new();
+    schema.insert(
+        "dept".to_string(),
+        Question::new_choice("Which team?", vec!["billing".into(), "technical".into()]),
+    );
+    schema.insert(
+        "urgency".to_string(),
+        Question::new_score(
+            "How urgent?",
+            vec!["low".into(), "mid".into(), "high".into()],
+        ),
+    );
+    schema.insert(
+        "refund".to_string(),
+        Question::new_noul("Asks for a refund"),
+    );
+    let schema_path = tmp.join("schema.json");
+    std::fs::write(&schema_path, serde_json::to_string(&schema).unwrap()).unwrap();
+    let rows = |rows: &[(&str, &str, &str, u8, bool)]| -> String {
+        rows.iter()
+            .map(|(id, text, dept, urgency, refund)| {
+                let gt = json!({"dept": dept, "urgency": urgency, "refund": refund});
+                let gt = serde_json::from_value(gt).unwrap();
+                let item = DataItem::new(*id, json!(text), "synthetic").with_ground_truth(gt);
+                serde_json::to_string(&item).unwrap() + "\n"
+            })
+            .collect()
+    };
+    let train = rows(&[
+        ("tr1", "Refund the double charge", "billing", 2, true),
+        ("tr2", "The API returns 500", "technical", 1, false),
+    ]);
+    std::fs::write(splits_dir.join("train.jsonl"), train).unwrap();
+    let val = rows(&[("vl1", "Invoice is wrong", "billing", 0, false)]);
+    std::fs::write(splits_dir.join("val.jsonl"), val).unwrap();
+    let test = rows(&[("ts1", "Login page hangs", "technical", 1, false)]);
+    std::fs::write(splits_dir.join("test.jsonl"), test).unwrap();
+
+    // A downloaded `hf:acme/enc-base`: ModernBERT with an MLM head and no classifier.
+    let hf_dir = tmp.join("hf_base");
+    std::fs::create_dir_all(&hf_dir).unwrap();
+    let config = json!({"model_type": "modernbert", "architectures": ["ModernBertForMaskedLM"],
+        "hidden_size": 8, "max_position_embeddings": 1024});
+    std::fs::write(hf_dir.join("config.json"), config.to_string()).unwrap();
+    header_only_safetensors(
+        &hf_dir.join("model.safetensors"),
+        &[
+            "model.embeddings.tok_embeddings.weight",
+            "head.dense.weight",
+            "decoder.bias",
+        ],
+    );
+    // What `hf download --local-dir` leaves: the commit each file came from.
+    let meta = hf_dir.join(".cache/huggingface/download");
+    std::fs::create_dir_all(&meta).unwrap();
+    let commit = "20efc4a79ac1d8dd781e58239146e9d4cac8495e";
+    std::fs::write(
+        meta.join("config.json.metadata"),
+        format!("{commit}\nd7adb469\n1797478147.3\n"),
+    )
+    .unwrap();
+    let hf_spec = ModelSpec {
+        family: Checkpoint::ModernBertZeroShot,
+        model_dir: Some(hf_dir.clone()),
+        adapter_dir: None,
+    };
+
+    let class_weights =
+        r#"{"dept": {"Billing": 2.0}, "urgency": {"2": 3}, "refund": {"yes": 0.5}}"#;
+    let opts = |out: &str| PrepareOptions {
+        split_dir: Some(splits_dir.clone()),
+        train_file: None,
+        val_file: None,
+        cal_file: None,
+        forbid_test_file: None,
+        schema_path: schema_path.clone(),
+        model: hf_spec.clone(),
+        hf: Some(HfRepo::parse("hf:acme/enc-base").unwrap().unwrap()),
+        direct_head: false,
+        method: FinetuneMethod::Lora,
+        rank: 4,
+        alpha: 8.0,
+        use_rslora: true,
+        lora_dropout: 0.0,
+        unfreeze_laya_head: false,
+        epochs: 1,
+        lr: None,
+        batch_size: 2,
+        grad_accum: 1,
+        label_smoothing: 0.0,
+        neftune_alpha: 0.0,
+        rdrop_alpha: 0.0,
+        multi_label: false,
+        max_len: Some(1024),
+        head_max_len: None,
+        chunk_strategy: ChunkStrategy::SlidingWindow,
+        max_windows: 6,
+        class_weights: class_weights.to_string(),
+        focal_gamma: 1.5,
+        grad_checkpointing: "on".to_string(),
+        cuda: CudaBackend::Cpu,
+        seed: 1,
+        create_tar: false,
+        out_dir: tmp.join(out),
+    };
+    let manifest = |o: &PrepareOptions| -> serde_json::Value {
+        let report = prepare_bundle(o).unwrap();
+        assert!(!report.bundle_dir.join("data/test.jsonl").exists());
+        let raw = std::fs::read_to_string(report.bundle_dir.join("bundle_manifest.json"));
+        serde_json::from_str(&raw.unwrap()).unwrap()
+    };
+
+    // A base encoder without a task head gets direct heads without asking.
+    let hf_opts = opts("hf_run");
+    let bm = manifest(&hf_opts);
+    assert_eq!(bm["base_model"]["paradigm"], "direct_classifier");
+    assert_eq!(bm["base_model"]["model_type"], "modernbert");
+    assert_eq!(bm["base_model"]["checkpoint_slug"], "hf:acme/enc-base");
+    assert_eq!(bm["base_model"]["repo_id"], "acme/enc-base");
+    assert_eq!(bm["base_model"]["local_subdir"], "hf/acme--enc-base");
+    // A GPU host downloads the commit that was checked here.
+    assert_eq!(bm["base_model"]["hf_revision"], commit);
+    assert_eq!(bm["base_model"]["max_len"], 1024);
+    assert!(bm["run_id"].as_str().unwrap().starts_with("ft_enc_base_"));
+    assert_eq!(
+        bm["method"]["target_modules"],
+        json!(["attn.Wqkv", "attn.Wo", "mlp.Wi", "mlp.Wo"])
+    );
+    assert_eq!(bm["method"]["modules_to_save"], json!([]));
+    assert_eq!(
+        bm["chunking"],
+        json!({"strategy": "sliding-window", "max_windows": 6})
+    );
+    let hp = &bm["hyperparameters"];
+    assert_eq!(hp["class_weights"]["urgency"]["2"], 3);
+    assert_eq!(hp["focal_gamma"], 1.5);
+    assert_eq!(hp["grad_checkpointing"], "on");
+
+    // train.py accepts the bundle, class weights included.
+    let bundle_dir = hf_opts.out_dir.join("bundle");
+    let dry = Command::new("python3")
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .arg(bundle_dir.join("train.py"))
+        .arg("--dry-validate")
+        .arg("--bundle-dir")
+        .arg(&bundle_dir)
+        .arg("--artifacts-dir")
+        .arg(hf_opts.out_dir.join("artifacts"))
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "train.py --dry-validate failed: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+
+    // `--direct-head` on a backbone with its own paradigm; defaults as before for the rest.
+    let mut euro = opts("euro_run");
+    euro.model = ModelSpec::from_checkpoint(Checkpoint::EuroBert);
+    euro.hf = None;
+    euro.direct_head = true;
+    euro.max_len = None;
+    euro.chunk_strategy = ChunkStrategy::TruncatePrefix;
+    euro.max_windows = 4;
+    euro.class_weights = "none".into();
+    euro.focal_gamma = 0.0;
+    euro.grad_checkpointing = "auto".into();
+    let bm = manifest(&euro);
+    assert_eq!(bm["base_model"]["paradigm"], "direct_classifier");
+    assert_eq!(bm["base_model"]["model_type"], "eurobert");
+    assert_eq!(bm["base_model"]["checkpoint_slug"], "eurobert-210m");
+    assert_eq!(bm["base_model"]["max_len"], 512);
+    assert_eq!(bm["method"]["target_modules"][0], "q_proj");
+    assert_eq!(
+        bm["chunking"],
+        json!({"strategy": "truncate-prefix", "max_windows": 4})
+    );
+    assert_eq!(bm["hyperparameters"]["class_weights"], "none");
+    assert_eq!(bm["hyperparameters"]["focal_gamma"], 0.0);
+    assert_eq!(bm["hyperparameters"]["grad_checkpointing"], "auto");
+    euro.direct_head = false;
+    let bm = manifest(&euro);
+    assert_eq!(bm["base_model"]["paradigm"], "mlm_cloze");
+    assert_eq!(bm["base_model"]["max_len"], 2048);
+    // Laya takes `--head-max-len`, below its 512-token input.
+    let mut laya = euro;
+    laya.out_dir = tmp.join("laya_run");
+    laya.model = ModelSpec::from_checkpoint(Checkpoint::English);
+    laya.head_max_len = Some(128);
+    let bm = manifest(&laya);
+    assert_eq!(bm["base_model"]["model_type"], "laya");
+    assert_eq!(bm["base_model"]["head_max_len"], 128);
+    laya.head_max_len = Some(512);
+    let err = prepare_bundle(&laya).unwrap_err().to_string();
+    assert!(err.contains("--head-max-len"), "{err}");
+
+    // Each option is checked before anything is written.
+    let refused = |change: &dyn Fn(&mut PrepareOptions), needle: &str| {
+        let mut o = opts("refused");
+        change(&mut o);
+        let err = prepare_bundle(&o).unwrap_err().to_string();
+        assert!(err.contains(needle), "{needle}: {err}");
+    };
+    refused(&|o| o.max_len = Some(2048), "1024");
+    refused(&|o| o.focal_gamma = -1.0, "--focal-gamma");
+    refused(&|o| o.head_max_len = Some(64), "Laya");
+    refused(
+        &|o| o.class_weights = r#"{"nope": {"a": 1}}"#.into(),
+        "nope",
+    );
+    refused(
+        &|o| o.class_weights = r#"{"dept": {"refunds": 1}}"#.into(),
+        "refunds",
+    );
+    refused(
+        &|o| o.class_weights = r#"{"urgency": {"3": 1}}"#.into(),
+        "'3'",
+    );
+    refused(
+        &|o| o.class_weights = r#"{"refund": {"maybe": 1}}"#.into(),
+        "maybe",
+    );
+    refused(
+        &|o| o.class_weights = r#"{"dept": {"billing": -1}}"#.into(),
+        "billing",
+    );
+    refused(&|o| o.class_weights = "missing.json".into(), "missing.json");
+    refused(
+        &|o| {
+            o.model = ModelSpec::from_checkpoint(Checkpoint::English);
+            o.hf = None;
+            o.direct_head = true;
+        },
+        "Laya",
+    );
+    assert!(!tmp.join("refused/bundle/bundle_manifest.json").exists());
+
+    // A file of class weights reads like the inline JSON.
+    let weights_file = tmp.join("weights.json");
+    std::fs::write(&weights_file, class_weights).unwrap();
+    let mut from_file = opts("file_run");
+    from_file.class_weights = weights_file.display().to_string();
+    assert_eq!(
+        manifest(&from_file)["hyperparameters"]["class_weights"]["dept"]["Billing"],
+        2.0
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -228,6 +228,8 @@ struct TrainingArtifactsSection {
     merged_safetensors_header_sha256: Option<String>,
     #[serde(default)]
     calibration_sha256: Option<String>,
+    #[serde(default)]
+    direct_head_sha256: Option<String>,
 }
 
 /// Cryptographic provenance and leakage verification report for a paired experiment.
@@ -374,7 +376,7 @@ pub fn verify_experiment_provenance_with_base_dir(
                 let fp = split_dir.join(format!("{forbidden}.jsonl"));
                 if fp.exists()
                     && test_path.is_none_or(|tp| tp != fp)
-                    && let Ok(its) = crate::engine::dataset::read_dataset_items(&fp)
+                    && let Ok(its) = crate::engine::dataset::read_dataset_items(&fp, questions)
                 {
                     non_test_items.extend(its);
                 }
@@ -402,6 +404,10 @@ pub fn verify_experiment_provenance_with_base_dir(
 
     // Check candidate `training_manifest.json` + `trained_inputs.sha256.bin`
     if let Some(art_dir) = candidate_artifact_dir {
+        if let Some(e) = crate::finetune::transform_mismatch(art_dir) {
+            report.leakage_detected = true;
+            hard_errors.push(e);
+        }
         let tm_path = art_dir.join("training_manifest.json");
         if tm_path.exists() {
             let tm: TrainingManifestSummary = serde_json::from_reader(
@@ -466,25 +472,27 @@ pub fn verify_experiment_provenance_with_base_dir(
                     );
                 }
             }
-            if let Some(expected_cal_sha) = tm
-                .artifacts
-                .as_ref()
-                .and_then(|a| a.calibration_sha256.as_deref())
-                .filter(|s| !s.is_empty())
-            {
-                let cal_path = art_dir.join("lemmata_calibration.json");
-                if !cal_path.exists() {
+            let digests = tm.artifacts.clone().unwrap_or_default();
+            for (file, expected) in [
+                ("lemmata_calibration.json", digests.calibration_sha256),
+                ("direct_head.safetensors", digests.direct_head_sha256),
+            ] {
+                let Some(expected) = expected.filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let path = art_dir.join(file);
+                if !path.exists() {
                     bail!(
                         "Artifact integrity check failed: missing {} required by training_manifest.json",
-                        cal_path.display()
+                        path.display()
                     );
                 }
-                let actual_cal_sha = file_sha256_hex(&cal_path)?;
-                if !actual_cal_sha.eq_ignore_ascii_case(expected_cal_sha) {
+                let actual = file_sha256_hex(&path)?;
+                if !actual.eq_ignore_ascii_case(&expected) {
                     bail!(
-                        "Artifact integrity check failed: lemmata_calibration.json SHA-256 ({}) != training_manifest.json ({})",
-                        &actual_cal_sha[..16],
-                        &expected_cal_sha[..16.min(expected_cal_sha.len())]
+                        "Artifact integrity check failed: {file} SHA-256 ({}) != training_manifest.json ({})",
+                        &actual[..16],
+                        &expected[..16.min(expected.len())]
                     );
                 }
             }

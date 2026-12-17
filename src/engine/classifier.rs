@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use crate::datasource::DataItem;
+use crate::datasource::{DataItem, EvidenceUnit};
 use crate::model::{
     Checkpoint, DecisionAnswer, DecisionModel, DecisionResult, Question, QuestionType,
     estimate_tokens,
@@ -116,6 +116,9 @@ impl ClassifierConfig {
 
         let mut temp_map = BTreeMap::new();
         let active_dir = spec.active_config_dir();
+        if let Some(mismatch) = crate::finetune::transform_mismatch(&active_dir) {
+            eprintln!("⚠️  {}: {mismatch}", active_dir.display());
+        }
         let rl_cfg_path = active_dir.join("rl_agent_config.json");
         // Only read `temperature_by_options` from `rl_agent_config.json` in the active custom/adapter
         // directory (never from the un-finetuned base checkpoint).
@@ -134,13 +137,17 @@ impl ClassifierConfig {
 
         let base_st = spec.base_weights_dir().join("model.safetensors");
         let local_weights_path = Some(base_st);
+        // Serve a fine-tuned model the way it was trained: its slicing and its label mode.
+        let trained = crate::model::adapter::TrainingManifest::load_opt(&active_dir);
 
         let mut cfg = Self {
             checkpoint: spec.family,
             temperature: 1.0,
             temperature_by_options: temp_map,
             escalate_threshold: 0.5,
-            multi_label: false,
+            multi_label: trained.as_ref().is_some_and(|m| {
+                m.hyperparameters.get("multi_label") == Some(&serde_json::Value::Bool(true))
+            }),
             multi_label_threshold: 0.40,
             local_weights_path,
             adapter_path: spec.adapter_dir.clone(),
@@ -149,7 +156,10 @@ impl ClassifierConfig {
             qats_profile: None,
             cost_weights: BTreeMap::new(),
             hypothesis_template: None,
-            chunk_strategy: crate::model::ChunkStrategy::default(),
+            chunk_strategy: trained
+                .and_then(|m| m.chunking)
+                .map(|c| c.strategy)
+                .unwrap_or_default(),
             shortlist_k: 0,
             probe: None,
         };
@@ -412,12 +422,23 @@ impl LayaClassifier {
         state: &serde_json::Value,
         questions: &BTreeMap<String, Question>,
     ) -> Result<DecisionResult> {
+        self.classify_with_units(state, &[], questions)
+    }
+
+    /// [`Self::classify`] for a state whose evidence `units` (trajectory turns) the answers'
+    /// evidence names.
+    fn classify_with_units(
+        &self,
+        state: &serde_json::Value,
+        units: &[EvidenceUnit],
+        questions: &BTreeMap<String, Question>,
+    ) -> Result<DecisionResult> {
         let plan = self.plan(state, questions)?;
         let start = Instant::now();
         let batched = self
             .score_plans(std::slice::from_ref(&plan), questions)?
             .remove(0);
-        self.finish(&plan, questions, batched, start)
+        self.finish(&plan, units, questions, batched, start)
     }
 
     /// Everything `classify` settles before scoring: the checkpoint (its weights loaded), each
@@ -515,6 +536,7 @@ impl LayaClassifier {
         questions: &BTreeMap<String, Question>,
     ) -> Result<Vec<Vec<Option<crate::model::native::Scored>>>> {
         let all: Vec<&Question> = questions.values().collect();
+        let ids: Vec<&str> = questions.keys().map(String::as_str).collect();
         let mut out: Vec<Vec<Option<crate::model::native::Scored>>> = plans
             .iter()
             .map(|_| (0..all.len()).map(|_| None).collect())
@@ -537,6 +559,7 @@ impl LayaClassifier {
                     reqs.push(crate::model::native::ScoreRequest {
                         state: &p.state_text,
                         question: all[i],
+                        question_id: Some(ids[i]),
                         options: &p.plan_options[i],
                         strategy: self.config.chunk_strategy,
                         hypothesis_template: self.config.hypothesis_template.as_deref(),
@@ -556,10 +579,12 @@ impl LayaClassifier {
         Ok(out)
     }
 
-    /// Temperature, probabilities, and answers for one planned item. `latency_ms` runs from `start`.
+    /// Temperature, probabilities, and answers for one planned item, whose state text `units`
+    /// divide. `latency_ms` runs from `start`.
     fn finish(
         &self,
         plan: &Plan,
+        units: &[EvidenceUnit],
         questions: &BTreeMap<String, Question>,
         mut batched: Vec<Option<crate::model::native::Scored>>,
         start: Instant,
@@ -607,10 +632,11 @@ impl LayaClassifier {
                 (Some(p), _) => self.probe_scores(p, state_text, q, active_ckpt, native, dir)?,
                 (None, Some(scored)) => scored,
                 (None, None) => {
-                    self.score_options(state_text, q, eval_options, active_ckpt, true)?
+                    self.score_options(state_text, q, Some(qid), eval_options, active_ckpt, true)?
                 }
             };
             total_tokens += scored.input_tokens;
+            let evidence = crate::model::chunking::top_evidence(scored.evidence, state_text, units);
             let eval_logits = scored.logits;
             // A probe scores every option, so there is nothing to expand.
             let raw_logits = if let (None, Some(s)) = (probe, shortlist) {
@@ -777,6 +803,7 @@ impl LayaClassifier {
                                 confidence,
                                 probabilities: prob_map,
                                 logits: logits_out.clone(),
+                                evidence,
                                 act_probability: Some(
                                     (act_probability * 10000.0).round() / 10000.0,
                                 ),
@@ -815,6 +842,7 @@ impl LayaClassifier {
                                 confidence,
                                 probabilities: prob_map,
                                 logits: logits_out.clone(),
+                                evidence,
                                 act_probability: Some(
                                     (act_probability * 10000.0).round() / 10000.0,
                                 ),
@@ -839,6 +867,7 @@ impl LayaClassifier {
                             confidence,
                             probabilities: prob_map,
                             logits: logits_out.clone(),
+                            evidence,
                             act_probability: Some((act_probability * 10000.0).round() / 10000.0),
                         },
                     );
@@ -874,6 +903,7 @@ impl LayaClassifier {
                             confidence,
                             probabilities: prob_map,
                             logits: logits_out.clone(),
+                            evidence,
                             act_probability: Some((act_probability * 10000.0).round() / 10000.0),
                         },
                     );
@@ -916,7 +946,7 @@ impl LayaClassifier {
             return self.classify_in_batches(items, questions, size);
         }
         crate::model::native::map_items(items, |item| {
-            let res = self.classify(&item.state, questions)?;
+            let res = self.classify_with_units(&item.state, &item.evidence_units, questions)?;
             Ok((item.id.clone(), res))
         })
         .into_iter()
@@ -947,7 +977,7 @@ impl LayaClassifier {
                     .unwrap_or_else(Instant::now);
                 out.push((
                     item.id.clone(),
-                    self.finish(plan, questions, batched, start)?,
+                    self.finish(plan, &item.evidence_units, questions, batched, start)?,
                 ));
             }
         }
@@ -1007,7 +1037,8 @@ impl LayaClassifier {
         // Residual and stacked probes read the zero-shot logits, which they were fitted on
         // rounded to 4 decimals, as answers report them.
         let zero_shot = if probe.uses_zero_shot() {
-            let scored = self.score_options(state_text, q, &q.render_options(), ckpt, true)?;
+            let qid = Some(probe.question_id.as_str());
+            let scored = self.score_options(state_text, q, qid, &q.render_options(), ckpt, true)?;
             input_tokens += scored.input_tokens;
             Some(
                 scored
@@ -1022,6 +1053,7 @@ impl LayaClassifier {
         Ok(crate::model::native::Scored {
             logits: probe.logits(&embedding, zero_shot.as_deref()),
             input_tokens,
+            evidence: Vec::new(),
         })
     }
 
@@ -1047,7 +1079,22 @@ impl LayaClassifier {
         active_ckpt: Checkpoint,
     ) -> Result<Vec<f64>> {
         Ok(self
-            .score_options(state_text, q, options, active_ckpt, false)?
+            .score_options(state_text, q, None, options, active_ckpt, false)?
+            .logits)
+    }
+
+    /// [`Self::compute_option_logits`] for the schema's question `qid`. A direct classifier
+    /// picks the question's head by id, and questions with the same options need it.
+    pub fn compute_question_logits(
+        &self,
+        state_text: &str,
+        qid: &str,
+        q: &Question,
+        options: &[String],
+    ) -> Result<Vec<f64>> {
+        let ckpt = self.config.checkpoint;
+        Ok(self
+            .score_options(state_text, q, Some(qid), options, ckpt, false)?
             .logits)
     }
 
@@ -1059,6 +1106,7 @@ impl LayaClassifier {
         &self,
         state_text: &str,
         q: &Question,
+        qid: Option<&str>,
         options: &[String],
         ckpt: Checkpoint,
         chunked: bool,
@@ -1082,6 +1130,7 @@ impl LayaClassifier {
             return native::shared_with_adapter(ckpt, &dir, adir)?.score(&native::ScoreRequest {
                 state: state_text,
                 question: q,
+                question_id: qid,
                 options,
                 strategy,
                 hypothesis_template: self.config.hypothesis_template.as_deref(),
@@ -1110,6 +1159,7 @@ impl LayaClassifier {
         Ok(crate::model::native::Scored {
             logits,
             input_tokens: option_tokens + estimate_tokens(state_text).min(ctx_window) + 10,
+            evidence: Vec::new(),
         })
     }
 
@@ -2276,5 +2326,36 @@ impl DecisionModel for LayaClassifier {
         questions: &BTreeMap<String, Question>,
     ) -> Result<DecisionResult> {
         LayaClassifier::classify(self, state, questions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fine_tuned_model_is_served_the_way_it_was_trained() {
+        let dir =
+            std::env::temp_dir().join(format!("lemmata-trained-chunking-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("training_manifest.json"),
+            r#"{"manifest_version": "1", "run_id": "t", "status": "completed",
+                "chunking": {"strategy": "sliding-window", "max_windows": 4},
+                "hyperparameters": {"multi_label": true}}"#,
+        )
+        .unwrap();
+        let spec = crate::model::ModelSpec {
+            family: Checkpoint::English,
+            model_dir: Some(dir.clone()),
+            adapter_dir: None,
+        };
+        let cfg = ClassifierConfig::with_model_spec(&spec);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(
+            cfg.chunk_strategy,
+            crate::model::ChunkStrategy::SlidingWindow
+        );
+        assert!(cfg.multi_label);
     }
 }

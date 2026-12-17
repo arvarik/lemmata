@@ -203,6 +203,9 @@ lemmata download --checkpoint multilingual --target-dir models/laya-multilingual
 
 # Verify integrity of downloaded checkpoint files
 lemmata download --verify-only --target-dir models/laya
+
+# Any ModernBERT, DeBERTa-v2/v3, EuroBERT, NeoBERT, or Laya-compatible encoder on the Hub, into models/hf/<org>--<repo>
+lemmata download -c hf:answerdotai/ModernBERT-base
 ```
 
 ### 2. Ingest & Classify Data (`lemmata classify`)
@@ -293,7 +296,7 @@ lemmata info --checkpoint english
 ```
 
 ### 10. Ensembles (`lemmata ensemble`)
-Runs several checkpoints on the same inputs and averages their probabilities with weights (a linear pool). Each model's saved calibration applies first, and lemmata warns about a member without one. The disagreement score is the mutual information between the members (in nats), so a high score flags an item where the models disagree. Without `--checkpoints`, the ensemble uses the installed ones of `english`, `deberta-v3`, and `modernbert-zeroshot`: one per model family, because similar members disagree less.
+Runs several models on the same inputs and averages their probabilities with weights (a linear pool). A member is anything `-c` takes: a checkpoint, `hf:<org>/<repo>`, a local directory, or `base+adapter`. Each model's saved calibration applies first, and lemmata warns about a member without one. The disagreement score is the mutual information between the members (in nats), so a high score flags an item where the models disagree. Without `--checkpoints`, the ensemble uses the installed ones of `english`, `deberta-v3`, and `modernbert-zeroshot`: one per model family, because similar members disagree less.
 
 ```bash
 # Pool the default members and flag the items where they disagree
@@ -331,7 +334,7 @@ lemmata classify \
 ```
 
 ### 13. Decision Cache (`lemmata cache`)
-`--cache` on `classify` or `taxonomy run` saves each decision on disk (`~/.cache/lemmata`, or `$LEMMATA_CACHE_DIR`) and reuses it in later runs. A decision is reused only for the exact same input text, the same questions, and the same model fingerprint. The fingerprint covers the lemmata version, the backend and device, the model settings (saved calibration included), the probe, and the weights file, so a change to any of them starts a fresh cache. Text is not normalized, because the models are case-sensitive.
+`--cache` on `classify` or `taxonomy run` saves each decision on disk (`~/.cache/lemmata`, or `$LEMMATA_CACHE_DIR`) and reuses it in later runs. A decision is reused only for the exact same input text, the same questions, and the same model fingerprint. The fingerprint covers the lemmata version, the backend and device, the model settings (saved calibration included), the probe, the weights file, and any `--trajectory-format` or `--preprocessor` (section 24), so a change to any of them starts a fresh cache. Text is not normalized, because the models are case-sensitive.
 
 ```bash
 # Second and later runs reuse the saved decisions
@@ -558,6 +561,27 @@ lemmata gpu setup
 lemmata finetune run --split-dir splits --schema schema/questions.json -c english --out runs/ft_v1 --auto-eval
 ```
 
+#### Any encoder, and long inputs
+
+`-c hf:<org>/<repo>` works wherever `-c` does once `lemmata download -c hf:<org>/<repo>` has fetched it. A base encoder without a task head (such as `answerdotai/ModernBERT-base`) gets one linear head per question on its pooled output (`--direct-head` asks for that on any non-Laya model). lemmata refuses to classify with a bare base encoder and prints the command that fine-tunes it. `train.py` never runs Python code from an `hf:` repository, and trains on the commit `lemmata download` fetched.
+
+`--max-len` (up to 8192 and the model's own limit) sets the tokens per window. For a longer text, `--chunk-strategy` picks what the model reads:
+- `truncate-prefix` reads the start.
+- `head-tail` reads the start and the end.
+- `sliding-window` reads up to `--max-windows` windows and pools their logits.
+
+`train.py` cuts texts the way inference does. A fine-tuned model is then served with its trained length and strategy (`--chunk-strategy auto`, the default), and multi-label when it was trained so. `--grad-checkpointing auto` turns gradient checkpointing on for long inputs. `--class-weights auto` weights the options by inverse frequency (or `none`, or JSON), and `--focal-gamma` adds focal loss.
+
+With more than one window, each JSON answer carries `evidence`: per window, its pooling weight, how far it pushes toward the answer, the trajectory turns it covers, and a short excerpt.
+
+```bash
+lemmata download -c hf:answerdotai/ModernBERT-base
+lemmata finetune run -c hf:answerdotai/ModernBERT-base --split-dir splits --schema schema/outcome.json \
+  --trajectory-format turns --max-len 4096 --chunk-strategy head-tail --class-weights auto --out runs/long
+lemmata classify -c runs/long/artifacts --trajectory-format turns --file runs.jsonl --schema schema/outcome.json --format json
+lemmata ensemble -c deberta-v3,runs/long/artifacts --file runs.jsonl --schema schema/outcome.json --trajectory-format turns
+```
+
 ### 23. Paired Base-vs-Candidate Experimentation (`lemmata experiment`)
 Evaluates a base checkpoint head-to-head against one or more fine-tuned candidates on a locked `test` split, enforcing 5-layer provenance and `trained_inputs.sha256.bin` zero-leakage checks before scoring. When a disjoint `cal` split is provided (`--cal-file` or `--split-dir`), `experiment` compares both raw and fairly post-hoc-calibrated regimes (`PROMOTE`, `PROMOTE_WITH_CALIBRATION`, `INCONCLUSIVE`, `REGRESSED`) with Lancaster mid-p McNemar tests, Holm-Bonferroni per-question multiplicity adjustment, group-aware paired BCa bootstrap 95% CIs, Phipson-Smyth sign-flip permutation p-values, log-softmax NLL, top-label ECE & equal-mass ACE, Excess-AURC, conformal singleton rates, deferral coverage deltas, and ABBA interleaved latency timing:
 
@@ -573,6 +597,27 @@ lemmata experiment \
 
 # Multi-checkpoint arena also accepts inline `base+adapter` and custom local checkpoint directories
 lemmata compare -c english,english+runs/ft_v1/artifacts --file splits/test.jsonl --schema schema/questions.json
+```
+
+### 24. Agent Trajectories & Preprocessors (`--trajectory-format`, `--preprocessor`)
+`--trajectory-format turns|compact|errors-focused` renders agent-trace states as numbered turns such as `[T03 TOOL:bash ERR] ...`. An agent-trace state holds a `messages`, `turns`, `steps`, or `trajectory` array: OpenAI `tool_calls` and `role: "tool"` messages, Anthropic `tool_use` / `tool_result` blocks, or plain `{role, content, error}` steps.
+- `turns` keeps the text as it is.
+- `compact` collapses whitespace and writes tool calls as `name(args)`.
+- `errors-focused` is like `compact`, but keeps error turns whole and cuts other tool output to a quarter of the budget.
+
+`--max-tool-chars` (default 2000, `0` keeps all) caps each tool output by keeping its head and tail. Each turn becomes an evidence unit (id, label, error flag, and byte span). Other states pass through unchanged.
+
+`--preprocessor "<cmd>"` runs after the serializer: `sh -c <cmd>` gets the items as DataItem JSONL on stdin and writes them back to stdout. It must keep the same ids in the same order and may change only `state` and `evidence_units`. Its SHA-256 covers the command, plus the script's bytes when the first word is a file. That hash and the format are recorded in `dataset_manifest.json`, `bundle_manifest.json`, and the decision-cache fingerprint.
+
+Both are global flags (`LEMMATA_TRAJECTORY_FORMAT`, `LEMMATA_MAX_TOOL_CHARS`, `LEMMATA_PREPROCESSOR`) and apply wherever lemmata loads items. Pass the same ones to `finetune prepare` and to every later command that reads raw items: the bundle holds the transformed text, and the leakage checks compare it with the test split's transformed text. A split written with `--preprocessor` already holds its output, so don't pass it again for that split.
+
+```bash
+lemmata classify --file runs.jsonl --schema schema/outcome.json --trajectory-format errors-focused --max-tool-chars 1000
+
+# Point the command at the script itself so its bytes are hashed
+lemmata finetune prepare --split-dir splits --schema schema/outcome.json --trajectory-format turns --preprocessor ./redact.py
+lemmata experiment --base english --candidate runs/ft_latest/artifacts --split-dir splits --schema schema/outcome.json \
+  --trajectory-format turns --preprocessor ./redact.py
 ```
 
 ## 📄 License

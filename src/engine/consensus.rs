@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use super::classifier::LayaClassifier;
 use crate::datasource::DataItem;
-use crate::model::{Checkpoint, DecisionResult, Question, QuestionType};
+use crate::model::{DecisionResult, ModelSpec, Question, QuestionType};
 
 /// Whether the members agree on an item or question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,33 +61,36 @@ pub struct WeightFit {
     pub labelled_decisions: usize,
 }
 
-/// Each member's results, in item order: `member_results[c][i]` is checkpoint `c` on item `i`.
+/// Each member's results, in item order: `member_results[c][i]` is member `c` on item `i`.
 pub type MemberResults = Vec<Vec<(String, DecisionResult)>>;
 
-/// Pools several checkpoints into one ensemble with a linear pool: the weighted average of the
-/// members' probabilities.
+/// Pools several models (checkpoints, `hf:` models, local dirs, base+adapter) into one ensemble
+/// with a linear pool: the weighted average of the members' probabilities.
 pub struct ConsensusEngine {
-    checkpoints: Vec<Checkpoint>,
+    members: Vec<ModelSpec>,
+    names: Vec<String>,
     weights: Vec<f64>,
     disagreement_threshold: f64,
 }
 
 impl ConsensusEngine {
-    pub fn new(checkpoints: Vec<Checkpoint>) -> Self {
-        let n = checkpoints.len().max(1);
+    pub fn new<M: Into<ModelSpec>>(members: impl IntoIterator<Item = M>) -> Self {
+        let members: Vec<ModelSpec> = members.into_iter().map(Into::into).collect();
+        let n = members.len().max(1);
         Self {
-            checkpoints,
+            names: members.iter().map(ModelSpec::display_model_id).collect(),
+            members,
             weights: vec![1.0 / n as f64; n],
             disagreement_threshold: 0.15,
         }
     }
 
     pub fn with_weights(mut self, weights: Vec<f64>) -> Result<Self> {
-        if weights.len() != self.checkpoints.len() {
+        if weights.len() != self.members.len() {
             bail!(
-                "Weights count ({}) does not match checkpoints count ({})",
+                "Weights count ({}) does not match members count ({})",
                 weights.len(),
-                self.checkpoints.len()
+                self.members.len()
             );
         }
         let sum: f64 = weights.iter().sum();
@@ -104,8 +107,9 @@ impl ConsensusEngine {
         self
     }
 
-    pub fn checkpoints(&self) -> &[Checkpoint] {
-        &self.checkpoints
+    /// The members' model ids, as results and receipts name them.
+    pub fn member_names(&self) -> &[String] {
+        &self.names
     }
 
     /// Run every member on every item.
@@ -114,13 +118,13 @@ impl ConsensusEngine {
         items: &[DataItem],
         questions: &BTreeMap<String, Question>,
     ) -> Result<MemberResults> {
-        if self.checkpoints.is_empty() {
-            bail!("No checkpoints configured for the ensemble");
+        if self.members.is_empty() {
+            bail!("No models configured for the ensemble");
         }
         let classifiers: Vec<LayaClassifier> = self
-            .checkpoints
+            .members
             .iter()
-            .map(|&ckpt| LayaClassifier::with_checkpoint(ckpt))
+            .map(LayaClassifier::with_model_spec)
             .collect();
         crate::model::native::map_items(&classifiers, |clf| clf.classify_batch(items, questions))
             .into_iter()
@@ -164,7 +168,7 @@ impl ConsensusEngine {
         for (qid, q) in questions {
             let mut votes: BTreeMap<String, String> = BTreeMap::new();
             let mut member_probs: Vec<(f64, BTreeMap<String, f64>)> = Vec::new();
-            for (c_idx, ckpt) in self.checkpoints.iter().enumerate() {
+            for (c_idx, name) in self.names.iter().enumerate() {
                 let (_, dec) = &members[c_idx][item_idx];
                 max_latency = max_latency.max(dec.latency_ms);
                 if let Some(ans) = dec.answers.get(qid) {
@@ -177,7 +181,7 @@ impl ConsensusEngine {
                     } else {
                         "N/A".into()
                     };
-                    votes.insert(ckpt.repo_id().to_string(), pred);
+                    votes.insert(name.clone(), pred);
                     member_probs.push((self.weights[c_idx], normalized(&ans.probabilities)));
                 }
             }
@@ -256,7 +260,7 @@ impl ConsensusEngine {
         questions: &BTreeMap<String, Question>,
         members: &MemberResults,
     ) -> Result<WeightFit> {
-        let m = self.checkpoints.len();
+        let m = self.members.len();
         if !(2..=5).contains(&m) {
             bail!("--fit-weights needs 2 to 5 checkpoints, not {m}");
         }
@@ -313,11 +317,7 @@ impl ConsensusEngine {
             }
         }
         Ok(WeightFit {
-            checkpoints: self
-                .checkpoints
-                .iter()
-                .map(|c| c.repo_id().to_string())
-                .collect(),
+            checkpoints: self.names.clone(),
             equal_weights_log_loss: log_loss(&vec![1.0 / m as f64; m]),
             weights: best.0,
             log_loss: best.1,

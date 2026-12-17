@@ -92,7 +92,7 @@ impl ExperimentRunner {
             questions,
             &specs,
             top_disagreements,
-            chunk_strategy,
+            Some(chunk_strategy),
             hypothesis_template,
             shortlist_k,
             slice_by,
@@ -107,7 +107,7 @@ impl ExperimentRunner {
         questions: &BTreeMap<String, Question>,
         specs: &[ModelSpec],
         top_disagreements: usize,
-        chunk_strategy: crate::model::ChunkStrategy,
+        chunk_strategy: Option<crate::model::ChunkStrategy>,
         hypothesis_template: Option<&str>,
         shortlist_k: usize,
         slice_by: Option<&super::slicing::SliceBy>,
@@ -138,9 +138,10 @@ impl ExperimentRunner {
         for spec in specs {
             let ckpt = spec.family;
             let model_label = spec.display_model_id();
-            let mut cls = LayaClassifier::with_model_spec(spec)
-                .with_chunk_strategy(chunk_strategy)
-                .with_shortlist_k(shortlist_k);
+            let mut cls = LayaClassifier::with_model_spec(spec).with_shortlist_k(shortlist_k);
+            if let Some(s) = chunk_strategy {
+                cls = cls.with_chunk_strategy(s);
+            }
             if let Some(tpl) = hypothesis_template {
                 cls = cls.with_hypothesis_template(tpl);
             }

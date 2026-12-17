@@ -251,8 +251,13 @@ impl FileSource {
                 final_gt.extend(prefixed_gt);
 
                 // If "state" is explicitly provided, treat this object as a canonical DataItem envelope
-                // and preserve any sibling "metadata" / "source_uri" fields cleanly.
+                // and preserve any sibling "metadata" / "source_uri" / "evidence_units" fields cleanly.
+                let mut evidence_units = Vec::new();
                 let (state, metadata, resolved_source) = if let Some(st) = map.remove("state") {
+                    evidence_units = map
+                        .remove("evidence_units")
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or_default();
                     let meta = map
                         .remove("metadata")
                         .and_then(|v| match v {
@@ -282,6 +287,7 @@ impl FileSource {
                 if !metadata.is_empty() {
                     item = item.with_metadata(metadata);
                 }
+                item.evidence_units = evidence_units;
                 item
             }
             serde_json::Value::String(text) => {
@@ -393,12 +399,20 @@ mod tests {
         // Canonical DataItem envelope round-trip preserves metadata without leaking into state
         let mut meta = BTreeMap::new();
         meta.insert("tenant".to_string(), serde_json::json!("acme"));
-        let orig = DataItem::new("id_meta", serde_json::json!("clean text"), "src.jsonl")
+        let mut orig = DataItem::new("id_meta", serde_json::json!("clean text"), "src.jsonl")
             .with_metadata(meta);
+        orig.evidence_units = vec![crate::datasource::EvidenceUnit {
+            id: "T01".into(),
+            label: Some("user".into()),
+            error: false,
+            char_span: [0, 5],
+        }];
         let serialized = serde_json::to_value(&orig).unwrap();
         let restored = FileSource::json_value_to_item("fallback".into(), serialized, "other");
         assert_eq!(restored.id, "id_meta");
         assert_eq!(restored.state_text(), "clean text");
         assert_eq!(restored.metadata["tenant"], serde_json::json!("acme"));
+        assert_eq!(restored.evidence_units, orig.evidence_units);
+        assert!(!restored.metadata.contains_key("evidence_units"));
     }
 }
