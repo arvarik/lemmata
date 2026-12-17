@@ -720,7 +720,61 @@ def fit_temperature_buckets(
 # ---------------------------------------------------------------------------
 
 
-def resolve_settings(bundle: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+def option_labels(q: dict[str, Any]) -> list[str]:
+    """The names class weights use for a question's options: choice keys, score levels, false/true."""
+    options = render_options(q)
+    qtype = q["type"].lower()
+    if qtype == "choice":
+        return choice_keys(q, options)
+    if qtype == "score":
+        return [str(i) for i in range(len(options))]
+    return ["false", "true"]
+
+
+def parse_class_weights(spec: Any, schema: dict[str, Any]) -> str | dict[str, list[float]] | None:
+    """`none` -> None, `auto` -> "auto", {question_id: {option: weight}} -> per-option weights
+    (unlisted options 1.0). Options are named as in ground truth labels."""
+    if isinstance(spec, str) and spec.strip().lower() in ("auto", "none"):
+        return None if spec.strip().lower() == "none" else "auto"
+    obj = json.loads(spec) if isinstance(spec, str) else spec
+    if not isinstance(obj, dict):
+        raise ValueError(f'class_weights must be "auto", "none", or a JSON object, not {spec!r}')
+    resolved: dict[str, list[float]] = {}
+    for qid, weights in obj.items():
+        if qid not in schema or not isinstance(weights, dict):
+            raise ValueError(f"class_weights: '{qid}' needs to be a schema question mapped to {{option: weight}}")
+        options = render_options(schema[qid])
+        vec = [1.0] * len(options)
+        for name, w in weights.items():
+            parsed = parse_target_for_question(name, schema[qid], options)
+            if parsed is None or not float(w) >= 0.0:
+                raise ValueError(f"class_weights: '{name}': {w} is not an option of '{qid}' with a weight >= 0")
+            vec[parsed[1]] = float(w)
+        resolved[qid] = vec
+    return resolved
+
+
+def auto_class_weights(examples: list[dict[str, Any]]) -> dict[str, list[float]]:
+    """Inverse-sqrt class weights per question, (N / (K * n_c)) ** 0.5 clipped to [0.5, 5.0]."""
+    counts: dict[str, list[float]] = {}
+    totals: dict[str, int] = {}
+    for ex in examples:
+        c = counts.setdefault(ex["qid"], [0.0] * ex["num_options"])
+        totals[ex["qid"]] = totals.get(ex["qid"], 0) + 1
+        if ex["target_kind"] == "multi_label":
+            for i, v in enumerate(ex["target"]):
+                c[i] += v
+        else:
+            c[int(ex["target"])] += 1.0
+    return {
+        qid: [min(max(math.sqrt(totals[qid] / (len(c) * n)), 0.5), 5.0) if n else 5.0 for n in c]
+        for qid, c in counts.items()
+    }
+
+
+def resolve_settings(
+    bundle: dict[str, Any], schema: dict[str, Any], args: argparse.Namespace
+) -> dict[str, Any]:
     """Training settings: train.py flags over bundle fields over the defaults of older bundles."""
     hp = bundle.get("hyperparameters") or {}
     chunking = bundle.get("chunking") or {}
@@ -735,9 +789,18 @@ def resolve_settings(bundle: dict[str, Any], args: argparse.Namespace) -> dict[s
     gc_mode = args.grad_checkpointing or str(hp.get("grad_checkpointing") or "auto")
     if gc_mode not in ("auto", "on", "off"):
         raise ValueError(f"grad_checkpointing must be auto, on, or off, not '{gc_mode}'")
+    focal_gamma = float(
+        args.focal_gamma if args.focal_gamma is not None else hp.get("focal_gamma") or 0.0
+    )
+    if not focal_gamma >= 0.0:
+        raise ValueError(f"focal_gamma must be >= 0, not {focal_gamma}")
+    cw_spec = args.class_weights if args.class_weights is not None else hp.get("class_weights") or "none"
     return {
         "chunking": {"strategy": strategy, "max_windows": max_windows},
         "grad_checkpointing": gc_mode,
+        "class_weights_spec": cw_spec,
+        "class_weights": parse_class_weights(cw_spec, schema),
+        "focal_gamma": focal_gamma,
     }
 
 
@@ -746,7 +809,7 @@ def run_dry_validate(bundle_dir: Path, artifacts_dir: Path | None, args: argpars
     schema_path = bundle_dir / "schema.json"
     bundle = json.loads(manifest_path.read_text(encoding="utf-8"))
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
-    resolve_settings(bundle, args)
+    resolve_settings(bundle, schema, args)
 
     schema_sha = sha256_bytes(
         json.dumps(schema, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -921,7 +984,7 @@ def run_training(args: argparse.Namespace) -> int:
     schema: dict[str, Any] = json.loads(
         (bundle_dir / "schema.json").read_text(encoding="utf-8")
     )
-    settings = resolve_settings(bundle, args)
+    settings = resolve_settings(bundle, schema, args)
     chunk_strategy = settings["chunking"]["strategy"]
     max_windows = settings["chunking"]["max_windows"]
 
@@ -1383,6 +1446,7 @@ def run_training(args: argparse.Namespace) -> int:
                     compiled.append(
                         {
                             "paradigm": paradigm,
+                            "qid": qid,
                             "seqs": seqs,
                             "n_windows": len(seqs),
                             "markers": markers,
@@ -1419,6 +1483,7 @@ def run_training(args: argparse.Namespace) -> int:
                     compiled.append(
                         {
                             "paradigm": paradigm,
+                            "qid": qid,
                             "pairs": pairs,
                             "n_windows": len(windows),
                             "bare_noul": bare_noul,
@@ -1467,6 +1532,7 @@ def run_training(args: argparse.Namespace) -> int:
                     compiled.append(
                         {
                             "paradigm": paradigm,
+                            "qid": qid,
                             "windows": windows,
                             "n_windows": len(windows),
                             "na_ids": na_ids,
@@ -1490,6 +1556,9 @@ def run_training(args: argparse.Namespace) -> int:
     cal_examples = build_examples(
         split_rows.get("cal") or split_rows.get("val") or split_rows["train"][:32]
     )
+    class_weights = settings["class_weights"]
+    if class_weights == "auto":  # from the whole train split, never val/cal/test
+        class_weights = auto_class_weights(train_examples)
 
     if args.smoke_test:
         train_examples = train_examples[:16]
@@ -1539,6 +1608,27 @@ def run_training(args: argparse.Namespace) -> int:
         return F.cross_entropy(
             logits.float(), y_t, label_smoothing=label_smoothing
         )
+
+    focal_gamma = settings["focal_gamma"]
+
+    def training_loss(logits: torch.Tensor, ex: dict[str, Any]) -> torch.Tensor:
+        """The task loss times the target's class weight and the focal factor (1 - p_t)**gamma.
+        Validation NLL stays unweighted. Multi-label weights are BCE positive-class weights."""
+        weights = class_weights.get(ex["qid"]) if class_weights else None
+        if weights is None and focal_gamma <= 0.0:
+            return compute_example_loss(logits, ex)
+        z = logits.float()
+        if ex["target_kind"] == "multi_label":
+            tgt = torch.tensor(ex["target"], dtype=torch.float32, device=z.device)
+            pos_w = None if weights is None else torch.tensor(weights, device=z.device)
+            per = F.binary_cross_entropy_with_logits(z, tgt, pos_weight=pos_w, reduction="none")
+            p = torch.sigmoid(z)
+            miss = (1.0 - (p * tgt + (1.0 - p) * (1.0 - tgt))).clamp_min(1e-12)
+            return (per * miss**focal_gamma).mean()
+        y = int(ex["target"])
+        loss = compute_example_loss(logits, ex) * (1.0 if weights is None else weights[y])
+        # The clamp keeps a fractional gamma's gradient finite when p_t rounds to exactly 1.
+        return loss * (1.0 - F.softmax(z, dim=-1)[y]).clamp_min(1e-12) ** focal_gamma
 
     def padded(seqs: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
         """Right-padded token ids and their attention mask."""
@@ -1869,12 +1959,12 @@ def run_training(args: argparse.Namespace) -> int:
             ):
                 logits_1 = forward_batch_logits(batch)
                 loss_1 = torch.stack(
-                    [compute_example_loss(lg, ex) for lg, ex in zip(logits_1, batch)]
+                    [training_loss(lg, ex) for lg, ex in zip(logits_1, batch)]
                 ).mean()
                 if rdrop_alpha > 0.0:
                     logits_2 = forward_batch_logits(batch)
                     loss_2 = torch.stack(
-                        [compute_example_loss(lg, ex) for lg, ex in zip(logits_2, batch)]
+                        [training_loss(lg, ex) for lg, ex in zip(logits_2, batch)]
                     ).mean()
                     kl_terms = []
                     for l1, l2 in zip(logits_1, logits_2):
@@ -2064,6 +2154,8 @@ def run_training(args: argparse.Namespace) -> int:
         "hyperparameters": {
             **hp,
             "grad_checkpointing": gc_mode,
+            "class_weights": settings["class_weights_spec"],
+            "focal_gamma": focal_gamma,
             "effective_batch_size": batch_size * grad_accum,
             "precision": precision,
             "attn_implementation": getattr(hf_encoder.config, "_attn_implementation", None)
@@ -2071,6 +2163,12 @@ def run_training(args: argparse.Namespace) -> int:
             "early_stopping_metric": "val_nll",
         },
         "chunking": settings["chunking"],
+        "class_weights": {
+            qid: dict(zip(option_labels(schema[qid]), weights))
+            for qid, weights in (class_weights or {}).items()
+        }
+        or None,
+        "focal_gamma": focal_gamma,
         "grad_checkpointing": grad_checkpointing,
         "preprocessor": bundle.get("preprocessor"),
         "results": {
@@ -2152,6 +2250,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Most sliding windows per state, 0 for no limit (default: the bundle's chunking)",
+    )
+    p.add_argument(
+        "--class-weights",
+        default=None,
+        help='auto (inverse-sqrt on train), none, or JSON {"question_id": {"option": weight}} '
+        "(default: the bundle's)",
+    )
+    p.add_argument(
+        "--focal-gamma",
+        type=float,
+        default=None,
+        help="Focal loss gamma; 0 turns it off (default: the bundle's, else 0)",
     )
     p.add_argument(
         "--grad-checkpointing",
