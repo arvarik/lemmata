@@ -1,0 +1,722 @@
+//! The run ledger, `runs/ledger.jsonl`: one JSON line per completed run, appended under a file
+//! lock, and the cost model behind its `$/1k correct` column.
+
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::engine::cascade::DeferFit;
+use crate::engine::stats::{SystemStatsReport, interpolated_percentile};
+
+/// Where runs are recorded by default, relative to the working directory.
+pub const LEDGER_FILE: &str = "runs/ledger.jsonl";
+
+/// AWS g6.xlarge (one L4) on demand in us-east-1, USD per hour.
+pub const DEFAULT_GPU_HOURLY_USD: f64 = 0.805;
+
+/// One completed run.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct LedgerRecord {
+    pub run_id: String,
+    /// RFC 3339, UTC.
+    pub timestamp_utc: String,
+    #[serde(default)]
+    pub parent_run_id: Option<String>,
+    /// `finetune`, `probe`, `ensemble`, `defer`, `climb`, or `climb_final`.
+    pub kind: String,
+    /// What `-c` takes to load the model again.
+    pub model_spec: String,
+    /// Method, rank, max_len, chunking, class weights, rates: whatever made this run.
+    #[serde(default)]
+    pub config: serde_json::Value,
+    /// `val` or `cal`. Only a `climb_final` record is scored on `test`.
+    pub split_eval: String,
+    pub split_sha256: String,
+    #[serde(default)]
+    pub metrics: LedgerMetrics,
+    #[serde(default)]
+    pub cascade: Option<LedgerCascade>,
+    #[serde(default)]
+    pub training: Option<LedgerTraining>,
+    #[serde(default)]
+    pub artifact_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub locked_test_verified_clean: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct LedgerMetrics {
+    pub accuracy: Option<f64>,
+    pub macro_f1: Option<f64>,
+    pub nll: Option<f64>,
+    pub ece: Option<f64>,
+    pub aurc: Option<f64>,
+    pub p50_ms: Option<f64>,
+    pub p95_ms: Option<f64>,
+}
+
+/// A System 1 / System 2 operating point. Without a deferral policy, the one that keeps every
+/// item (`coverage_s1` 1, `target_accuracy` 0).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LedgerCascade {
+    pub target_accuracy: f64,
+    pub coverage_s1: f64,
+    pub deferral_rate: f64,
+    pub system1_cost_per_1k_usd: f64,
+    pub system2_cost_per_1k_usd: f64,
+    pub total_cost_per_1k_usd: f64,
+    pub cost_per_1k_correct_usd: f64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LedgerTraining {
+    pub gpu_name: String,
+    pub wall_secs: f64,
+    pub estimated_train_cost_usd: f64,
+}
+
+/// The prices behind every cost column.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Rates {
+    pub gpu_hourly_usd: f64,
+    pub system2_cost_per_call_usd: f64,
+    /// Assumed accuracy of System 2 on the items System 1 defers.
+    pub system2_accuracy: f64,
+}
+
+impl Default for Rates {
+    fn default() -> Self {
+        Self {
+            gpu_hourly_usd: DEFAULT_GPU_HOURLY_USD,
+            system2_cost_per_call_usd: 0.005,
+            system2_accuracy: 0.98,
+        }
+    }
+}
+
+/// GPU cost of scoring 1,000 items at `avg_latency_secs` each.
+pub fn system1_cost_per_1k(avg_latency_secs: f64, r: &Rates) -> f64 {
+    avg_latency_secs * r.gpu_hourly_usd / 3600.0 * 1000.0
+}
+
+/// System 2 cost per 1,000 items when `deferral_rate` of them go to it.
+pub fn system2_cost_per_1k(deferral_rate: f64, r: &Rates) -> f64 {
+    deferral_rate * 1000.0 * r.system2_cost_per_call_usd
+}
+
+/// Cost per 1,000 correct labels: kept items at `kept_accuracy`, deferred ones at
+/// `r.system2_accuracy`.
+pub fn cost_per_1k_correct(s1: f64, s2: f64, kept_accuracy: f64, coverage: f64, r: &Rates) -> f64 {
+    (s1 + s2) / (coverage * kept_accuracy + (1.0 - coverage) * r.system2_accuracy)
+}
+
+/// GPU cost of `wall_secs` of training.
+pub fn training_cost_usd(wall_secs: f64, r: &Rates) -> f64 {
+    wall_secs / 3600.0 * r.gpu_hourly_usd
+}
+
+/// Append `rec` as one line: the directory is created, the file locked, and the line synced
+/// to disk before the lock is released, so concurrent writers never interleave.
+pub fn append(path: &Path, rec: &LedgerRecord) -> Result<()> {
+    if rec.split_eval == "test" && rec.kind != "climb_final" {
+        bail!(
+            "Test-split results enter the ledger only through `lemmata climb finalize`, not as a `{}` record",
+            rec.kind
+        );
+    }
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut line = serde_json::to_string(rec)?;
+    line.push('\n');
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .read(true)
+        .open(path)
+        .with_context(|| format!("Cannot open the run ledger {}", path.display()))?;
+    f.lock()?;
+    // A writer that died mid-line left no newline: start a new one, so this record parses.
+    if f.metadata()?.len() > 0 {
+        let mut last = [0u8];
+        f.seek(SeekFrom::End(-1))?;
+        f.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            line.insert(0, '\n');
+        }
+    }
+    f.write_all(line.as_bytes())?;
+    f.sync_all()?;
+    f.unlock()?;
+    Ok(())
+}
+
+/// Every record in `path` (none if it does not exist). A line that is not a whole record, such
+/// as the torn tail of a writer that crashed, is skipped with a warning.
+pub fn read(path: &Path) -> Result<Vec<LedgerRecord>> {
+    let mut f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("Cannot read {}", path.display())),
+    };
+    let mut text = String::new();
+    // A shared lock: never read a line that a writer is halfway through.
+    f.lock_shared()?;
+    f.read_to_string(&mut text)?;
+    f.unlock()?;
+    let mut records = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str(line) {
+            Ok(r) => records.push(r),
+            Err(e) => eprintln!(
+                "⚠️  {}:{}: skipped a line that is not a whole record ({e})",
+                path.display(),
+                n + 1
+            ),
+        }
+    }
+    Ok(records)
+}
+
+impl LedgerRecord {
+    /// A record stamped now, scored on `val`, with everything else empty.
+    pub fn new(kind: &str, run_id: impl Into<String>, model_spec: impl Into<String>) -> Self {
+        Self {
+            run_id: run_id.into(),
+            timestamp_utc: crate::engine::metrics::format_utc_iso8601(),
+            parent_run_id: None,
+            kind: kind.to_string(),
+            model_spec: model_spec.into(),
+            config: serde_json::Value::Null,
+            split_eval: "val".to_string(),
+            split_sha256: String::new(),
+            metrics: LedgerMetrics::default(),
+            cascade: None,
+            training: None,
+            artifact_dir: None,
+            locked_test_verified_clean: false,
+        }
+    }
+
+    pub fn cost_per_1k_correct(&self) -> Option<f64> {
+        self.cascade.as_ref().map(|c| c.cost_per_1k_correct_usd)
+    }
+}
+
+impl LedgerRecord {
+    /// Fill the metrics from a `lemmata report` evaluation, with the keep-everything cascade.
+    pub fn with_report(mut self, report: &SystemStatsReport, r: &Rates) -> Self {
+        let acc = report.accuracy.as_ref();
+        let f1s: Vec<f64> = report
+            .questions
+            .values()
+            .filter_map(|q| q.macro_f1)
+            .collect();
+        self.metrics = LedgerMetrics {
+            accuracy: acc.map(|a| a.overall_accuracy),
+            macro_f1: (!f1s.is_empty()).then(|| f1s.iter().sum::<f64>() / f1s.len() as f64),
+            nll: acc.and_then(|a| a.nll),
+            ece: acc.map(|a| a.expected_calibration_error),
+            aurc: acc.map(|a| a.aurc),
+            p50_ms: Some(report.speed.latency_p50_ms),
+            p95_ms: Some(report.speed.latency_p95_ms),
+        };
+        self.cascade = acc.and_then(|a| {
+            LedgerCascade::keep_all(report.speed.latency_avg_ms / 1000.0, a.overall_accuracy, r)
+        });
+        self
+    }
+
+    /// A fine-tune's record without metrics: what it trained and what that cost, from its
+    /// `training_manifest.json`.
+    pub fn from_finetune(
+        run_id: &str,
+        model_spec: &str,
+        artifacts: &Path,
+        r: &Rates,
+    ) -> Result<Self> {
+        let path = artifacts.join("training_manifest.json");
+        let m: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&path)
+                .with_context(|| format!("Cannot read {}", path.display()))?,
+        )?;
+        let hp = &m["hyperparameters"];
+        let mut rec = Self::new("finetune", run_id, model_spec);
+        rec.config = serde_json::json!({
+            "checkpoint": m["base_model"]["checkpoint_slug"],
+            "method": m["method"]["mode"],
+            "rank": m["method"]["r"],
+            "max_len": m["base_model"]["max_len"],
+            "chunk_strategy": m["chunking"]["strategy"],
+            "class_weights": hp["class_weights"],
+            "epochs": hp["epochs"],
+            "lr": hp["lr_lora"],
+            "seed": hp["seed"],
+            "preprocessor": m["preprocessor"],
+            "bundle_run_id": m["run_id"],
+            "rates": r,
+        });
+        let env = &m["environment"];
+        let wall_secs = env["wall_time_secs"].as_f64().unwrap_or(0.0);
+        rec.training = Some(LedgerTraining {
+            gpu_name: env["gpu_name"].as_str().unwrap_or("unknown").to_string(),
+            wall_secs,
+            estimated_train_cost_usd: training_cost_usd(wall_secs, r),
+        });
+        rec.artifact_dir = Some(artifacts.to_path_buf());
+        Ok(rec)
+    }
+
+    /// The `defer fit` operating point, or `None` when no threshold was certified. Its accuracy
+    /// is the cascade's: kept items as measured, deferred ones at `r.system2_accuracy`.
+    pub fn from_defer(fit: &DeferFit, model_spec: &str, r: &Rates) -> Option<Self> {
+        let p = fit.policy.as_ref()?;
+        let mut lat = fit.latencies_ms.clone();
+        lat.sort_by(f64::total_cmp);
+        let mean_ms = lat.iter().sum::<f64>() / lat.len().max(1) as f64;
+        let s1 = system1_cost_per_1k(mean_ms / 1000.0, r);
+        let s2 = system2_cost_per_1k(p.deferral_rate, r);
+        let config = serde_json::json!({
+            "target_accuracy": p.target_accuracy,
+            "confidence": p.confidence,
+            "threshold": p.threshold,
+            "labelled_items": p.labelled_items,
+            "rates": r,
+        });
+        let mut rec = Self::new(
+            "defer",
+            content_id("defer", &(model_spec, &config)),
+            model_spec,
+        );
+        rec.metrics.accuracy =
+            Some(p.coverage * p.kept_accuracy + (1.0 - p.coverage) * r.system2_accuracy);
+        rec.metrics.p50_ms = Some(interpolated_percentile(&lat, 0.50));
+        rec.metrics.p95_ms = Some(interpolated_percentile(&lat, 0.95));
+        rec.config = config;
+        rec.cascade = Some(LedgerCascade {
+            target_accuracy: p.target_accuracy,
+            coverage_s1: p.coverage,
+            deferral_rate: p.deferral_rate,
+            system1_cost_per_1k_usd: s1,
+            system2_cost_per_1k_usd: s2,
+            total_cost_per_1k_usd: s1 + s2,
+            cost_per_1k_correct_usd: cost_per_1k_correct(s1, s2, p.kept_accuracy, p.coverage, r),
+        });
+        Some(rec)
+    }
+}
+
+/// `<prefix>_<12 hex>` from the canonical JSON of `content`: the same run gets the same id.
+pub fn content_id(prefix: &str, content: &impl Serialize) -> String {
+    let json = crate::finetune::canonical_json_string(content).unwrap_or_default();
+    format!(
+        "{prefix}_{}",
+        &crate::engine::dataset::sha256_hex(json.as_bytes())[..12]
+    )
+}
+
+/// Which split `path` is, and its SHA-256: `train`, `val`, `cal`, or `test` by the
+/// `dataset_manifest.json` beside it, else by its file name, else `val`.
+pub fn split_of(path: &Path) -> Result<(String, String)> {
+    let sha = crate::engine::dataset::file_sha256_hex(path)?;
+    let manifest: Option<serde_json::Value> = path
+        .parent()
+        .and_then(|d| std::fs::read_to_string(d.join("dataset_manifest.json")).ok())
+        .and_then(|t| serde_json::from_str(&t).ok());
+    let by_manifest = manifest.as_ref().and_then(|m| {
+        m["splits"]
+            .as_object()?
+            .iter()
+            .find(|(_, meta)| meta["sha256"].as_str() == Some(sha.as_str()))
+            .map(|(name, _)| name.clone())
+    });
+    let by_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| ["train", "val", "cal", "test"].contains(s))
+        .map(str::to_string);
+    Ok((by_manifest.or(by_name).unwrap_or_else(|| "val".into()), sha))
+}
+
+impl LedgerCascade {
+    /// System 1 keeps every item: its GPU cost per 1,000 items over its accuracy. `None` when
+    /// nothing is correct.
+    pub fn keep_all(avg_latency_secs: f64, accuracy: f64, r: &Rates) -> Option<Self> {
+        let s1 = system1_cost_per_1k(avg_latency_secs, r);
+        (accuracy > 0.0).then(|| Self {
+            target_accuracy: 0.0,
+            coverage_s1: 1.0,
+            deferral_rate: 0.0,
+            system1_cost_per_1k_usd: s1,
+            system2_cost_per_1k_usd: 0.0,
+            total_cost_per_1k_usd: s1,
+            cost_per_1k_correct_usd: cost_per_1k_correct(s1, 0.0, accuracy, 1.0, r),
+        })
+    }
+}
+
+/// Records that no other record beats on accuracy (higher), `$/1k correct` (lower), and p95
+/// latency (lower) together. A missing value counts as the worst.
+pub fn pareto(records: &[LedgerRecord]) -> Vec<LedgerRecord> {
+    // (accuracy, -cost, -p95): higher is better on each.
+    let point = |r: &LedgerRecord| {
+        [
+            r.metrics.accuracy.unwrap_or(f64::NEG_INFINITY),
+            -r.cost_per_1k_correct().unwrap_or(f64::INFINITY),
+            -r.metrics.p95_ms.unwrap_or(f64::INFINITY),
+        ]
+    };
+    let dominates = |a: [f64; 3], b: [f64; 3]| {
+        a.iter().zip(&b).all(|(x, y)| x >= y) && a.iter().zip(&b).any(|(x, y)| x > y)
+    };
+    records
+        .iter()
+        .filter(|r| !records.iter().any(|o| dominates(point(o), point(r))))
+        .cloned()
+        .collect()
+}
+
+/// What `climb board --sort` orders by: best first, missing values last.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoardSort {
+    Accuracy,
+    MacroF1,
+    CostPer1kCorrect,
+    Nll,
+    Ece,
+}
+
+pub fn sort_records(records: &mut [LedgerRecord], by: BoardSort) {
+    // Higher is better for accuracy and F1, so those sort on the negated value.
+    let key = |r: &LedgerRecord| match by {
+        BoardSort::Accuracy => r.metrics.accuracy.map(|v| -v),
+        BoardSort::MacroF1 => r.metrics.macro_f1.map(|v| -v),
+        BoardSort::CostPer1kCorrect => r.cost_per_1k_correct(),
+        BoardSort::Nll => r.metrics.nll,
+        BoardSort::Ece => r.metrics.ece,
+    };
+    records.sort_by(|a, b| match (key(a), key(b)) {
+        (Some(x), Some(y)) => x.total_cmp(&y),
+        (a, b) => b.is_some().cmp(&a.is_some()),
+    });
+}
+
+/// The board's rows: val and cal runs (only the Pareto front with `pareto`) sorted by `by`,
+/// then the test-split finals, which are never ranked against them.
+pub fn board_rows(records: Vec<LedgerRecord>, by: BoardSort, pareto: bool) -> Vec<LedgerRecord> {
+    let (mut finals, mut rows): (Vec<_>, Vec<_>) =
+        records.into_iter().partition(|r| r.split_eval == "test");
+    if pareto {
+        rows = self::pareto(&rows);
+    }
+    sort_records(&mut rows, by);
+    sort_records(&mut finals, by);
+    rows.extend(finals);
+    rows
+}
+
+/// The board as a Markdown table, for a PR or a model card.
+pub fn board_markdown(records: &[LedgerRecord]) -> String {
+    let row = |cells: Vec<String>| format!("| {} |\n", cells.join(" | "));
+    let mut out = row(BOARD_HEADER.iter().map(|h| h.to_string()).collect());
+    out += &row(BOARD_HEADER.iter().map(|_| "---".to_string()).collect());
+    for r in records {
+        out += &row(board_cells(r));
+    }
+    out
+}
+
+/// The board as a terminal table.
+pub fn board_table(records: &[LedgerRecord]) -> String {
+    let mut table = comfy_table::Table::new();
+    table.set_header(BOARD_HEADER.to_vec());
+    for r in records {
+        table.add_row(board_cells(r));
+    }
+    table.to_string()
+}
+
+const BOARD_HEADER: [&str; 11] = [
+    "Run",
+    "Kind",
+    "Split",
+    "Accuracy",
+    "Macro-F1",
+    "NLL",
+    "ECE",
+    "p95 ms",
+    "$/1k correct",
+    "Coverage",
+    "Train $",
+];
+
+fn board_cells(r: &LedgerRecord) -> Vec<String> {
+    let f = |v: Option<f64>, fmt: &dyn Fn(f64) -> String| v.map_or("-".to_string(), fmt);
+    let pct = |v: f64| format!("{:.1}%", v * 100.0);
+    let num = |v: f64| format!("{v:.4}");
+    vec![
+        r.run_id.clone(),
+        r.kind.clone(),
+        r.split_eval.clone(),
+        f(r.metrics.accuracy, &pct),
+        f(r.metrics.macro_f1, &pct),
+        f(r.metrics.nll, &num),
+        f(r.metrics.ece, &num),
+        f(r.metrics.p95_ms, &|v| format!("{v:.1}")),
+        f(r.cost_per_1k_correct(), &|v| format!("${v:.4}")),
+        f(r.cascade.as_ref().map(|c| c.coverage_s1), &pct),
+        f(
+            r.training.as_ref().map(|t| t.estimated_train_cost_usd),
+            &|v| format!("${v:.3}"),
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(id: &str, accuracy: f64, cost: f64, p95: f64) -> LedgerRecord {
+        let mut r = LedgerRecord::new("finetune", id, "english");
+        r.metrics.accuracy = Some(accuracy);
+        r.metrics.p95_ms = Some(p95);
+        r.cascade = Some(LedgerCascade::keep_all(0.0, accuracy, &Rates::default()).unwrap());
+        r.cascade.as_mut().unwrap().cost_per_1k_correct_usd = cost;
+        r
+    }
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("lemmata_ledger_{}_{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("runs/ledger.jsonl")
+    }
+
+    #[test]
+    fn costs_match_the_worked_example() {
+        let r = Rates::default();
+        // g6.xlarge at $0.805/h, 20 ms an item: $0.0045 per 1,000 items.
+        let s1 = system1_cost_per_1k(0.020, &r);
+        assert!((s1 - 0.004_472_2).abs() < 1e-6, "{s1}");
+        assert_eq!(format!("{s1:.4}"), "0.0045");
+        // 18.8% deferred at $0.005 a call.
+        let s2 = system2_cost_per_1k(0.188, &r);
+        assert!((s2 - 0.94).abs() < 1e-12, "{s2}");
+        // Kept: 81.2% at 90% accuracy; deferred: 18.8% at System 2's 98%.
+        let c = cost_per_1k_correct(s1, s2, 0.90, 0.812, &r);
+        let effective = 0.812 * 0.90 + 0.188 * 0.98;
+        assert!((c - (s1 + s2) / effective).abs() < 1e-12, "{c}");
+        // Without deferral it is the System 1 cost over the accuracy.
+        assert!((cost_per_1k_correct(s1, 0.0, 0.8, 1.0, &r) - s1 / 0.8).abs() < 1e-12);
+        // 142.5 s of training on the L4.
+        let t = training_cost_usd(142.5, &r);
+        assert!((t - 142.5 / 3600.0 * 0.805).abs() < 1e-12 && format!("{t:.3}") == "0.032");
+    }
+
+    #[test]
+    fn a_finetune_record_reads_its_cost_and_settings_from_the_training_manifest() {
+        let dir = tmp("finetune").with_file_name("artifacts");
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = serde_json::json!({
+            "run_id": "ft_eurobert_0a1b2c3d",
+            "base_model": {"checkpoint_slug": "eurobert", "max_len": 4096},
+            "method": {"mode": "dora", "r": 16},
+            "hyperparameters": {"class_weights": "auto", "epochs": 4, "lr_lora": 2e-4, "seed": 42},
+            "chunking": {"strategy": "head-tail", "max_windows": 4},
+            "environment": {"gpu_name": "NVIDIA L4", "wall_time_secs": 142.5},
+        });
+        std::fs::write(dir.join("training_manifest.json"), manifest.to_string()).unwrap();
+        let rec =
+            LedgerRecord::from_finetune("ft_1", "eurobert+x", &dir, &Rates::default()).unwrap();
+        assert_eq!(
+            (rec.kind.as_str(), rec.run_id.as_str()),
+            ("finetune", "ft_1")
+        );
+        let t = rec.training.unwrap();
+        assert_eq!((t.gpu_name.as_str(), t.wall_secs), ("NVIDIA L4", 142.5));
+        assert!((t.estimated_train_cost_usd - 142.5 / 3600.0 * 0.805).abs() < 1e-12);
+        let c = &rec.config;
+        assert_eq!(
+            (c["method"].as_str(), c["rank"].as_u64()),
+            (Some("dora"), Some(16))
+        );
+        assert_eq!(
+            (c["max_len"].as_u64(), c["chunk_strategy"].as_str()),
+            (Some(4096), Some("head-tail"))
+        );
+        assert_eq!(c["class_weights"], "auto");
+        assert_eq!(c["bundle_run_id"], "ft_eurobert_0a1b2c3d");
+        assert_eq!(rec.artifact_dir.as_deref(), Some(dir.as_path()));
+        assert_eq!(
+            rec.metrics,
+            LedgerMetrics::default(),
+            "no evaluation, no metrics"
+        );
+    }
+
+    #[test]
+    fn records_round_trip_and_a_torn_line_is_skipped() {
+        let path = tmp("round_trip");
+        assert!(read(&path).unwrap().is_empty(), "no ledger yet");
+        let a = rec("a", 0.8, 1.0, 20.0);
+        let b = rec("b", 0.9, 2.0, 30.0);
+        append(&path, &a).unwrap();
+        append(&path, &b).unwrap();
+        let back = read(&path).unwrap();
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[1].run_id, "b");
+        assert_eq!(back[1].metrics, b.metrics);
+        assert_eq!(back[1].cascade, b.cascade);
+
+        // A writer died mid-line: the next append starts a new line, and both readers skip it.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut f, b"{\"run_id\": \"torn").unwrap();
+        assert_eq!(read(&path).unwrap().len(), 2);
+        append(&path, &rec("c", 0.7, 1.0, 10.0)).unwrap();
+        let ids: Vec<String> = read(&path).unwrap().into_iter().map(|r| r.run_id).collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn only_a_final_record_carries_test_metrics() {
+        let path = tmp("test_split");
+        let mut r = rec("a", 0.8, 1.0, 20.0);
+        r.split_eval = "test".into();
+        let e = append(&path, &r).unwrap_err().to_string();
+        assert!(e.contains("climb finalize"), "{e}");
+        r.kind = "climb_final".into();
+        append(&path, &r).unwrap();
+    }
+
+    #[test]
+    fn concurrent_appends_do_not_interleave() {
+        let path = tmp("concurrent");
+        let writers: Vec<_> = (0..4)
+            .map(|w| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for i in 0..25 {
+                        let mut r = rec(&format!("w{w}_{i}"), 0.5, 1.0, 1.0);
+                        // Long lines make a torn or interleaved write likely without the lock.
+                        r.config = serde_json::json!({ "pad": "x".repeat(20_000) });
+                        append(&path, &r).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 100);
+        let back = read(&path).unwrap();
+        assert_eq!(back.len(), 100, "every line is a whole record");
+        for w in 0..4 {
+            let mine: Vec<String> = back
+                .iter()
+                .filter(|r| r.run_id.starts_with(&format!("w{w}_")))
+                .map(|r| r.run_id.clone())
+                .collect();
+            let expected: Vec<String> = (0..25).map(|i| format!("w{w}_{i}")).collect();
+            assert_eq!(mine, expected);
+        }
+    }
+
+    #[test]
+    fn the_pareto_front_drops_dominated_records_and_keeps_ties() {
+        let records = vec![
+            rec("best", 0.9, 1.0, 20.0),
+            rec("tie", 0.9, 1.0, 20.0),
+            rec("dominated", 0.8, 2.0, 30.0),
+            rec("cheaper", 0.7, 0.5, 30.0),
+            rec("faster", 0.6, 3.0, 5.0),
+        ];
+        let mut missing = rec("no_cost", 0.85, 0.0, 10.0);
+        missing.cascade = None;
+        let mut all = records.clone();
+        all.push(missing);
+        let ids: Vec<String> = pareto(&all).into_iter().map(|r| r.run_id).collect();
+        // `no_cost` beats `best` on latency, so it stays: a missing cost is worst, not fatal.
+        assert_eq!(ids, ["best", "tie", "cheaper", "faster", "no_cost"]);
+    }
+
+    #[test]
+    fn sort_puts_the_best_first_and_missing_values_last() {
+        let mut records = vec![
+            rec("mid", 0.8, 2.0, 1.0),
+            rec("low", 0.6, 0.5, 1.0),
+            rec("high", 0.9, 3.0, 1.0),
+        ];
+        records[0].metrics.nll = Some(0.4);
+        records[2].metrics.nll = Some(0.3);
+        let order = |records: &[LedgerRecord]| -> Vec<String> {
+            records.iter().map(|r| r.run_id.clone()).collect()
+        };
+        sort_records(&mut records, BoardSort::Accuracy);
+        assert_eq!(order(&records), ["high", "mid", "low"]);
+        sort_records(&mut records, BoardSort::CostPer1kCorrect);
+        assert_eq!(order(&records), ["low", "mid", "high"]);
+        sort_records(&mut records, BoardSort::Nll);
+        assert_eq!(order(&records), ["high", "mid", "low"]);
+    }
+
+    #[test]
+    fn test_split_finals_come_last_and_stay_out_of_the_front() {
+        let rec = |id: &str, split: &str, acc: f64| {
+            let mut r = LedgerRecord::new("climb", id, "english");
+            r.split_eval = split.into();
+            r.metrics.accuracy = Some(acc);
+            r.cascade = LedgerCascade::keep_all(0.02, acc, &Rates::default());
+            r.metrics.p95_ms = Some(20.0);
+            r
+        };
+        let rows = |pareto| {
+            let records = vec![
+                rec("final", "test", 0.99),
+                rec("a", "val", 0.8),
+                rec("b", "val", 0.9),
+            ];
+            let ids: Vec<String> = board_rows(records, BoardSort::Accuracy, pareto)
+                .into_iter()
+                .map(|r| r.run_id)
+                .collect();
+            ids
+        };
+        assert_eq!(rows(false), ["b", "a", "final"]);
+        assert_eq!(rows(true), ["b", "final"]);
+    }
+
+    #[test]
+    fn the_markdown_board_is_a_table() {
+        let mut r = rec("ft_a", 0.874, 0.994, 27.1);
+        r.metrics.macro_f1 = Some(0.851);
+        let md = board_markdown(&[r, LedgerRecord::new("probe", "p1", "english")]);
+        let lines: Vec<&str> = md.lines().collect();
+        assert_eq!(lines.len(), 4, "{md}");
+        assert!(
+            lines[0].starts_with("| Run ") && lines[0].ends_with(" |"),
+            "{md}"
+        );
+        assert!(lines[1].starts_with("| --- |"), "{md}");
+        let cells = |l: &str| l.matches('|').count();
+        assert!(lines.iter().all(|l| cells(l) == cells(lines[0])), "{md}");
+        assert!(
+            lines[2].contains("| ft_a |") && lines[2].contains("87.4%"),
+            "{md}"
+        );
+        assert!(lines[2].contains("$0.9940"), "{md}");
+        assert!(
+            lines[3].contains("| p1 | probe |") && lines[3].contains("| - |"),
+            "{md}"
+        );
+    }
+}

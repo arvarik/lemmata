@@ -710,6 +710,92 @@ fn test_classify_receipts_append_and_verify() {
     assert_eq!(report["chain_intact"], true);
 }
 
+/// `ensemble --export-ensemble` writes an ensemble file, and `--ensemble` scores with it wherever
+/// one model scores.
+#[test]
+fn ensemble_file_scores_wherever_one_model_does() {
+    let bin = env!("CARGO_BIN_EXE_lemmata");
+    let dir = std::env::temp_dir().join(format!("lemmata_ens_file_{}", std::process::id()));
+    let (ens, policy) = (dir.join("ens.json"), dir.join("policy.json"));
+    let (e, p) = (ens.to_str().unwrap(), policy.to_str().unwrap());
+    let run = |args: &[&str]| {
+        Command::new(bin)
+            .env("LEMMATA_BACKEND", "mock")
+            .env("LEMMATA_CACHE_DIR", dir.join("cache"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| {
+        let out = run(args);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        (out.stdout, stderr)
+    };
+
+    // Without inputs to pool, `--export-ensemble` writes the file and stops.
+    let members = ["ensemble", "-c", "english,deberta-v3", "-w", "0.7,0.3"];
+    ok(&[&members[..], &["--export-ensemble", e]].concat());
+    let file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ens).unwrap()).unwrap();
+    assert_eq!(file["version"], 1);
+    assert_eq!(
+        file["members"],
+        serde_json::json!(["english", "deberta-v3"])
+    );
+    assert_eq!(file["weights"], serde_json::json!([0.7, 0.3]));
+    assert!(file.get("fit").is_none());
+
+    let data = [
+        "-f",
+        "data/system1_golden_benchmark.jsonl",
+        "-s",
+        "schema/system1_benchmark_questions.json",
+    ];
+    let with_data = |args: &[&str]| ok(&[args, &data[..]].concat());
+    let (stdout, _) = with_data(&["classify", "--ensemble", e, "--format", "json", "--cache"]);
+    let decisions: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+    let model = decisions[0][1]["model"].as_str().unwrap().to_string();
+    assert!(model.starts_with("mock:ensemble:"), "{model}");
+    with_data(&["test", "--ensemble", e, "--json"]);
+    let (stdout, _) = with_data(&[
+        "report",
+        "--ensemble",
+        e,
+        "-i",
+        "1",
+        "-w",
+        "0",
+        "--format",
+        "json",
+    ]);
+    let report: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(report["checkpoint"].as_str(), model.strip_prefix("mock:"));
+
+    // A deferral policy fitted on the ensemble names it, and `defer run --ensemble` accepts it.
+    let fit = ["defer", "fit", "--ensemble", e, "--target-accuracy", "0.2"];
+    let val = ["--val-data", data[1], "-s", data[3], "--export-policy", p];
+    ok(&[&fit[..], &val[..]].concat());
+    let fitted: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&policy).unwrap()).unwrap();
+    assert_eq!(fitted["checkpoint"].as_str(), model.strip_prefix("mock:"));
+    let (_, stderr) = with_data(&["defer", "run", "--ensemble", e, "--policy", p]);
+    assert!(!stderr.contains("was fitted for"), "{stderr}");
+
+    // An ensemble candidate's members are served as they were trained, not by experiment's flags.
+    let flagged = run(&[
+        &["experiment", "--candidate", e, "--multi-label"][..],
+        &data[..],
+    ]
+    .concat());
+    assert!(String::from_utf8_lossy(&flagged.stderr).contains("served as they were trained"));
+
+    // `--ensemble` takes the place of `-c` and `--adapter`.
+    let both = run(&["classify", "--ensemble", e, "-c", "english", "Refund me"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!both.status.success());
+}
+
 #[test]
 fn ensemble_takes_model_specs_like_compare() {
     let bin = env!("CARGO_BIN_EXE_lemmata");

@@ -1533,6 +1533,26 @@ fn finetune_prepare_writes_direct_heads_hf_bases_and_long_context_options() {
     assert_eq!(hp["focal_gamma"], 1.5);
     assert_eq!(hp["grad_checkpointing"], "on");
 
+    // The run id covers every setting that changes the model: one id per configuration.
+    let id = |out: &str, change: &dyn Fn(&mut PrepareOptions)| {
+        let mut o = opts(out);
+        change(&mut o);
+        manifest(&o)["run_id"].as_str().unwrap().to_string()
+    };
+    assert_eq!(id("id_same", &|_| {}), bm["run_id"].as_str().unwrap());
+    let ids: std::collections::BTreeSet<String> = [
+        bm["run_id"].as_str().unwrap().to_string(),
+        id("id_rank", &|o| o.rank = 8),
+        id("id_lr", &|o| o.lr = Some(1e-4)),
+        id("id_epochs", &|o| o.epochs = 2),
+        id("id_len", &|o| o.max_len = Some(512)),
+        id("id_chunk", &|o| o.chunk_strategy = ChunkStrategy::HeadTail),
+        id("id_windows", &|o| o.max_windows = 3),
+        id("id_weights", &|o| o.class_weights = "none".into()),
+    ]
+    .into();
+    assert_eq!(ids.len(), 8, "{ids:?}");
+
     // train.py accepts the bundle, class weights included.
     let bundle_dir = hf_opts.out_dir.join("bundle");
     let dry = Command::new("python3")
