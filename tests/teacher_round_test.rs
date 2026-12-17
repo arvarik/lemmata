@@ -493,3 +493,95 @@ fn tier_2_distills_the_teacher_rows_and_never_trains_on_test() {
         "{rounds:?}"
     );
 }
+
+/// Answers each item by its id at $0.01, logging the ids it reads and what it bills; with a
+/// `fail_after` file holding n, it exits 1 after n answers, as a provider error would.
+const FLAKY_TEACHER: &str = r#"import json, os, sys
+fail_after = int(open("fail_after").read()) if os.path.exists("fail_after") else None
+answered = 0
+for line in sys.stdin:
+    q = json.loads(line)
+    with open("asked.txt", "a") as log:
+        log.write(q["id"] + "\n")
+    label = q["id"].rsplit("_", 1)[1]
+    print(json.dumps({"id": q["id"], "ground_truth": {"topic": label}, "cost_usd": 0.01}), flush=True)
+    with open("billed.txt", "a") as bill:
+        bill.write("0.01\n")
+    answered += 1
+    if fail_after is not None and answered >= fail_after:
+        sys.exit(1)
+"#;
+
+#[test]
+fn a_failed_labelling_attempt_is_reused_and_counted_against_the_budget() {
+    if !ready() {
+        return;
+    }
+    let dir = fixture("flaky");
+    std::fs::write(dir.join("flaky.py"), FLAKY_TEACHER).unwrap();
+    let run = || {
+        lemmata(
+            &dir,
+            &[
+                "teacher",
+                "round",
+                "--unlabeled",
+                "pool.jsonl",
+                "--split-dir",
+                "splits",
+                "--schema",
+                "schema.json",
+                "-c",
+                "english",
+                "--teacher-cmd",
+                "python3 flaky.py",
+                "--max-queries-per-round",
+                "10",
+                "--max-teacher-usd",
+                "0.10",
+                "--out",
+                "flywheel",
+            ],
+        )
+    };
+    let lines = |file: &str| -> Vec<String> {
+        std::fs::read_to_string(dir.join(file))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+
+    // The teacher fails after 4 paid answers, and so does the round.
+    std::fs::write(dir.join("fail_after"), "4").unwrap();
+    let out = run();
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let first = lines("asked.txt");
+    assert_eq!(first.len(), 4);
+
+    // Rerun with the teacher fixed: the 4 answers are reused, only the other 6 items are asked,
+    // and the round's spend over both attempts stays within --max-teacher-usd.
+    std::fs::remove_file(dir.join("fail_after")).unwrap();
+    ok(&run());
+    let second = lines("asked.txt")[first.len()..].to_vec();
+    assert_eq!(second.len(), 6, "{second:?}");
+    assert!(
+        second.iter().all(|id| !first.contains(id)),
+        "{first:?} {second:?}"
+    );
+    let billed: f64 = lines("billed.txt")
+        .iter()
+        .map(|c| c.parse::<f64>().unwrap())
+        .sum();
+    assert!(billed <= 0.10 + 1e-9, "billed {billed}");
+    let r1 = read_json(&dir.join("flywheel/round_1/round.json"));
+    assert!(
+        (r1["teacher_cost_usd"].as_f64().unwrap() - billed).abs() < 1e-9,
+        "{r1}"
+    );
+    assert_eq!(r1["teacher_rows"], 10, "{r1}");
+}

@@ -6,11 +6,15 @@
 //! The teacher is a child process that reads queue lines (spec §3) on stdin and writes one answer
 //! line per item on stdout: any `--teacher-cmd`, or the embedded `teacher.py` for
 //! `--teacher <provider>:<model>`. lemmata itself makes no network calls.
+//!
+//! Every answer is appended to a journal next to the output the moment it arrives, so a rerun
+//! after a failure or a crash reuses what was paid for, and counts it against the budget.
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -68,6 +72,12 @@ impl Teacher {
             },
             Self::Cmd(cmd) => format!("teacher:cmd:{}", short_hash(cmd)),
         }
+    }
+
+    /// The first line of an answer journal: who answers, under which prompt.
+    fn journal_header(&self, schema: &Value) -> String {
+        json!({"teacher": self.label_source(), "prompt_sha256": self.prompt_hash(schema)})
+            .to_string()
     }
 
     /// What decides the answers besides the items: the schema, plus teacher.py and its sample
@@ -167,7 +177,8 @@ pub struct LabelOptions {
     pub min_teacher_val_acc: Option<f64>,
     /// Written to each row's `metadata.teacher_round`.
     pub round: u32,
-    /// Labelled rows. `<stem>.rejected.jsonl` and `<stem>.summary.json` go next to it.
+    /// Labelled rows. `<stem>.rejected.jsonl`, `<stem>.summary.json`, and the answer journals
+    /// `<stem>.answers.jsonl` and `<stem>.audit_answers.jsonl` go next to it.
     pub output: PathBuf,
     /// Where audit results are kept, keyed by teacher, prompt hash, and sample (the CLI uses
     /// `runs/teacher/audit`).
@@ -179,6 +190,7 @@ pub struct LabelOptions {
 pub struct LabelSummary {
     /// The rows' `label_source`.
     pub teacher: String,
+    /// Items sent to the teacher over every attempt at this output.
     pub items_sent: usize,
     pub accepted: usize,
     /// Rows in `<stem>.rejected.jsonl`.
@@ -186,7 +198,9 @@ pub struct LabelSummary {
     pub rejected: usize,
     /// Rejected rows per reason (a row with two reasons counts under both).
     pub rejected_by_reason: BTreeMap<String, usize>,
-    /// What this run spent: the labelling, plus the val audit unless it came from the cache.
+    /// What the answers cost over every attempt at this output (a rerun reuses the answers in
+    /// its journals, never buying them twice), plus the val audit unless another output paid
+    /// for it (the cache).
     pub cost_usd: f64,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -285,8 +299,13 @@ pub fn run(opts: &LabelOptions) -> Result<LabelSummary> {
     }
 
     let budget = opts.max_teacher_usd.map(|b| b - summary.cost_usd);
-    let lines: Vec<&str> = queue.iter().map(|q| q.line.as_str()).collect();
-    let asked = ask(&opts.teacher, &lines, budget)?;
+    let items: Vec<(&str, &str)> = queue
+        .iter()
+        .map(|q| (q.id.as_str(), q.line.as_str()))
+        .collect();
+    let journal = opts.output.with_extension("answers.jsonl");
+    let header = opts.teacher.journal_header(&schema);
+    let asked = ask(&opts.teacher, &items, budget, &journal, &header)?;
     add_spend(&mut summary, &asked);
     summary.items_sent = asked.sent;
     let ids: Vec<&str> = queue.iter().map(|q| q.id.as_str()).collect();
@@ -411,7 +430,10 @@ fn audit(
         .as_bytes(),
     );
     let cache = opts.audit_cache_dir.join(format!("{}.json", &key[..16]));
-    if let Ok(text) = std::fs::read_to_string(&cache)
+    // An earlier attempt at this output paid for its audit answers here: reuse and count them.
+    let journal = opts.output.with_extension("audit_answers.jsonl");
+    if !journal.exists()
+        && let Ok(text) = std::fs::read_to_string(&cache)
         && let Ok(mut cached) = serde_json::from_str::<AuditSummary>(&text)
     {
         cached.cached = true;
@@ -427,8 +449,19 @@ fn audit(
             .to_string()
         })
         .collect();
-    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let asked = ask(&opts.teacher, &lines, opts.max_teacher_usd)?;
+    let items: Vec<(&str, &str)> = sample
+        .iter()
+        .zip(&lines)
+        .map(|(item, line)| (item.id.as_str(), line.as_str()))
+        .collect();
+    let header = opts.teacher.journal_header(schema);
+    let asked = ask(
+        &opts.teacher,
+        &items,
+        opts.max_teacher_usd,
+        &journal,
+        &header,
+    )?;
     add_spend(summary, &asked);
     if let Some(failure) = asked.failure {
         bail!("The val audit failed: {failure}");
@@ -554,21 +587,91 @@ struct Asked {
     failure: Option<String>,
 }
 
+impl Asked {
+    /// Keep `line`, and count the cost and tokens it reports.
+    fn tally(&mut self, line: String) {
+        if let Ok(answer) = serde_json::from_str::<Value>(&line) {
+            let number = |k: &str| answer.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+            // A negative cost must not buy budget back.
+            self.cost_usd += number("cost_usd").max(0.0);
+            self.input_tokens += number("input_tokens").max(0.0) as u64;
+            self.output_tokens += number("output_tokens").max(0.0) as u64;
+        }
+        self.answers.push(line);
+    }
+}
+
 fn add_spend(summary: &mut LabelSummary, asked: &Asked) {
     summary.cost_usd += asked.cost_usd;
     summary.input_tokens += asked.input_tokens;
     summary.output_tokens += asked.output_tokens;
 }
 
-/// Stream `lines` to the teacher from a writer thread and read its answers. Once their reported
-/// cost passes `budget`, stop feeding, kill the teacher (its whole process group), and keep what
-/// arrived. Items the teacher was already working on can still be paid for, so the budget can
-/// be overshot by the items in flight.
-fn ask(teacher: &Teacher, lines: &[&str], budget: Option<f64>) -> Result<Asked> {
+/// Ask the teacher about the `(id, line)` items that `journal` holds no answer for, and append
+/// each answer to `journal` the moment it arrives, so whatever stops this run, an answer is paid
+/// for once and its cost is never lost. A new journal starts with `header`; one with another
+/// header holds another teacher's answers, and is refused. Returns the journal's earlier answers
+/// and the new ones.
+///
+/// The lines stream from a writer thread. Once the answers' reported cost passes `budget`, stop
+/// feeding, kill the teacher (its whole process group), and keep what arrived. Items the teacher
+/// was already working on can still be paid for, so the budget can be overshot by the items in
+/// flight.
+fn ask(
+    teacher: &Teacher,
+    items: &[(&str, &str)],
+    budget: Option<f64>,
+    journal: &Path,
+    header: &str,
+) -> Result<Asked> {
     let mut asked = Asked::default();
-    if lines.is_empty() || budget.is_some_and(|b| b <= 0.0) {
+    match std::fs::read_to_string(journal) {
+        Ok(text) => {
+            let mut lines = text.lines();
+            if lines.next() != Some(header) {
+                bail!(
+                    "{} holds answers already paid for, from another teacher, teacher script, or schema. Move it away to ask again",
+                    journal.display()
+                );
+            }
+            for line in lines.filter(|l| !l.trim().is_empty()) {
+                asked.tally(line.to_string());
+            }
+            asked.sent = asked.answers.len();
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(dir) = journal.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(journal, format!("{header}\n"))
+                .with_context(|| format!("Cannot write {}", journal.display()))?;
+        }
+        Err(e) => return Err(e).with_context(|| format!("Cannot read {}", journal.display())),
+    }
+    let answered: HashSet<String> = asked
+        .answers
+        .iter()
+        .filter_map(|line| {
+            let answer: Value = serde_json::from_str(line).ok()?;
+            Some(answer.get("id")?.as_str()?.to_string())
+        })
+        .collect();
+    let input: Vec<String> = items
+        .iter()
+        .filter(|(id, _)| !answered.contains(*id))
+        .map(|(_, line)| format!("{line}\n"))
+        .collect();
+    if input.is_empty() {
         return Ok(asked);
     }
+    if budget.is_some_and(|b| asked.cost_usd >= b) {
+        asked.stopped = true;
+        return Ok(asked);
+    }
+    let mut record = OpenOptions::new()
+        .append(true)
+        .open(journal)
+        .with_context(|| format!("Cannot write {}", journal.display()))?;
     let mut cmd = teacher.command()?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -586,7 +689,6 @@ fn ask(teacher: &Teacher, lines: &[&str], budget: Option<f64>) -> Result<Asked> 
     let stop = Arc::new(AtomicBool::new(false));
     let sent = Arc::new(AtomicUsize::new(0));
     let mut stdin = child.stdin.take().expect("stdin is piped");
-    let input: Vec<String> = lines.iter().map(|l| format!("{l}\n")).collect();
     let writer = {
         let (stop, sent) = (stop.clone(), sent.clone());
         // Dropping stdin at the end closes the pipe, which ends the teacher's input.
@@ -607,14 +709,13 @@ fn ask(teacher: &Teacher, lines: &[&str], budget: Option<f64>) -> Result<Asked> 
         if line.is_empty() {
             continue;
         }
-        if let Ok(answer) = serde_json::from_str::<Value>(&line) {
-            let number = |k: &str| answer.get(k).and_then(Value::as_f64).unwrap_or(0.0);
-            // A negative cost must not buy budget back.
-            asked.cost_usd += number("cost_usd").max(0.0);
-            asked.input_tokens += number("input_tokens").max(0.0) as u64;
-            asked.output_tokens += number("output_tokens").max(0.0) as u64;
+        if let Err(e) = record.write_all(format!("{line}\n").as_bytes()) {
+            kill(&mut child);
+            let _ = child.wait();
+            return Err(e)
+                .with_context(|| format!("Cannot record an answer in {}", journal.display()));
         }
-        asked.answers.push(line);
+        asked.tally(line);
         if budget.is_some_and(|b| asked.cost_usd > b) {
             asked.stopped = true;
             stop.store(true, Ordering::Relaxed);
@@ -624,7 +725,7 @@ fn ask(teacher: &Teacher, lines: &[&str], budget: Option<f64>) -> Result<Asked> 
     }
     let status = child.wait()?;
     let _ = writer.join();
-    asked.sent = sent.load(Ordering::Relaxed);
+    asked.sent += sent.load(Ordering::Relaxed);
     if !asked.stopped && !status.success() {
         asked.failure = Some(format!("The teacher exited with {status}"));
     }

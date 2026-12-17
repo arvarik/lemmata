@@ -2699,7 +2699,7 @@ pub struct TeacherRoundArgs {
     #[arg(long)]
     pub cpu: bool,
 
-    /// Flywheel directory: `round_<k>/` per round, with `round.json` once the round is done
+    /// Flywheel directory: `round_<k>/` per round, with the round's progress in `round.json`
     #[arg(long)]
     pub out: PathBuf,
 
@@ -2851,7 +2851,8 @@ pub struct TeacherLabelArgs {
     #[arg(long, default_value_t = 1)]
     pub round: u32,
 
-    /// Labelled rows (JSONL). `<name>.rejected.jsonl` and `<name>.summary.json` go next to it
+    /// Labelled rows (JSONL). `<name>.rejected.jsonl`, `<name>.summary.json`, and
+    /// `<name>.answers.jsonl` (every answer as it arrived, which a rerun reuses) go next to it
     #[arg(short, long)]
     pub output: PathBuf,
 

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::label::{self, LabelOptions};
-use super::select::{self, NEAR_DUP_THRESHOLD, SelectOptions};
+use super::select::{self, NEAR_DUP_THRESHOLD, SelectOptions, SelectSummary};
 use crate::cli::{TeacherRoundArgs, Tier};
 use crate::datasource::DataItem;
 use crate::engine::cascade::DeferFit;
@@ -242,28 +242,34 @@ impl Flywheel<'_> {
                     println!("⏹  The teacher budget is spent: ${spent:.4} of ${max}");
                     return Ok(ControlFlow::Continue(None));
                 }
-                // 1. Select, leaving out the rows queued in earlier rounds.
+                // 1. Select, leaving out the rows queued in earlier rounds. The queue of an
+                // earlier attempt at this round is kept, so label reuses its answers item for item.
                 let queue = dir.join("queue.jsonl");
-                let selected = select::run(&SelectOptions {
-                    unlabeled: a.unlabeled.clone(),
-                    split_dir: a.split_dir.clone(),
-                    schema: a.schema.clone(),
-                    model: ModelSpec::resolve(&prev.system.model, None)?,
-                    probe: prev.system.probe.clone(),
-                    policy: prev.system.policy.clone(),
-                    conformal: None,
-                    ensemble: None,
-                    ood: None,
-                    max_queries: a.max_queries_per_round,
-                    near_dup_threshold: NEAR_DUP_THRESHOLD,
-                    exclude: (1..k).map(|j| self.dir(j).join("queue.jsonl")).collect(),
-                    output: queue.clone(),
-                })?;
+                let selected = match std::fs::read_to_string(queue.with_extension("summary.json")) {
+                    Ok(text) => serde_json::from_str::<SelectSummary>(&text)?,
+                    Err(_) => select::run(&SelectOptions {
+                        unlabeled: a.unlabeled.clone(),
+                        split_dir: a.split_dir.clone(),
+                        schema: a.schema.clone(),
+                        model: ModelSpec::resolve(&prev.system.model, None)?,
+                        probe: prev.system.probe.clone(),
+                        policy: prev.system.policy.clone(),
+                        conformal: None,
+                        ensemble: None,
+                        ood: None,
+                        max_queries: a.max_queries_per_round,
+                        near_dup_threshold: NEAR_DUP_THRESHOLD,
+                        exclude: (1..k).map(|j| self.dir(j).join("queue.jsonl")).collect(),
+                        output: queue.clone(),
+                    })?,
+                };
                 if selected.queued == 0 {
                     println!("⏹  Round {k}: no pool row is left to queue");
                     return Ok(ControlFlow::Continue(None));
                 }
-                // 2. Label. The val audit runs once: later rounds read its cached result.
+                // 2. Label. The val audit runs once: later rounds read its cached result. Label
+                // reuses and counts the answers an earlier attempt at this round paid for, so the
+                // budget left is what earlier rounds did not spend.
                 let labelled = label::run(&LabelOptions {
                     queue: queue.clone(),
                     schema: a.schema.clone(),
