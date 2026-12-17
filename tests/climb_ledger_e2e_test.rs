@@ -104,6 +104,16 @@ fn ledger(path: &Path) -> Vec<Value> {
         .collect()
 }
 
+fn lemmata_env(cwd: &Path, args: &[&str], var: &str, value: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_lemmata"))
+        .env("LEMMATA_BACKEND", "mock")
+        .env(var, value)
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
 fn close(v: &Value, expected: f64) -> bool {
     v.as_f64().is_some_and(|x| (x - expected).abs() < 1e-9)
 }
@@ -362,6 +372,8 @@ fn climb_runs_resumes_stops_at_the_budget_and_finalizes_once() {
     );
     let md = String::from_utf8_lossy(&board.stdout);
     assert!(board.status.success() && md.starts_with("| Run |"), "{md}");
+    // What the workspace has spent on training so far.
+    assert!(md.contains("Training spend: $0.00 on 0 fine-tunes"), "{md}");
 
     // A paired comparison of the two baselines on val.
     let out = ok(&lemmata(
@@ -430,6 +442,18 @@ fn climb_runs_resumes_stops_at_the_budget_and_finalizes_once() {
     );
     assert!(last["metrics"]["accuracy"].is_number(), "{last}");
     refused(&finalize(&[]), "--force");
+    // Nor by naming another run: this test split has been looked at once.
+    let other = ids
+        .iter()
+        .find(|id| last["parent_run_id"] != id.as_str())
+        .unwrap();
+    refused(&finalize(&["--run", other]), "--force");
+    // A final is a score, not a model to score again.
+    let final_id = last["run_id"].as_str().unwrap().to_string();
+    refused(
+        &finalize(&["--run", &final_id, "--force"]),
+        "a climb or fine-tune run",
+    );
     ok(&finalize(&["--force"]));
     let finals: Vec<Value> = ledger(&ledger_path)
         .into_iter()
@@ -700,4 +724,140 @@ fn climb_pools_the_best_two_into_an_ensemble_scored_on_val() {
         .collect();
     assert_eq!(finals.len(), 1, "{fin}");
     assert_eq!(finals[0]["model_spec"], r["model_spec"], "{fin}");
+}
+
+#[test]
+fn climb_prices_gpu_time_at_the_rate_the_user_gives() {
+    let dir = workdir("rates");
+    let s = splits(&dir);
+    let schema = repo(SCHEMA);
+    let (sd, sc) = (s.to_str().unwrap(), schema.to_str().unwrap());
+    // init writes the rate the ledger hooks read from the environment.
+    let new_plan = dir.join("init.json");
+    let init = [
+        "climb",
+        "init",
+        "--split-dir",
+        sd,
+        "--schema",
+        sc,
+        "--candidate",
+        "english",
+        "--out",
+        new_plan.to_str().unwrap(),
+    ];
+    ok(&lemmata_env(&dir, &init, "LEMMATA_GPU_HOURLY_USD", "32.77"));
+    let written: Value =
+        serde_json::from_str(&std::fs::read_to_string(&new_plan).unwrap()).unwrap();
+    assert_eq!(written["rates"]["gpu_hourly_usd"], 32.77);
+
+    // A plan priced at $0.10 an hour, run at the user's $0.805: an unseen fine-tune's GPU hour
+    // no longer fits a $0.50 budget.
+    let stages = serde_json::json!([{"name": "ft", "candidates": [
+        {"id": "eurobert_tp512", "finetune": {"checkpoint": "eurobert", "max_len": 512}}]}]);
+    let cheap = write_plan(&dir.join("cheap.json"), &dir, rates(0.1), stages.clone());
+    let budget = ["climb", "run", "--plan", &cheap, "--budget-usd", "0.5"];
+    let flag = [&budget[..], &["--gpu-hourly-usd", "0.805"]].concat();
+    let out = ok(&lemmata(&dir, &flag));
+    assert!(out.contains("Stopped before eurobert_tp512"), "{out}");
+    let out = ok(&lemmata_env(
+        &dir,
+        &budget,
+        "LEMMATA_GPU_HOURLY_USD",
+        "0.805",
+    ));
+    assert!(out.contains("Stopped before eurobert_tp512"), "{out}");
+
+    // Rates under which a budget can never trip, or a cascade cannot be priced, are refused.
+    let bad_accuracy = serde_json::json!({"gpu_hourly_usd": 0.805, "system2_cost_per_call_usd": 0.005, "system2_accuracy": 1.5});
+    for bad in [rates(0.0), rates(-1.0), bad_accuracy] {
+        let p = write_plan(&dir.join("bad.json"), &dir, bad, stages.clone());
+        refused(
+            &lemmata(&dir, &["climb", "run", "--plan", &p]),
+            "gpu_hourly_usd",
+        );
+    }
+    refused(
+        &lemmata(&dir, &[&budget[..], &["--gpu-hourly-usd", "0"]].concat()),
+        "gpu_hourly_usd",
+    );
+}
+
+#[test]
+fn a_failed_candidate_is_reported_and_the_climb_goes_on() {
+    let dir = workdir("failed");
+    splits(&dir);
+    let ledger_path = dir.join("runs/ledger.jsonl");
+    // A model that does not exist is refused before anything runs.
+    let typo = write_plan(
+        &dir.join("typo.json"),
+        &dir,
+        rates(0.805),
+        serde_json::json!([{"name": "b", "candidates": [
+            {"id": "zs_english", "eval": "english"}, {"id": "zs_typo", "eval": "./no-such-model"}]}]),
+    );
+    refused(
+        &lemmata(&dir, &["climb", "run", "--plan", &typo]),
+        "no-such-model",
+    );
+    assert!(!ledger_path.exists());
+
+    // One that fails as it runs (an ensemble file this lemmata cannot read) is reported, the
+    // climb goes on, and --resume tries it again.
+    std::fs::write(
+        dir.join("bad_ens.json"),
+        r#"{"version": 2, "members": ["english"], "member_ids": ["x"], "weights": [1.0]}"#,
+    )
+    .unwrap();
+    let plan = write_plan(
+        &dir.join("climb.json"),
+        &dir,
+        rates(0.805),
+        serde_json::json!([{"name": "b", "candidates": [
+            {"id": "zs_english", "eval": "english"},
+            {"id": "zs_bad", "eval": "bad_ens.json"},
+            {"id": "zs_deberta", "eval": "deberta-v3"}]}]),
+    );
+    refused(&lemmata(&dir, &["climb", "run", "--plan", &plan]), "zs_bad");
+    let ids: Vec<String> = ledger(&ledger_path)
+        .iter()
+        .map(|r| r["run_id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        ids.len() == 2 && ids[0].starts_with("zs_english_") && ids[1].starts_with("zs_deberta_"),
+        "{ids:?}"
+    );
+    refused(
+        &lemmata(&dir, &["climb", "run", "--plan", &plan, "--resume"]),
+        "zs_bad",
+    );
+    assert_eq!(ledger(&ledger_path).len(), 2);
+}
+
+#[test]
+fn resume_reruns_what_another_max_len_or_item_transform_changes() {
+    let dir = workdir("inputs");
+    splits(&dir);
+    let ledger_path = dir.join("runs/ledger.jsonl");
+    let plan = write_plan(
+        &dir.join("climb.json"),
+        &dir,
+        rates(0.805),
+        serde_json::json!([{"name": "b", "candidates": [{"id": "zs_english", "eval": "english"}]}]),
+    );
+    let run = ["climb", "run", "--plan", &plan, "--resume"];
+    ok(&lemmata(&dir, &run));
+    ok(&lemmata(&dir, &run));
+    assert_eq!(ledger(&ledger_path).len(), 1);
+    // The model reads another length, or another text: a new result, not one to skip.
+    ok(&lemmata(
+        &dir,
+        &[&["--max-len", "256"][..], &run[..]].concat(),
+    ));
+    assert_eq!(ledger(&ledger_path).len(), 2);
+    ok(&lemmata(
+        &dir,
+        &[&["--trajectory-format", "turns"][..], &run[..]].concat(),
+    ));
+    assert_eq!(ledger(&ledger_path).len(), 3);
 }

@@ -1262,7 +1262,9 @@ impl PairedExperimentRunner {
             )
         };
         let provenance = match candidate.classifier.config().ensemble.as_deref() {
-            Some(ensemble) => ensemble_provenance(ensemble, check)?,
+            Some(ensemble) => {
+                ensemble_provenance(ensemble, check, test_path, config.allow_leakage)?
+            }
             None => {
                 let cand_spec = candidate.classifier.config().model_spec();
                 let inferred_art_dir = cand_spec
@@ -1867,6 +1869,8 @@ impl PairedExperimentRunner {
 fn ensemble_provenance(
     ensemble: &ConsensusEngine,
     check: impl Fn(&ModelSpec, Option<&Path>) -> Result<ProvenanceAuditReport>,
+    test_path: Option<&Path>,
+    allow_leakage: bool,
 ) -> Result<ProvenanceAuditReport> {
     let mut merged: Option<ProvenanceAuditReport> = None;
     for (spec, name) in ensemble.members().iter().zip(ensemble.member_names()) {
@@ -1895,7 +1899,17 @@ fn ensemble_provenance(
             }
         });
     }
-    merged.context("The ensemble candidate has no members")
+    let mut merged = merged.context("The ensemble candidate has no members")?;
+    // The weights are part of the system: fit on the test file, they were tuned on it.
+    if let Some(path) = test_path
+        && let Some(why) = ensemble.fit_leakage(&file_sha256_hex(path)?, allow_leakage)?
+    {
+        merged.verified = false;
+        merged.leakage_detected = true;
+        merged.leakage_overridden = true;
+        merged.warnings.push(format!("LEAKAGE OVERRIDDEN: {why}"));
+    }
+    Ok(merged)
 }
 
 type DecisionStream = Vec<(String, DecisionResult)>;

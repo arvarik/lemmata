@@ -174,6 +174,34 @@ fn model_name(config: &ClassifierConfig) -> String {
 }
 
 /// `-c` and `--adapter` as one spec string, the form the ledger records.
+/// The leakage guard over what a command scores with: each model's training inputs, and an
+/// ensemble's weight fit.
+fn guard_leakage(
+    members: &[ModelSpec],
+    cfg: &ClassifierConfig,
+    file: Option<&std::path::Path>,
+    items: &[DataItem],
+    questions: &std::collections::BTreeMap<String, lemmata::model::Question>,
+    allow_leakage: bool,
+) -> Result<()> {
+    for spec in members {
+        lemmata::finetune::guard_eval_against_training_leakage(
+            spec,
+            file,
+            items,
+            questions,
+            allow_leakage,
+        )?;
+    }
+    if let (Some(ensemble), Some(file)) = (cfg.ensemble.as_deref(), file)
+        && let Some(why) =
+            ensemble.fit_leakage(&lemmata::engine::file_sha256_hex(file)?, allow_leakage)?
+    {
+        eprintln!("⚠️  LEAKAGE OVERRIDDEN: {why}");
+    }
+    Ok(())
+}
+
 fn spec_arg(checkpoint: &str, adapter: Option<&std::path::Path>) -> String {
     match adapter {
         Some(dir) => format!("{checkpoint}+{}", dir.display()),
@@ -809,15 +837,14 @@ fn handle_test(args: TestArgs) -> Result<()> {
         return Ok(());
     }
 
-    for spec in &members {
-        lemmata::finetune::guard_eval_against_training_leakage(
-            spec,
-            args.file.as_deref(),
-            &items,
-            &questions,
-            args.allow_leakage,
-        )?;
-    }
+    guard_leakage(
+        &members,
+        &cfg,
+        args.file.as_deref(),
+        &items,
+        &questions,
+        args.allow_leakage,
+    )?;
 
     let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
     cfg.hypothesis_template = args.hypothesis_template.clone();
@@ -1906,7 +1933,10 @@ fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
         system2_cost_per_call_usd: args.system2_cost,
         ..Rates::default()
     };
-    let spec_str = spec_arg(&args.checkpoint, args.adapter.as_deref());
+    let spec_str = match &args.ensemble {
+        Some(file) => file.display().to_string(),
+        None => spec_arg(&args.checkpoint, args.adapter.as_deref()),
+    };
     if let Some(rec) = LedgerRecord::from_defer(&fit, &spec_str, &rates) {
         record_run(&args.ledger, &scored_on(rec, &args.val_data)?);
     }
@@ -2511,15 +2541,14 @@ fn handle_report(args: ReportArgs) -> Result<()> {
         return Ok(());
     }
 
-    for spec in &members {
-        lemmata::finetune::guard_eval_against_training_leakage(
-            spec,
-            args.file.as_deref(),
-            &items,
-            &questions,
-            args.allow_leakage,
-        )?;
-    }
+    guard_leakage(
+        &members,
+        &cfg,
+        args.file.as_deref(),
+        &items,
+        &questions,
+        args.allow_leakage,
+    )?;
 
     let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
     cfg.escalate_threshold = args.escalate_threshold;
@@ -3054,6 +3083,7 @@ fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
             out,
             candidates,
             force,
+            gpu_hourly_usd,
         } => {
             let opts = climb::InitOptions {
                 split_dir,
@@ -3061,6 +3091,7 @@ fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
                 out,
                 candidates,
                 force,
+                gpu_hourly_usd,
             };
             println!("{}", climb::init(&opts)?);
             println!(
@@ -3075,6 +3106,7 @@ fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
             resume,
             cpu,
             smoke_test,
+            gpu_hourly_usd,
         } => {
             let opts = climb::RunOptions {
                 plan,
@@ -3083,6 +3115,7 @@ fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
                 resume,
                 cpu,
                 smoke_test,
+                gpu_hourly_usd,
             };
             match climb::run(&opts)? {
                 climb::ClimbOutcome::Done => println!(
@@ -3105,11 +3138,13 @@ fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
             plan,
         } => {
             use lemmata::engine::ledger as l;
-            let records = l::board_rows(l::read(&ledger)?, sort, pareto);
+            let all = l::read(&ledger)?;
+            let spend = l::training_spend(&all);
+            let records = l::board_rows(all, sort, pareto);
             match format {
                 ExperimentFormat::Json => println!("{}", serde_json::to_string_pretty(&records)?),
-                ExperimentFormat::Md => print!("{}", l::board_markdown(&records)),
-                ExperimentFormat::Table => println!("{}", l::board_table(&records)),
+                ExperimentFormat::Md => print!("{}\n{spend}\n", l::board_markdown(&records)),
+                ExperimentFormat::Table => println!("{}\n{spend}", l::board_table(&records)),
             }
             if let Some(by) = slice_by {
                 let by = by
@@ -3315,7 +3350,7 @@ fn resolve_experiment_candidate(
 )> {
     let norm = normalize_candidate_arg(raw);
     let p = std::path::Path::new(&norm);
-    if p.is_file() && p.extension().is_some_and(|e| e == "json") {
+    if ConsensusEngine::is_ensemble_file(p) {
         let engine = ConsensusEngine::load(p)?;
         let first = engine.members()[0].clone();
         let artifact_dir = first

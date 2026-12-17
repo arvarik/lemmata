@@ -102,6 +102,9 @@ pub struct ConsensusEngine {
     disagreement_threshold: f64,
     /// Each member served as it was trained (length, chunking, multi-label, calibration).
     classifiers: Vec<LayaClassifier>,
+    /// How a loaded file's weights were fitted: scoring on that file would grade the weights on
+    /// what they were tuned to.
+    fit: Option<EnsembleFit>,
 }
 
 impl ConsensusEngine {
@@ -117,7 +120,37 @@ impl ConsensusEngine {
             members,
             weights: vec![1.0 / n as f64; n],
             disagreement_threshold: 0.15,
+            fit: None,
         }
+    }
+
+    /// Whether `path` is an ensemble file: JSON with members. A model's own JSON
+    /// (`config.json`, `adapter_config.json`) names that model's directory instead.
+    pub fn is_ensemble_file(path: &Path) -> bool {
+        path.extension().is_some_and(|e| e == "json")
+            && std::fs::read(path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .is_some_and(|v| v.get("members").is_some_and(serde_json::Value::is_array))
+    }
+
+    /// Scoring on the file whose SHA-256 is `sha` when this ensemble's weights were fit on it:
+    /// refused, or with `allow_leakage` the warning to show.
+    pub fn fit_leakage(&self, sha: &str, allow_leakage: bool) -> Result<Option<String>> {
+        let Some(fit) = self.fit.as_ref().filter(|f| f.file_sha256 == sha) else {
+            return Ok(None);
+        };
+        let what = format!(
+            "the ensemble's weights were fit on this file ({} labelled decisions, SHA-256 {})",
+            fit.labelled_decisions,
+            &sha[..sha.len().min(12)]
+        );
+        if allow_leakage {
+            return Ok(Some(what));
+        }
+        bail!(
+            "Refusing to score on leaked data: {what}. Score it on a file it was not fit on (pass `--allow-leakage` only for debugging)"
+        )
     }
 
     pub fn with_weights(mut self, weights: Vec<f64>) -> Result<Self> {
@@ -210,9 +243,10 @@ impl ConsensusEngine {
                     .with_context(|| format!("Ensemble member {m} in {}", path.display()))
             })
             .collect::<Result<Vec<_>>>()?;
-        let engine = Self::new(specs)
+        let mut engine = Self::new(specs)
             .with_weights(file.weights)?
             .with_threshold(file.disagreement_threshold);
+        engine.fit = file.fit;
         for ((member, was), now) in file.members.iter().zip(&file.member_ids).zip(&engine.names) {
             if was != now {
                 bail!(
@@ -640,10 +674,8 @@ fn pool_decision(
         model,
         answers,
         input_tokens: decisions.iter().map(|(_, d)| d.input_tokens).sum(),
-        latency_ms: decisions
-            .iter()
-            .map(|(_, d)| d.latency_ms)
-            .fold(0.0, f64::max),
+        // Members run one after another on a GPU: the pool takes, and costs, their time together.
+        latency_ms: decisions.iter().map(|(_, d)| d.latency_ms).sum(),
     }
 }
 
@@ -789,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn pooled_decision_takes_the_slowest_latency_and_keeps_multi_label() {
+    fn pooled_decision_takes_its_members_time_together_and_keeps_multi_label() {
         let q = Question::new_choice("Tags", vec!["refund".into(), "outage".into()]);
         let questions = BTreeMap::from([("tags".to_string(), q)]);
         let decision = |model: &str, refund: f64, outage: f64, latency_ms: f64| DecisionResult {
@@ -821,7 +853,8 @@ mod tests {
         );
         let pooled = pool_decision("ensemble:x", 0.4, &[(0.5, &a), (0.5, &b)], &questions);
         assert_eq!(pooled.model, "mock:ensemble:x");
-        assert_eq!((pooled.latency_ms, pooled.input_tokens), (7.0, 20));
+        // Members run one after another on a GPU: the pool costs what its members cost together.
+        assert_eq!((pooled.latency_ms, pooled.input_tokens), (12.0, 20));
         let ans = &pooled.answers["tags"];
         // Independent label probabilities: 0.7 and 0.4 both reach the 0.4 threshold.
         assert_eq!(
