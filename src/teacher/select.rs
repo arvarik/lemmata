@@ -131,7 +131,17 @@ pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
         })
         .collect();
 
-    // 3. The signals.
+    // 3. The signals. An OOD profile fitted with another model is refused before any scoring:
+    // that model's energies are not comparable.
+    let ood = match &opts.ood {
+        Some(path) => {
+            let profile: OodProfile = serde_json::from_str(&std::fs::read_to_string(path)?)
+                .with_context(|| format!("{} is not an OOD profile", path.display()))?;
+            profile.ensure_model(&opts.model)?;
+            Some(OodDetector::new(profile)?)
+        }
+        None => None,
+    };
     let probe = opts.probe.as_deref().map(ProbeBundle::load).transpose()?;
     let results = crate::engine::probe::classifier(&opts.model, probe.as_ref(), None)
         .classify_batch(&pool, &questions)?;
@@ -158,14 +168,6 @@ pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
             };
             Some(engine.evaluate_batch(&pool, &questions)?)
         }
-    };
-    let ood = match &opts.ood {
-        Some(path) => {
-            let profile: OodProfile = serde_json::from_str(&std::fs::read_to_string(path)?)
-                .with_context(|| format!("{} is not an OOD profile", path.display()))?;
-            Some(OodDetector::new(profile)?)
-        }
-        None => None,
     };
 
     let mut ranked = Vec::with_capacity(pool.len());

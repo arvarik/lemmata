@@ -98,7 +98,9 @@ impl Teacher {
         sha256_hex(&bytes)
     }
 
-    fn command(&self) -> Result<Command> {
+    /// The teacher's process. `require_price`: a budget is enforced, so teacher.py refuses a
+    /// model it cannot price.
+    fn command(&self, require_price: bool) -> Result<Command> {
         match self {
             Self::Cmd(cmd) => {
                 let mut c = Command::new("sh");
@@ -129,6 +131,9 @@ impl Teacher {
                 }
                 if let Some(p) = price_out_per_mtok {
                     c.arg("--price-out-per-mtok").arg(p.to_string());
+                }
+                if require_price {
+                    c.arg("--require-price");
                 }
                 Ok(c)
             }
@@ -522,8 +527,10 @@ fn audit(
     Ok(result)
 }
 
-/// Up to `n` gold rows, one per stratum (the rows' joint gold labels) in turn. The strata are
-/// shuffled with a fixed seed, so the same val file gives the same sample and the cache hits.
+/// Up to `n` gold rows, one per stratum (the rows' joint gold labels) in turn, so every stratum
+/// gets an equal share. The strata, and the rows in each, are shuffled with a fixed seed: with
+/// more strata than `n`, any can be drawn, and the same val file gives the same sample, so the
+/// cache hits.
 fn stratified_sample(val: &[DataItem], n: usize) -> Vec<DataItem> {
     let mut strata: BTreeMap<String, Vec<&DataItem>> = BTreeMap::new();
     for item in val
@@ -537,10 +544,12 @@ fn stratified_sample(val: &[DataItem], n: usize) -> Vec<DataItem> {
     for rows in strata.values_mut() {
         rng.shuffle(rows);
     }
+    let mut strata: Vec<_> = strata.into_values().collect();
+    rng.shuffle(&mut strata);
     let mut sample = Vec::new();
     for round in 0.. {
         let before = sample.len();
-        for rows in strata.values() {
+        for rows in &strata {
             if sample.len() < n
                 && let Some(item) = rows.get(round)
             {
@@ -701,7 +710,7 @@ fn ask(
     if torn {
         record.write_all(b"\n")?;
     }
-    let mut cmd = teacher.command()?;
+    let mut cmd = teacher.command(budget.is_some())?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
@@ -895,13 +904,19 @@ fn check_answer(
             reasons.push(format!("missing_question:{qid}"));
             continue;
         };
+        // One label per question: a list makes the row multi-label, which probes refuse and
+        // Tier 2's single-label `finetune prepare` cannot take, so it would break later rounds.
+        if raw.is_array() {
+            reasons.push(format!("list_label:{qid}"));
+            continue;
+        }
         let Some(label) = canonical_label(q, raw) else {
             reasons.push(format!("label_out_of_domain:{qid}"));
             continue;
         };
         let p = match given(probs, qid) {
             None => None,
-            Some(v) => match check_probs(q, label.is_array(), v) {
+            Some(v) => match check_probs(q, v) {
                 Some(p) => Some(p),
                 None => {
                     reasons.push(format!("bad_probs:{qid}"));
@@ -909,10 +924,7 @@ fn check_answer(
                 }
             },
         };
-        let top = p
-            .as_ref()
-            .filter(|_| !label.is_array())
-            .map(|p| p.values().copied().fold(0.0, f64::max));
+        let top = p.as_ref().map(|p| p.values().copied().fold(0.0, f64::max));
         if let (Some(p), Some(top)) = (&p, top)
             && p.get(&label_key(&label))
                 .is_none_or(|&mine| mine < top - 1e-9)
@@ -1027,8 +1039,8 @@ fn label_key(label: &Value) -> String {
 }
 
 /// `teacher_probs` for one question, over all of its option keys (absent ones are 0): each in
-/// [0, 1], summing to 1 ± 1e-3 unless the label names several options (multi-label).
-fn check_probs(q: &Question, multi_label: bool, raw: &Value) -> Option<BTreeMap<String, f64>> {
+/// [0, 1], summing to 1 ± 1e-3.
+fn check_probs(q: &Question, raw: &Value) -> Option<BTreeMap<String, f64>> {
     let keys = option_keys(q);
     let mut probs: BTreeMap<String, f64> = keys.iter().map(|k| (k.clone(), 0.0)).collect();
     for (key, p) in raw.as_object()? {
@@ -1036,7 +1048,7 @@ fn check_probs(q: &Question, multi_label: bool, raw: &Value) -> Option<BTreeMap<
         probs.insert(key.clone(), p.as_f64().filter(|p| (0.0..=1.0).contains(p))?);
     }
     let sum: f64 = probs.values().sum();
-    (multi_label || (sum - 1.0).abs() <= 1e-3).then_some(probs)
+    ((sum - 1.0).abs() <= 1e-3).then_some(probs)
 }
 
 #[cfg(test)]
@@ -1102,6 +1114,40 @@ mod tests {
             .unwrap_err(),
             ["missing_confidence:escalate", "missing_confidence:urgency"]
         );
+    }
+
+    #[test]
+    fn the_audit_sample_reaches_the_strata_that_sort_last() {
+        // 40 strata of 2 rows each, and 30 rows to draw.
+        let val: Vec<DataItem> = (0..80)
+            .map(|i| {
+                let gold = BTreeMap::from([("dept".to_string(), json!(format!("o{:02}", i % 40)))]);
+                DataItem::new(format!("v{i}"), json!(format!("text {i}")), "val")
+                    .with_ground_truth(gold)
+            })
+            .collect();
+        let strata = |sample: &[DataItem]| -> BTreeSet<String> {
+            sample
+                .iter()
+                .map(|i| {
+                    i.ground_truth.as_ref().unwrap()["dept"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect()
+        };
+        let sample = stratified_sample(&val, 30);
+        // One row from each of 30 strata, and not only from the 30 that sort first.
+        assert_eq!((sample.len(), strata(&sample).len()), (30, 30));
+        assert!(
+            strata(&sample).iter().any(|s| s.as_str() >= "o30"),
+            "{:?}",
+            strata(&sample)
+        );
+        // Seeded: the same val rows give the same sample, so the audit cache hits.
+        let ids = |s: &[DataItem]| s.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&stratified_sample(&val, 30)), ids(&sample));
     }
 
     #[test]

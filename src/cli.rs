@@ -2645,7 +2645,8 @@ pub struct TeacherRoundArgs {
     )]
     pub checkpoint: String,
 
-    /// A fine-tuned PEFT adapter for the starting system (Tier 2 trains a new one on the base)
+    /// A fine-tuned PEFT adapter for the starting system. Tier 2 trains a new one on the base
+    /// with the settings it records: base, chunking, max length, and head settings
     #[arg(long, value_name = "DIR")]
     pub adapter: Option<PathBuf>,
 
@@ -2704,6 +2705,16 @@ pub struct TeacherRoundArgs {
     /// Tier 2: train on the CPU, with CPU PyTorch wheels
     #[arg(long)]
     pub cpu: bool,
+
+    /// Tier 2: how a text longer than the max length is cut: truncate-prefix, head-tail, or
+    /// sliding-window (default: what `--adapter` was trained with, else truncate-prefix)
+    #[arg(long)]
+    pub chunk_strategy: Option<crate::model::ChunkStrategy>,
+
+    /// Tier 2: windows per text with `--chunk-strategy sliding-window` (default: what
+    /// `--adapter` was trained with, else 4)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
+    pub max_windows: Option<u32>,
 
     /// Flywheel directory: `round_<k>/` per round, with the round's progress in `round.json`
     #[arg(long)]

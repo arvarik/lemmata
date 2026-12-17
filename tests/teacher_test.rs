@@ -132,29 +132,9 @@ fn ids(rows: &[Value]) -> Vec<&str> {
 #[test]
 fn select_ranks_dedups_and_excludes_held_out_rows() {
     let dir = select_fixture("select");
-    // An OOD profile fitted on the gold rows, so the --ood path runs end to end.
-    let questions = lemmata::load_questions_from_file(&dir.join("schema.json")).unwrap();
-    let items: Vec<lemmata::datasource::DataItem> = [
-        gold("a", TRAIN_TEXT, "billing"),
-        gold("b", VAL_TEXT, "technical"),
-    ]
-    .into_iter()
-    .map(|v| serde_json::from_value(v).unwrap())
-    .collect();
-    let profile = lemmata::engine::OodDetector::fit(
-        "test",
-        &items,
-        &lemmata::engine::LayaClassifier::with_checkpoint(lemmata::model::Checkpoint::English),
-        &questions,
-        "dept",
-        0.05,
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("ood.json"),
-        serde_json::to_string(&profile).unwrap(),
-    )
-    .unwrap();
+    // An OOD profile fitted on the gold rows with the same model, so the --ood path runs end to
+    // end. Fitted by the binary in `dir`, so its weight fingerprint matches select's.
+    fit_ood(&dir, "english");
 
     let out = lemmata(
         &dir,
@@ -243,6 +223,64 @@ fn select_ranks_dedups_and_excludes_held_out_rows() {
     );
     ok(&out);
     assert_eq!(ids(&read_jsonl(&dir.join("runs/top1.jsonl"))), ["dup_a"]);
+}
+
+/// `lemmata ood fit` on two gold rows with `checkpoint`, into `dir/ood.json`.
+fn fit_ood(dir: &Path, checkpoint: &str) {
+    write_jsonl(
+        &dir.join("ood_gold.jsonl"),
+        &[
+            gold("a", TRAIN_TEXT, "billing"),
+            gold("b", VAL_TEXT, "technical"),
+        ],
+    );
+    ok(&lemmata(
+        dir,
+        &[
+            "ood",
+            "fit",
+            "--file",
+            "ood_gold.jsonl",
+            "--schema",
+            "schema.json",
+            "-c",
+            checkpoint,
+            "--output",
+            "ood.json",
+        ],
+    ));
+}
+
+#[test]
+fn select_refuses_an_ood_profile_fitted_with_another_model() {
+    let dir = select_fixture("select_ood_model");
+    fit_ood(&dir, "typed-decisions");
+    let out = lemmata(
+        &dir,
+        &[
+            "teacher",
+            "select",
+            "--unlabeled",
+            "pool.jsonl",
+            "--split-dir",
+            "splits",
+            "--schema",
+            "schema.json",
+            "-c",
+            "english",
+            "--ood",
+            "ood.json",
+            "--output",
+            "queue.jsonl",
+        ],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("was fitted with convaiinnovations/laya-typed-decisions"),
+        "{err}"
+    );
+    assert!(!dir.join("queue.jsonl").exists());
 }
 
 #[test]
@@ -515,6 +553,52 @@ print(json.dumps({"id": "ghost", "ground_truth": {"dept": "billing"}}), flush=Tr
 }
 
 #[test]
+fn label_gate_refuses_a_list_label() {
+    if !has_python() {
+        return;
+    }
+    let dir = label_fixture(
+        "label_list",
+        &[("list", "Refund the invoice"), ("one", "The app crashes")],
+    );
+    // A list label would make the row multi-label, which probes and Tier 2 refuse.
+    std::fs::write(
+        dir.join("list_teacher.py"),
+        r#"import json, sys
+answers = {
+    "list": {"ground_truth": {"dept": ["billing"]}, "teacher_probs": {"dept": {"billing": 0.7, "technical": 0.7}}},
+    "one": {"ground_truth": {"dept": "technical"}},
+}
+for line in sys.stdin:
+    q = json.loads(line)
+    print(json.dumps({"id": q["id"], **answers[q["id"]]}), flush=True)
+"#,
+    )
+    .unwrap();
+    ok(&lemmata(
+        &dir,
+        &[
+            "teacher",
+            "label",
+            "--queue",
+            "queue.jsonl",
+            "--schema",
+            "schema.json",
+            "--teacher-cmd",
+            "python3 list_teacher.py",
+            "--output",
+            "labeled.jsonl",
+        ],
+    ));
+    assert_eq!(ids(&read_jsonl(&dir.join("labeled.jsonl"))), ["one"]);
+    let rejected = read_jsonl(&dir.join("labeled.rejected.jsonl"));
+    assert_eq!(ids(&rejected), ["list"]);
+    assert_eq!(rejected[0]["reasons"], json!(["list_label:dept"]));
+    let summary = read_json(&dir.join("labeled.summary.json"));
+    assert_eq!(summary["rejected_by_reason"], json!({"list_label": 1}));
+}
+
+#[test]
 fn label_stops_feeding_the_teacher_at_the_budget() {
     if !has_python() {
         return;
@@ -566,6 +650,57 @@ for line in sys.stdin:
     assert_eq!(summary["rejected_by_reason"], json!({"over_budget": 7}));
     let rejected = read_jsonl(&dir.join("labeled.rejected.jsonl"));
     assert_eq!(ids(&rejected), ["q3", "q4", "q5", "q6", "q7", "q8", "q9"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn label_refuses_an_unpriced_model_under_a_budget() {
+    if !has_python() {
+        return;
+    }
+    let dir = label_fixture("label_unpriced", &[("q1", "Refund the invoice")]);
+    // A `uv` that runs teacher.py with plain python3: no package is installed, nothing fetched.
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("uv"), "#!/bin/sh\nshift\nexec python3 \"$@\"\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(bin.join("uv"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_lemmata"))
+        .current_dir(&dir)
+        .env("LEMMATA_BACKEND", "mock")
+        .env("LEMMATA_CACHE_DIR", dir.join("cache"))
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        )
+        .env_remove("OPENAI_API_KEY")
+        .args([
+            "teacher",
+            "label",
+            "--queue",
+            "queue.jsonl",
+            "--schema",
+            "schema.json",
+            "--teacher",
+            "openai:gpt-5-pro",
+            "--max-teacher-usd",
+            "1",
+            "--output",
+            "labeled.jsonl",
+        ])
+        .output()
+        .unwrap();
+    // gpt-5-pro contains gpt-5's key but has no price of its own, so the budget could not hold:
+    // teacher.py stops before it builds a client, and says which flags give the price.
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("no list price for 'gpt-5-pro'"), "{err}");
+    assert!(
+        err.contains("--price-in-per-mtok") && err.contains("--price-out-per-mtok"),
+        "{err}"
+    );
+    assert!(!err.contains("Traceback"), "{err}");
+    assert!(read_jsonl(&dir.join("labeled.jsonl")).is_empty());
 }
 
 #[test]

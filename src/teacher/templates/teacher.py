@@ -42,15 +42,20 @@ import sys
 import time
 import urllib.parse
 
-# USD per million input and output tokens: list prices. --price-in-per-mtok and
-# --price-out-per-mtok override them (Bedrock and regional prices can differ). The longest key
-# found in the model id wins; a model with no price costs 0, with a warning.
+# USD per million input and output tokens: list prices, and for a model whose rate rises with
+# the prompt, the prompt tokens above which a second pair applies. A model id is priced by its
+# exact key, once its provider or region prefix (`us.anthropic.`, `models/`) and version or date
+# suffix (`-20251001`, `-v1:0`, `@20251101`) are gone, so `gpt-5-pro` is not priced as `gpt-5`.
+# --price-in-per-mtok and --price-out-per-mtok override them (Bedrock and regional prices can
+# differ). A model with no price is refused under a budget (--require-price, which lemmata passes
+# with --max-teacher-usd), and otherwise costs 0, with a warning.
 PRICES = {
     "claude-fable-5-2": (8, 40),
     "claude-mythos-5-2": (8, 40),
     "claude-fable-5-1": (10, 50),
     "claude-mythos-5-1": (10, 50),
     "claude-fable-5": (10, 50),
+    "claude-mythos-5": (10, 50),
     "claude-opus-5-5": (4, 20),
     "claude-opus-5": (5, 25),
     "claude-opus-4-8": (5, 25),
@@ -64,7 +69,7 @@ PRICES = {
     "claude-sonnet-4-6": (3, 15),
     "claude-sonnet-4-5": (3, 15),
     "claude-sonnet-4": (3, 15),
-    "claude-haiku-5-5": (0.10, 0.50),
+    "claude-haiku-5-5": (0.10, 0.50, 100_000, 0.50, 2.50),
     "claude-haiku-4-5": (1, 5),
     "claude-3-5-haiku": (0.80, 4),
     "gpt-5": (1.25, 10),
@@ -92,6 +97,44 @@ LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 class Unanswerable(Exception):
     """This item gets an error line; the run goes on."""
+
+
+def warn(message):
+    print(f"teacher: {message}", file=sys.stderr, flush=True)
+
+
+def price_key(model):
+    """The PRICES key of a model id: `us.anthropic.claude-haiku-4-5-20251001-v1:0` -> `claude-haiku-4-5`."""
+    key = model.strip().lower().split("@")[0].removeprefix("models/")
+    key = re.sub(r"^(?:(?:us|us-gov|eu|apac|jp|au|global)\.)?(?:anthropic\.)?", "", key)
+    key = re.sub(r"-v\d+(?::\w+)*$", "", key)
+    return re.sub(r"-\d{8}$", "", key)
+
+
+def price_for(model, price_in=None, price_out=None, require=False):
+    """The price `cost` charges for `model`: the flags' prices, else its list price. A model with
+    no price is refused when `require` (a budget is enforced), and otherwise costs 0."""
+    price = PRICES.get(price_key(model), (None, None))
+    if price_in is not None or price_out is not None:
+        # The flags set one rate for every prompt length.
+        price = (price[0] if price_in is None else price_in, price[1] if price_out is None else price_out)
+    if None not in price:
+        return price
+    if require:
+        sys.exit(
+            f"teacher: no list price for {model!r}, so --max-teacher-usd cannot be enforced. "
+            "Pass --price-in-per-mtok and --price-out-per-mtok (USD per million tokens)"
+        )
+    warn(f"no price for {model!r}: cost_usd counts 0 for it. Pass --price-in-per-mtok and --price-out-per-mtok")
+    return tuple(p or 0.0 for p in price)
+
+
+def cost(price, tokens_in, tokens_out):
+    """USD for one call at a `price_for` price."""
+    price_in, price_out, *long_prompt = price
+    if long_prompt and tokens_in > long_prompt[0]:
+        price_in, price_out = long_prompt[1:]
+    return (tokens_in * price_in + tokens_out * price_out) / 1e6
 
 
 def options(q):
@@ -296,6 +339,11 @@ def main():
     parser.add_argument("--retries", type=int, default=2, help="more tries for a reply that is not valid JSON")
     parser.add_argument("--price-in-per-mtok", type=float, help="USD per million input tokens")
     parser.add_argument("--price-out-per-mtok", type=float, help="USD per million output tokens")
+    parser.add_argument(
+        "--require-price",
+        action="store_true",
+        help="refuse a model with no list price unless both prices are given (lemmata passes it with --max-teacher-usd)",
+    )
     parser.add_argument("--self-test", action="store_true", help="check the parsers offline, then exit")
     args = parser.parse_args()
     if args.self_test:
@@ -310,23 +358,15 @@ def main():
         sys.exit(f"teacher: {base_url_problem(base_url)}")
     samples = max(args.samples, 1)
 
-    def warn(message):
-        print(f"teacher: {message}", file=sys.stderr, flush=True)
-
-    price_in, price_out = 0.0, 0.0
+    # Before any client is built: an unpriced model under a budget stops here.
+    price = (0.0, 0.0)
     if provider != "mock":
-        priced = max((k for k in PRICES if k in model.lower()), key=len, default=None)
-        listed = PRICES.get(priced, (None, None))
-        price_in = args.price_in_per_mtok if args.price_in_per_mtok is not None else listed[0]
-        price_out = args.price_out_per_mtok if args.price_out_per_mtok is not None else listed[1]
-        if price_in is None or price_out is None:
-            warn(f"no price for {model!r}: cost_usd counts 0 for it. Pass --price-in-per-mtok and --price-out-per-mtok")
-            price_in, price_out = price_in or 0.0, price_out or 0.0
+        price = price_for(model, args.price_in_per_mtok, args.price_out_per_mtok, args.require_price)
 
     def charge(spend, tokens_in, tokens_out):
         spend["input_tokens"] += tokens_in
         spend["output_tokens"] += tokens_out
-        spend["cost_usd"] += (tokens_in * price_in + tokens_out * price_out) / 1e6
+        spend["cost_usd"] += cost(price, tokens_in, tokens_out)
 
     if provider == "mock":
         rule, *settings = model.split(",")
@@ -444,6 +484,38 @@ def self_test():
     for url in ("http://u:p@h/v1", "https://h/v1?api_key=k", "https://h/v1#k", "h:8000/v1", "ftp://h/v1"):
         assert base_url_problem(url), url
     assert base_url_problem("https://h:8000/v1") is None
+    # Prices: an exact key, once the provider or region prefix and version or date suffix go.
+    for model, key in (
+        ("us.anthropic.claude-haiku-5-5", "claude-haiku-5-5"),
+        ("global.anthropic.claude-opus-5-5", "claude-opus-5-5"),
+        ("anthropic.claude-haiku-4-5-20251001-v1:0", "claude-haiku-4-5"),
+        ("claude-opus-4-5@20251101", "claude-opus-4-5"),
+        ("models/gemini-2.5-pro", "gemini-2.5-pro"),
+        ("claude-opus-5-5", "claude-opus-5-5"),
+    ):
+        assert price_key(model) == key and key in PRICES, model
+    # An id that contains a priced key is another model: gpt-5-pro is not priced as gpt-5.
+    for model in ("gpt-5-pro", "o3", "o4-mini", "gemini-3-pro-preview", "gpt-4o-2024-05-13"):
+        assert price_key(model) not in PRICES, model
+    # Under a budget, a model with no price is refused, unless both prices are given.
+    try:
+        price_for("gpt-5-pro", require=True)
+        raise AssertionError("gpt-5-pro was priced")
+    except SystemExit as e:
+        assert "--price-in-per-mtok" in str(e) and "--price-out-per-mtok" in str(e), e
+    assert price_for("gpt-5-pro", 15, 120, require=True) == (15, 120)
+    # Without a budget it costs 0, with a warning.
+    import contextlib
+    import io
+
+    with contextlib.redirect_stderr(io.StringIO()) as err:
+        assert price_for("o3") == (0.0, 0.0)
+    assert "no price for 'o3'" in err.getvalue(), err.getvalue()
+    # Haiku 5.5 bills a prompt over 100K tokens at its higher rates; the flags set one rate.
+    haiku = price_for("us.anthropic.claude-haiku-5-5", require=True)
+    assert math.isclose(cost(haiku, 100_000, 10_000), 0.015)
+    assert math.isclose(cost(haiku, 100_001, 10_000), (100_001 * 0.50 + 10_000 * 2.50) / 1e6)
+    assert math.isclose(cost(price_for("claude-haiku-5-5", 1, 2), 200_000, 0), 0.2)
     print("teacher.py self-test passed")
 
 
