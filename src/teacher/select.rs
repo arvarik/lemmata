@@ -10,13 +10,16 @@ use std::path::{Path, PathBuf};
 
 use crate::engine::{
     CascadeConfig, CascadeRouter, ConformalReport, ConsensusEngine, ConsensusStatus, DeferPolicy,
-    LayaClassifier, MinHashIndex, OodDetector, OodProfile, TrainedInputsFilter, file_sha256_hex,
+    MinHashIndex, OodDetector, OodProfile, ProbeBundle, TrainedInputsFilter, file_sha256_hex,
     normalize_state_for_leakage, read_dataset_items,
 };
 use crate::model::{ModelSpec, Question};
 
 /// How rows are ranked, as the summary records it.
 pub const RANKING: &str = "rows flagged by more signals first (defer_risk, conformal_set_size, ensemble_mi, ood_anomaly); equal counts by higher deferral risk; then pool order";
+
+/// Estimated 5-gram Jaccard at or above which a row is a near-duplicate (`--near-dup-threshold`).
+pub const NEAR_DUP_THRESHOLD: f64 = 0.85;
 
 /// Options of [`run`].
 #[derive(Debug, Clone)]
@@ -25,8 +28,10 @@ pub struct SelectOptions {
     /// Holds `train.jsonl`, `val.jsonl`, `cal.jsonl`, and `test.jsonl` (any that exist).
     pub split_dir: PathBuf,
     pub schema: PathBuf,
-    /// System 1: the model whose priors and deferral risk rank the rows.
+    /// System 1: the model whose priors and deferral risk rank the rows...
     pub model: ModelSpec,
+    /// ...scoring with this probe bundle, if any.
+    pub probe: Option<PathBuf>,
     /// A `defer fit --export-policy` file. Its threshold decides when `defer_risk` flags a row
     /// (default 0.45).
     pub policy: Option<PathBuf>,
@@ -40,6 +45,8 @@ pub struct SelectOptions {
     pub max_queries: Option<usize>,
     /// Estimated 5-gram Jaccard at or above which a row is a near-duplicate of a higher one.
     pub near_dup_threshold: f64,
+    /// Earlier queues: a pool row whose state (exact or normalized) is in one is not queued again.
+    pub exclude: Vec<PathBuf>,
     pub output: PathBuf,
 }
 
@@ -94,6 +101,10 @@ pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
             opts.split_dir.display()
         );
     }
+    for path in &opts.exclude {
+        let queued = read_dataset_items(path, &questions)?;
+        splits.push(("earlier_queue", TrainedInputsFilter::from_items(&queued)));
+    }
 
     // 2. The pool, without rows already in a split.
     let pool = read_dataset_items(&opts.unlabeled, &questions)?;
@@ -115,7 +126,9 @@ pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
         .collect();
 
     // 3. The signals.
-    let results = LayaClassifier::with_model_spec(&opts.model).classify_batch(&pool, &questions)?;
+    let probe = opts.probe.as_deref().map(ProbeBundle::load).transpose()?;
+    let results = crate::engine::probe::classifier(&opts.model, probe.as_ref(), None)
+        .classify_batch(&pool, &questions)?;
     let defer_threshold = match &opts.policy {
         Some(path) => {
             let policy: DeferPolicy = serde_json::from_str(&std::fs::read_to_string(path)?)

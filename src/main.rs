@@ -88,7 +88,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Finetune(args) => handle_finetune(args, cli.max_len),
         Commands::Gpu(args) => handle_gpu(args),
         Commands::Experiment(args) => handle_experiment(args),
-        Commands::Teacher(args) => handle_teacher(args),
+        Commands::Teacher(args) => handle_teacher(args, cli.max_len),
         Commands::Climb(args) => handle_climb(args),
         Commands::Learn(args) => handle_learn(args),
         Commands::Guide(args) => handle_guide(args),
@@ -3750,7 +3750,7 @@ fn handle_experiment(args: ExperimentArgs) -> Result<()> {
     Ok(())
 }
 
-fn handle_teacher(args: lemmata::cli::TeacherArgs) -> Result<()> {
+fn handle_teacher(args: lemmata::cli::TeacherArgs, max_len: Option<u32>) -> Result<()> {
     use lemmata::cli::TeacherCommands;
     match args.action {
         TeacherCommands::Select(a) => {
@@ -3760,12 +3760,14 @@ fn handle_teacher(args: lemmata::cli::TeacherArgs) -> Result<()> {
                     split_dir: a.split_dir,
                     schema: a.schema,
                     model: resolve_model_spec(&a.checkpoint, a.adapter.as_deref())?,
+                    probe: None,
                     policy: a.policy,
                     conformal: a.conformal,
                     ensemble: a.ensemble,
                     ood: a.ood,
                     max_queries: a.max_queries,
                     near_dup_threshold: a.near_dup_threshold,
+                    exclude: Vec::new(),
                     output: a.output,
                 })?;
             println!(
@@ -3814,6 +3816,21 @@ fn handle_teacher(args: lemmata::cli::TeacherArgs) -> Result<()> {
             record_run(&a.ledger, &rec);
         }
         TeacherCommands::Refresh(r) => handle_probe_refresh(r)?,
+        TeacherCommands::Round(r) => match lemmata::teacher::round::run(&r, max_len)? {
+            std::ops::ControlFlow::Continue(rounds) => {
+                println!(
+                    "\n{}",
+                    lemmata::teacher::round::flywheel_table(&rounds, r.target_accuracy)
+                );
+            }
+            std::ops::ControlFlow::Break(checkpoints) => {
+                println!(
+                    "\n⏸  Tier 2 training stopped at a checkpoint in {} (Spot interruption or a signal). Run the same command again to resume it.",
+                    checkpoints.display()
+                );
+                std::process::exit(lemmata::finetune::EXIT_INTERRUPTED);
+            }
+        },
     }
     Ok(())
 }

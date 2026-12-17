@@ -150,7 +150,7 @@ pub fn refresh(opts: &RefreshOptions) -> Result<RefreshReport> {
         }
     }
     fit_temperatures(&mut candidate, &opts.spec, &cal, &opts.questions)?;
-    let candidate_clf = classifier(&opts.spec, Some(&candidate), candidate.strategy);
+    let candidate_clf = classifier(&opts.spec, Some(&candidate), None);
     let policy = match opts.target_accuracy {
         Some(target) => {
             let cost = CascadeConfig::default().system2_cost_per_call;
@@ -166,29 +166,15 @@ pub fn refresh(opts: &RefreshOptions) -> Result<RefreshReport> {
         }
         None => None,
     };
-    let candidate_val = val_metrics(&candidate_clf, &val, &opts.questions)?;
-    let current_clf = match &current {
-        Some(c) => classifier(&opts.spec, Some(c), c.strategy),
-        None => classifier(&opts.spec, None, opts.fit.strategy),
-    };
-    let current_val = val_metrics(&current_clf, &val, &opts.questions)?;
-
-    let drop = current_val.accuracy - candidate_val.accuracy;
-    let rise = candidate_val.nll - current_val.nll;
-    let promoted = drop <= opts.max_val_acc_drop + 1e-12 && rise <= opts.max_val_nll_rise + 1e-12;
-    let reason = format!(
-        "{}: val accuracy {:.4} -> {:.4} (allowed drop {}), val NLL {:.4} -> {:.4} (allowed rise {})",
-        if promoted {
-            "promoted"
-        } else {
-            "kept the current probes"
-        },
-        current_val.accuracy,
-        candidate_val.accuracy,
+    let (candidate_val, _) = val_metrics(&candidate_clf, &val, &opts.questions)?;
+    let current_clf = classifier(&opts.spec, current.as_ref(), Some(opts.fit.strategy));
+    let (current_val, _) = val_metrics(&current_clf, &val, &opts.questions)?;
+    let (promoted, reason) = val_gate(
+        &current_val,
+        &candidate_val,
         opts.max_val_acc_drop,
-        current_val.nll,
-        candidate_val.nll,
-        opts.max_val_nll_rise
+        opts.max_val_nll_rise,
+        "probes",
     );
     let report = RefreshReport {
         promoted,
@@ -223,21 +209,52 @@ pub fn refresh(opts: &RefreshOptions) -> Result<RefreshReport> {
     Ok(report)
 }
 
+/// The val gate: `candidate` replaces `current` when val accuracy drops by at most `max_drop` and
+/// val NLL rises by at most `max_rise`. Returns the verdict and why, naming what stays (`kept`).
+pub fn val_gate(
+    current: &ValMetrics,
+    candidate: &ValMetrics,
+    max_drop: f64,
+    max_rise: f64,
+    kept: &str,
+) -> (bool, String) {
+    let drop = current.accuracy - candidate.accuracy;
+    let rise = candidate.nll - current.nll;
+    let promoted = drop <= max_drop + 1e-12 && rise <= max_rise + 1e-12;
+    let reason = format!(
+        "{}: val accuracy {:.4} -> {:.4} (allowed drop {max_drop}), val NLL {:.4} -> {:.4} (allowed rise {max_rise})",
+        if promoted {
+            "promoted".to_string()
+        } else {
+            format!("kept the current {kept}")
+        },
+        current.accuracy,
+        candidate.accuracy,
+        current.nll,
+        candidate.nll,
+    );
+    (promoted, reason)
+}
+
 /// Write through a temporary file, so a promoted file is never left half written.
-fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_string_pretty(value)?)
         .with_context(|| format!("Failed to write {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("Failed to write {}", path.display()))
 }
 
-fn classifier(
+/// `spec`'s classifier, scoring with `bundle`'s probes on text chunked as they were fitted, or
+/// alone, chunked by `strategy` (the model's default without one).
+pub fn classifier(
     spec: &ModelSpec,
     bundle: Option<&ProbeBundle>,
-    strategy: ChunkStrategy,
+    strategy: Option<ChunkStrategy>,
 ) -> LayaClassifier {
     let mut cfg = ClassifierConfig::with_model_spec(spec);
-    cfg.chunk_strategy = strategy;
+    if let Some(s) = bundle.map(|b| b.strategy).or(strategy) {
+        cfg.chunk_strategy = s;
+    }
     cfg.probe = bundle.map(|b| Arc::new(b.clone()));
     LayaClassifier::new(cfg)
 }
@@ -261,7 +278,7 @@ fn fit_temperatures(
         .filter(|(qid, _)| bundle.probes.contains_key(*qid))
         .map(|(qid, q)| (qid.clone(), q.clone()))
         .collect();
-    let results = classifier(spec, Some(bundle), bundle.strategy).classify_batch(cal, &probed)?;
+    let results = classifier(spec, Some(bundle), None).classify_batch(cal, &probed)?;
     for (qid, probe) in &mut bundle.probes {
         let Some(q) = questions.get(qid) else {
             continue;
@@ -335,12 +352,12 @@ fn judge(ans: &DecisionAnswer, truth: &serde_json::Value) -> Option<(String, Str
     }
 }
 
-/// `clf`'s metrics on the labelled answers of `items`.
-fn val_metrics(
+/// `clf`'s metrics on the labelled answers of `items`, and its latency on each item in ms.
+pub fn val_metrics(
     clf: &LayaClassifier,
     items: &[DataItem],
     questions: &BTreeMap<String, Question>,
-) -> Result<ValMetrics> {
+) -> Result<(ValMetrics, Vec<f64>)> {
     let results = clf.classify_batch(items, questions)?;
     // Per question: (true, predicted) labels, correct, NLL, and top probability per answer.
     type Judged = (Vec<(String, String)>, Vec<bool>, Vec<f64>, Vec<f64>);
@@ -394,5 +411,5 @@ fn val_metrics(
     overall.macro_f1 =
         per_question.values().map(|m| m.macro_f1).sum::<f64>() / per_question.len() as f64;
     overall.questions = per_question;
-    Ok(overall)
+    Ok((overall, results.iter().map(|(_, r)| r.latency_ms).collect()))
 }

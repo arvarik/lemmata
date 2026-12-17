@@ -159,18 +159,18 @@ fn rows(prefix: &str, from: usize, to: usize, labelled: bool) -> Vec<Value> {
     out
 }
 
-/// One gold train row per topic, gold val, cal, and test rows, and a pool of 24 unlabeled rows
-/// plus two test rows and a val row, which must never be queued.
+/// One gold train row per topic, 8 val, 16 cal, and 2 test rows, and a pool of 24 unlabeled
+/// rows plus the two test rows and a val row, which must never be queued.
 fn fixture(tag: &str) -> PathBuf {
     let dir = workdir(tag);
     std::fs::write(dir.join("schema.json"), SCHEMA).unwrap();
     let s = dir.join("splits");
     write_jsonl(&s.join("train.jsonl"), &rows("g", 0, 1, true));
     write_jsonl(&s.join("val.jsonl"), &rows("v", 1, 5, true));
-    write_jsonl(&s.join("cal.jsonl"), &rows("c", 5, 9, true));
-    write_jsonl(&s.join("test.jsonl"), &rows("t", 9, 10, true));
-    let mut pool = rows("p", 10, 22, false);
-    pool.extend(rows("leak_t", 9, 10, false));
+    write_jsonl(&s.join("cal.jsonl"), &rows("c", 5, 13, true));
+    write_jsonl(&s.join("test.jsonl"), &rows("t", 13, 14, true));
+    let mut pool = rows("p", 14, 26, false);
+    pool.extend(rows("leak_t", 13, 14, false));
     pool.push(json!({"id": "leak_v1_alpha", "state": {"text": message(true, 1)}}));
     write_jsonl(&dir.join("pool.jsonl"), &pool);
     // Labels each item by its id, with confidence 0.3; once `poison` exists, the other label,
@@ -196,7 +196,7 @@ for line in sys.stdin:
 }
 
 fn test_texts() -> Vec<String> {
-    (9..10)
+    (13..14)
         .flat_map(|i| [message(true, i), message(false, i)])
         .collect()
 }
@@ -208,7 +208,7 @@ fn teacher_refresh_is_probe_refresh() {
     }
     let dir = fixture("refresh");
     // The pool's first rows, labelled by a teacher.
-    let mut teacher = rows("p", 10, 16, true);
+    let mut teacher = rows("p", 14, 20, true);
     for row in &mut teacher {
         row["metadata"] = json!({"label_source": "teacher:cmd:0123456789ab", "teacher_round": 1,
                                  "teacher_confidence": {"topic": 0.9}});
@@ -363,7 +363,7 @@ fn a_mock_teacher_flywheel_promotes_resumes_and_rejects_a_poisoned_round() {
         probe_1
     );
     assert_eq!(r2["val"]["accuracy"], r1["val"]["accuracy"], "{r2}");
-    // Round 2 queued none of round 1's items, and its audit came from round 1.
+    // Round 2 queued none of round 1's items, and its audit is round 1's, from the cache.
     let queued = |k: u32| -> Vec<String> {
         read_jsonl(&fly.join(format!("round_{k}/queue.jsonl")))
             .iter()
@@ -372,9 +372,10 @@ fn a_mock_teacher_flywheel_promotes_resumes_and_rejects_a_poisoned_round() {
     };
     assert_eq!((queued(1).len(), queued(2).len()), (10, 10));
     assert!(queued(2).iter().all(|id| !queued(1).contains(id)));
+    let audit = &read_json(&fly.join("round_2/labeled.summary.json"))["audit"];
     assert_eq!(
-        read_json(&fly.join("round_2/labeled.summary.json"))["audit"],
-        Value::Null
+        (&audit["cached"], &audit["sample"]),
+        (&json!(true), &json!(4))
     );
     for row in [
         "R0",
@@ -456,7 +457,10 @@ fn tier_2_distills_the_teacher_rows_and_never_trains_on_test() {
     let r1 = read_json(&fly.join("round_1/round.json"));
     assert_eq!(r1["complete"], true, "{r1}");
     assert!(r1["tier2"]["promoted"].is_boolean(), "{r1}");
-    assert!(r1["training_cost_usd"].as_f64().unwrap() > 0.0, "{r1}");
+    assert!(
+        r1["training"]["estimated_train_cost_usd"].as_f64().unwrap() > 0.0,
+        "{r1}"
+    );
     let artifacts = fly.join("round_1/tier2/artifacts");
     let manifest = read_json(&artifacts.join("training_manifest.json"));
     assert_eq!(manifest["distillation"]["teacher_rows"], 10, "{manifest}");

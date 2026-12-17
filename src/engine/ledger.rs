@@ -25,7 +25,8 @@ pub struct LedgerRecord {
     pub timestamp_utc: String,
     #[serde(default)]
     pub parent_run_id: Option<String>,
-    /// `finetune`, `probe`, `ensemble`, `defer`, `climb`, or `climb_final`.
+    /// `finetune`, `probe`, `ensemble`, `defer`, `climb`, `climb_final`, `teacher_label`,
+    /// `teacher_refresh`, or `teacher_round`.
     pub kind: String,
     /// What `-c` takes to load the model again.
     pub model_spec: String,
@@ -56,6 +57,18 @@ pub struct LedgerMetrics {
     pub aurc: Option<f64>,
     pub p50_ms: Option<f64>,
     pub p95_ms: Option<f64>,
+}
+
+impl From<&crate::engine::probe::ValMetrics> for LedgerMetrics {
+    fn from(v: &crate::engine::probe::ValMetrics) -> Self {
+        Self {
+            accuracy: Some(v.accuracy),
+            macro_f1: Some(v.macro_f1),
+            nll: Some(v.nll),
+            ece: Some(v.ece),
+            ..Self::default()
+        }
+    }
 }
 
 /// A System 1 / System 2 operating point. Without a deferral policy, the one that keeps every
@@ -334,14 +347,7 @@ impl LedgerRecord {
         let sha = crate::engine::dataset::file_sha256_hex(&split_dir.join("val.jsonl"))?;
         let id = content_id("teacher_refresh", &(model_spec, &config, &sha));
         let mut rec = Self::new("teacher_refresh", id, model_spec);
-        let c = &report.candidate;
-        rec.metrics = LedgerMetrics {
-            accuracy: Some(c.accuracy),
-            macro_f1: Some(c.macro_f1),
-            nll: Some(c.nll),
-            ece: Some(c.ece),
-            ..LedgerMetrics::default()
-        };
+        rec.metrics = LedgerMetrics::from(&report.candidate);
         rec.split_sha256 = sha;
         rec.config = config;
         rec.artifact_dir = Some(out.to_path_buf());

@@ -37,7 +37,7 @@ pub const PLAN_VERSION: u32 = 1;
 /// Training time assumed for a fine-tune with nothing like it in the ledger: one GPU hour.
 pub const DEFAULT_TRAIN_SECS: f64 = 3600.0;
 /// Confidence of the deferral fits in a plan's `defer_targets`, as `defer fit`'s default.
-const DEFER_CONFIDENCE: f64 = 0.95;
+pub(crate) const DEFER_CONFIDENCE: f64 = 0.95;
 
 /// A climb plan (`climb.json`): stages of candidates, scored on `split_dir`'s val split.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,11 +246,11 @@ pub fn refuse_test_leakage(
 /// `finetune run`'s arguments, so a candidate's options parse exactly as on the command line.
 #[derive(Parser)]
 #[command(no_binary_name = true)]
-struct FinetuneArgv {
+pub(crate) struct FinetuneArgv {
     #[command(flatten)]
-    run: FinetuneRunArgs,
+    pub(crate) run: FinetuneRunArgs,
     #[arg(long)]
-    max_len: Option<u32>,
+    pub(crate) max_len: Option<u32>,
 }
 
 /// What a plan's candidate may set for `finetune run`: training settings only, never a path, a

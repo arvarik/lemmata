@@ -4,6 +4,7 @@
 //! teacher is a child process.
 
 pub mod label;
+pub mod round;
 pub mod select;
 
 use anyhow::{Result, bail};

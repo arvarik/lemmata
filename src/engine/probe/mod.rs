@@ -10,8 +10,10 @@
 mod cache;
 mod refresh;
 
+pub(crate) use refresh::write_json;
 pub use refresh::{
-    BUNDLE_FILE, POLICY_FILE, REPORT_FILE, RefreshOptions, RefreshReport, ValMetrics, refresh,
+    BUNDLE_FILE, POLICY_FILE, REPORT_FILE, RefreshOptions, RefreshReport, ValMetrics, classifier,
+    refresh, val_gate, val_metrics,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

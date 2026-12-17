@@ -2592,6 +2592,119 @@ pub enum TeacherCommands {
     /// Tier 1: refit the probe bundle on gold and teacher rows, and promote it only if val does
     /// not get worse (the same as `probe refresh`)
     Refresh(ProbeRefreshArgs),
+    /// The flywheel: rounds of select, label, merge, Tier 1 refresh and/or Tier 2 distillation,
+    /// each promoted only if val does not get worse, recorded in the ledger
+    Round(TeacherRoundArgs),
+}
+
+/// What a `teacher round` retrains.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum Tier {
+    /// Refit the probes on the frozen encoder (seconds)
+    #[value(name = "1")]
+    #[serde(rename = "1")]
+    One,
+    /// Fine-tune with distillation through `finetune run`
+    #[value(name = "2")]
+    #[serde(rename = "2")]
+    Two,
+    /// Tier 1, then Tier 2
+    #[serde(rename = "both")]
+    Both,
+}
+
+#[derive(Args, Debug)]
+pub struct TeacherRoundArgs {
+    /// Unlabeled items each round selects from
+    #[arg(long)]
+    pub unlabeled: PathBuf,
+
+    /// Split directory of `lemmata dataset split`: gold train.jsonl, val.jsonl, and cal.jsonl.
+    /// Rows in any split, test.jsonl included, are never queued, and test.jsonl is never read
+    /// for training or scoring
+    #[arg(long)]
+    pub split_dir: PathBuf,
+
+    /// Question schema
+    #[arg(short, long)]
+    pub schema: PathBuf,
+
+    /// The starting System 1 checkpoint, which Tier 2 fine-tunes
+    #[arg(
+        short,
+        long,
+        short_alias = 'm',
+        visible_alias = "model",
+        default_value = "english"
+    )]
+    pub checkpoint: String,
+
+    /// A fine-tuned PEFT adapter for the starting system (Tier 2 trains a new one on the base)
+    #[arg(long, value_name = "DIR")]
+    pub adapter: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub who: TeacherChoice,
+
+    /// 1: refit the probes; 2: fine-tune with distillation; both: 1, then 2
+    #[arg(long, value_enum, default_value = "1")]
+    pub tier: Tier,
+
+    /// Rounds to run. A rerun skips the rounds already complete
+    #[arg(long, default_value_t = 1)]
+    pub rounds: u32,
+
+    /// Items queued for the teacher per round
+    #[arg(long)]
+    pub max_queries_per_round: Option<usize>,
+
+    /// Stop once the teacher's cost over all rounds passes this many US dollars
+    #[arg(long, value_name = "USD")]
+    pub max_teacher_usd: Option<f64>,
+
+    /// Reject answers below this confidence
+    #[arg(long, default_value_t = 0.0)]
+    pub min_teacher_confidence: f64,
+
+    /// Refit the deferral policy on cal at this accuracy each round, for the coverage and
+    /// deferral columns and the next round's selection
+    #[arg(long)]
+    pub target_accuracy: Option<f64>,
+
+    /// Audit the teacher on this many gold val rows before it labels (run once, then cached)
+    #[arg(long)]
+    pub audit_val_sample: Option<usize>,
+
+    /// Refuse a teacher whose audit accuracy is below this
+    #[arg(long, requires = "audit_val_sample")]
+    pub min_teacher_val_acc: Option<f64>,
+
+    /// Tier 2: weight of the hard-label loss against the KL to `teacher_probs`
+    #[arg(long, default_value_t = 0.5)]
+    pub distill_alpha: f64,
+
+    /// Tier 2: distillation temperature
+    #[arg(long, default_value_t = 2.0)]
+    pub distill_temp: f64,
+
+    /// Weight of a teacher row (times its confidence) against 1 for a gold row, in both tiers
+    #[arg(long, default_value_t = 0.7)]
+    pub teacher_weight: f64,
+
+    /// Tier 2: train 3 steps on 16 examples, to check the pipeline
+    #[arg(long)]
+    pub smoke_test: bool,
+
+    /// Tier 2: train on the CPU, with CPU PyTorch wheels
+    #[arg(long)]
+    pub cpu: bool,
+
+    /// Flywheel directory: `round_<k>/` per round, with `round.json` once the round is done
+    #[arg(long)]
+    pub out: PathBuf,
+
+    #[command(flatten)]
+    pub ledger: LedgerArgs,
 }
 
 #[derive(Args, Debug)]
@@ -2648,7 +2761,7 @@ pub struct TeacherSelectArgs {
 
     /// Estimated Jaccard similarity at or above which an item is a near-duplicate of a
     /// higher-ranked one and is dropped
-    #[arg(long, default_value_t = 0.85)]
+    #[arg(long, default_value_t = crate::teacher::select::NEAR_DUP_THRESHOLD)]
     pub near_dup_threshold: f64,
 
     /// Queue file (JSONL); its summary goes next to it as `<name>.summary.json`
