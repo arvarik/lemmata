@@ -1933,6 +1933,7 @@ fn canonicalize_record(
     }
 
     // 4. Resolve model-visible `state`
+    let mut evidence_units: Vec<crate::datasource::EvidenceUnit> = Vec::new();
     let raw_state = if let Some(text_col) = &config.text_col {
         let v = lookup_nested(&map, text_col).cloned().ok_or_else(|| {
             anyhow!(
@@ -1960,6 +1961,10 @@ fn canonicalize_record(
         }
         serde_json::Value::Object(st_obj)
     } else if let Some(explicit_state) = map.remove("state") {
+        // Evidence spans index this state's text: they stay with the item, not in `metadata`.
+        if let Some(v) = map.remove("evidence_units") {
+            evidence_units = serde_json::from_value(v).unwrap_or_default();
+        }
         // Any remaining unconsumed columns when `state` was explicit go into `metadata` so they never vanish or leak
         for (k, v) in map {
             if !consumed_cols.contains(&k) && !v.is_null() {
@@ -1987,7 +1992,11 @@ fn canonicalize_record(
         }
     };
 
+    let unsanitized = (!evidence_units.is_empty()).then(|| raw_state.clone());
     let clean_state = sanitize_json_value(raw_state, config.normalize_nfc, config.clean_email);
+    if unsanitized.is_some_and(|s| s != clean_state) {
+        evidence_units.clear(); // their byte spans no longer point at the same text
+    }
     let is_blank = match &clean_state {
         serde_json::Value::String(s) => s.trim().is_empty(),
         serde_json::Value::Null => true,
@@ -2018,6 +2027,7 @@ fn canonicalize_record(
     if !metadata.is_empty() {
         item = item.with_metadata(metadata);
     }
+    item.evidence_units = evidence_units;
     Ok(Some(item))
 }
 

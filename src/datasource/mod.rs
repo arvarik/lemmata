@@ -7,5 +7,5 @@ pub mod web;
 pub use directory::DirectorySource;
 pub use file::FileSource;
 pub use stdin::StdinSource;
-pub use traits::{DataItem, DataSource, MemorySource};
+pub use traits::{DataItem, DataSource, EvidenceUnit, MemorySource};
 pub use web::{ExtractedDocument, HtmlExtractor, ScrapeOptions, WebScraper, WebSource};
