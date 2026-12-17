@@ -130,7 +130,7 @@ The glibc build needs glibc 2.18 or newer, and on x86_64 it runs CPU inference a
 ```bash
 curl -fsSL https://raw.githubusercontent.com/arvarik/lemmata/main/install.sh | LEMMATA_TARGET="$(uname -m)-unknown-linux-gnu" sh
 ```
-On x86_64 Linux with an NVIDIA driver 560 or newer and the CUDA 12 runtime libraries (`libcudart.so.12`), the installer picks the CUDA 12 build, which runs models on the GPU. Its kernels are compiled for the GPU when first loaded, so it runs on T4, A10G, L4, L40S, A100, H100, and newer. When the CUDA build cannot load its libraries the installer says why and installs the musl build. `LEMMATA_CUDA=1` requires the CUDA build, and `LEMMATA_CUDA=0` skips it:
+On x86_64 Linux with an NVIDIA driver 560 or newer and the CUDA 12 runtime libraries (`libcudart.so.12`), the installer picks the CUDA 12 build, which runs models on the GPU. Its kernels are compiled for the GPU when first loaded, so it runs on T4, A10G, L4, L40S, A100, H100, and newer. The AWS Deep Learning AMIs have both. On other hosts, install the CUDA 12 runtime libraries (such as the `cuda-libraries-12-6` package from NVIDIA's repository) next to the driver. When the host is missing either, or the CUDA build cannot load its libraries, the installer says why and installs the musl build. `LEMMATA_CUDA=1` requires the CUDA build, and `LEMMATA_CUDA=0` skips it:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/arvarik/lemmata/main/install.sh | LEMMATA_CUDA=1 sh
 ```
@@ -549,7 +549,7 @@ lemmata finetune merge --adapter runs/ft_v1/artifacts --output models/laya-ft-v1
 
 `gpu doctor` reports the GPUs, the driver, whether this lemmata build can use CUDA, `uv`, the Hugging Face CLI and login, free disk space, a fast scratch disk (such as `/opt/dlami/nvme`), and the EC2 instance type and Spot status. It suggests a precision, CUDA wheels, and a batch size for training. `gpu setup` installs `uv` when missing, writes `.env.lemmata` with the Hugging Face, `uv`, and lemmata caches on the scratch disk, and downloads the PyTorch wheels once (`--no-warm-uv` skips that).
 
-`finetune run` takes the `finetune prepare` options and trains in one step: it prepares the bundle, picks the CUDA wheels from the GPU it finds (`--cuda` overrides), reuses the base weights in `models/`, streams `uv run train.py`, and runs the five-layer verification on the artifact. Ctrl-C or a `SIGTERM` makes `train.py` save a checkpoint. After a Spot interruption it exits 75 and prints the command to resume (the same command with `--resume`); `--s3-backup s3://bucket/prefix` copies the checkpoints there first.
+`finetune run` takes the `finetune prepare` options and trains in one step: it prepares the bundle, picks the CUDA wheels from the GPU it finds (`--cuda` overrides), reuses the base weights in `models/`, streams `uv run train.py`, and runs the five-layer verification on the artifact. Ctrl-C, a `SIGTERM`, or a dropped SSH session makes `train.py` save a checkpoint; run long jobs in `tmux` anyway, so their output stays visible. After a Spot interruption it exits 75 and prints the command to resume (the same command with `--resume`). With `--s3-backup s3://bucket/prefix` the checkpoints are copied there, and on a new instance the resume command restores them first.
 
 ```bash
 lemmata gpu doctor

@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::finetune::CudaBackend;
 use crate::model::HfCli;
-use crate::model::native::CUDA_INSTALL;
+use crate::model::native::NO_CUDA;
 
 /// One GPU, as `nvidia-smi` reports it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -38,6 +38,8 @@ pub struct Disk {
     pub path: PathBuf,
     pub mount: String,
     pub free_gib: f64,
+    /// Whether this user can write the caches there (`<path>/lemmata`, or `<path>` itself).
+    pub writable: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -112,6 +114,7 @@ pub fn parse_df(out: &str, path: &Path) -> Option<Disk> {
         path: path.to_path_buf(),
         mount: f[5..].join(" "),
         free_gib: f[3].parse::<f64>().ok()? / (1024.0 * 1024.0),
+        writable: true,
     })
 }
 
@@ -172,9 +175,7 @@ pub fn gpus() -> Vec<Gpu> {
 pub fn lemmata_cuda() -> Result<String, String> {
     use candle_core::{DType, Device, Tensor};
     if !candle_core::utils::cuda_is_available() {
-        return Err(format!(
-            "this build has no CUDA support. Install the CUDA build with: {CUDA_INSTALL}"
-        ));
+        return Err(NO_CUDA.into());
     }
     let dev = Device::new_cuda(0).map_err(|e| e.to_string())?;
     let sum = Tensor::ones((256, 256), DType::F32, &dev)
@@ -189,16 +190,49 @@ pub fn lemmata_cuda() -> Result<String, String> {
 }
 
 fn disk(path: &Path) -> Option<Disk> {
-    parse_df(&output(&["df", "-Pk", path.to_str()?])?, path)
+    let mut disk = parse_df(&output(&["df", "-Pk", path.to_str()?])?, path)?;
+    disk.writable = can_write(path);
+    Some(disk)
 }
 
-/// The first instance-storage directory mounted apart from `/`.
-fn scratch_dir(disks: &[Disk]) -> Option<PathBuf> {
+/// Whether this user can write `<dir>/lemmata`, or create it.
+fn can_write(dir: &Path) -> bool {
+    let target = dir.join("lemmata");
+    let target = if target.is_dir() {
+        target
+    } else {
+        dir.to_path_buf()
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::CString::new(target.as_os_str().as_bytes())
+            // SAFETY: `access` only reads the NUL-terminated path.
+            .is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::W_OK) } == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(&target).is_ok_and(|m| !m.permissions().readonly())
+    }
+}
+
+/// The first instance-storage directory mounted apart from `/` that this user can write to, or
+/// else the first one, so `gpu setup` can say how to make it writable.
+fn scratch_dir(disks: &[Disk]) -> Option<&Disk> {
     let root = disks.iter().find(|d| d.path == Path::new("/"))?;
-    disks
+    let mut apart = disks
         .iter()
-        .find(|d| d.path != Path::new("/") && d.mount != root.mount)
-        .map(|d| d.path.clone())
+        .filter(|d| d.path != Path::new("/") && d.mount != root.mount);
+    let first = apart.clone().next()?;
+    Some(apart.find(|d| d.writable).unwrap_or(first))
+}
+
+/// The command that gives this user a cache directory on root-owned instance storage.
+fn make_writable(dir: &Path) -> String {
+    format!(
+        "sudo install -d -o \"$USER\" {}",
+        dir.join("lemmata").display()
+    )
 }
 
 /// Instance type and lifecycle from the EC2 metadata service (IMDSv2), off EC2 nothing.
@@ -262,7 +296,7 @@ pub fn doctor() -> Doctor {
         uv: output(&["uv", "--version"]),
         hf_cli: hf.map(|c| c.to_string()),
         hf_auth,
-        scratch_dir: scratch_dir(&disks),
+        scratch_dir: scratch_dir(&disks).map(|d| d.path.clone()),
         disks,
         ec2: ec2(),
         advice: gpus.first().map(advise),
@@ -323,8 +357,14 @@ pub fn print_doctor(d: &Doctor) {
             disk.mount
         );
     }
+    let writable = |dir: &PathBuf| d.disks.iter().any(|x| &x.path == dir && x.writable);
     match &d.scratch_dir {
-        Some(dir) => println!("✅ Instance storage: {}", dir.display()),
+        Some(dir) if writable(dir) => println!("✅ Instance storage: {}", dir.display()),
+        Some(dir) => println!(
+            "⚠️  Instance storage: {} is not writable by you; run `{}`",
+            dir.display(),
+            make_writable(dir)
+        ),
         None => println!("⚠️  Instance storage: none; caches stay on the root volume"),
     }
     if let Some(ec2) = &d.ec2 {
@@ -352,10 +392,25 @@ pub struct SetupOptions {
 pub fn cache_env(scratch: &Path) -> Vec<(&'static str, PathBuf)> {
     let root = scratch.join("lemmata");
     vec![
-        ("HF_HOME", root.join("hf")),
+        // Not HF_HOME, which would also move the saved Hugging Face token.
+        ("HF_HUB_CACHE", root.join("hf")),
         ("UV_CACHE_DIR", root.join("uv")),
         ("LEMMATA_CACHE_DIR", root.join("cache")),
     ]
+}
+
+/// The contents of `.env.lemmata`: the cache variables, and `uv_dir` on PATH when uv was just
+/// installed there and the shell does not find it yet.
+fn env_file(env: &[(&str, PathBuf)], uv_dir: Option<&Path>) -> String {
+    let mut file =
+        String::from("# Written by `lemmata gpu setup`. Load with: source .env.lemmata\n");
+    if let Some(dir) = uv_dir {
+        file.push_str(&format!("export PATH=\"{}:$PATH\"\n", dir.display()));
+    }
+    for (key, path) in env {
+        file.push_str(&format!("export {key}=\"{}\"\n", path.display()));
+    }
+    file
 }
 
 const UV_INSTALL: &str = "curl -LsSf https://astral.sh/uv/install.sh | sh";
@@ -403,27 +458,27 @@ pub fn setup(opts: &SetupOptions) -> Result<()> {
         );
     }
 
-    // 1. uv runs train.py and, through uvx, the Hugging Face CLI.
+    // 1. uv runs train.py and, through uvx, the Hugging Face CLI. Its installer puts it in
+    // ~/.local/bin, which this shell may not have on PATH: then .env.lemmata adds it.
     let mut uv = "uv".to_string();
+    let mut uv_dir = None;
     if output(&["uv", "--version"]).is_none() {
-        say(&format!("Install uv: {UV_INSTALL}"));
-        if !opts.dry_run {
-            let ok = Command::new("sh")
-                .args(["-c", UV_INSTALL])
-                .status()?
-                .success();
-            if !ok {
-                bail!("Installing uv failed. Run `{UV_INSTALL}` yourself, then retry.");
-            }
-            // The installer puts uv in ~/.local/bin, which this shell may not have on PATH yet.
-            if output(&["uv", "--version"]).is_none() {
-                let home = std::env::var_os("HOME").context("HOME is not set")?;
-                uv = Path::new(&home)
-                    .join(".local/bin/uv")
-                    .to_string_lossy()
-                    .into_owned();
+        let home = std::env::var_os("HOME").context("HOME is not set")?;
+        let local = Path::new(&home).join(".local/bin");
+        if !local.join("uv").is_file() {
+            say(&format!("Install uv: {UV_INSTALL}"));
+            if !opts.dry_run {
+                let ok = Command::new("sh")
+                    .args(["-c", UV_INSTALL])
+                    .status()?
+                    .success();
+                if !ok {
+                    bail!("Installing uv failed. Run `{UV_INSTALL}` yourself, then retry.");
+                }
             }
         }
+        uv = local.join("uv").to_string_lossy().into_owned();
+        uv_dir = Some(local);
     }
 
     // 2. Caches on instance storage, so model and wheel downloads do not fill the root volume.
@@ -433,26 +488,39 @@ pub fn setup(opts: &SetupOptions) -> Result<()> {
         .filter(|p| p.is_dir())
         .filter_map(disk)
         .collect();
-    let scratch = opts.scratch_dir.clone().or_else(|| scratch_dir(&disks));
+    let mut scratch = opts.scratch_dir.clone();
+    if scratch.is_none() {
+        match scratch_dir(&disks) {
+            Some(d) if d.writable => scratch = Some(d.path.clone()),
+            Some(d) => println!(
+                "⚠️  Instance storage {} is not writable by you, so the caches stay on the root \
+                 volume. To use it, run `{}` and then `lemmata gpu setup` again.",
+                d.path.display(),
+                make_writable(&d.path)
+            ),
+            None => say("No instance storage found: the caches stay on the root volume"),
+        }
+    }
     let env = scratch.as_deref().map(cache_env).unwrap_or_default();
     if let Some(dir) = &scratch {
         say(&format!(
             "Put the Hugging Face, uv, and lemmata caches under {} and write .env.lemmata",
             dir.join("lemmata").display()
         ));
-        if !opts.dry_run {
-            let mut file =
-                String::from("# Written by `lemmata gpu setup`. Load with: source .env.lemmata\n");
-            for (key, path) in &env {
-                std::fs::create_dir_all(path)
-                    .with_context(|| format!("Cannot create {}", path.display()))?;
-                file.push_str(&format!("export {key}=\"{}\"\n", path.display()));
-            }
-            std::fs::write(".env.lemmata", file).context("Cannot write .env.lemmata")?;
-            println!("    Load it in each shell with: source .env.lemmata");
+    }
+    if (scratch.is_some() || uv_dir.is_some()) && !opts.dry_run {
+        for (_, path) in &env {
+            std::fs::create_dir_all(path).with_context(|| {
+                format!(
+                    "Cannot create {}. Try `{}`",
+                    path.display(),
+                    make_writable(scratch.as_deref().unwrap_or(path))
+                )
+            })?;
         }
-    } else {
-        say("No instance storage found: the caches stay on the root volume");
+        std::fs::write(".env.lemmata", env_file(&env, uv_dir.as_deref()))
+            .context("Cannot write .env.lemmata")?;
+        println!("    Load it in each shell with: source .env.lemmata");
     }
 
     // 3. lemmata's own CUDA kernels.
@@ -558,12 +626,42 @@ mod tests {
             path: "/mnt".into(),
             mount: "/".into(),
             free_gib: 1.0,
+            writable: true,
         };
-        assert_eq!(scratch_dir(&[root.clone(), mnt_on_root.clone()]), None);
+        assert!(scratch_dir(&[root.clone(), mnt_on_root.clone()]).is_none());
         assert_eq!(
-            scratch_dir(&[root, mnt_on_root, d]),
+            scratch_dir(&[root, mnt_on_root, d]).map(|d| d.path.clone()),
             Some(PathBuf::from("/opt/dlami/nvme"))
         );
+    }
+
+    #[test]
+    fn unwritable_instance_storage_is_passed_over() {
+        let disk = |path: &str, mount: &str, writable: bool| Disk {
+            path: path.into(),
+            mount: mount.into(),
+            free_gib: 100.0,
+            writable,
+        };
+        let root = disk("/", "/", false);
+        let nvme = disk("/opt/dlami/nvme", "/opt/dlami/nvme", false);
+        let mnt = disk("/mnt", "/mnt", true);
+        let all = [root.clone(), nvme.clone(), mnt];
+        assert_eq!(scratch_dir(&all).unwrap().path, Path::new("/mnt"));
+        // Nothing writable: the first one, so setup can say how to fix it.
+        let unwritable = [root, nvme];
+        let pick = scratch_dir(&unwritable).unwrap();
+        assert_eq!(pick.path, Path::new("/opt/dlami/nvme"));
+        assert!(!pick.writable);
+    }
+
+    #[test]
+    fn env_file_puts_a_freshly_installed_uv_on_path() {
+        let env = cache_env(Path::new("/opt/dlami/nvme"));
+        let file = env_file(&env, Some(Path::new("/home/ubuntu/.local/bin")));
+        assert!(file.contains("export PATH=\"/home/ubuntu/.local/bin:$PATH\"\n"));
+        assert!(file.contains("export HF_HUB_CACHE=\"/opt/dlami/nvme/lemmata/hf\"\n"));
+        assert!(!env_file(&env, None).contains("PATH"));
     }
 
     #[test]
@@ -584,7 +682,8 @@ mod tests {
     fn caches_go_under_the_scratch_dir() {
         let env = cache_env(Path::new("/opt/dlami/nvme"));
         let keys: Vec<&str> = env.iter().map(|(k, _)| *k).collect();
-        assert_eq!(keys, ["HF_HOME", "UV_CACHE_DIR", "LEMMATA_CACHE_DIR"]);
+        // HF_HUB_CACHE, not HF_HOME: HF_HOME would also move the saved Hugging Face token.
+        assert_eq!(keys, ["HF_HUB_CACHE", "UV_CACHE_DIR", "LEMMATA_CACHE_DIR"]);
         assert!(
             env.iter()
                 .all(|(_, p)| p.starts_with("/opt/dlami/nvme/lemmata"))

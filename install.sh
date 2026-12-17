@@ -87,15 +87,24 @@ insecure_or_fail() {
 # True on an NVIDIA host that can run the CUDA 12 build: a driver new enough for CUDA 12.6 PTX
 # (560 or newer) and the CUDA 12 runtime libraries.
 cuda_host() {
+  CUDA_SKIP=""
   command -v nvidia-smi >/dev/null 2>&1 || return 1
   _driver="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n 1)"
-  [ "${_driver%%.*}" -ge 560 ] 2>/dev/null || return 1
+  if [ -z "$_driver" ]; then
+    CUDA_SKIP="nvidia-smi sees no GPU"
+    return 1
+  fi
+  if ! [ "${_driver%%.*}" -ge 560 ] 2>/dev/null; then
+    CUDA_SKIP="the NVIDIA driver ${_driver} is too old; the CUDA 12 build needs 560 or newer"
+    return 1
+  fi
   if { ldconfig -p 2>/dev/null || /sbin/ldconfig -p 2>/dev/null; } | grep -q 'libcudart\.so\.12'; then
     return 0
   fi
   for _lib in /usr/local/cuda/lib64/libcudart.so.12 /usr/local/cuda-12*/lib64/libcudart.so.12; do
     [ -e "$_lib" ] && return 0
   done
+  CUDA_SKIP="there is no CUDA 12 runtime (libcudart.so.12); install the CUDA 12 libraries (such as the cuda-libraries-12-6 package) or use a Deep Learning AMI"
   return 1
 }
 
@@ -228,15 +237,27 @@ main() {
   CUDA_TARGET="x86_64-unknown-linux-gnu-cuda12"
   TRY_CUDA=0
   if [ -z "${LEMMATA_TARGET:-}" ] && [ "$TARGET" = "x86_64-unknown-linux-musl" ]; then
-    if [ "$CUDA_MODE" = 1 ] || { [ "$CUDA_MODE" = auto ] && cuda_host; }; then
+    if [ "$CUDA_MODE" = 1 ]; then
       TRY_CUDA=1
+      CUDA_WHY="LEMMATA_CUDA=1"
+    elif [ "$CUDA_MODE" = auto ]; then
+      if cuda_host; then
+        TRY_CUDA=1
+        CUDA_WHY="NVIDIA GPU found"
+      elif [ -n "$CUDA_SKIP" ]; then
+        log_warn "Not installing the CUDA 12 build: ${CUDA_SKIP}."
+      fi
     fi
   elif [ "$CUDA_MODE" = 1 ]; then
-    log_error "The CUDA 12 build is for x86_64 Linux without LEMMATA_TARGET; this install is ${TARGET}."
+    if [ -n "${LEMMATA_TARGET:-}" ]; then
+      log_error "LEMMATA_CUDA=1 does not combine with LEMMATA_TARGET. To force the CUDA build, set LEMMATA_TARGET=x86_64-unknown-linux-gnu-cuda12 alone."
+    else
+      log_error "The CUDA 12 build is for x86_64 Linux; this machine is ${TARGET}."
+    fi
     exit 1
   fi
   if [ "$TRY_CUDA" -eq 1 ]; then
-    log_info "Target: ${CUDA_TARGET} (NVIDIA GPU found), else ${TARGET}"
+    log_info "Target: ${CUDA_TARGET} (${CUDA_WHY}), else ${TARGET}"
   else
     log_info "Target: ${TARGET}"
   fi

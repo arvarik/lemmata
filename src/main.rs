@@ -2828,8 +2828,14 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs) -> Result<()> {
                     .or_else(|| prep.split_dir.as_ref().map(|d| d.join("val.jsonl")));
                 match val {
                     Some(val) => {
+                        // Training picked its best step on val, so its rows are in the
+                        // trained-inputs filter that `report` refuses by default.
+                        println!(
+                            "\n==> Report on {} (training chose its best step on these rows, so the numbers flatter the model; `lemmata experiment` on the test split is the real check)",
+                            val.display()
+                        );
                         let status = std::process::Command::new(std::env::current_exe()?)
-                            .args(["report", "-c", ckpt, "--adapter"])
+                            .args(["report", "-c", ckpt, "--allow-leakage", "--adapter"])
                             .arg(&artifacts)
                             .arg("--file")
                             .arg(&val)
@@ -2843,7 +2849,10 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs) -> Result<()> {
                     None => eprintln!("⚠️  --auto-eval needs --split-dir or --val"),
                 }
             }
-            println!("\n✅ Fine-tuned and verified: {art}\nNext:");
+            println!(
+                "\n✅ {}: {art}\nNext:",
+                lemmata::finetune::verified_summary(&report)
+            );
             println!("  lemmata classify -c {ckpt} --adapter {art} --schema {schema} \"<text>\"");
             if let Some(dir) = &prep.split_dir {
                 println!(
@@ -2875,6 +2884,11 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs) -> Result<()> {
                 checkpoints.display(),
                 quoted.join(" ")
             );
+            if run.s3_backup.is_some() {
+                println!(
+                    "On a new instance, the same command first restores the checkpoints from S3."
+                );
+            }
             std::process::exit(lemmata::finetune::EXIT_INTERRUPTED);
         }
     }

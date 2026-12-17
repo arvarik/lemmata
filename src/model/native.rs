@@ -52,14 +52,16 @@ pub enum DeviceChoice {
     Cuda,
 }
 
-/// Install command for the CUDA build, shown when this build has no CUDA support.
-pub const CUDA_INSTALL: &str = "curl -fsSL https://raw.githubusercontent.com/arvarik/lemmata/main/install.sh | LEMMATA_CUDA=1 sh";
+/// What to say when this build has no CUDA support. The CUDA build exists for x86_64 Linux only.
+pub const NO_CUDA: &str = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    "this lemmata build has no CUDA support. Install the CUDA build with: curl -fsSL https://raw.githubusercontent.com/arvarik/lemmata/main/install.sh | LEMMATA_CUDA=1 sh"
+} else {
+    "this lemmata build has no CUDA support; the CUDA build is for x86_64 Linux only"
+};
 
 fn cuda_device() -> Result<Device> {
     if !candle_core::utils::cuda_is_available() {
-        bail!(
-            "this lemmata build has no CUDA support. Install the CUDA build with: {CUDA_INSTALL}"
-        );
+        bail!("{NO_CUDA}");
     }
     let ordinal = match std::env::var("LEMMATA_CUDA_ORDINAL") {
         Ok(v) => v
@@ -128,8 +130,8 @@ pub fn batch_size() -> usize {
     BATCH_SIZE.load(Ordering::Relaxed)
 }
 
-/// Padded tokens one forward pass may hold. Larger batches run in several passes, so a batch of
-/// long inputs cannot run a GPU out of memory.
+/// Padded tokens one forward pass may hold. Larger batches run in several passes, so memory
+/// grows with this budget rather than with the batch size.
 const MAX_PASS_TOKENS: usize = 16 * 1024;
 
 /// `run` over `seqs` in groups that keep `count x longest` under MAX_PASS_TOKENS. Groups are
@@ -984,8 +986,8 @@ impl LayaModel {
         }
         let tokens: Vec<usize> = seqs.iter().map(|(ids, _, _)| ids.len()).collect();
         let mut per_req: Vec<(Vec<Vec<f64>>, usize)> = vec![(Vec::new(), 0); reqs.len()];
-        // ponytail: one batch for all windows; a very long sliding-window input pads every
-        // question's sequences to its longest window. Split the batch if memory matters.
+        // All windows of all questions go through `forward_batch`, whose passes are cut by length
+        // under MAX_PASS_TOKENS.
         for ((logits, i), n) in self
             .forward_batch(&seqs)?
             .into_iter()
@@ -1307,8 +1309,8 @@ impl NliModel {
     /// the zero-shot pipeline softmaxes across labels. A `noul` question is one hypothesis (its
     /// statement) scored as [not entailment, entailment]. Multi-label choice uses entailment minus
     /// not-entailment, so a sigmoid gives the pipeline's per-label probability.
-    /// Scores several requests: every option pair of every window of every request goes into
-    /// one batched forward call, so a GPU sees large batches.
+    /// Scores several requests. On a GPU every option pair of every window of every request goes
+    /// into one batched forward call; on the CPU each window is its own call (see `nli_calls`).
     fn score_batch(&self, reqs: &[ScoreRequest]) -> Result<Vec<Scored>> {
         let mut pairs = Vec::new();
         // Per request: its windows, its hypotheses, and whether it is a single-statement `noul`.
@@ -1348,10 +1350,12 @@ impl NliModel {
             }
             shapes.push((windows.len(), hyp_ids.len(), single, req.multi_label));
         }
-        let mut rows = self
-            .forward_batch(&pairs)?
-            .into_iter()
-            .zip(pairs.iter().map(Vec::len));
+        let wh: Vec<(usize, usize)> = shapes.iter().map(|&(w, h, ..)| (w, h)).collect();
+        let mut rows = Vec::with_capacity(pairs.len());
+        for call in nli_calls(&wh, runs_on_gpu()) {
+            rows.extend(self.forward_batch(&pairs[call])?);
+        }
+        let mut rows = rows.into_iter().zip(pairs.iter().map(Vec::len));
         let mut out = Vec::with_capacity(reqs.len());
         for (windows, hyps, single, multi_label) in shapes {
             let mut input_tokens = 0;
@@ -1380,6 +1384,26 @@ impl NliModel {
         }
         Ok(out)
     }
+}
+
+/// The slices of the NLI pairs (laid out request by request, window by window) that each forward
+/// call gets: all of them on a GPU, where `in_passes` sizes the passes; one window's hypotheses at
+/// a time on the CPU, where rayon already scores many items at once and bigger calls only
+/// multiply memory.
+fn nli_calls(windows_and_hyps: &[(usize, usize)], gpu: bool) -> Vec<std::ops::Range<usize>> {
+    let total = windows_and_hyps.iter().map(|&(w, h)| w * h).sum();
+    if gpu {
+        return std::iter::once(0..total).collect();
+    }
+    let mut calls = Vec::new();
+    let mut at = 0;
+    for &(windows, hyps) in windows_and_hyps {
+        for _ in 0..windows {
+            calls.push(at..at + hyps);
+            at += hyps;
+        }
+    }
+    calls
 }
 
 /// Longest label, in tokens, that the masked-LM scorer fills in.
@@ -1732,7 +1756,21 @@ mod tests {
         }
         let err = cuda_device().unwrap_err().to_string();
         assert!(err.contains("no CUDA support"), "{err}");
-        assert!(err.contains("LEMMATA_CUDA=1"), "{err}");
+        // Only x86_64 Linux has a CUDA build to install.
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert!(err.contains("LEMMATA_CUDA=1"), "{err}");
+        } else {
+            assert!(err.contains("x86_64 Linux only"), "{err}");
+        }
+    }
+
+    #[test]
+    fn nli_on_the_cpu_forwards_one_window_at_a_time() {
+        // Two requests: 2 windows of 3 hypotheses, then 1 window of 2.
+        let shapes = [(2, 3), (1, 2)];
+        assert_eq!(nli_calls(&shapes, false), vec![0..3, 3..6, 6..8]);
+        let gpu = nli_calls(&shapes, true);
+        assert_eq!((gpu.len(), gpu[0].clone()), (1, 0..8));
     }
 
     #[test]

@@ -389,12 +389,21 @@ class InterruptionMonitor:
 
     def _install_signals(self) -> None:
         def _handler(signum: int, _frame: Any) -> None:
+            if signum == getattr(signal, "SIGHUP", None):
+                # The terminal hung up (a dropped SSH session): printing to it would now fail,
+                # so output goes nowhere, and training stops at a checkpoint as on Spot.
+                devnull = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(devnull, 1)
+                os.dup2(devnull, 2)
             sig_name = signal.Signals(signum).name
             self.reason = f"signal:{sig_name}"
             self.stop_event.set()
 
         signal.signal(signal.SIGTERM, _handler)
         signal.signal(signal.SIGINT, _handler)
+        # Under nohup, hangups stay ignored.
+        if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+            signal.signal(signal.SIGHUP, _handler)
 
     def _fetch_imdsv2_token(self) -> str | None:
         req = urllib.request.Request(
@@ -1590,6 +1599,12 @@ def run_training(args: argparse.Namespace) -> int:
         global_step = int(st["global_step"])
         best_val_nll = float(st["best_val_nll"])
         print(f"Resuming from {last_ckpt}: epoch {start_epoch}, step {global_step}", flush=True)
+    elif args.resume:
+        print(
+            f"WARNING: --resume found no checkpoint in {last_ckpt}; training starts from scratch.",
+            file=sys.stderr,
+            flush=True,
+        )
 
     val_pre_metrics, _ = evaluate_examples(val_examples)
     best_val_metrics = dict(val_pre_metrics)

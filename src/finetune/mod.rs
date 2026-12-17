@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::str::FromStr;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -1352,6 +1352,28 @@ pub fn guard_eval_against_training_leakage(
     Ok(Some(report))
 }
 
+/// The one-line verdict `finetune run` prints: which verification layers were skipped, if any
+/// (a layer is skipped when its input, such as the locked test split, was not given).
+pub fn verified_summary(rep: &ArtifactVerificationReport) -> String {
+    let skipped: Vec<&str> = [
+        (rep.base_header_verified.is_none(), "2"),
+        (rep.schema_verified.is_none(), "3"),
+        (rep.split_hashes_verified.is_none(), "4"),
+        (!rep.row_leakage_checked, "5"),
+    ]
+    .into_iter()
+    .filter_map(|(skip, n)| skip.then_some(n))
+    .collect();
+    match skipped.split_last() {
+        None => "Fine-tuned and verified".into(),
+        Some((last, [])) => format!("Fine-tuned and verified, except layer {last} (skipped)"),
+        Some((last, rest)) => format!(
+            "Fine-tuned and verified, except layers {} and {last} (skipped)",
+            rest.join(", ")
+        ),
+    }
+}
+
 /// Format an `ArtifactVerificationReport` as a human-readable table.
 pub fn format_verification_table(rep: &ArtifactVerificationReport) -> String {
     let mut table = Table::new();
@@ -1672,8 +1694,31 @@ pub enum RunOutcome {
 /// Prepare the bundle, train it with `uv run train.py`, and verify the artifact. The base
 /// weights in `models/` are reused when present, so train.py does not download them again.
 pub fn run(opts: &RunOptions) -> Result<RunOutcome> {
+    let s3 = opts.s3_backup.as_deref().map(|s| s.trim_end_matches('/'));
+    if let Some(s3) = s3 {
+        if !s3.starts_with("s3://") {
+            bail!("--s3-backup takes an S3 prefix such as s3://my-bucket/runs/ft_v1, not `{s3}`");
+        }
+        let aws = Command::new("aws")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !aws.is_ok_and(|s| s.success()) {
+            bail!("--s3-backup needs the AWS CLI (`aws`), and it does not run here");
+        }
+    }
     let report = prepare_bundle(&opts.prepare)?;
     let out = &report.out_dir;
+    let checkpoints = out.join("checkpoints");
+    // A Spot replacement starts without the old instance's disk: bring its checkpoints back.
+    if let Some(s3) = s3
+        && opts.train_args.iter().any(|a| a == "--resume")
+        && !checkpoints.join("last").exists()
+    {
+        println!("==> Restoring checkpoints from {s3}/checkpoints (none here)");
+        s3_sync(format!("{s3}/checkpoints").as_ref(), checkpoints.as_ref());
+    }
     let base = opts.prepare.checkpoint.local_dir();
     let base = base
         .join("model.safetensors")
@@ -1696,10 +1741,10 @@ pub fn run(opts: &RunOptions) -> Result<RunOutcome> {
 
     match status.code() {
         Some(0) => {
-            if let Some(s3) = &opts.s3_backup {
+            if let Some(s3) = s3 {
                 s3_sync(
-                    &out.join("artifacts"),
-                    &format!("{}/artifacts", s3.trim_end_matches('/')),
+                    out.join("artifacts").as_ref(),
+                    format!("{s3}/artifacts").as_ref(),
                 );
             }
             let verified = verify_artifact(&VerifyArtifactOptions {
@@ -1715,38 +1760,28 @@ pub fn run(opts: &RunOptions) -> Result<RunOutcome> {
             })
         }
         Some(EXIT_INTERRUPTED) => {
-            if let Some(s3) = &opts.s3_backup {
-                s3_sync(
-                    &out.join("checkpoints"),
-                    &format!("{}/checkpoints", s3.trim_end_matches('/')),
-                );
+            if let Some(s3) = s3 {
+                s3_sync(checkpoints.as_ref(), format!("{s3}/checkpoints").as_ref());
             }
-            Ok(RunOutcome::Interrupted {
-                checkpoints: out.join("checkpoints"),
-            })
+            Ok(RunOutcome::Interrupted { checkpoints })
         }
         code => bail!("train.py failed (exit {code:?}). Its output is above."),
     }
 }
 
-/// Copy `dir` to S3 with the AWS CLI. A failed copy warns: the local files are still there.
-fn s3_sync(dir: &Path, dest: &str) {
-    println!("==> aws s3 sync {} {dest}", dir.display());
+/// `aws s3 sync from to`. A failed copy warns and goes on: the source files are still there.
+fn s3_sync(from: &std::ffi::OsStr, to: &std::ffi::OsStr) {
+    let (from_s, to_s) = (from.to_string_lossy(), to.to_string_lossy());
+    println!("==> aws s3 sync {from_s} {to_s}");
     match Command::new("aws")
         .args(["s3", "sync"])
-        .arg(dir)
-        .arg(dest)
+        .arg(from)
+        .arg(to)
         .status()
     {
         Ok(s) if s.success() => {}
-        Ok(s) => eprintln!(
-            "⚠️  aws s3 sync exited with {s}; the files are still in {}",
-            dir.display()
-        ),
-        Err(e) => eprintln!(
-            "⚠️  Cannot run the AWS CLI ({e}); the files are still in {}",
-            dir.display()
-        ),
+        Ok(s) => eprintln!("⚠️  aws s3 sync {from_s} {to_s} exited with {s}"),
+        Err(e) => eprintln!("⚠️  Cannot run the AWS CLI ({e}) to copy {from_s} to {to_s}"),
     }
 }
 
@@ -1759,30 +1794,49 @@ mod signals {
 
     static CHILD: AtomicI32 = AtomicI32::new(0);
 
+    /// SIGTERM goes on to train.py, which saves a checkpoint and exits 75. SIGINT already reaches
+    /// it from the terminal. A hangup (a dropped SSH session) sends lemmata's own output nowhere,
+    /// since the terminal is gone, so lemmata lives to back the checkpoint up and exit 75.
     extern "C" fn on_signal(sig: libc::c_int) {
-        let pid = CHILD.load(Ordering::Relaxed);
-        if sig == libc::SIGTERM && pid > 0 {
-            // SAFETY: kill is async-signal-safe.
-            unsafe { libc::kill(pid, libc::SIGTERM) };
+        // SAFETY: open, dup2 and kill are async-signal-safe.
+        unsafe {
+            if sig == libc::SIGHUP {
+                let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
+                if null >= 0 {
+                    libc::dup2(null, 1);
+                    libc::dup2(null, 2);
+                }
+            }
+            let pid = CHILD.load(Ordering::Relaxed);
+            if (sig == libc::SIGTERM || sig == libc::SIGHUP) && pid > 0 {
+                libc::kill(pid, libc::SIGTERM);
+            }
         }
     }
 
     pub fn forward_to(pid: u32) {
         CHILD.store(pid as i32, Ordering::Relaxed);
         let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-        // SAFETY: the handler only loads an atomic and calls kill, both async-signal-safe.
+        // SAFETY: the handler only calls async-signal-safe functions.
         unsafe {
             libc::signal(libc::SIGINT, handler);
             libc::signal(libc::SIGTERM, handler);
+            // Under nohup, hangups stay ignored.
+            if libc::signal(libc::SIGHUP, handler) == libc::SIG_IGN {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            }
         }
     }
 
     pub fn restore() {
         CHILD.store(0, Ordering::Relaxed);
-        // SAFETY: restores the default dispositions.
+        // SAFETY: restores the default dispositions, and an ignored SIGHUP stays ignored.
         unsafe {
             libc::signal(libc::SIGINT, libc::SIG_DFL);
             libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            if libc::signal(libc::SIGHUP, libc::SIG_DFL) == libc::SIG_IGN {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            }
         }
     }
 }
@@ -1796,6 +1850,37 @@ mod signals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_summary_names_skipped_verification_layers() {
+        let mut rep = ArtifactVerificationReport {
+            valid: true,
+            run_id: "r".into(),
+            artifact_dir: PathBuf::from("a"),
+            base_checkpoint: "b".into(),
+            method: "lora".into(),
+            weights_verified: true,
+            base_header_verified: Some(true),
+            schema_verified: Some(true),
+            split_hashes_verified: Some(true),
+            row_leakage_checked: true,
+            leaked_item_ids: vec![],
+            errors: vec![],
+            warnings: vec![],
+        };
+        assert_eq!(verified_summary(&rep), "Fine-tuned and verified");
+        rep.split_hashes_verified = None;
+        rep.row_leakage_checked = false;
+        assert_eq!(
+            verified_summary(&rep),
+            "Fine-tuned and verified, except layers 4 and 5 (skipped)"
+        );
+        rep.base_header_verified = None;
+        assert_eq!(
+            verified_summary(&rep),
+            "Fine-tuned and verified, except layers 2, 4 and 5 (skipped)"
+        );
+    }
 
     // render_train_py rewrites the PEP 723 header by exact string match, so a header edit that
     // misses the pattern would silently keep the default CUDA 12.6 wheels.
