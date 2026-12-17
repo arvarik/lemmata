@@ -1438,6 +1438,15 @@ fn finetune_prepare_writes_direct_heads_hf_bases_and_long_context_options() {
             "decoder.bias",
         ],
     );
+    // What `hf download --local-dir` leaves: the commit each file came from.
+    let meta = hf_dir.join(".cache/huggingface/download");
+    std::fs::create_dir_all(&meta).unwrap();
+    let commit = "20efc4a79ac1d8dd781e58239146e9d4cac8495e";
+    std::fs::write(
+        meta.join("config.json.metadata"),
+        format!("{commit}\nd7adb469\n1797478147.3\n"),
+    )
+    .unwrap();
     let hf_spec = ModelSpec {
         family: Checkpoint::ModernBertZeroShot,
         model_dir: Some(hf_dir.clone()),
@@ -1497,6 +1506,8 @@ fn finetune_prepare_writes_direct_heads_hf_bases_and_long_context_options() {
     assert_eq!(bm["base_model"]["checkpoint_slug"], "hf:acme/enc-base");
     assert_eq!(bm["base_model"]["repo_id"], "acme/enc-base");
     assert_eq!(bm["base_model"]["local_subdir"], "hf/acme--enc-base");
+    // A GPU host downloads the commit that was checked here.
+    assert_eq!(bm["base_model"]["hf_revision"], commit);
     assert_eq!(bm["base_model"]["max_len"], 1024);
     assert!(bm["run_id"].as_str().unwrap().starts_with("ft_enc_base_"));
     assert_eq!(

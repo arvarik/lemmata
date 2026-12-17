@@ -737,6 +737,18 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         ),
     };
     let base_dir = opts.model.base_weights_dir();
+    // The commit `lemmata download -c hf:` fetched, so a GPU host trains on the same files.
+    let hf_revision = opts
+        .hf
+        .as_ref()
+        .and_then(|_| {
+            std::fs::read_to_string(
+                base_dir.join(".cache/huggingface/download/config.json.metadata"),
+            )
+            .ok()
+        })
+        .and_then(|meta| meta.lines().next().map(str::to_string))
+        .filter(|c| c.len() == 40 && c.chars().all(|ch| ch.is_ascii_hexdigit()));
     // A base encoder has no head to train, so it gets direct heads.
     let direct = opts.direct_head || is_base_encoder(&base_dir);
     let defaults = peft_defaults_for(ckpt, opts.unfreeze_laya_head, direct)?;
@@ -1107,6 +1119,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         base_model: serde_json::json!({
             "checkpoint_slug": slug,
             "repo_id": repo_id,
+            "hf_revision": hf_revision,
             "local_subdir": local_subdir,
             "paradigm": defaults.paradigm,
             "model_type": ckpt.model_type(),

@@ -905,15 +905,24 @@ def position_limit(model_dir: Path) -> int | None:
     )
 
 
-def needs_remote_code(model_dir: Path) -> bool:
-    """Run a checkpoint's own modeling code only when transformers has no native class for it.
+def needs_remote_code(model_dir: Path, trusted: bool) -> bool:
+    """Run a checkpoint's own modeling code only when transformers has no native class for it,
+    and only for a trusted checkpoint.
 
     EuroBERT's remote code targets transformers 4.x and fails to load on 5.x, which ships a
     native EuroBERT. NeoBERT has no native class, so it still runs its own model.py.
     """
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
 
-    return model_type_of(model_dir) not in CONFIG_MAPPING_NAMES
+    model_type = model_type_of(model_dir)
+    if model_type in CONFIG_MAPPING_NAMES:
+        return False
+    if not trusted:
+        raise SystemExit(
+            f"{model_dir}: transformers has no class for model_type {model_type!r}, so it would "
+            "run Python code from the repository, and lemmata never runs code from an hf: base."
+        )
+    return True
 
 
 def install_xformers_swiglu_shim() -> None:
@@ -1052,6 +1061,9 @@ def run_training(args: argparse.Namespace) -> int:
     sub_dir = bm.get("local_subdir") or ""
     # `hf/<org>--<repo>` is lemmata's local copy of a whole Hub repo, not a folder inside it.
     sub_dir = "" if sub_dir.startswith("hf/") else sub_dir
+    # An `hf:` base is any repository on the Hub, so none of its Python code runs here: not the
+    # tokenizer's, not the model's. Built-in checkpoints are known repositories.
+    trust_code = not str(bm.get("checkpoint_slug", "")).startswith("hf:")
 
     if args.local_base_dir:
         base_dir = Path(args.local_base_dir).resolve()
@@ -1059,6 +1071,15 @@ def run_training(args: argparse.Namespace) -> int:
         allow_patterns = None
         if sub_dir:
             allow_patterns = [f"{sub_dir}/*"]
+        elif not trust_code:
+            # What `lemmata download -c hf:` fetches, at the commit it fetched (`hf_revision`).
+            allow_patterns = [
+                "config.json",
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "special_tokens_map.json",
+                "model.safetensors",
+            ]
         dl_root = Path(
             snapshot_download(
                 repo_id=repo_id,
@@ -1150,11 +1171,11 @@ def run_training(args: argparse.Namespace) -> int:
             super().__init__()
             agent_cfg = json.loads((ckpt_dir / "rl_agent_config.json").read_text("utf-8"))
             enc_cfg_dir = ckpt_dir / "encoder" if (ckpt_dir / "encoder").exists() else ckpt_dir
-            enc_cfg = AutoConfig.from_pretrained(str(enc_cfg_dir), trust_remote_code=True)
+            enc_cfg = AutoConfig.from_pretrained(str(enc_cfg_dir), trust_remote_code=trust_code)
             if hasattr(enc_cfg, "_attn_implementation"):
                 enc_cfg._attn_implementation = "sdpa"
             self.config = enc_cfg
-            self.encoder = AutoModel.from_config(enc_cfg, trust_remote_code=True)
+            self.encoder = AutoModel.from_config(enc_cfg, trust_remote_code=trust_code)
             d = enc_cfg.hidden_size
             head_layers = int(agent_cfg["head_layers"])
             self.type_emb = nn.Embedding(3, d)
@@ -1237,7 +1258,7 @@ def run_training(args: argparse.Namespace) -> int:
     # Loading the tokenizer already imports NeoBERT's remote modeling code.
     if model_type_of(base_dir) == "neobert":
         install_xformers_swiglu_shim()
-    tokenizer = AutoTokenizer.from_pretrained(str(tok_dir), trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(str(tok_dir), trust_remote_code=trust_code)
 
     entail_idx = 0
     not_entail_idx = 1
@@ -1260,7 +1281,7 @@ def run_training(args: argparse.Namespace) -> int:
         # transformers 5 loads the stored dtype by default (bf16 for some checkpoints). Train F32
         # master weights; autocast runs the bf16/fp16 math.
         base_model = AutoModelForSequenceClassification.from_pretrained(
-            str(base_dir), trust_remote_code=needs_remote_code(base_dir), dtype=torch.float32
+            str(base_dir), trust_remote_code=needs_remote_code(base_dir, trust_code), dtype=torch.float32
         )
         recompute_rope_tables(base_model)
         cfg_id2label = {
@@ -1285,7 +1306,7 @@ def run_training(args: argparse.Namespace) -> int:
         head_max_len = 256
     elif paradigm == "mlm_cloze":
         base_model = AutoModelForMaskedLM.from_pretrained(
-            str(base_dir), trust_remote_code=needs_remote_code(base_dir), dtype=torch.float32
+            str(base_dir), trust_remote_code=needs_remote_code(base_dir, trust_code), dtype=torch.float32
         )
         recompute_rope_tables(base_model)
         with_sp = tokenizer.encode("probe", add_special_tokens=True)
@@ -1312,7 +1333,7 @@ def run_training(args: argparse.Namespace) -> int:
             raise RuntimeError("direct_classifier needs a bare encoder base, not a Laya checkpoint")
         # The bare encoder: task prefixes (`model.`, `deberta.`) and heads are dropped.
         base_model = AutoModel.from_pretrained(
-            str(base_dir), trust_remote_code=needs_remote_code(base_dir), dtype=torch.float32
+            str(base_dir), trust_remote_code=needs_remote_code(base_dir, trust_code), dtype=torch.float32
         )
         recompute_rope_tables(base_model)
         default_max_len = 512
