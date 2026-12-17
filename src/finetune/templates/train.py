@@ -435,9 +435,10 @@ def distill_loss(task: Any, logits: Any, ex: dict[str, Any], alpha: float, temp:
         if ex["target_kind"] == "multi_label":
             soft = F.binary_cross_entropy_with_logits(z, p)
         else:
-            p_t = p.pow(1.0 / temp)  # softmax(log p / T), without log(0)
+            # softmax(log p / T) in log space: p ** (1/T) underflows to 0/0 at small T.
+            log_p_t = F.log_softmax(p.clamp_min(1e-12).log() / temp, dim=-1)
             soft = temp * temp * F.kl_div(
-                F.log_softmax(z / temp, dim=-1), p_t / p_t.sum(), reduction="sum"
+                F.log_softmax(z / temp, dim=-1), log_p_t, reduction="sum", log_target=True
             )
         task = alpha * task + (1.0 - alpha) * soft
     return task * ex["weight"]
@@ -635,6 +636,9 @@ def self_test_distill() -> int:
     p_t = torch.tensor([0.8, 0.2]) ** 0.5
     kl = (p_t / p_t.sum() * ((p_t / p_t.sum()).log() - F.log_softmax(z / 2.0, dim=-1))).sum()
     assert math.isclose(full.item(), 0.5 * task.item() + 0.5 * 4.0 * kl.item(), rel_tol=1e-6)
+    # A small temperature sharpens the teacher toward its top option, where p ** (1/T) is 0 for all.
+    sharp = distill_loss(task * 0, z, {**soft, "teacher_probs": [0.6, 0.4]}, 0.0, 0.001)
+    assert torch.isfinite(sharp), sharp
     multi = {"target_kind": "multi_label", "weight": 1.0, "teacher_probs": [0.9, 0.3]}
     bce = F.binary_cross_entropy_with_logits(z, torch.tensor([0.9, 0.3]))
     assert math.isclose(distill_loss(task * 0, z, multi, 0.0, 2.0).item(), bce.item(), rel_tol=1e-6)
