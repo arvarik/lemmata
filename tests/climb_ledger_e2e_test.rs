@@ -184,6 +184,31 @@ fn defer_fit_appends_one_record_and_never_a_test_split() {
 }
 
 #[test]
+fn climb_refuses_a_stage_that_cannot_run_before_running_any() {
+    let dir = workdir("stages");
+    splits(&dir);
+    for (stage, says) in [
+        (
+            serde_json::json!({"name": "pool", "ensemble_top_k": 6}),
+            "ensemble_top_k",
+        ),
+        (
+            serde_json::json!({"name": "defer", "defer_targets": [0.9, 1.0]}),
+            "defer_targets",
+        ),
+    ] {
+        let plan = write_plan(
+            &dir.join("bad.json"),
+            &dir,
+            rates(0.805),
+            serde_json::json!([stage]),
+        );
+        refused(&lemmata(&dir, &["climb", "run", "--plan", &plan]), says);
+        assert!(!dir.join("runs/ledger.jsonl").exists());
+    }
+}
+
+#[test]
 fn climb_refuses_to_tune_on_the_test_split() {
     let dir = workdir("leak");
     let s = splits(&dir);

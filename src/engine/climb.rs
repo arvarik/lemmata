@@ -76,6 +76,21 @@ pub struct Stage {
     pub defer_targets: Vec<f64>,
 }
 
+impl Stage {
+    /// Refuse what would fail only when its step comes, after the stages before it have run.
+    fn check(&self) -> Result<()> {
+        if let Some(k) = self.ensemble_top_k
+            && !(2..=5).contains(&k)
+        {
+            bail!("ensemble_top_k pools 2 to 5 models, not {k}");
+        }
+        if let Some(t) = self.defer_targets.iter().find(|t| !(**t > 0.0 && **t < 1.0)) {
+            bail!("each of defer_targets must be strictly between 0 and 1, not {t}");
+        }
+        Ok(())
+    }
+}
+
 /// A model to score (`eval`: a `-c` spec) or to fine-tune (`finetune`: `finetune run` options by
 /// long name, e.g. `{"checkpoint": "eurobert", "max_len": 4096, "method": "dora"}`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -143,6 +158,9 @@ impl ClimbPlan {
                 .with_context(|| format!("Stage {}", stage.name))?;
         }
         for stage in &plan.stages {
+            stage
+                .check()
+                .with_context(|| format!("Stage {}", stage.name))?;
             for c in &stage.candidates {
                 match (&c.eval, &c.finetune) {
                     (Some(spec), None) => {
