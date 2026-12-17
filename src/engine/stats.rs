@@ -567,7 +567,10 @@ impl StatsEngine {
 
         let denom = total_question_answers.max(1) as f64;
         let report = SystemStatsReport {
-            checkpoint: checkpoint.repo_id().to_string(),
+            checkpoint: self.classifier.config().ensemble.as_ref().map_or_else(
+                || checkpoint.repo_id().to_string(),
+                |ensemble| ensemble.id(),
+            ),
             head_budget,
             dataset_items: total_items,
             benchmark_iterations: self.config.iterations,

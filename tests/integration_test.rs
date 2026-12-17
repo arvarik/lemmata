@@ -338,6 +338,140 @@ fn test_consensus_ensemble_engine() {
     }
 }
 
+/// `--ensemble` scores with a pooled ensemble where one model scores: a pool of one is its
+/// member, and a pool of several averages the members' probabilities by weight.
+#[test]
+fn ensemble_scores_where_one_model_does() {
+    let items = vec![
+        DataItem::new(
+            "e1",
+            serde_json::json!({ "text": "Please refund the duplicate invoice payment" }),
+            "test",
+        ),
+        DataItem::new(
+            "e2",
+            serde_json::json!({ "text": "Production server outage, crash, cancel now" }),
+            "test",
+        ),
+    ];
+    let questions = BTreeMap::from([
+        (
+            "dept".to_string(),
+            Question::new_choice(
+                "Department",
+                vec!["billing".into(), "technical".into(), "sales".into()],
+            ),
+        ),
+        (
+            "urgency".to_string(),
+            Question::new_score(
+                "Urgency",
+                vec!["low".into(), "medium".into(), "high".into()],
+            ),
+        ),
+        (
+            "churn".to_string(),
+            Question::new_noul("Is the customer about to cancel?"),
+        ),
+    ]);
+    let members = [Checkpoint::English, Checkpoint::DebertaV3ZeroShot];
+    let alone: Vec<_> = members
+        .iter()
+        .map(|&c| {
+            LayaClassifier::with_checkpoint(c)
+                .classify_batch(&items, &questions)
+                .unwrap()
+        })
+        .collect();
+
+    // A pool of one gives its member's answers exactly.
+    let one = ConsensusEngine::new([Checkpoint::English])
+        .with_weights(vec![1.0])
+        .unwrap();
+    let one = LayaClassifier::new(one.into_config());
+    for ((_, pooled), (_, member)) in one
+        .classify_batch(&items, &questions)
+        .unwrap()
+        .iter()
+        .zip(&alone[0])
+    {
+        assert_eq!(
+            serde_json::to_value(&pooled.answers).unwrap(),
+            serde_json::to_value(&member.answers).unwrap()
+        );
+    }
+
+    // A pool of two: the weighted mean of the members' probabilities, and the rest read off it.
+    let engine = ConsensusEngine::new(members)
+        .with_weights(vec![0.7, 0.3])
+        .unwrap();
+    let id = engine.id();
+    assert!(
+        id.starts_with("ensemble:") && id.len() == "ensemble:".len() + 12,
+        "{id}"
+    );
+    let pooled = LayaClassifier::new(engine.into_config());
+    let decisions = pooled.classify_batch(&items, &questions).unwrap();
+    for (i, (item_id, dec)) in decisions.iter().enumerate() {
+        assert_eq!(item_id, &items[i].id);
+        assert_eq!(dec.model, format!("mock:{id}"));
+        for (qid, ans) in &dec.answers {
+            let mean = |label: &str| {
+                0.7 * alone[0][i].1.answers[qid].probabilities[label]
+                    + 0.3 * alone[1][i].1.answers[qid].probabilities[label]
+            };
+            for (label, &p) in &ans.probabilities {
+                assert!(
+                    (p - mean(label)).abs() < 1e-4,
+                    "{qid}/{label}: {p} vs {}",
+                    mean(label)
+                );
+            }
+            let top = ans.probabilities.values().copied().fold(0.0, f64::max);
+            match ans.qtype {
+                QuestionType::Choice => {
+                    assert_eq!(ans.probabilities[ans.choice.as_deref().unwrap()], top)
+                }
+                QuestionType::Score => {
+                    let expected: f64 = (0..3).map(|l| l as f64 * mean(&l.to_string())).sum();
+                    assert!((ans.score.unwrap() - expected).abs() < 1e-3);
+                }
+                QuestionType::Noul => assert_eq!(ans.noul, Some(ans.probabilities["true"])),
+            }
+        }
+    }
+
+    // The decision cache keys on the members and their weights.
+    let with = |w: Vec<f64>| {
+        let e = ConsensusEngine::new(members).with_weights(w).unwrap();
+        lemmata::engine::fingerprint(&LayaClassifier::new(e.into_config())).unwrap()
+    };
+    assert_ne!(with(vec![0.7, 0.3]), with(vec![0.3, 0.7]));
+}
+
+/// A member's new calibration changes its probabilities, so the ensemble's cache key changes too.
+#[test]
+fn ensemble_cache_key_follows_member_calibration() {
+    let dir = std::env::temp_dir().join(format!("lemmata_ens_cal_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("rl_agent_config.json"), "{}").unwrap();
+    std::fs::write(dir.join("config.json"), r#"{"vocab_size": 1000}"#).unwrap();
+    let key = || {
+        let member = lemmata::model::ModelSpec::resolve(dir.to_str().unwrap(), None).unwrap();
+        let engine = ConsensusEngine::new([member, Checkpoint::English.into()]);
+        lemmata::engine::fingerprint(&LayaClassifier::new(engine.into_config())).unwrap()
+    };
+    let before = key();
+    std::fs::write(
+        dir.join("lemmata_calibration.json"),
+        r#"{"checkpoint": "local", "temperature": 2.5, "temperature_by_options": {"choice:2": 2.5}}"#,
+    )
+    .unwrap();
+    let after = key();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_ne!(before, after);
+}
+
 #[test]
 fn test_schema_synthesizer_induction() {
     let synth = SchemaSynthesizer::new(Checkpoint::English).with_text_col("text");

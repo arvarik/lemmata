@@ -3,14 +3,14 @@ use std::path::PathBuf;
 
 use lemmata::datasource::DataItem;
 use lemmata::engine::{
-    CalibrationMode, CheckSeverity, ClassifierConfig, DatasetImporter, DatasetSplitter,
-    DatasetVerifier, DatasetVerifyConfig, DedupAction, ExperimentParticipant, ExperimentVerdict,
-    ImportConfig, ImportSource, LayaClassifier, MinHashIndex, PairedExperimentConfig,
-    PairedExperimentRunner, SliceBy, SplitConfig, SplitRatios, TrainedInputsFilter,
-    compute_item_set_digest, compute_schema_hash, compute_state_merkle_sha256, file_sha256_hex,
-    holm_bonferroni, infer_base_checkpoint_from_artifact, inv_normal_cdf, mcnemar_test, normal_cdf,
-    normalize_state_for_leakage, normalize_template_for_grouping, parse_key_val_pairs,
-    parse_value_map_specs, sha256_u64_prefix, write_dataset_jsonl,
+    CalibrationMode, CheckSeverity, ClassifierConfig, ConsensusEngine, DatasetImporter,
+    DatasetSplitter, DatasetVerifier, DatasetVerifyConfig, DedupAction, ExperimentParticipant,
+    ExperimentVerdict, ImportConfig, ImportSource, LayaClassifier, MinHashIndex,
+    PairedExperimentConfig, PairedExperimentRunner, SliceBy, SplitConfig, SplitRatios,
+    TrainedInputsFilter, compute_item_set_digest, compute_schema_hash, compute_state_merkle_sha256,
+    file_sha256_hex, holm_bonferroni, infer_base_checkpoint_from_artifact, inv_normal_cdf,
+    mcnemar_test, normal_cdf, normalize_state_for_leakage, normalize_template_for_grouping,
+    parse_key_val_pairs, parse_value_map_specs, sha256_u64_prefix, write_dataset_jsonl,
 };
 use lemmata::model::native::{Backend, set_backend};
 use lemmata::model::{
@@ -896,6 +896,37 @@ fn paired_eval_enforces_five_layer_leakage_guard_and_tamper_detection() {
     )
     .unwrap_err();
     assert!(err_row.to_string().contains("sneaky_99"));
+
+    // 3b. An ensemble candidate is checked member by member: the member that trained on a test row
+    // is refused, by name, and a clean test set passes.
+    let member = lemmata::model::ModelSpec {
+        family: Checkpoint::English,
+        model_dir: None,
+        adapter_dir: Some(art_dir.clone()),
+    };
+    let engine = ConsensusEngine::new([member, Checkpoint::DebertaV3ZeroShot.into()]);
+    let leaky_member = engine.member_names()[0].clone();
+    let ens = ExperimentParticipant::new(engine.id(), LayaClassifier::new(engine.into_config()));
+    let quick = PairedExperimentConfig {
+        bootstrap_samples: 50,
+        permutations: 50,
+        ..Default::default()
+    };
+    let run_ens = |items: &[DataItem]| {
+        PairedExperimentRunner::run_paired(&quick, &base, &ens, items, None, &schema, None, None)
+    };
+    let err_ens = run_ens(&[clean_test_item.clone(), sneaky_item.clone()]).unwrap_err();
+    let msg = format!("{err_ens:#}");
+    assert!(
+        msg.contains(&leaky_member) && msg.contains("sneaky_99"),
+        "{msg}"
+    );
+    assert!(
+        run_ens(std::slice::from_ref(&clean_test_item))
+            .unwrap()
+            .provenance
+            .verified
+    );
 
     // 4. `allow_leakage: true` records override warning instead of failing
     let overridden = PairedExperimentRunner::run_paired(

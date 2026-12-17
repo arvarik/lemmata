@@ -1015,5 +1015,154 @@ fn end_to_end_dataset_finetune_adapter_merge_and_paired_experiment_cli() {
     assert_eq!(ov_json["provenance"]["leakage_detected"], true);
     assert_eq!(ov_json["provenance"]["leakage_overridden"], true);
 
+    // 10. Ensemble file: fit weights for the fine-tune and its base, write the file, score with it.
+    // Each member's leakage and provenance checks still run, and a changed member is refused.
+    let native =
+        |args: &[&str]| run_lemmata(&[&["--backend", "native"][..], args].concat(), &cache_dir);
+    let schema = schema_path.to_str().unwrap();
+    let ens_path = tmp.join("ens.json");
+    let ens_file = ens_path.to_str().unwrap();
+    let members = format!("{cand_spec},{}", base_dir.display());
+    let cal = splits_dir.join("cal.jsonl");
+    let out = native(&[
+        "ensemble",
+        "-c",
+        &members,
+        "-s",
+        schema,
+        "--fit-weights",
+        cal.to_str().unwrap(),
+        "--export-ensemble",
+        ens_file,
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ens: Value = serde_json::from_str(&std::fs::read_to_string(&ens_path).unwrap()).unwrap();
+    assert_eq!(ens["version"], 1);
+    assert_eq!(
+        ens["members"],
+        json!([cand_spec, base_dir.display().to_string()])
+    );
+    let ft_id = ens["member_ids"][0].as_str().unwrap().to_string();
+    assert!(ft_id.contains('@'), "{ft_id}");
+    assert_eq!(ens["weights"].as_array().unwrap().len(), 2);
+    assert!(ens["fit"]["labelled_decisions"].as_u64().unwrap() > 0);
+    assert_eq!(ens["fit"]["file_sha256"].as_str().unwrap().len(), 64);
+
+    let text = ["--text", "Refund the duplicate charge", "--format", "json"];
+    let out = native(
+        &[
+            &["classify", "--ensemble", ens_file, "-s", schema][..],
+            &text[..],
+        ]
+        .concat(),
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let decisions: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        decisions[0][1]["model"]
+            .as_str()
+            .unwrap()
+            .starts_with("ensemble:")
+    );
+
+    let contaminated = contaminated_path.to_str().unwrap();
+    // Each refusal names the member that trained on the row.
+    let ft_dir = artifacts_dir.display().to_string();
+    for (cmd, names) in [
+        (
+            ["experiment", "--candidate"],
+            [ft_id.as_str(), "LEAKED_ROW_99"],
+        ),
+        (
+            ["test", "--ensemble"],
+            [ft_dir.as_str(), "LEAKAGE DETECTED"],
+        ),
+    ] {
+        let out = native(&[&cmd[..], &[ens_file, "--file", contaminated, "-s", schema]].concat());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{cmd:?} must refuse the leaked row");
+        assert!(
+            names.iter().all(|n| stderr.contains(n)),
+            "{cmd:?}: {stderr}"
+        );
+    }
+    let out = native(&[
+        "experiment",
+        "--candidate",
+        ens_file,
+        "--split-dir",
+        splits_dir.to_str().unwrap(),
+        "-s",
+        schema,
+        "--bootstrap-samples",
+        "50",
+        "--permutations",
+        "50",
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        report["candidate_label"]
+            .as_str()
+            .unwrap()
+            .starts_with("ensemble:")
+    );
+    assert_eq!(report["provenance"]["verified"], true);
+
+    // A relative member path resolves against the file's directory. One changed byte in the
+    // adapter makes the file refuse that member.
+    let copy_dir = tmp.join("ens_copy");
+    std::fs::create_dir_all(copy_dir.join("ft")).unwrap();
+    for f in std::fs::read_dir(&artifacts_dir).unwrap() {
+        let f = f.unwrap().path();
+        if f.is_file() {
+            std::fs::copy(&f, copy_dir.join("ft").join(f.file_name().unwrap())).unwrap();
+        }
+    }
+    let mut moved = ens.clone();
+    moved["members"][0] = json!(format!("{}+ft", base_dir.display()));
+    let moved_path = copy_dir.join("ens.json");
+    std::fs::write(&moved_path, moved.to_string()).unwrap();
+    let moved_file = moved_path.to_str().unwrap();
+    let classify_moved = || {
+        native(
+            &[
+                &["classify", "--ensemble", moved_file, "-s", schema][..],
+                &text[..],
+            ]
+            .concat(),
+        )
+    };
+    let out = classify_moved();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let adapter = copy_dir.join("ft/adapter_model.safetensors");
+    let mut bytes = std::fs::read(&adapter).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&adapter, bytes).unwrap();
+    let out = classify_moved();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains("+ft changed since") && stderr.contains(&ft_id),
+        "{stderr}"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

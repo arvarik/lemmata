@@ -316,6 +316,11 @@ pub struct ClassifyArgs {
     #[arg(long, value_name = "DIR")]
     pub adapter: Option<PathBuf>,
 
+    /// Score with an ensemble file from `lemmata ensemble --export-ensemble`, in place of -c and
+    /// --adapter. Its members are served as they were trained
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "taxonomy", "probe", "config", "temperature", "chunk_strategy", "hypothesis_template", "shortlist_k", "multi_label", "multi_label_threshold"])]
+    pub ensemble: Option<PathBuf>,
+
     /// Temperature scaling factor
     #[arg(long, default_value_t = 1.0)]
     pub temperature: f64,
@@ -485,6 +490,11 @@ pub struct TestArgs {
     /// Path to a fine-tuned PEFT adapter directory (`adapter_config.json` + `adapter_model.safetensors`) folded at load time
     #[arg(long, value_name = "DIR")]
     pub adapter: Option<PathBuf>,
+
+    /// Score with an ensemble file from `lemmata ensemble --export-ensemble`, in place of -c and
+    /// --adapter. Its members are served as they were trained
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "probe", "config", "temperature", "chunk_strategy", "hypothesis_template", "shortlist_k"])]
+    pub ensemble: Option<PathBuf>,
 
     /// Temperature scaling factor during evaluation
     #[arg(long)]
@@ -820,6 +830,12 @@ pub struct EnsembleArgs {
     #[arg(long, value_name = "LABELLED_FILE")]
     pub fit_weights: Option<PathBuf>,
 
+    /// Write the members and their weights (fitted, given, or equal) to this ensemble file, which
+    /// `--ensemble` and `experiment --candidate` take. Without --file, --stdin, or --text, lemmata
+    /// writes it and stops
+    #[arg(long, value_name = "FILE")]
+    pub export_ensemble: Option<PathBuf>,
+
     /// Flag a question as disputed when the members' disagreement (mutual information, in nats) exceeds this value
     #[arg(long, default_value_t = 0.15)]
     pub disagreement_threshold: f64,
@@ -934,6 +950,11 @@ pub struct DeferFitArgs {
     /// Path to a fine-tuned PEFT adapter directory folded at load time
     #[arg(long, value_name = "DIR")]
     pub adapter: Option<PathBuf>,
+
+    /// Score with an ensemble file from `lemmata ensemble --export-ensemble`, in place of -c and
+    /// --adapter. Its members are served as they were trained
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter"])]
+    pub ensemble: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -983,6 +1004,11 @@ pub struct DeferRunArgs {
     /// Path to a fine-tuned PEFT adapter directory folded at load time
     #[arg(long, value_name = "DIR")]
     pub adapter: Option<PathBuf>,
+
+    /// Score with an ensemble file from `lemmata ensemble --export-ensemble`, in place of -c and
+    /// --adapter. Its members are served as they were trained
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter"])]
+    pub ensemble: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -1305,6 +1331,11 @@ pub struct ReportArgs {
     /// Path to a fine-tuned PEFT adapter directory (`adapter_config.json` + `adapter_model.safetensors`) folded at load time
     #[arg(long, value_name = "DIR")]
     pub adapter: Option<PathBuf>,
+
+    /// Score with an ensemble file from `lemmata ensemble --export-ensemble`, in place of -c and
+    /// --adapter. Its members are served as they were trained
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "probe", "config", "temperature", "chunk_strategy", "hypothesis_template", "shortlist_k"])]
+    pub ensemble: Option<PathBuf>,
 
     /// Temperature scaling factor
     #[arg(long)]

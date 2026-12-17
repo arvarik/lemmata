@@ -140,6 +140,35 @@ fn resolve_model_spec(checkpoint: &str, adapter: Option<&std::path::Path>) -> Re
     ModelSpec::resolve(checkpoint, adapter)
 }
 
+/// What a command scores with: the pooled ensemble of `--ensemble FILE`, else the one model of
+/// `-c`/`--adapter`. The specs are the models whose artifacts the leakage checks cover.
+fn scoring_model(
+    checkpoint: &str,
+    adapter: Option<&std::path::Path>,
+    ensemble: Option<&std::path::Path>,
+) -> Result<(Vec<ModelSpec>, ClassifierConfig)> {
+    Ok(match ensemble {
+        Some(path) => {
+            let engine = ConsensusEngine::load(path)?;
+            (engine.members().to_vec(), engine.into_config())
+        }
+        None => {
+            let spec = resolve_model_spec(checkpoint, adapter)?;
+            let config = ClassifierConfig::with_model_spec(&spec);
+            (vec![spec], config)
+        }
+    })
+}
+
+/// The model name decisions carry: an ensemble's id, a fine-tune's id with its fingerprint, or a
+/// checkpoint's repo id.
+fn model_name(config: &ClassifierConfig) -> String {
+    config
+        .model_id_override
+        .clone()
+        .unwrap_or_else(|| config.checkpoint.repo_id().to_string())
+}
+
 fn ensure_parent_dir(path: &std::path::Path) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -364,7 +393,6 @@ fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
     if args.receipts.is_some() && args.attest_key.as_deref().unwrap_or_default().is_empty() {
         bail!("--receipts needs a signing key. Set LEMMATA_ATTEST_KEY.");
     }
-    let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
     let inline_text = args.text.as_deref().or(args.positional_text.as_deref());
 
     let source: Box<dyn DataSource> = if let Some(url_str) = &args.url {
@@ -386,6 +414,7 @@ fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
     };
 
     if let Some(hier_path) = &args.taxonomy {
+        let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
         return run_taxonomy_classification(
             hier_path,
             source,
@@ -400,6 +429,11 @@ fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
         );
     }
 
+    let (_, mut config) = scoring_model(
+        &args.checkpoint,
+        args.adapter.as_deref(),
+        args.ensemble.as_deref(),
+    )?;
     let questions = match &args.schema {
         Some(p) => load_questions_from_file(p)?,
         None => create_inline_question(&args.qtype, &args.instruction, &args.labels)?,
@@ -415,7 +449,6 @@ fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
     }
 
     let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
-    let mut config = ClassifierConfig::with_model_spec(&spec);
     config.multi_label |= args.multi_label;
     config.multi_label_threshold = args.multi_label_threshold;
     config.escalate_threshold = args.escalate_threshold;
@@ -635,7 +668,7 @@ fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
                 "\n{table}\n\nClassified {} items across {} questions using {} checkpoint.\n",
                 results.len(),
                 questions.len(),
-                spec.display_model_id()
+                model_name(classifier.config())
             )?;
         }
     }
@@ -725,7 +758,11 @@ fn handle_compare(args: CompareArgs) -> Result<()> {
 }
 
 fn handle_test(args: TestArgs) -> Result<()> {
-    let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
+    let (members, mut cfg) = scoring_model(
+        &args.checkpoint,
+        args.adapter.as_deref(),
+        args.ensemble.as_deref(),
+    )?;
     let questions = load_questions_or_inline(args.schema.as_deref(), "Classify topic")?;
     let items = resolve_data_source_filtered(
         &args.data_dir,
@@ -742,16 +779,17 @@ fn handle_test(args: TestArgs) -> Result<()> {
         return Ok(());
     }
 
-    lemmata::finetune::guard_eval_against_training_leakage(
-        &spec,
-        args.file.as_deref(),
-        &items,
-        &questions,
-        args.allow_leakage,
-    )?;
+    for spec in &members {
+        lemmata::finetune::guard_eval_against_training_leakage(
+            spec,
+            args.file.as_deref(),
+            &items,
+            &questions,
+            args.allow_leakage,
+        )?;
+    }
 
     let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
-    let mut cfg = ClassifierConfig::with_model_spec(&spec);
     cfg.hypothesis_template = args.hypothesis_template.clone();
     if let Some(s) = chunk_strategy {
         cfg.chunk_strategy = s;
@@ -774,7 +812,7 @@ fn handle_test(args: TestArgs) -> Result<()> {
         format!(
             "🔬 Evaluating {} items against ground truth with checkpoint {}...",
             items.len(),
-            spec.display_model_id()
+            model_name(&cfg)
         ),
     );
     let classifier = LayaClassifier::new(cfg.clone());
@@ -1550,19 +1588,6 @@ fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
     let ckpt_list = engine.member_names().join(", ");
 
     let questions = load_questions_or_inline(args.schema.as_deref(), "Classify topic")?;
-    let items = resolve_data_source(
-        &args.data_dir,
-        args.file.as_deref(),
-        args.stdin,
-        args.text.as_deref(),
-    )?
-    .read_items()?;
-
-    if items.is_empty() {
-        eprintln!("⚠️  No data items found for the ensemble.");
-        return Ok(());
-    }
-
     let mut engine = engine.with_threshold(args.disagreement_threshold);
     if let Some(w_str) = &args.weights {
         let weights: Vec<f64> = w_str
@@ -1571,6 +1596,7 @@ fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
             .collect();
         engine = engine.with_weights(weights)?;
     }
+    let mut fit_record = None;
     if let Some(path) = &args.fit_weights {
         let labelled = lemmata::datasource::trajectory::prepare_items(
             lemmata::datasource::FileSource::new(path).read_items()?,
@@ -1594,10 +1620,53 @@ fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
                 .collect::<Vec<_>>()
                 .join(",")
         );
+        fit_record = Some(lemmata::engine::EnsembleFit {
+            file_sha256: lemmata::engine::file_sha256_hex(path)?,
+            labelled_decisions: fit.labelled_decisions,
+            log_loss: fit.log_loss,
+            equal_weights_log_loss: fit.equal_weights_log_loss,
+        });
         engine = engine.with_weights(fit.weights)?;
     }
 
     let quiet_stdout = args.json || is_machine_format(args.format);
+    if let Some(path) = &args.export_ensemble {
+        // The members as -c took them, so the file resolves them the same way.
+        let member_args = match &args.checkpoints {
+            Some(list) => list
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect(),
+            None => members.iter().map(|m| m.family.repo_id().into()).collect(),
+        };
+        write_json_file(path, &engine.to_file(member_args, fit_record))?;
+        log_status(
+            quiet_stdout,
+            format!(
+                "💾 Ensemble {} written to {}. Score with it: --ensemble {}",
+                engine.id(),
+                path.display(),
+                path.display()
+            ),
+        );
+        if args.file.is_none() && !args.stdin && args.text.is_none() {
+            return Ok(());
+        }
+    }
+
+    let items = resolve_data_source(
+        &args.data_dir,
+        args.file.as_deref(),
+        args.stdin,
+        args.text.as_deref(),
+    )?
+    .read_items()?;
+    if items.is_empty() {
+        eprintln!("⚠️  No data items found for the ensemble.");
+        return Ok(());
+    }
     log_status(
         quiet_stdout,
         format!("🏛️  Pooling {} items across {}...", items.len(), ckpt_list),
@@ -1700,12 +1769,16 @@ fn handle_cache(args: CacheArgs) -> Result<()> {
 }
 
 fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
-    let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
+    let (_, config) = scoring_model(
+        &args.checkpoint,
+        args.adapter.as_deref(),
+        args.ensemble.as_deref(),
+    )?;
     let questions = load_questions_from_file(&args.schema)?;
     let items = lemmata::datasource::trajectory::prepare_items(
         lemmata::datasource::FileSource::new(&args.val_data).read_items()?,
     )?;
-    let classifier = LayaClassifier::with_model_spec(&spec);
+    let classifier = LayaClassifier::new(config);
     log_status(
         args.json,
         format!(
@@ -1795,18 +1868,22 @@ fn handle_defer(args: DeferArgs) -> Result<()> {
     match args.action {
         DeferCommands::Fit(fit_args) => handle_defer_fit(fit_args)?,
         DeferCommands::Run(run_args) => {
-            let spec = resolve_model_spec(&run_args.checkpoint, run_args.adapter.as_deref())?;
+            let (_, config) = scoring_model(
+                &run_args.checkpoint,
+                run_args.adapter.as_deref(),
+                run_args.ensemble.as_deref(),
+            )?;
+            let name = model_name(&config);
             let risk_threshold = match (&run_args.policy, run_args.risk_threshold) {
                 (Some(path), _) => {
                     let policy: lemmata::engine::DeferPolicy =
                         serde_json::from_reader(std::fs::File::open(path)?)?;
-                    if policy.checkpoint != spec.family.repo_id()
-                        && policy.checkpoint != spec.display_model_id()
-                    {
+                    let same_checkpoint = config.ensemble.is_none()
+                        && policy.checkpoint == config.checkpoint.repo_id();
+                    if policy.checkpoint != name && !same_checkpoint {
                         eprintln!(
-                            "⚠️  The policy was fitted for {}, not {}. Its accuracy bound does not carry over.",
-                            policy.checkpoint,
-                            spec.display_model_id()
+                            "⚠️  The policy was fitted for {}, not {name}. Its accuracy bound does not carry over.",
+                            policy.checkpoint
                         );
                     }
                     policy.threshold
@@ -1829,7 +1906,7 @@ fn handle_defer(args: DeferArgs) -> Result<()> {
                 bail!("No items found to route");
             }
 
-            let classifier = LayaClassifier::with_model_spec(&spec);
+            let classifier = LayaClassifier::new(config);
             let router = CascadeRouter::new(CascadeConfig {
                 risk_threshold,
                 system2_cost_per_call: run_args.system2_cost,
@@ -2333,7 +2410,11 @@ fn handle_calibrate(args: CalibrateArgs) -> Result<()> {
 }
 
 fn handle_report(args: ReportArgs) -> Result<()> {
-    let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
+    let (members, mut cfg) = scoring_model(
+        &args.checkpoint,
+        args.adapter.as_deref(),
+        args.ensemble.as_deref(),
+    )?;
     let questions = load_questions_from_file(&args.schema)?;
     let items = resolve_data_source_filtered(
         &args.data_dir,
@@ -2349,16 +2430,17 @@ fn handle_report(args: ReportArgs) -> Result<()> {
         return Ok(());
     }
 
-    lemmata::finetune::guard_eval_against_training_leakage(
-        &spec,
-        args.file.as_deref(),
-        &items,
-        &questions,
-        args.allow_leakage,
-    )?;
+    for spec in &members {
+        lemmata::finetune::guard_eval_against_training_leakage(
+            spec,
+            args.file.as_deref(),
+            &items,
+            &questions,
+            args.allow_leakage,
+        )?;
+    }
 
     let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
-    let mut cfg = ClassifierConfig::with_model_spec(&spec);
     cfg.escalate_threshold = args.escalate_threshold;
     cfg.hypothesis_template = args.hypothesis_template.clone();
     if let Some(s) = chunk_strategy {
@@ -3063,12 +3145,27 @@ fn normalize_candidate_arg(raw: &str) -> String {
     raw.trim().to_string()
 }
 
+/// A candidate's model, its artifact directory, and the ensemble it is when it names an ensemble
+/// file. An ensemble's first member stands in for it when the base and schema are inferred.
 fn resolve_experiment_candidate(
     raw: &str,
     explicit_base: Option<&str>,
-) -> Result<(ModelSpec, Option<std::path::PathBuf>)> {
+) -> Result<(
+    ModelSpec,
+    Option<std::path::PathBuf>,
+    Option<ConsensusEngine>,
+)> {
     let norm = normalize_candidate_arg(raw);
     let p = std::path::Path::new(&norm);
+    if p.is_file() && p.extension().is_some_and(|e| e == "json") {
+        let engine = ConsensusEngine::load(p)?;
+        let first = engine.members()[0].clone();
+        let artifact_dir = first
+            .adapter_dir
+            .clone()
+            .or_else(|| first.model_dir.clone());
+        return Ok((first, artifact_dir, Some(engine)));
+    }
     let spec = if p.is_dir()
         && p.join("adapter_config.json").exists()
         && !p.join("model.safetensors").exists()
@@ -3082,7 +3179,7 @@ fn resolve_experiment_candidate(
         ModelSpec::resolve(&norm, None)?
     };
     let artifact_dir = spec.adapter_dir.clone().or_else(|| spec.model_dir.clone());
-    Ok((spec, artifact_dir))
+    Ok((spec, artifact_dir, None))
 }
 
 fn handle_experiment(args: ExperimentArgs) -> Result<()> {
@@ -3122,7 +3219,7 @@ fn handle_experiment(args: ExperimentArgs) -> Result<()> {
 
     let base_spec = if let Some(base_str) = &args.base {
         ModelSpec::resolve(base_str, None)?
-    } else if let Some((_, Some(art_dir))) = resolved_candidates.first()
+    } else if let Some((_, Some(art_dir), _)) = resolved_candidates.first()
         && let Some(inferred) = infer_base_checkpoint_from_artifact(art_dir)
     {
         ModelSpec::resolve(&inferred, None)?
@@ -3133,7 +3230,7 @@ fn handle_experiment(args: ExperimentArgs) -> Result<()> {
     // Resolve schema from `--schema`, candidate run's `bundle/schema.json`, or `schema/questions.json`.
     let inferred_bundle_schema = resolved_candidates
         .first()
-        .and_then(|(_, art)| art.as_ref())
+        .and_then(|(_, art, _)| art.as_ref())
         .and_then(|art| art.parent())
         .map(|run_dir| run_dir.join("bundle/schema.json"))
         .filter(|p| p.exists());
@@ -3161,6 +3258,16 @@ fn handle_experiment(args: ExperimentArgs) -> Result<()> {
         None => None,
     };
 
+    let overrides = chunk_strategy.is_some()
+        || args.hypothesis_template.is_some()
+        || args.shortlist_k != 0
+        || args.multi_label
+        || args.multi_label_threshold != 0.40;
+    if overrides && resolved_candidates.iter().any(|c| c.2.is_some()) {
+        bail!(
+            "An ensemble file's members are served as they were trained, so --chunk-strategy, --hypothesis-template, --shortlist-k, --multi-label, and --multi-label-threshold cannot apply to it. Leave them out."
+        );
+    }
     let configure_cls = |spec: &ModelSpec| -> LayaClassifier {
         let mut cfg = ClassifierConfig::with_model_spec(spec);
         if let Some(s) = chunk_strategy {
@@ -3193,12 +3300,23 @@ fn handle_experiment(args: ExperimentArgs) -> Result<()> {
     };
 
     let mut reports = Vec::with_capacity(resolved_candidates.len());
-    for (cand_spec, art_dir) in &resolved_candidates {
-        let mut cand_participant =
-            ExperimentParticipant::new(cand_spec.display_model_id(), configure_cls(cand_spec));
-        if let Some(dir) = art_dir {
-            cand_participant = cand_participant.with_artifact_dir(dir);
-        }
+    for (cand_spec, art_dir, ensemble) in resolved_candidates {
+        let cand_participant = match ensemble {
+            // run_paired checks each member's artifacts.
+            Some(engine) => {
+                ExperimentParticipant::new(engine.id(), LayaClassifier::new(engine.into_config()))
+            }
+            None => {
+                let participant = ExperimentParticipant::new(
+                    cand_spec.display_model_id(),
+                    configure_cls(&cand_spec),
+                );
+                match art_dir {
+                    Some(dir) => participant.with_artifact_dir(dir),
+                    None => participant,
+                }
+            }
+        };
         let report = PairedExperimentRunner::run_paired(
             &exp_cfg,
             &base_participant,
