@@ -154,6 +154,18 @@ pub fn append(path: &Path, rec: &LedgerRecord) -> Result<()> {
     Ok(())
 }
 
+/// Append `rec` to the run ledger unless `--no-ledger`. The run itself succeeded, so a failure
+/// here only warns.
+pub fn record_run(args: &crate::cli::LedgerArgs, rec: &LedgerRecord) {
+    if args.no_ledger {
+        return;
+    }
+    match append(&args.ledger, rec) {
+        Ok(()) => eprintln!("📒 Recorded {} in {}", rec.run_id, args.ledger.display()),
+        Err(e) => eprintln!("⚠️  Not recorded in {}: {e}", args.ledger.display()),
+    }
+}
+
 /// Every record in `path` (none if it does not exist). A line that is not a whole record, such
 /// as the torn tail of a writer that crashed, is skipped with a warning.
 pub fn read(path: &Path) -> Result<Vec<LedgerRecord>> {
@@ -270,6 +282,36 @@ impl LedgerRecord {
             estimated_train_cost_usd: training_cost_usd(wall_secs, r),
         });
         rec.artifact_dir = Some(artifacts.to_path_buf());
+        Ok(rec)
+    }
+
+    /// A `teacher label` run (kind `teacher_label`): the teacher, what it was sent, what passed
+    /// the gate, what it cost, and its val audit. A teacher is not a System 1 candidate, so its
+    /// audit accuracy stays in `config` and out of the board's metrics.
+    pub fn from_teacher_label(
+        s: &crate::teacher::label::LabelSummary,
+        queue: &Path,
+        round: u32,
+    ) -> Result<Self> {
+        let config = serde_json::json!({
+            "round": round,
+            "queue_sha256": crate::engine::dataset::file_sha256_hex(queue)?,
+            "items_sent": s.items_sent,
+            "accepted": s.accepted,
+            "rejected": s.rejected,
+            "rejected_by_reason": s.rejected_by_reason,
+            "cost_usd": s.cost_usd,
+            "input_tokens": s.input_tokens,
+            "output_tokens": s.output_tokens,
+            "audit_accuracy": s.audit.as_ref().map(|a| a.accuracy),
+            "audit": s.audit,
+        });
+        let mut rec = Self::new(
+            "teacher_label",
+            content_id("teacher_label", &(&s.teacher, &config)),
+            &s.teacher,
+        );
+        rec.config = config;
         Ok(rec)
     }
 

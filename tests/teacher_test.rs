@@ -472,6 +472,38 @@ print(json.dumps({"id": "ghost", "ground_truth": {"dept": "billing"}}), flush=Tr
     assert_eq!(summary["input_tokens"], 600);
     assert_eq!(summary["output_tokens"], 60);
     assert_eq!(summary["audit"], Value::Null);
+
+    // One teacher_label record in the run ledger; none with --no-ledger.
+    let ledger = read_jsonl(&dir.join("runs/ledger.jsonl"));
+    assert_eq!(ledger.len(), 1);
+    let rec = &ledger[0];
+    assert_eq!(rec["kind"], "teacher_label");
+    assert_eq!(rec["model_spec"], json!(source));
+    let c = &rec["config"];
+    assert_eq!(
+        [&c["round"], &c["items_sent"], &c["accepted"], &c["rejected"]],
+        [&json!(3), &json!(6), &json!(2), &json!(5)]
+    );
+    assert!((c["cost_usd"].as_f64().unwrap() - 0.06).abs() < 1e-9);
+    assert_eq!((&c["input_tokens"], &c["output_tokens"]), (&json!(600), &json!(60)));
+    assert_eq!(c["audit_accuracy"], Value::Null);
+    ok(&lemmata(
+        &dir,
+        &[
+            "teacher",
+            "label",
+            "--queue",
+            "queue.jsonl",
+            "--schema",
+            "schema.json",
+            "--teacher-cmd",
+            cmd,
+            "--no-ledger",
+            "--output",
+            "out/again.jsonl",
+        ],
+    ));
+    assert_eq!(read_jsonl(&dir.join("runs/ledger.jsonl")).len(), 1);
 }
 
 #[test]
@@ -710,6 +742,11 @@ with open("seen.jsonl", "a") as log:
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("0.50") || stderr.contains("50"), "{stderr}");
     assert!(!dir.join("bad.jsonl").exists());
+
+    // The two runs that labelled are in the ledger with their audit accuracy; the refused one is not.
+    let ledger = read_jsonl(&dir.join("runs/ledger.jsonl"));
+    let audits: Vec<&Value> = ledger.iter().map(|r| &r["config"]["audit_accuracy"]).collect();
+    assert_eq!(audits, [&json!(1.0), &json!(1.0)]);
 }
 
 #[test]

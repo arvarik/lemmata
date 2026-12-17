@@ -181,6 +181,9 @@ pub struct LabelSummary {
     pub teacher: String,
     pub items_sent: usize,
     pub accepted: usize,
+    /// Rows in `<stem>.rejected.jsonl`.
+    #[serde(default)]
+    pub rejected: usize,
     /// Rejected rows per reason (a row with two reasons counts under both).
     pub rejected_by_reason: BTreeMap<String, usize>,
     /// What this run spent: the labelling, plus the val audit unless it came from the cache.
@@ -243,6 +246,7 @@ pub fn run(opts: &LabelOptions) -> Result<LabelSummary> {
         teacher: opts.teacher.label_source(),
         items_sent: 0,
         accepted: 0,
+        rejected: 0,
         rejected_by_reason: BTreeMap::new(),
         cost_usd: 0.0,
         input_tokens: 0,
@@ -312,6 +316,7 @@ pub fn run(opts: &LabelOptions) -> Result<LabelSummary> {
         })
         .collect();
     summary.accepted = items.len();
+    summary.rejected = rejected.len();
     for row in &rejected {
         let kinds: BTreeSet<&str> = row["reasons"]
             .as_array()

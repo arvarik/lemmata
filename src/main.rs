@@ -7,7 +7,6 @@ use std::io::Write;
 use std::str::FromStr;
 
 use lemmata::benchmark::BenchmarkRunner;
-use lemmata::cli::LedgerArgs;
 use lemmata::cli::{
     AttestArgs, AttestCommands, BenchArgs, CacheArgs, CacheCommands, CalibrateArgs, Cli, Commands,
     CompareArgs, CompletionsArgs, ConformalArgs, DatasetArgs, DatasetCommands, DeferArgs,
@@ -18,7 +17,7 @@ use lemmata::cli::{
 };
 use lemmata::datasource::{DataItem, DataSource};
 use lemmata::engine::SystemStatsReport;
-use lemmata::engine::ledger::{LedgerRecord, Rates};
+use lemmata::engine::ledger::{LedgerRecord, Rates, record_run};
 use lemmata::engine::{
     AttestationEngine, AttributionEngine, CalibrationLoss, CalibrationMode, CalibrationTuner,
     CascadeConfig, CascadeRouter, ClassifierConfig, ConformalEngine, ConsensusEngine,
@@ -189,18 +188,6 @@ fn spec_arg(checkpoint: &str, adapter: Option<&std::path::Path>) -> String {
     match adapter {
         Some(dir) => format!("{checkpoint}+{}", dir.display()),
         None => checkpoint.to_string(),
-    }
-}
-
-/// Append `rec` to the run ledger unless `--no-ledger`. The run itself succeeded, so a failure
-/// here only warns.
-fn record_run(args: &LedgerArgs, rec: &LedgerRecord) {
-    if args.no_ledger {
-        return;
-    }
-    match lemmata::engine::ledger::append(&args.ledger, rec) {
-        Ok(()) => eprintln!("📒 Recorded {} in {}", rec.run_id, args.ledger.display()),
-        Err(e) => eprintln!("⚠️  Not recorded in {}: {e}", args.ledger.display()),
     }
 }
 
@@ -3789,21 +3776,11 @@ fn handle_teacher(args: lemmata::cli::TeacherArgs) -> Result<()> {
             );
         }
         TeacherCommands::Label(a) => {
-            use lemmata::teacher::label::{LabelOptions, Teacher, run};
-            let teacher = match (a.teacher, a.teacher_cmd) {
-                (Some(spec), _) => Teacher::Provider {
-                    spec,
-                    samples: a.teacher_samples,
-                    price_in_per_mtok: a.price_in_per_mtok,
-                    price_out_per_mtok: a.price_out_per_mtok,
-                },
-                (None, Some(cmd)) => Teacher::Cmd(cmd),
-                (None, None) => unreachable!("clap requires --teacher or --teacher-cmd"),
-            };
+            use lemmata::teacher::label::{LabelOptions, run};
             let summary = run(&LabelOptions {
-                queue: a.queue,
+                queue: a.queue.clone(),
                 schema: a.schema,
-                teacher,
+                teacher: a.who.teacher(),
                 max_teacher_usd: a.max_teacher_usd,
                 min_teacher_confidence: a.min_teacher_confidence,
                 audit_val: a.audit_val,
@@ -3830,6 +3807,8 @@ fn handle_teacher(args: lemmata::cli::TeacherArgs) -> Result<()> {
                 summary.cost_usd,
                 summary.rejected_by_reason
             );
+            let rec = LedgerRecord::from_teacher_label(&summary, &a.queue, a.round)?;
+            record_run(&a.ledger, &rec);
         }
     }
     Ok(())

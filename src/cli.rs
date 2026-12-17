@@ -2650,17 +2650,10 @@ pub struct TeacherSelectArgs {
     pub output: PathBuf,
 }
 
+/// Who answers the queue (`teacher label`, `teacher round`).
 #[derive(Args, Debug)]
 #[command(group(clap::ArgGroup::new("who").required(true).args(["teacher", "teacher_cmd"])))]
-pub struct TeacherLabelArgs {
-    /// Queue from `teacher select`
-    #[arg(long)]
-    pub queue: PathBuf,
-
-    /// Question schema the answers are checked against
-    #[arg(short, long)]
-    pub schema: PathBuf,
-
+pub struct TeacherChoice {
     /// `<provider>:<model>` run by the embedded teacher.py: `bedrock:<model-id>`,
     /// `anthropic:<model>`, `openai:<model>`, `gemini:<model>`, `vllm:<base-url>|<model>`,
     /// `openai-compat:<base-url>|<model>`, or `mock:<first|last|keyword>[,p=P][,cost=USD]`
@@ -2671,14 +2664,6 @@ pub struct TeacherLabelArgs {
     /// `sh -c`)
     #[arg(long, value_name = "CMD")]
     pub teacher_cmd: Option<String>,
-
-    /// Stop sending items once the teacher's reported cost passes this many US dollars
-    #[arg(long, value_name = "USD")]
-    pub max_teacher_usd: Option<f64>,
-
-    /// Reject answers below this confidence (`teacher_confidence`, or the top of `teacher_probs`)
-    #[arg(long, default_value_t = 0.0)]
-    pub min_teacher_confidence: f64,
 
     /// Ask the teacher this many times per item: the votes become `teacher_probs`
     #[arg(long, default_value_t = 1, requires = "teacher")]
@@ -2691,6 +2676,44 @@ pub struct TeacherLabelArgs {
     /// Price override: USD per million output tokens
     #[arg(long, requires = "teacher")]
     pub price_out_per_mtok: Option<f64>,
+}
+
+impl TeacherChoice {
+    pub fn teacher(&self) -> crate::teacher::label::Teacher {
+        use crate::teacher::label::Teacher;
+        match (&self.teacher, &self.teacher_cmd) {
+            (Some(spec), _) => Teacher::Provider {
+                spec: spec.clone(),
+                samples: self.teacher_samples,
+                price_in_per_mtok: self.price_in_per_mtok,
+                price_out_per_mtok: self.price_out_per_mtok,
+            },
+            (None, Some(cmd)) => Teacher::Cmd(cmd.clone()),
+            (None, None) => unreachable!("clap requires --teacher or --teacher-cmd"),
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+pub struct TeacherLabelArgs {
+    /// Queue from `teacher select`
+    #[arg(long)]
+    pub queue: PathBuf,
+
+    /// Question schema the answers are checked against
+    #[arg(short, long)]
+    pub schema: PathBuf,
+
+    #[command(flatten)]
+    pub who: TeacherChoice,
+
+    /// Stop sending items once the teacher's reported cost passes this many US dollars
+    #[arg(long, value_name = "USD")]
+    pub max_teacher_usd: Option<f64>,
+
+    /// Reject answers below this confidence (`teacher_confidence`, or the top of `teacher_probs`)
+    #[arg(long, default_value_t = 0.0)]
+    pub min_teacher_confidence: f64,
 
     /// Gold val rows: the teacher labels a stratified sample of them first, for accuracy and
     /// Cohen's kappa, and queue items that repeat a val row are never sent
@@ -2712,4 +2735,7 @@ pub struct TeacherLabelArgs {
     /// Labelled rows (JSONL). `<name>.rejected.jsonl` and `<name>.summary.json` go next to it
     #[arg(short, long)]
     pub output: PathBuf,
+
+    #[command(flatten)]
+    pub ledger: LedgerArgs,
 }
