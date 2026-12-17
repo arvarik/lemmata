@@ -262,7 +262,7 @@ impl ConsensusEngine {
     }
 
     /// Score every item with the pool, as [`LayaClassifier::classify_batch`] scores with one
-    /// model: each answer pools the weighted members' answers ([`pool_answer`]).
+    /// model: each answer is the weighted mean of the members' probabilities.
     pub fn classify_batch(
         &self,
         items: &[DataItem],
