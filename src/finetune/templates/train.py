@@ -720,11 +720,33 @@ def fit_temperature_buckets(
 # ---------------------------------------------------------------------------
 
 
-def run_dry_validate(bundle_dir: Path, artifacts_dir: Path | None) -> int:
+def resolve_settings(bundle: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    """Training settings: train.py flags over bundle fields over the defaults of older bundles."""
+    hp = bundle.get("hyperparameters") or {}
+    chunking = bundle.get("chunking") or {}
+    strategy = args.chunk_strategy or chunking.get("strategy") or "truncate-prefix"
+    if strategy not in CHUNK_STRATEGIES:
+        raise ValueError(f"chunking.strategy must be one of {CHUNK_STRATEGIES}, not '{strategy}'")
+    max_windows = (
+        args.max_windows if args.max_windows is not None else int(chunking.get("max_windows") or 0)
+    )
+    if max_windows < 0:
+        raise ValueError(f"max_windows must be >= 0, not {max_windows}")
+    gc_mode = args.grad_checkpointing or str(hp.get("grad_checkpointing") or "auto")
+    if gc_mode not in ("auto", "on", "off"):
+        raise ValueError(f"grad_checkpointing must be auto, on, or off, not '{gc_mode}'")
+    return {
+        "chunking": {"strategy": strategy, "max_windows": max_windows},
+        "grad_checkpointing": gc_mode,
+    }
+
+
+def run_dry_validate(bundle_dir: Path, artifacts_dir: Path | None, args: argparse.Namespace) -> int:
     manifest_path = bundle_dir / "bundle_manifest.json"
     schema_path = bundle_dir / "schema.json"
     bundle = json.loads(manifest_path.read_text(encoding="utf-8"))
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    resolve_settings(bundle, args)
 
     schema_sha = sha256_bytes(
         json.dumps(schema, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -899,6 +921,9 @@ def run_training(args: argparse.Namespace) -> int:
     schema: dict[str, Any] = json.loads(
         (bundle_dir / "schema.json").read_text(encoding="utf-8")
     )
+    settings = resolve_settings(bundle, args)
+    chunk_strategy = settings["chunking"]["strategy"]
+    max_windows = settings["chunking"]["max_windows"]
 
     seed = int(bundle["hyperparameters"].get("seed", 42))
     random.seed(seed)
@@ -1116,6 +1141,13 @@ def run_training(args: argparse.Namespace) -> int:
     non_entail_indices: list[int] = [1]
     mlm_prefix_ids: list[int] = []
     mlm_suffix_ids: list[int] = []
+    mlm_rows: list[Any] = [None]  # flat (batch * time) [MASK] rows of the next MLM forward
+
+    def _keep_mask_rows(_mod: nn.Module, inputs: tuple[Any, ...]) -> tuple[Any, ...] | None:
+        if mlm_rows[0] is None:
+            return None
+        h = inputs[0]
+        return (h.reshape(-1, h.size(-1)).index_select(0, mlm_rows[0]), *inputs[1:])
 
     if paradigm == "laya_joint_decision":
         base_model: nn.Module = LayaDecisionModule(base_dir)
@@ -1162,6 +1194,14 @@ def run_training(args: argparse.Namespace) -> int:
         )
         mlm_prefix_ids = with_sp[:start]
         mlm_suffix_ids = with_sp[start + len(bare_sp) :]
+        # Project only the [MASK] rows onto the vocabulary: a batch of long sequences times a
+        # 128k vocabulary would not fit in memory.
+        vocab_proj = base_model.get_output_embeddings() or [
+            m
+            for m in base_model.modules()
+            if isinstance(m, nn.Linear) and m.out_features == base_model.config.vocab_size
+        ][-1]
+        vocab_proj.register_forward_pre_hook(_keep_mask_rows)
         default_max_len = 2048
         head_max_len = 256
     else:
@@ -1182,9 +1222,7 @@ def run_training(args: argparse.Namespace) -> int:
     # already picks SDPA attention for every model that supports it.
     hp = bundle["hyperparameters"]
     hf_encoder = base_model.encoder if paradigm == "laya_joint_decision" else base_model
-    gc_mode = args.grad_checkpointing or str(hp.get("grad_checkpointing") or "auto")
-    if gc_mode not in ("auto", "on", "off"):
-        raise RuntimeError(f"grad_checkpointing must be auto, on, or off, not '{gc_mode}'")
+    gc_mode = settings["grad_checkpointing"]
     grad_checkpointing = False
     if gc_mode == "on" or (
         gc_mode == "auto"
@@ -1289,7 +1327,7 @@ def run_training(args: argparse.Namespace) -> int:
 
     def build_laya_example(
         state_text: str, q: dict[str, Any], options: list[str]
-    ) -> tuple[list[int], list[int], int]:
+    ) -> tuple[list[list[int]], list[int], int]:
         qtype = q["type"].lower()
         ins = str(q.get("instructions") or "").replace(mask_token_str, " ")
         head_ids = encode_bare(f"{qtype} question: {ins}")
@@ -1314,10 +1352,13 @@ def run_training(args: argparse.Namespace) -> int:
         prefix.append(sep_id)
 
         room = max(max_seq_len - len(prefix) - 1, 0)
-        st_ids = encode_bare(state_text.replace(mask_token_str, " "))[:room]
-        ids = (prefix + st_ids + [sep_id])[:max_seq_len]
+        st_ids = encode_bare(state_text.replace(mask_token_str, " "))
+        seqs = [
+            (prefix + w + [sep_id])[:max_seq_len]
+            for w in state_windows(st_ids, room, chunk_strategy, max_windows)
+        ]
         markers = [m for m in markers if m < max_seq_len]
-        return ids, markers, QTYPE_INDEX[qtype]
+        return seqs, markers, QTYPE_INDEX[qtype]
 
     def build_examples(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         compiled: list[dict[str, Any]] = []
@@ -1336,13 +1377,14 @@ def run_training(args: argparse.Namespace) -> int:
                 bucket = get_temperature_bucket(qtype, max(len(options), 2))
 
                 if paradigm == "laya_joint_decision":
-                    ids, markers, qt_idx = build_laya_example(st_text, q, options)
+                    seqs, markers, qt_idx = build_laya_example(st_text, q, options)
                     if len(markers) != len(options):
                         continue
                     compiled.append(
                         {
                             "paradigm": paradigm,
-                            "ids": ids,
+                            "seqs": seqs,
+                            "n_windows": len(seqs),
                             "markers": markers,
                             "qtype_idx": qt_idx,
                             "qtype": qtype,
@@ -1350,7 +1392,7 @@ def run_training(args: argparse.Namespace) -> int:
                             "num_options": len(options),
                             "target_kind": target_kind,
                             "target": target_val,
-                            "approx_len": len(ids),
+                            "approx_len": sum(len(s) for s in seqs),
                         }
                     )
                 elif paradigm == "nli_cross_encoder":
@@ -1369,13 +1411,16 @@ def run_training(args: argparse.Namespace) -> int:
                         bare_noul = False
                     hyp_ids = [encode_bare(h) for h in hyps]
                     longest = max((len(h) for h in hyp_ids), default=0)
-                    room = max(max_seq_len - longest - 3, 1)
-                    st_ids = encode_bare(st_text)[:room]
-                    pairs = [[cls_id] + st_ids + [sep_id] + h + [sep_id] for h in hyp_ids]
+                    room = max(max_seq_len - longest - 3, 0)
+                    windows = state_windows(encode_bare(st_text), room, chunk_strategy, max_windows)
+                    pairs = [
+                        [cls_id] + w + [sep_id] + h + [sep_id] for w in windows for h in hyp_ids
+                    ]
                     compiled.append(
                         {
                             "paradigm": paradigm,
                             "pairs": pairs,
+                            "n_windows": len(windows),
                             "bare_noul": bare_noul,
                             "qtype": qtype,
                             "bucket": bucket,
@@ -1416,23 +1461,26 @@ def run_training(args: argparse.Namespace) -> int:
                         + len(end_ids)
                         + len(mlm_suffix_ids)
                     )
-                    room = max(max_seq_len - overhead, 1)
-                    st_ids = encode_bare(st_text)[:room]
+                    room = max(max_seq_len - overhead, 0)
+                    windows = state_windows(encode_bare(st_text), room, chunk_strategy, max_windows)
                     na_ids = encode_bare("N/A")
                     compiled.append(
                         {
                             "paradigm": paradigm,
-                            "st_ids": st_ids,
+                            "windows": windows,
+                            "n_windows": len(windows),
                             "na_ids": na_ids,
                             "q_ids": q_ids,
                             "end_ids": end_ids,
                             "label_toks": label_toks,
+                            # The content-free "N/A" scores depend only on these, as native caches them.
+                            "prior_key": (tuple(q_ids), tuple(end_ids), tuple(map(tuple, label_toks))),
                             "qtype": qtype,
                             "bucket": bucket,
                             "num_options": len(options),
                             "target_kind": target_kind,
                             "target": target_val,
-                            "approx_len": len(st_ids) + overhead,
+                            "approx_len": sum(len(w) + overhead for w in windows),
                         }
                     )
         return compiled
@@ -1450,6 +1498,12 @@ def run_training(args: argparse.Namespace) -> int:
 
     if not train_examples:
         raise RuntimeError("Zero valid labeled training examples matched schema")
+    n_windows = [ex["n_windows"] for ex in train_examples]
+    print(
+        f"[info] {chunk_strategy} at max_len {max_seq_len}: {len(n_windows)} training examples, "
+        f"{sum(n_windows)} windows (up to {max(n_windows)} each)",
+        file=sys.stderr,
+    )
 
     # 8. Task-aligned loss computation (Choice CE, Multi-label BCE, Score Soft-KL + RPS, Noul CE+Brier)
     label_smoothing = float(hp.get("label_smoothing", 0.02))
@@ -1486,93 +1540,110 @@ def run_training(args: argparse.Namespace) -> int:
             logits.float(), y_t, label_smoothing=label_smoothing
         )
 
+    def padded(seqs: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Right-padded token ids and their attention mask."""
+        max_t = max(len(s) for s in seqs)
+        ids = [s + [pad_id] * (max_t - len(s)) for s in seqs]
+        mask = [[1] * len(s) + [0] * (max_t - len(s)) for s in seqs]
+        return (
+            torch.tensor(ids, dtype=torch.long, device=device),
+            torch.tensor(mask, dtype=torch.long, device=device),
+        )
+
+    def pool_examples(
+        per_window: list[torch.Tensor], batch: list[dict[str, Any]]
+    ) -> list[torch.Tensor]:
+        """Each example's window logits, in order, pooled as native inference pools them."""
+        out: list[torch.Tensor] = []
+        at = 0
+        for ex in batch:
+            n = ex["n_windows"]
+            out.append(pool_window_logits_torch(torch.stack(per_window[at : at + n]).float()))
+            at += n
+        return out
+
+    # Content-free "N/A" label scores per MLM question, reset after every optimizer step.
+    na_cache: dict[Any, torch.Tensor] = {}
+
+    def mlm_label_scores(jobs: list[tuple[list[int], dict[str, Any]]]) -> list[torch.Tensor]:
+        """Each label's log-probability (summed over its tokens) after each (context, example):
+        one sequence per distinct label length, all in one padded forward pass."""
+        seqs: list[list[int]] = []
+        spans: list[tuple[int, int]] = []  # (first [MASK] position, masks) per sequence
+        at: dict[tuple[int, int], int] = {}  # (job, label length) -> first output row
+        n_rows = 0
+        for j, (ctx, ex) in enumerate(jobs):
+            first = len(mlm_prefix_ids) + len(ctx) + len(ex["q_ids"])
+            for n in sorted({len(lt) for lt in ex["label_toks"]}):
+                seqs.append(
+                    mlm_prefix_ids + ctx + ex["q_ids"] + [mask_id] * n + ex["end_ids"] + mlm_suffix_ids
+                )
+                spans.append((first, n))
+                at[j, n] = n_rows
+                n_rows += n
+        inp, msk = padded(seqs)
+        t = inp.size(1)
+        rows = [i * t + first + k for i, (first, n) in enumerate(spans) for k in range(n)]
+        mlm_rows[0] = torch.tensor(rows, dtype=torch.long, device=device)
+        try:
+            lp = F.log_softmax(model(input_ids=inp, attention_mask=msk).logits.float(), dim=-1)
+        finally:
+            mlm_rows[0] = None
+        return [
+            torch.stack(
+                [
+                    lp[
+                        at[j, len(lt)] + torch.arange(len(lt), device=device),
+                        torch.tensor(lt, dtype=torch.long, device=device),
+                    ].sum()
+                    for lt in ex["label_toks"]
+                ]
+            )
+            for j, (_, ex) in enumerate(jobs)
+        ]
+
     def forward_batch_logits(batch: list[dict[str, Any]]) -> list[torch.Tensor]:
+        """Every window of every example in one forward pass, then pooled per example."""
         if paradigm == "laya_joint_decision":
-            max_t = max(len(ex["ids"]) for ex in batch)
-            ids_mat = [ex["ids"] + [pad_id] * (max_t - len(ex["ids"])) for ex in batch]
-            mask_mat = [
-                [1] * len(ex["ids"]) + [0] * (max_t - len(ex["ids"])) for ex in batch
-            ]
-            qt_vec = [ex["qtype_idx"] for ex in batch]
-            markers = [ex["markers"] for ex in batch]
-            inp = torch.tensor(ids_mat, dtype=torch.long, device=device)
-            msk = torch.tensor(mask_mat, dtype=torch.long, device=device)
-            qts = torch.tensor(qt_vec, dtype=torch.long, device=device)
+            inp, msk = padded([s for ex in batch for s in ex["seqs"]])
+            qts = torch.tensor(
+                [ex["qtype_idx"] for ex in batch for _ in ex["seqs"]], dtype=torch.long, device=device
+            )
+            markers = [ex["markers"] for ex in batch for _ in ex["seqs"]]
             inner = model.base_model.model if hasattr(model, "base_model") else model
-            return inner.forward_markers(inp, msk, qts, markers)
+            return pool_examples(inner.forward_markers(inp, msk, qts, markers), batch)
 
         if paradigm == "nli_cross_encoder":
-            all_pairs: list[list[int]] = [p for ex in batch for p in ex["pairs"]]
-            max_t = max(len(p) for p in all_pairs)
-            ids_mat = [p + [pad_id] * (max_t - len(p)) for p in all_pairs]
-            mask_mat = [[1] * len(p) + [0] * (max_t - len(p)) for p in all_pairs]
-            inp = torch.tensor(ids_mat, dtype=torch.long, device=device)
-            msk = torch.tensor(mask_mat, dtype=torch.long, device=device)
+            inp, msk = padded([p for ex in batch for p in ex["pairs"]])
             raw_out = model(input_ids=inp, attention_mask=msk).logits
-            out_list: list[torch.Tensor] = []
+            per_window: list[torch.Tensor] = []
             cursor = 0
             for ex in batch:
-                cnt = len(ex["pairs"])
-                chunk = raw_out[cursor : cursor + cnt]
-                cursor += cnt
-                if ex["bare_noul"]:
-                    lp = F.log_softmax(chunk[0].float(), dim=-1)
-                    non_ent = torch.logsumexp(lp[non_entail_indices], dim=0)
-                    out_list.append(torch.stack([non_ent, lp[entail_idx]]))
-                elif ex["target_kind"] == "multi_label":
-                    out_list.append(chunk[:, entail_idx] - chunk[:, not_entail_idx])
-                else:
-                    out_list.append(chunk[:, entail_idx])
-            return out_list
+                n_hyps = len(ex["pairs"]) // ex["n_windows"]
+                for _ in range(ex["n_windows"]):
+                    chunk = raw_out[cursor : cursor + n_hyps].float()
+                    cursor += n_hyps
+                    if ex["bare_noul"]:
+                        # As native: [logsumexp of the non-entailment logits, entailment logit].
+                        non_ent = torch.logsumexp(chunk[0, non_entail_indices], dim=0)
+                        per_window.append(torch.stack([non_ent, chunk[0, entail_idx]]))
+                    elif ex["target_kind"] == "multi_label":
+                        per_window.append(chunk[:, entail_idx] - chunk[:, not_entail_idx])
+                    else:
+                        per_window.append(chunk[:, entail_idx])
+            return pool_examples(per_window, batch)
 
-        # mlm_cloze
-        out_list = []
-        for ex in batch:
-            lengths = sorted({len(lt) for lt in ex["label_toks"]})
-            scores: list[torch.Tensor | None] = [None] * len(ex["label_toks"])
-            for n_masks in lengths:
-                seq = (
-                    mlm_prefix_ids
-                    + ex["st_ids"]
-                    + ex["q_ids"]
-                    + [mask_id] * n_masks
-                    + ex["end_ids"]
-                    + mlm_suffix_ids
-                )
-                first_m = len(mlm_prefix_ids) + len(ex["st_ids"]) + len(ex["q_ids"])
-                inp = torch.tensor([seq], dtype=torch.long, device=device)
-                # Unpadded single sequences, but NeoBERT's attention requires an explicit mask.
-                logits_seq = model(input_ids=inp, attention_mask=torch.ones_like(inp)).logits[
-                    0, first_m : first_m + n_masks
-                ]
-                lp = F.log_softmax(logits_seq.float(), dim=-1)
-
-                with torch.no_grad():
-                    na_seq = (
-                        mlm_prefix_ids
-                        + ex["na_ids"]
-                        + ex["q_ids"]
-                        + [mask_id] * n_masks
-                        + ex["end_ids"]
-                        + mlm_suffix_ids
-                    )
-                    na_m = len(mlm_prefix_ids) + len(ex["na_ids"]) + len(ex["q_ids"])
-                    na_inp = torch.tensor([na_seq], dtype=torch.long, device=device)
-                    na_lp = F.log_softmax(
-                        model(input_ids=na_inp, attention_mask=torch.ones_like(na_inp))
-                        .logits[0, na_m : na_m + n_masks]
-                        .float(),
-                        dim=-1,
-                    )
-
-                for idx_l, lt in enumerate(ex["label_toks"]):
-                    if len(lt) == n_masks:
-                        tok_idx = torch.tensor(lt, dtype=torch.long, device=device)
-                        rows_idx = torch.arange(n_masks, dtype=torch.long, device=device)
-                        s_val = (lp[rows_idx, tok_idx] - na_lp[rows_idx, tok_idx]).sum()
-                        scores[idx_l] = s_val
-            out_list.append(torch.stack([s for s in scores if s is not None]))
-        return out_list
+        # mlm_cloze: window scores minus the content-free "N/A" scores (contextual calibration).
+        missing = {ex["prior_key"]: ex for ex in batch if ex["prior_key"] not in na_cache}
+        if missing:
+            with torch.no_grad():
+                priors = mlm_label_scores([(ex["na_ids"], ex) for ex in missing.values()])
+            na_cache.update(zip(missing, priors))
+        jobs = [(w, ex) for ex in batch for w in ex["windows"]]
+        per_window = [
+            s - na_cache[ex["prior_key"]] for (_, ex), s in zip(jobs, mlm_label_scores(jobs))
+        ]
+        return pool_examples(per_window, batch)
 
     # 9. Differential AdamW optimizer & cosine warmup scheduler
     lr_lora = float(hp.get("lr_lora", 1.5e-4 if mode != "full" else 2e-5))
@@ -1630,6 +1701,7 @@ def run_training(args: argparse.Namespace) -> int:
         examples: list[dict[str, Any]],
     ) -> tuple[dict[str, float], dict[str, list[tuple[list[float], int]]]]:
         model.eval()
+        na_cache.clear()  # eval-mode priors; the training step after this recomputes its own
         losses: list[float] = []
         correct = 0
         counted = 0
@@ -1681,6 +1753,7 @@ def run_training(args: argparse.Namespace) -> int:
             "macro_f1": round(sum(f1s) / max(len(f1s), 1), 6),
             "ece": round(ece_val, 6),
         }
+        na_cache.clear()
         return metrics, bucket_collect
 
     def length_grouped_batches(
@@ -1837,6 +1910,7 @@ def run_training(args: argparse.Namespace) -> int:
                 optimizer.step()
             scheduler.step()
             optimizer.zero_grad(set_to_none=True)
+            na_cache.clear()  # the weights changed: MLM recomputes its "N/A" scores once
             global_step += 1
 
             # Safe step-boundary Spot / SIGTERM interruption save
@@ -1996,6 +2070,7 @@ def run_training(args: argparse.Namespace) -> int:
             or "eager",
             "early_stopping_metric": "val_nll",
         },
+        "chunking": settings["chunking"],
         "grad_checkpointing": grad_checkpointing,
         "preprocessor": bundle.get("preprocessor"),
         "results": {
@@ -2067,6 +2142,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Laya option-head token budget (default: the bundle's base_model.head_max_len)",
     )
     p.add_argument(
+        "--chunk-strategy",
+        choices=CHUNK_STRATEGIES,
+        default=None,
+        help="How long states become windows, as at inference (default: the bundle's chunking)",
+    )
+    p.add_argument(
+        "--max-windows",
+        type=int,
+        default=None,
+        help="Most sliding windows per state, 0 for no limit (default: the bundle's chunking)",
+    )
+    p.add_argument(
         "--grad-checkpointing",
         choices=("auto", "on", "off"),
         default=None,
@@ -2135,7 +2222,7 @@ def main() -> int:
         return check_cuda()
     if args.dry_validate:
         out_art = Path(args.artifacts_dir) if args.artifacts_dir else None
-        return run_dry_validate(Path(args.bundle_dir), out_art)
+        return run_dry_validate(Path(args.bundle_dir), out_art, args)
     return run_training(args)
 
 
