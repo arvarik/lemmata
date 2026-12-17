@@ -67,6 +67,17 @@ EXIT_SPOT_INTERRUPTED = 75
 
 QTYPE_INDEX = {"choice": 0, "score": 1, "noul": 2}
 
+# LoRA targets for a direct_classifier bundle that names none: the encoder layers that
+# `peft_defaults_for` (src/finetune/mod.rs) targets for the same model types.
+DIRECT_LORA_TARGETS = {
+    "modernbert": ["attn.Wqkv", "attn.Wo", "mlp.Wi", "mlp.Wo"],
+    "deberta-v2": [
+        "query_proj", "key_proj", "value_proj", "pos_key_proj", "pos_query_proj", "dense"
+    ],
+    "eurobert": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    "neobert": ["qkv", "wo", "w12", "w3"],
+}
+
 
 # ---------------------------------------------------------------------------
 # Pure-stdlib helpers (usable offline via `--help` and `--dry-validate`)
@@ -1189,6 +1200,24 @@ def run_training(args: argparse.Namespace) -> int:
             all_scores = self.scorer(flat.index_select(0, idx_t)).squeeze(-1)
             return list(torch.split(all_scores, counts))
 
+    class DirectClassifier(nn.Module):
+        """A bare encoder's states mean-pooled over real tokens, then one linear head per
+        question in schema order (the model `src/model/direct.rs` loads)."""
+
+        def __init__(self, encoder: nn.Module, sizes: list[int]) -> None:
+            super().__init__()
+            self.encoder = encoder
+            self.config = encoder.config
+            self.heads = nn.ModuleList(nn.Linear(self.config.hidden_size, k) for k in sizes)
+
+        def get_input_embeddings(self) -> nn.Module:
+            return self.encoder.get_input_embeddings()
+
+        def pooled(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+            h = self.encoder(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
+            m = attention_mask.unsqueeze(-1).to(h.dtype)
+            return (h * m).sum(1) / m.sum(1)
+
     tok_dir = (
         base_dir / "tokenizer"
         if (base_dir / "tokenizer" / "tokenizer.json").exists()
@@ -1267,6 +1296,16 @@ def run_training(args: argparse.Namespace) -> int:
         vocab_proj.register_forward_pre_hook(_keep_mask_rows)
         default_max_len = 2048
         head_max_len = 256
+    elif paradigm == "direct_classifier":
+        if model_type_of(base_dir) == "laya":
+            raise RuntimeError("direct_classifier needs a bare encoder base, not a Laya checkpoint")
+        # The bare encoder: task prefixes (`model.`, `deberta.`) and heads are dropped.
+        base_model = AutoModel.from_pretrained(
+            str(base_dir), trust_remote_code=needs_remote_code(base_dir), dtype=torch.float32
+        )
+        recompute_rope_tables(base_model)
+        default_max_len = 512
+        head_max_len = 256
     else:
         raise RuntimeError(f"Unsupported paradigm: {paradigm}")
 
@@ -1308,6 +1347,9 @@ def run_training(args: argparse.Namespace) -> int:
     mode = method_cfg["mode"].lower()
     target_modules = list(method_cfg.get("target_modules") or [])
     modules_to_save = list(method_cfg.get("modules_to_save") or [])
+    if paradigm == "direct_classifier" and not target_modules and mode != "full":
+        target_modules = DIRECT_LORA_TARGETS.get(model_type_of(base_dir) or "", [])
+        print(f"[info] direct_classifier LoRA targets: {target_modules}", file=sys.stderr)
 
     if mode in ("lora", "dora"):
         # Filter target_modules to linear/embedding suffixes actually present in base_model
@@ -1347,6 +1389,11 @@ def run_training(args: argparse.Namespace) -> int:
     else:
         raise RuntimeError(f"Unsupported fine-tune mode: {mode}")
 
+    # What the encoder weights are saved from: the PEFT model (or the fully tuned model). A
+    # direct classifier's heads are ordinary trained parameters beside its (PEFT) encoder.
+    export_model = model
+    if paradigm == "direct_classifier":
+        model = DirectClassifier(model, [len(render_options(q)) for q in schema.values()])
     model.to(device)
 
     # 6. Register NEFTune noisy-embedding hook during `model.train()`
@@ -1384,6 +1431,16 @@ def run_training(args: argparse.Namespace) -> int:
     sep_id = int(tokenizer.sep_token_id or 0)
     mask_id = int(tokenizer.mask_token_id or 0)
     pad_id = int(tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0)
+    # A direct classifier frames windows as native.rs's `framed`: cls (else bos), sep (else eos).
+    frame_first, frame_last = (
+        next((t for t in pair if t is not None), None)
+        for pair in [
+            (tokenizer.cls_token_id, tokenizer.bos_token_id),
+            (tokenizer.sep_token_id, tokenizer.eos_token_id),
+        ]
+    )
+    if paradigm == "direct_classifier" and (frame_first is None or frame_last is None):
+        raise RuntimeError("The tokenizer has no cls/bos or no sep/eos token to frame inputs")
 
     def encode_bare(text: str) -> list[int]:
         return list(tokenizer.encode(text, add_special_tokens=False))
@@ -1425,11 +1482,18 @@ def run_training(args: argparse.Namespace) -> int:
 
     def build_examples(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         compiled: list[dict[str, Any]] = []
-        for row in rows:
+        for row_idx, row in enumerate(rows):
             st_text = extract_state_text(row)
             if not st_text.strip():
                 continue
-            for qid, q in schema.items():
+            if paradigm == "direct_classifier":  # the state alone, read once for every question
+                direct_windows = [
+                    [frame_first, *w, frame_last]
+                    for w in state_windows(
+                        encode_bare(st_text), max(max_seq_len - 2, 0), chunk_strategy, max_windows
+                    )
+                ]
+            for q_index, (qid, q) in enumerate(schema.items()):
                 raw_gt = resolve_ground_truth(row, qid, len(schema))
                 options = render_options(q)
                 parsed = parse_target_for_question(raw_gt, q, options, multi_label_flag)
@@ -1547,6 +1611,23 @@ def run_training(args: argparse.Namespace) -> int:
                             "target_kind": target_kind,
                             "target": target_val,
                             "approx_len": sum(len(w) + overhead for w in windows),
+                        }
+                    )
+                elif paradigm == "direct_classifier":
+                    compiled.append(
+                        {
+                            "paradigm": paradigm,
+                            "qid": qid,
+                            "q_index": q_index,
+                            "row": row_idx,
+                            "windows": direct_windows,
+                            "n_windows": len(direct_windows),
+                            "qtype": qtype,
+                            "bucket": bucket,
+                            "num_options": len(options),
+                            "target_kind": target_kind,
+                            "target": target_val,
+                            "approx_len": sum(len(w) for w in direct_windows),
                         }
                     )
         return compiled
@@ -1694,6 +1775,24 @@ def run_training(args: argparse.Namespace) -> int:
 
     def forward_batch_logits(batch: list[dict[str, Any]]) -> list[torch.Tensor]:
         """Every window of every example in one forward pass, then pooled per example."""
+        if paradigm == "direct_classifier":
+            # Each state's windows run once for all of its questions in the batch.
+            first_window: dict[int, int] = {}
+            seqs: list[list[int]] = []
+            for ex in batch:
+                if ex["row"] not in first_window:
+                    first_window[ex["row"]] = len(seqs)
+                    seqs.extend(ex["windows"])
+            pooled = model.pooled(*padded(seqs))
+            out: list[torch.Tensor] = []
+            for ex in batch:
+                at = first_window[ex["row"]]
+                z = model.heads[ex["q_index"]](pooled[at : at + ex["n_windows"]]).float()
+                # Multi-label (choice) windows pool by elementwise max, as direct.rs does.
+                multi = multi_label_flag and ex["qtype"] == "choice"
+                out.append(z.max(dim=0).values if multi else pool_window_logits_torch(z))
+            return out
+
         if paradigm == "laya_joint_decision":
             inp, msk = padded([s for ex in batch for s in ex["seqs"]])
             qts = torch.tensor(
@@ -1855,11 +1954,21 @@ def run_training(args: argparse.Namespace) -> int:
         mega = batch_size * 16
         batches: list[list[dict[str, Any]]] = []
         for i in range(0, len(pool), mega):
-            window = sorted(pool[i : i + mega], key=lambda x: x["approx_len"], reverse=True)
+            # A direct classifier's questions about one state stay together to share its pass.
+            window = sorted(
+                pool[i : i + mega], key=lambda x: (x["approx_len"], x.get("row", 0)), reverse=True
+            )
             for j in range(0, len(window), batch_size):
                 batches.append(window[j : j + batch_size])
         rng.shuffle(batches)
         return batches
+
+    def head_tensors() -> dict[str, torch.Tensor]:
+        """The direct classifier's heads as `heads.{i}.weight` / `heads.{i}.bias` F32 tensors."""
+        return {
+            f"heads.{k}": v.detach().float().cpu().contiguous()
+            for k, v in model.heads.state_dict().items()
+        }
 
     def save_resumable_checkpoint(
         ckpt_dir: Path, epoch_i: int, batch_i: int, step_i: int, best_nll: float
@@ -1869,7 +1978,9 @@ def run_training(args: argparse.Namespace) -> int:
             shutil.rmtree(tmp)
         tmp.mkdir(parents=True, exist_ok=True)
         if mode in ("lora", "dora"):
-            model.save_pretrained(str(tmp), safe_serialization=True)
+            export_model.save_pretrained(str(tmp), safe_serialization=True)
+            if paradigm == "direct_classifier":
+                save_file(head_tensors(), str(tmp / "direct_head.safetensors"))
         else:
             save_file(
                 {k: v.detach().cpu().contiguous() for k, v in model.state_dict().items()},
@@ -1908,7 +2019,10 @@ def run_training(args: argparse.Namespace) -> int:
             from peft import set_peft_model_state_dict
 
             ad_tensors = load_file(str(last_ckpt / "adapter_model.safetensors"))
-            set_peft_model_state_dict(model, ad_tensors)
+            set_peft_model_state_dict(export_model, ad_tensors)
+            if paradigm == "direct_classifier":
+                heads = load_file(str(last_ckpt / "direct_head.safetensors"))
+                model.heads.load_state_dict({k.removeprefix("heads."): v for k, v in heads.items()})
         else:
             model.load_state_dict(load_file(str(last_ckpt / "model.safetensors")))
         optimizer.load_state_dict(st["optimizer"])
@@ -2096,12 +2210,12 @@ def run_training(args: argparse.Namespace) -> int:
                 shutil.copytree(src_dir / sub_n, dst_dir / sub_n, dirs_exist_ok=True)
 
     if mode in ("lora", "dora"):
-        model.save_pretrained(str(artifacts_dir), safe_serialization=True)
+        export_model.save_pretrained(str(artifacts_dir), safe_serialization=True)
         ad_st = artifacts_dir / "adapter_model.safetensors"
         adapter_sha = sha256_file(ad_st)
         adapter_bytes = ad_st.stat().st_size
         if args.merge_full:
-            merged_model = model.merge_and_unload()
+            merged_model = export_model.merge_and_unload()
             merged_st = artifacts_dir / "model.safetensors"
             save_file(
                 {k: v.detach().cpu().contiguous() for k, v in merged_model.state_dict().items()},
@@ -2112,11 +2226,32 @@ def run_training(args: argparse.Namespace) -> int:
     else:
         merged_st = artifacts_dir / "model.safetensors"
         save_file(
-            {k: v.detach().cpu().contiguous() for k, v in model.state_dict().items()},
+            {k: v.detach().cpu().contiguous() for k, v in export_model.state_dict().items()},
             str(merged_st),
         )
         merged_hdr_sha = safetensors_header_sha256(merged_st)
         copy_sanitized_model_configs(base_dir, artifacts_dir)
+
+    direct_head_sha: str | None = None
+    if paradigm == "direct_classifier":
+        head_st = artifacts_dir / "direct_head.safetensors"
+        save_file(head_tensors(), str(head_st))
+        direct_head_sha = sha256_file(head_st)
+        head_cfg = {
+            "paradigm": paradigm,
+            "pooling": "mean",
+            "hidden_size": int(model.config.hidden_size),
+            "model_type": model_type_of(base_dir),
+            "multi_label": multi_label_flag,
+            "schema_sha256": bundle["schema"]["schema_sha256"],
+            "questions": [
+                {"id": qid, "type": q["type"].lower(), "options": render_options(q)}
+                for qid, q in schema.items()
+            ],
+        }
+        (artifacts_dir / "lemmata_head_config.json").write_text(
+            json.dumps(head_cfg, indent=2), encoding="utf-8"
+        )
 
     wall_secs = round(time.monotonic() - t0, 2)
     final_manifest = {
@@ -2188,6 +2323,7 @@ def run_training(args: argparse.Namespace) -> int:
             "adapter_safetensors_sha256": adapter_sha,
             "merged_safetensors_header_sha256": merged_hdr_sha,
             "adapter_bytes": adapter_bytes,
+            "direct_head_sha256": direct_head_sha,
             "calibration_sha256": cal_sha,
         },
     }
