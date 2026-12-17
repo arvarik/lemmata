@@ -2,6 +2,7 @@ pub mod directory;
 pub mod file;
 pub mod stdin;
 pub mod traits;
+pub mod trajectory;
 pub mod web;
 
 pub use directory::DirectorySource;
