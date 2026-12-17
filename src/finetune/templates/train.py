@@ -1079,6 +1079,10 @@ def run_training(args: argparse.Namespace) -> int:
                 "tokenizer_config.json",
                 "special_tokens_map.json",
                 "model.safetensors",
+                "rl_agent_config.json",
+                "encoder/config.json",
+                "tokenizer/tokenizer.json",
+                "tokenizer/tokenizer_config.json",
             ]
         dl_root = Path(
             snapshot_download(

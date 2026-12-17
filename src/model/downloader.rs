@@ -76,7 +76,7 @@ impl HfRepo {
                 "{self} has no model.safetensors (it may ship only PyTorch .bin weights), and lemmata's native loaders read model.safetensors only. Convert the weights to safetensors, or pick a repo that has them."
             );
         }
-        if !dir.join("tokenizer.json").exists() {
+        if !dir.join("tokenizer.json").exists() && !dir.join("tokenizer/tokenizer.json").exists() {
             bail!(
                 "{self} has no tokenizer.json in {}, and lemmata's native loaders need a fast tokenizer file.",
                 dir.display()
@@ -93,14 +93,19 @@ impl std::fmt::Display for HfRepo {
 }
 
 /// What lemmata's native loaders read from a Hugging Face repo. The CLI fetches the ones the
-/// repo has; the index file only tells sharded weights apart from missing ones.
-const HF_FILES: [&str; 6] = [
+/// repo has; the index file only tells sharded weights apart from missing ones. A Laya checkpoint
+/// keeps its encoder config and tokenizer in `encoder/` and `tokenizer/`.
+const HF_FILES: [&str; 10] = [
     "config.json",
     "tokenizer.json",
     "tokenizer_config.json",
     "special_tokens_map.json",
     "model.safetensors",
     "model.safetensors.index.json",
+    "rl_agent_config.json",
+    "encoder/config.json",
+    "tokenizer/tokenizer.json",
+    "tokenizer/tokenizer_config.json",
 ];
 
 /// How lemmata runs the Hugging Face CLI: `hf`, else `huggingface-cli`, else
@@ -516,6 +521,18 @@ mod hf_repo_tests {
         check().unwrap();
         std::fs::remove_file(dir.join("tokenizer.json")).unwrap();
         assert!(check().unwrap_err().contains("tokenizer.json"));
+        // A Laya checkpoint keeps its tokenizer in tokenizer/, and lemmata fetches that layout.
+        std::fs::create_dir_all(dir.join("tokenizer")).unwrap();
+        std::fs::write(dir.join("tokenizer/tokenizer.json"), "{}").unwrap();
+        check().unwrap();
+        for f in [
+            "rl_agent_config.json",
+            "encoder/config.json",
+            "tokenizer/tokenizer.json",
+            "tokenizer/tokenizer_config.json",
+        ] {
+            assert!(super::HF_FILES.contains(&f), "{f}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
