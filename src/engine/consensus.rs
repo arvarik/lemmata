@@ -2,11 +2,12 @@ use anyhow::{Result, bail};
 use comfy_table::{Cell, Color, Table};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-use super::classifier::LayaClassifier;
+use super::classifier::{ClassifierConfig, LayaClassifier, confidence_from_probs};
 use crate::datasource::DataItem;
-use crate::model::{DecisionResult, ModelSpec, Question, QuestionType};
+use crate::model::{DecisionAnswer, DecisionResult, ModelSpec, Question, QuestionType};
 
 /// Whether the members agree on an item or question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,11 +67,14 @@ pub type MemberResults = Vec<Vec<(String, DecisionResult)>>;
 
 /// Pools several models (checkpoints, `hf:` models, local dirs, base+adapter) into one ensemble
 /// with a linear pool: the weighted average of the members' probabilities.
+#[derive(Debug)]
 pub struct ConsensusEngine {
     members: Vec<ModelSpec>,
     names: Vec<String>,
     weights: Vec<f64>,
     disagreement_threshold: f64,
+    /// Each member served as it was trained (length, chunking, multi-label, calibration).
+    classifiers: Vec<LayaClassifier>,
 }
 
 impl ConsensusEngine {
@@ -79,6 +83,10 @@ impl ConsensusEngine {
         let n = members.len().max(1);
         Self {
             names: members.iter().map(ModelSpec::display_model_id).collect(),
+            classifiers: members
+                .iter()
+                .map(LayaClassifier::with_model_spec)
+                .collect(),
             members,
             weights: vec![1.0 / n as f64; n],
             disagreement_threshold: 0.15,
@@ -112,6 +120,117 @@ impl ConsensusEngine {
         &self.names
     }
 
+    pub fn members(&self) -> &[ModelSpec] {
+        &self.members
+    }
+
+    /// The member weights, which sum to 1.
+    pub fn weights(&self) -> &[f64] {
+        &self.weights
+    }
+
+    pub(crate) fn member_classifiers(&self) -> &[LayaClassifier] {
+        &self.classifiers
+    }
+
+    /// `ensemble:<12 hex>`, from the SHA-256 of the member ids and weights: the model name of
+    /// the pool's decisions, receipts, and cache entries.
+    pub fn id(&self) -> String {
+        let canonical = serde_json::json!({ "member_ids": self.names, "weights": self.weights });
+        let digest = crate::engine::attest::to_hex(&Sha256::digest(canonical.to_string()));
+        format!("ensemble:{}", &digest[..12])
+    }
+
+    /// The members with a positive weight. Only they run: a member weighted 0 adds nothing.
+    fn active(&self) -> Vec<(f64, &LayaClassifier)> {
+        self.weights
+            .iter()
+            .copied()
+            .zip(&self.classifiers)
+            .filter(|(w, _)| *w > 0.0)
+            .collect()
+    }
+
+    /// A config whose [`LayaClassifier`] scores with this pool where one model would
+    /// (`--ensemble`). A pool with one weighted member is that member. A larger pool's answers
+    /// carry logits that give their probabilities back at temperature 1, so its config has no
+    /// temperatures, which keeps `experiment`'s refits on those logits right.
+    pub fn into_config(self) -> ClassifierConfig {
+        let mut cfg = {
+            let active = self.active();
+            let mut cfg = active
+                .first()
+                .map_or_else(ClassifierConfig::default, |(_, c)| c.config().clone());
+            if active.len() > 1 {
+                cfg.temperature = 1.0;
+                cfg.temperature_by_options.clear();
+                cfg.qats_profile = None;
+                cfg.cost_weights.clear();
+                cfg.local_weights_path = None;
+                cfg.adapter_path = None;
+                cfg.is_custom_model = true;
+                cfg.multi_label = active.iter().any(|(_, c)| c.config().multi_label);
+            }
+            cfg
+        };
+        cfg.model_id_override = Some(self.id());
+        cfg.ensemble = Some(std::sync::Arc::new(self));
+        cfg
+    }
+
+    /// Score every item with the pool, as [`LayaClassifier::classify_batch`] scores with one
+    /// model: each answer pools the weighted members' answers ([`pool_answer`]).
+    pub fn classify_batch(
+        &self,
+        items: &[DataItem],
+        questions: &BTreeMap<String, Question>,
+    ) -> Result<Vec<(String, DecisionResult)>> {
+        let active = self.active();
+        let Some((_, first)) = active.first() else {
+            bail!("No models configured for the ensemble");
+        };
+        let threshold = first.config().multi_label_threshold;
+        let runs = crate::model::native::map_items(&active, |(_, clf)| {
+            clf.classify_batch(items, questions)
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+        let id = self.id();
+        Ok(items
+            .iter()
+            .enumerate()
+            .map(|(n, item)| {
+                let decisions: Vec<(f64, &DecisionResult)> = active
+                    .iter()
+                    .zip(&runs)
+                    .map(|((w, _), run)| (*w, &run[n].1))
+                    .collect();
+                let pooled = pool_decision(&id, threshold, &decisions, questions);
+                (item.id.clone(), pooled)
+            })
+            .collect())
+    }
+
+    /// [`Self::classify_batch`] for one state.
+    pub fn classify(
+        &self,
+        state: &serde_json::Value,
+        questions: &BTreeMap<String, Question>,
+    ) -> Result<DecisionResult> {
+        let active = self.active();
+        let Some((_, first)) = active.first() else {
+            bail!("No models configured for the ensemble");
+        };
+        let threshold = first.config().multi_label_threshold;
+        let decisions = active
+            .iter()
+            .map(|(w, clf)| Ok((*w, clf.classify(state, questions)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let decisions: Vec<(f64, &DecisionResult)> =
+            decisions.iter().map(|(w, d)| (*w, d)).collect();
+        Ok(pool_decision(&self.id(), threshold, &decisions, questions))
+    }
+
     /// Run every member on every item.
     pub fn member_results(
         &self,
@@ -121,14 +240,11 @@ impl ConsensusEngine {
         if self.members.is_empty() {
             bail!("No models configured for the ensemble");
         }
-        let classifiers: Vec<LayaClassifier> = self
-            .members
-            .iter()
-            .map(LayaClassifier::with_model_spec)
-            .collect();
-        crate::model::native::map_items(&classifiers, |clf| clf.classify_batch(items, questions))
-            .into_iter()
-            .collect()
+        crate::model::native::map_items(&self.classifiers, |clf| {
+            clf.classify_batch(items, questions)
+        })
+        .into_iter()
+        .collect()
     }
 
     /// Pool the members' decisions for every item.
@@ -384,6 +500,135 @@ impl ConsensusEngine {
     }
 }
 
+fn round4(x: f64) -> f64 {
+    (x * 10000.0).round() / 10000.0
+}
+
+/// One decision from the weighted members' decisions on the same item, named `id` (`mock:` when
+/// any member was simulated). Latency is the slowest member's. A sole member's decision passes
+/// through unchanged.
+fn pool_decision(
+    id: &str,
+    multi_label_threshold: f64,
+    decisions: &[(f64, &DecisionResult)],
+    questions: &BTreeMap<String, Question>,
+) -> DecisionResult {
+    let model = if decisions.iter().any(|(_, d)| d.model.starts_with("mock:")) {
+        format!("mock:{id}")
+    } else {
+        id.to_string()
+    };
+    if let [(_, only)] = decisions {
+        return DecisionResult {
+            model,
+            ..(*only).clone()
+        };
+    }
+    let answers = questions
+        .iter()
+        .filter_map(|(qid, q)| {
+            let members: Vec<(f64, &DecisionAnswer)> = decisions
+                .iter()
+                .filter_map(|(w, d)| d.answers.get(qid).map(|a| (*w, a)))
+                .collect();
+            (!members.is_empty())
+                .then(|| (qid.clone(), pool_answer(q, &members, multi_label_threshold)))
+        })
+        .collect();
+    DecisionResult {
+        model,
+        answers,
+        input_tokens: decisions.iter().map(|(_, d)| d.input_tokens).sum(),
+        latency_ms: decisions
+            .iter()
+            .map(|(_, d)| d.latency_ms)
+            .fold(0.0, f64::max),
+    }
+}
+
+/// One answer from the members' answers: the weighted mean of their probabilities (a linear
+/// pool), and the rest read off it as one model reads its answer off its probabilities. Ties go to
+/// the option the schema lists first. The logits give the pooled probabilities back at temperature
+/// 1 (log-probabilities, or log-odds for multi-label). Evidence is the heaviest member's, because
+/// the members read the text in their own windows.
+fn pool_answer(q: &Question, members: &[(f64, &DecisionAnswer)], threshold: f64) -> DecisionAnswer {
+    let total: f64 = members.iter().map(|(w, _)| w).sum();
+    let mut probabilities: BTreeMap<String, f64> = BTreeMap::new();
+    for (w, ans) in members {
+        for (label, p) in &ans.probabilities {
+            *probabilities.entry(label.clone()).or_default() += w / total * p;
+        }
+    }
+    probabilities.values_mut().for_each(|p| *p = round4(*p));
+
+    let labels: Vec<String> = match q.qtype {
+        QuestionType::Choice => Some(crate::engine::probe::choice_labels(q))
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| probabilities.keys().cloned().collect()),
+        QuestionType::Score => (0..probabilities.len()).map(|i| i.to_string()).collect(),
+        QuestionType::Noul => vec!["false".into(), "true".into()],
+    };
+    let probs: Vec<f64> = labels
+        .iter()
+        .map(|l| probabilities.get(l).copied().unwrap_or(0.0))
+        .collect();
+    let best = (0..probs.len()).fold(0, |b, i| if probs[i] > probs[b] { i } else { b });
+    let multi_label = members.iter().any(|(_, a)| a.selected_labels.is_some());
+
+    let sum = probs.iter().sum::<f64>().max(1e-12);
+    let dist: Vec<f64> = probs.iter().map(|p| p / sum).collect();
+    let negentropy = confidence_from_probs(&dist);
+    let p_max = dist.get(best).copied().unwrap_or(0.0);
+    let margin = (p_max - (1.0 - p_max) / (dist.len().max(2) as f64 - 1.0)).max(0.0);
+
+    let (choice, selected_labels, score, noul) = match q.qtype {
+        QuestionType::Choice if multi_label => {
+            let mut selected: Vec<String> = labels
+                .iter()
+                .zip(&probs)
+                .filter(|(_, p)| **p >= threshold)
+                .map(|(l, _)| l.clone())
+                .collect();
+            if selected.is_empty() {
+                selected.extend(labels.get(best).cloned());
+            }
+            (selected.first().cloned(), Some(selected), None, None)
+        }
+        QuestionType::Choice => (labels.get(best).cloned(), None, None, None),
+        QuestionType::Score => {
+            let expected = probs.iter().enumerate().map(|(i, p)| i as f64 * p).sum();
+            (None, None, Some(round4(expected)), None)
+        }
+        QuestionType::Noul => (None, None, None, Some(probs[1])),
+    };
+    let logits = probs
+        .iter()
+        .map(|&p| {
+            round4(if multi_label {
+                let p = p.clamp(1e-9, 1.0 - 1e-9);
+                (p / (1.0 - p)).ln()
+            } else {
+                p.max(1e-9).ln()
+            })
+        })
+        .collect();
+    let heaviest = members
+        .iter()
+        .fold(&members[0], |h, m| if m.0 > h.0 { m } else { h });
+    DecisionAnswer {
+        qtype: q.qtype,
+        choice,
+        selected_labels,
+        score,
+        noul,
+        confidence: round4((0.25 * negentropy + 0.75 * margin).clamp(0.0, 1.0)),
+        probabilities,
+        act_probability: Some(round4((0.05 + 0.9 * (1.0 - negentropy)).clamp(0.0, 1.0))),
+        logits: Some(logits),
+        evidence: heaviest.1.evidence.clone(),
+    }
+}
+
 /// A probability map scaled to sum to 1.
 fn normalized(probs: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
     let sum = probs.values().sum::<f64>().max(1e-12);
@@ -440,6 +685,59 @@ mod tests {
             "C(22, 2) splits of 20 units over 3 members"
         );
         assert!(points.iter().all(|p| p.iter().sum::<usize>() == 20));
+    }
+
+    #[test]
+    fn pooled_decision_takes_the_slowest_latency_and_keeps_multi_label() {
+        let q = Question::new_choice("Tags", vec!["refund".into(), "outage".into()]);
+        let questions = BTreeMap::from([("tags".to_string(), q)]);
+        let decision = |model: &str, refund: f64, outage: f64, latency_ms: f64| DecisionResult {
+            model: model.into(),
+            answers: BTreeMap::from([(
+                "tags".to_string(),
+                DecisionAnswer {
+                    qtype: QuestionType::Choice,
+                    choice: Some("refund".into()),
+                    selected_labels: Some(vec!["refund".into()]),
+                    score: None,
+                    noul: None,
+                    confidence: 0.5,
+                    probabilities: BTreeMap::from([
+                        ("refund".to_string(), refund),
+                        ("outage".to_string(), outage),
+                    ]),
+                    act_probability: None,
+                    logits: None,
+                    evidence: None,
+                },
+            )]),
+            input_tokens: 10,
+            latency_ms,
+        };
+        let (a, b) = (
+            decision("a", 0.9, 0.2, 5.0),
+            decision("mock:b", 0.5, 0.6, 7.0),
+        );
+        let pooled = pool_decision("ensemble:x", 0.4, &[(0.5, &a), (0.5, &b)], &questions);
+        assert_eq!(pooled.model, "mock:ensemble:x");
+        assert_eq!((pooled.latency_ms, pooled.input_tokens), (7.0, 20));
+        let ans = &pooled.answers["tags"];
+        // Independent label probabilities: 0.7 and 0.4 both reach the 0.4 threshold.
+        assert_eq!(
+            ans.selected_labels.as_deref(),
+            Some(&["refund".into(), "outage".into()][..])
+        );
+        let back: Vec<f64> = ans
+            .logits
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|z| 1.0 / (1.0 + (-z).exp()))
+            .collect();
+        assert!(
+            (back[0] - 0.7).abs() < 1e-4 && (back[1] - 0.4).abs() < 1e-4,
+            "{back:?}"
+        );
     }
 
     #[test]

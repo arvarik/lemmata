@@ -44,6 +44,10 @@ pub struct ClassifierConfig {
     /// A supervised probe that replaces zero-shot scoring for its one question.
     #[serde(skip)]
     pub probe: Option<std::sync::Arc<crate::engine::probe::Probe>>,
+    /// A pooled ensemble that scores in place of this one model (`--ensemble`); see
+    /// [`crate::engine::ConsensusEngine::into_config`].
+    #[serde(skip)]
+    pub ensemble: Option<std::sync::Arc<crate::engine::ConsensusEngine>>,
 }
 
 impl ClassifierConfig {
@@ -99,6 +103,7 @@ impl ClassifierConfig {
             chunk_strategy: crate::model::ChunkStrategy::default(),
             shortlist_k: 0,
             probe: None,
+            ensemble: None,
         };
         if let Some(cal) = crate::engine::model_calibration::load_checkpoint_calibration(checkpoint)
         {
@@ -162,6 +167,7 @@ impl ClassifierConfig {
                 .unwrap_or_default(),
             shortlist_k: 0,
             probe: None,
+            ensemble: None,
         };
 
         if let Some(cal) =
@@ -236,6 +242,7 @@ struct Plan {
 }
 
 /// The classifier runner for Laya System 1 decision models.
+#[derive(Debug)]
 pub struct LayaClassifier {
     config: ClassifierConfig,
 }
@@ -422,6 +429,9 @@ impl LayaClassifier {
         state: &serde_json::Value,
         questions: &BTreeMap<String, Question>,
     ) -> Result<DecisionResult> {
+        if let Some(ensemble) = &self.config.ensemble {
+            return ensemble.classify(state, questions);
+        }
         self.classify_with_units(state, &[], questions)
     }
 
@@ -941,6 +951,9 @@ impl LayaClassifier {
         items: &[DataItem],
         questions: &BTreeMap<String, Question>,
     ) -> Result<Vec<(String, DecisionResult)>> {
+        if let Some(ensemble) = &self.config.ensemble {
+            return ensemble.classify_batch(items, questions);
+        }
         let size = crate::model::native::batch_size();
         if crate::model::native::runs_on_gpu() && size > 1 {
             return self.classify_in_batches(items, questions, size);
