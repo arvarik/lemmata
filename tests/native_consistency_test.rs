@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 
 use lemmata::datasource::DataItem;
-use lemmata::engine::{ClassifierConfig, LayaClassifier};
+use lemmata::engine::{ClassifierConfig, ConsensusEngine, LayaClassifier};
 use lemmata::model::native::{Backend, native_available, set_backend};
-use lemmata::model::{Checkpoint, ChunkStrategy, DecisionResult, Question};
+use lemmata::model::{Checkpoint, ChunkStrategy, DecisionResult, ModelSpec, Question};
 
 const TOL: f64 = 2e-3;
 
@@ -197,6 +197,34 @@ fn multi_label_serving_changes_only_choice_answers() {
                         ckpt.short_name()
                     );
                 }
+            }
+        }
+    }
+}
+
+/// On real weights, a pooled ensemble's probabilities are the weighted mean of its members'.
+#[test]
+fn ensemble_pools_real_members_by_weight() {
+    set_backend(Backend::Native);
+    let members = [Checkpoint::English, Checkpoint::DebertaV3ZeroShot].map(ModelSpec::from);
+    if !members.iter().all(|m| native_available(m.family)) {
+        eprintln!("skipping: english and deberta-v3 are not both installed");
+        return;
+    }
+    let questions = schema();
+    let alone = members.clone().map(|m| LayaClassifier::with_model_spec(&m));
+    let engine = ConsensusEngine::new(members)
+        .with_weights(vec![0.7, 0.3])
+        .unwrap();
+    let pooled = LayaClassifier::new(engine.into_config());
+    for text in TEXTS {
+        let p = classify(&pooled, text, &questions);
+        let [x, y] = [0, 1].map(|i| classify(&alone[i], text, &questions));
+        for (qid, ans) in &p.answers {
+            for (label, prob) in &ans.probabilities {
+                let want = 0.7 * x.answers[qid].probabilities[label]
+                    + 0.3 * y.answers[qid].probabilities[label];
+                assert!((prob - want).abs() < TOL, "{qid}/{label}: {prob} vs {want}");
             }
         }
     }

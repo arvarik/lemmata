@@ -310,6 +310,14 @@ lemmata ensemble \
   --fit-weights data/system1_golden_benchmark.jsonl
 ```
 
+`--export-ensemble FILE` saves the members, their weights, and the fit to a file, and `--ensemble FILE` then scores with the pooled ensemble wherever one model scores: `classify`, `test`, `report`, `defer fit`, and `defer run`. `experiment --candidate FILE` compares it against a base, checking each member for training on a test row. Each member's id includes a fingerprint of its weights and adapter, so lemmata refuses a file whose member has changed since it was written.
+
+```bash
+lemmata ensemble -c english,deberta-v3 -s schema/questions.json \
+  --fit-weights data/system1_golden_benchmark.jsonl --export-ensemble runs/ens.json
+lemmata test --ensemble runs/ens.json -f data/customer_support.jsonl -s schema/questions.json
+```
+
 ### 11. Automated Schema Induction & Criteria Synthesis (`lemmata schema infer`)
 Automatically derives typed Laya question schemas (`choice`, `score`, `noul`) and synthesizes discriminative criteria from raw CSV or JSON files, using knapsack optimization to guarantee candidate descriptions strictly respect ModernBERT (192) or mmBERT (256) head token budgets:
 
