@@ -40,6 +40,7 @@ import os
 import re
 import sys
 import time
+import urllib.parse
 
 # USD per million input and output tokens: list prices. --price-in-per-mtok and
 # --price-out-per-mtok override them (Bedrock and regional prices can differ). The longest key
@@ -112,6 +113,30 @@ def options(q):
             (k.strip().lower(), d.strip()) for k, _, d in (str(c).partition(":") for c in criteria)
         )
     return [(k, described.get(k, "")) for k in ("false", "true")]
+
+
+def split_spec(spec):
+    """(provider, base URL or None, model) of a --teacher spec."""
+    provider, _, model = spec.partition(":")
+    if provider in ("vllm", "openai-compat"):
+        base_url, _, model = model.partition("|")
+        return provider, base_url, model
+    return provider, None, model
+
+
+def base_url_problem(url):
+    """Why a base URL is refused, or None. It must not carry a secret: keys go in TEACHER_API_KEY."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        fine = parts.scheme in ("http", "https") and parts.hostname and not any(c in url for c in "@?#")
+    except ValueError:
+        fine = False
+    if fine:
+        return None
+    return (
+        "the base URL must be http(s)://host[:port][/path], with no user, password, query, or "
+        "fragment. Put an API key in TEACHER_API_KEY"
+    )
 
 
 def state_text(item):
@@ -277,7 +302,12 @@ def main():
         return self_test()
     if not args.teacher or ":" not in args.teacher:
         parser.error("--teacher <provider>:<model> is required")
-    provider, _, model = args.teacher.partition(":")
+    # Only the model name is ever printed: a base URL could carry a secret.
+    provider, base_url, model = split_spec(args.teacher)
+    if not model:
+        parser.error("--teacher takes <provider>:<model>, or <provider>:<base-url>|<model>")
+    if base_url is not None and base_url_problem(base_url):
+        sys.exit(f"teacher: {base_url_problem(base_url)}")
     samples = max(args.samples, 1)
 
     def warn(message):
@@ -321,9 +351,6 @@ def main():
             return {"labels": labels, "probs": probs, "confidence": {qid: p for qid in questions}}
 
     elif provider in ("vllm", "openai-compat"):
-        base_url, _, model = model.partition("|")
-        if not model:
-            parser.error(f"{provider}:<base-url>|<model>")
         if samples > 1:
             warn("logprob providers give teacher_probs already: --samples is ignored")
             samples = 1
@@ -412,6 +439,11 @@ def self_test():
     assert letter_probs([("Z", 0.0)], 2) is None
     voted = vote([{"labels": {"dept": d}} for d in ("technical", "billing", "technical")], {"dept": questions["dept"]})
     assert voted["labels"] == {"dept": "technical"} and voted["probs"]["dept"] == {"billing": 0.333333, "technical": 0.666667}
+    assert split_spec("vllm:http://h:8000/v1|Qwen/Qwen3-32B") == ("vllm", "http://h:8000/v1", "Qwen/Qwen3-32B")
+    assert split_spec("anthropic:claude-opus-5-5") == ("anthropic", None, "claude-opus-5-5")
+    for url in ("http://u:p@h/v1", "https://h/v1?api_key=k", "https://h/v1#k", "h:8000/v1", "ftp://h/v1"):
+        assert base_url_problem(url), url
+    assert base_url_problem("https://h:8000/v1") is None
     print("teacher.py self-test passed")
 
 

@@ -25,6 +25,8 @@ fn lemmata(dir: &Path, args: &[&str]) -> Output {
         .current_dir(dir)
         .env("LEMMATA_BACKEND", "mock")
         .env("LEMMATA_CACHE_DIR", dir.join("cache"))
+        // A test never reaches the network, not even to install teacher.py's packages.
+        .env("UV_OFFLINE", "1")
         .args(args)
         .output()
         .unwrap()
@@ -664,4 +666,67 @@ with open("seen.jsonl", "a") as log:
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("0.50") || stderr.contains("50"), "{stderr}");
     assert!(!dir.join("bad.jsonl").exists());
+}
+
+#[test]
+fn label_refuses_base_urls_that_could_carry_a_secret() {
+    let dir = label_fixture("label_secret_url", &[("q1", "A billing question")]);
+    for url in [
+        "http://user:s3cret@localhost:8000/v1",
+        "https://localhost:8000/v1?api_key=s3cret",
+        "https://localhost:8000/v1#s3cret",
+    ] {
+        for provider in ["vllm", "openai-compat"] {
+            let spec = format!("{provider}:{url}|Qwen/Qwen3-32B");
+            let out = lemmata(
+                &dir,
+                &[
+                    "teacher",
+                    "label",
+                    "--queue",
+                    "queue.jsonl",
+                    "--schema",
+                    "schema.json",
+                    "--teacher",
+                    &spec,
+                    "--output",
+                    "out.jsonl",
+                ],
+            );
+            assert!(!out.status.success(), "{spec}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains("TEACHER_API_KEY"), "{stderr}");
+            assert!(!stderr.contains("s3cret"), "{stderr}");
+            assert!(!dir.join("out.jsonl").exists());
+        }
+    }
+}
+
+#[test]
+fn a_clean_base_url_is_recorded_only_as_a_hash() {
+    use lemmata::teacher::label::Teacher;
+    let label_source = |spec: &str| {
+        Teacher::Provider {
+            spec: spec.to_string(),
+            samples: 1,
+            price_in_per_mtok: None,
+            price_out_per_mtok: None,
+        }
+        .label_source()
+    };
+    let source = label_source("vllm:https://gpu-box.internal:8000/v1|Qwen/Qwen3-32B");
+    assert!(source.starts_with("teacher:vllm:"), "{source}");
+    assert!(source.ends_with("|Qwen/Qwen3-32B"), "{source}");
+    for part in ["http", "gpu-box", ":8000", "/v1"] {
+        assert!(!source.contains(part), "{source}");
+    }
+    // Another server with the same model is another teacher.
+    assert_ne!(
+        source,
+        label_source("vllm:https://other-box:8000/v1|Qwen/Qwen3-32B")
+    );
+    assert_eq!(
+        label_source("anthropic:claude-opus-5-5"),
+        "teacher:anthropic:claude-opus-5-5"
+    );
 }

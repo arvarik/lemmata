@@ -2292,9 +2292,9 @@ pub struct TeacherLabelArgs {
     #[arg(short, long)]
     pub schema: PathBuf,
 
-    /// `<provider>:<model>` run by the embedded teacher.py: bedrock:<model-id>,
-    /// anthropic:<model>, openai:<model>, gemini:<model>, vllm:<base-url>|<model>,
-    /// openai-compat:<base-url>|<model>, or mock:<first|last|keyword>[,p=P][,cost=USD]
+    /// `<provider>:<model>` run by the embedded teacher.py: `bedrock:<model-id>`,
+    /// `anthropic:<model>`, `openai:<model>`, `gemini:<model>`, `vllm:<base-url>|<model>`,
+    /// `openai-compat:<base-url>|<model>`, or `mock:<first|last|keyword>[,p=P][,cost=USD]`
     #[arg(long)]
     pub teacher: Option<String>,
 

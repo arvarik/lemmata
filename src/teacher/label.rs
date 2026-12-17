@@ -55,11 +55,18 @@ pub enum Teacher {
 
 impl Teacher {
     /// `metadata.label_source`: `teacher:<provider>:<model>`, or `teacher:cmd:<12 hex>` (the
-    /// command's SHA-256, so a key on the command line is never stored).
+    /// command's SHA-256, so a key on the command line is never stored). A vLLM or
+    /// OpenAI-compatible base URL is recorded the same way, as `teacher:vllm:<12 hex>|<model>`.
     pub fn label_source(&self) -> String {
+        let short_hash = |text: &str| sha256_hex(text.as_bytes())[..12].to_string();
         match self {
-            Self::Provider { spec, .. } => format!("teacher:{spec}"),
-            Self::Cmd(cmd) => format!("teacher:cmd:{}", &sha256_hex(cmd.as_bytes())[..12]),
+            Self::Provider { spec, .. } => match url_and_model(spec) {
+                Some((provider, url, model)) => {
+                    format!("teacher:{provider}:{}|{model}", short_hash(url))
+                }
+                None => format!("teacher:{spec}"),
+            },
+            Self::Cmd(cmd) => format!("teacher:cmd:{}", short_hash(cmd)),
         }
     }
 
@@ -117,6 +124,31 @@ impl Teacher {
             }
         }
     }
+}
+
+/// The provider, base URL, and model of a `vllm:` or `openai-compat:` spec.
+fn url_and_model(spec: &str) -> Option<(&str, &str, &str)> {
+    let (provider, rest) = spec.split_once(':')?;
+    if !matches!(provider, "vllm" | "openai-compat") {
+        return None;
+    }
+    let (url, model) = rest.split_once('|').unwrap_or((rest, ""));
+    Some((provider, url, model))
+}
+
+/// A base URL must not carry a secret: it reaches teacher.py's command line, so a key belongs in
+/// `TEACHER_API_KEY`, never in a user, password, query, or fragment.
+fn check_base_url(url: &str) -> Result<()> {
+    let host = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .and_then(|rest| rest.split('/').next());
+    if host.is_none_or(str::is_empty) || url.contains(['@', '?', '#']) {
+        bail!(
+            "The base URL in --teacher must be http(s)://host[:port][/path], with no user, password, query, or fragment. Put an API key in TEACHER_API_KEY"
+        );
+    }
+    Ok(())
 }
 
 /// Options of [`run`].
@@ -189,12 +221,20 @@ pub fn run(opts: &LabelOptions) -> Result<LabelSummary> {
     {
         bail!("--min-teacher-confidence and --min-teacher-val-acc must be between 0 and 1");
     }
-    if let Teacher::Provider { spec, .. } = &opts.teacher
-        && !spec
+    if let Teacher::Provider { spec, .. } = &opts.teacher {
+        // Errors never echo the spec: a base URL in it could carry a secret.
+        if !spec
             .split_once(':')
             .is_some_and(|(provider, model)| PROVIDERS.contains(&provider) && !model.is_empty())
-    {
-        bail!("--teacher takes <provider>:<model>, with provider one of {PROVIDERS:?}");
+        {
+            bail!("--teacher takes <provider>:<model>, with provider one of {PROVIDERS:?}");
+        }
+        if let Some((provider, url, model)) = url_and_model(spec) {
+            check_base_url(url)?;
+            if model.is_empty() {
+                bail!("--teacher takes {provider}:<base-url>|<model>");
+            }
+        }
     }
     let questions = crate::load_questions_from_file(&opts.schema)?;
     let schema = serde_json::to_value(&questions)?;
