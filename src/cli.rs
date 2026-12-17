@@ -800,7 +800,9 @@ pub struct SchemaInferArgs {
 
 #[derive(Args, Debug)]
 pub struct EnsembleArgs {
-    /// Comma-separated checkpoints. Default: the installed ones of english, deberta-v3, and modernbert-zeroshot, one per model family
+    /// Comma-separated models: checkpoints, `hf:<org>/<repo>`, local dirs, or base+adapter
+    /// (`deberta-v3+runs/ft1/artifacts`). Default: the installed ones of english, deberta-v3, and
+    /// modernbert-zeroshot, one per model family
     #[arg(
         short,
         long,

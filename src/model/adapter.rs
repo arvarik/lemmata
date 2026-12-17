@@ -341,6 +341,12 @@ pub struct ModelSpec {
     pub adapter_dir: Option<PathBuf>,
 }
 
+impl From<Checkpoint> for ModelSpec {
+    fn from(family: Checkpoint) -> Self {
+        Self::from_checkpoint(family)
+    }
+}
+
 impl ModelSpec {
     pub fn from_checkpoint(family: Checkpoint) -> Self {
         Self {

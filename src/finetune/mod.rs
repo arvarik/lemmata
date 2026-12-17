@@ -1384,14 +1384,14 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
     }
 
     // Layer 2: Base Checkpoint Header SHA-256 Compatibility Check
-    let resolved_ckpt = Checkpoint::from_str(&manifest.base_model.checkpoint_slug)
-        .or_else(|_| Checkpoint::from_str(&manifest.base_model.repo_id))
-        .ok();
     let base_st = opts
         .base_dir
-        .as_ref()
-        .map(|d| d.join("model.safetensors"))
-        .or_else(|| resolved_ckpt.map(|c| c.local_dir().join("model.safetensors")));
+        .clone()
+        .or_else(|| {
+            let bm = &manifest.base_model;
+            downloaded_base_dir(&bm.checkpoint_slug, &bm.repo_id)
+        })
+        .map(|d| d.join("model.safetensors"));
 
     let base_header_verified = if let Some(bst) = base_st.filter(|p| p.exists()) {
         if let Some(remote_hdr) = &manifest.base_model.remote_base_header_sha256 {
@@ -2128,9 +2128,34 @@ mod signals {
     pub fn restore() {}
 }
 
+/// Where `lemmata download` keeps a run's base model: `models/hf/<org>--<repo>` for an `hf:`
+/// base, else the built-in checkpoint's directory.
+fn downloaded_base_dir(slug: &str, repo_id: &str) -> Option<PathBuf> {
+    if let Ok(Some(hf)) = HfRepo::parse(slug) {
+        return Some(hf.local_dir());
+    }
+    Checkpoint::from_str(slug)
+        .or_else(|_| Checkpoint::from_str(repo_id))
+        .ok()
+        .map(|c| c.local_dir())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_finds_an_hf_base_where_lemmata_download_put_it() {
+        assert_eq!(
+            downloaded_base_dir("hf:acme/enc-base", "acme/enc-base"),
+            Some(PathBuf::from("models/hf/acme--enc-base"))
+        );
+        assert_eq!(
+            downloaded_base_dir("eurobert", "EuroBERT/EuroBERT-210m"),
+            Some(Checkpoint::EuroBert.local_dir())
+        );
+        assert_eq!(downloaded_base_dir("hf:../x", ""), None);
+    }
 
     #[test]
     fn the_summary_names_skipped_verification_layers() {

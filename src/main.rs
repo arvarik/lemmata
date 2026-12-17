@@ -1514,13 +1514,8 @@ fn handle_schema_optimize(args: SchemaOptimizeArgs) -> Result<()> {
 
 fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
     use lemmata::model::native::{Backend, backend, native_available};
-    let checkpoints: Vec<Checkpoint> = match &args.checkpoints {
-        Some(list) => list
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(parse_checkpoint)
-            .collect::<Result<_>>()?,
+    let members: Vec<ModelSpec> = match &args.checkpoints {
+        Some(list) => ModelSpec::parse_list(list)?,
         None => {
             let families = [
                 Checkpoint::English,
@@ -1537,27 +1532,22 @@ fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
                     installed.len()
                 );
             }
-            installed
+            installed.into_iter().map(ModelSpec::from).collect()
         }
     };
-    if checkpoints.is_empty() {
-        bail!("At least one checkpoint must be specified for the ensemble");
-    }
+    let engine = ConsensusEngine::new(members.clone());
     if backend() != Backend::Mock {
-        for &c in &checkpoints {
-            if lemmata::engine::load_checkpoint_calibration(c).is_none() {
+        for (spec, name) in members.iter().zip(engine.member_names()) {
+            if lemmata::engine::load_checkpoint_calibration_from(&spec.active_config_dir())
+                .is_none()
+            {
                 eprintln!(
-                    "⚠️  {c} has no saved calibration, so its probabilities may be over-confident. Run `lemmata calibrate -c {} --persist-to-model` on labelled data.",
-                    c.repo_id()
+                    "⚠️  {name} has no saved calibration, so its probabilities may be over-confident. Run `lemmata calibrate -c <model> --persist-to-model` on labelled data."
                 );
             }
         }
     }
-    let ckpt_list = checkpoints
-        .iter()
-        .map(|c| c.repo_id())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let ckpt_list = engine.member_names().join(", ");
 
     let questions = load_questions_or_inline(args.schema.as_deref(), "Classify topic")?;
     let items = resolve_data_source(
@@ -1573,7 +1563,7 @@ fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
         return Ok(());
     }
 
-    let mut engine = ConsensusEngine::new(checkpoints).with_threshold(args.disagreement_threshold);
+    let mut engine = engine.with_threshold(args.disagreement_threshold);
     if let Some(w_str) = &args.weights {
         let weights: Vec<f64> = w_str
             .split(',')
