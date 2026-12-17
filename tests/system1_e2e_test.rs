@@ -41,6 +41,7 @@ impl DecisionModel for CustomMockSystem1Model {
                     ]),
                     act_probability: Some(0.08),
                     logits: None,
+                    evidence: None,
                 },
             );
         }

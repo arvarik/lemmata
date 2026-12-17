@@ -549,6 +549,7 @@ mod tests {
             ]),
             act_probability: None,
             logits: None,
+            evidence: None,
         };
         let top = top_options(&answer, 2);
         assert_eq!(top.len(), 2);

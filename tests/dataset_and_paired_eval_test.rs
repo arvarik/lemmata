@@ -123,6 +123,7 @@ fn make_synthetic_answer(
         probabilities: prob_map,
         act_probability: Some(1.0 - confidence),
         logits: Some(raw_logits),
+        evidence: None,
     }
 }
 
@@ -1346,6 +1347,7 @@ fn regression_paired_eval_custom_temperature_score_pwin_and_layer4_base_header()
                 probabilities: BTreeMap::new(),
                 act_probability: None,
                 logits: Some(vec![6.0, 0.0, 6.0]),
+                evidence: None,
             },
         );
         answers.insert(
@@ -1360,6 +1362,7 @@ fn regression_paired_eval_custom_temperature_score_pwin_and_layer4_base_header()
                 probabilities: BTreeMap::new(),
                 act_probability: None,
                 logits: Some(vec![0.0, 2.0]),
+                evidence: None,
             },
         );
         let dec = DecisionResult {

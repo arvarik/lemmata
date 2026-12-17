@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use crate::datasource::DataItem;
+use crate::datasource::{DataItem, EvidenceUnit};
 use crate::model::{
     Checkpoint, DecisionAnswer, DecisionModel, DecisionResult, Question, QuestionType,
     estimate_tokens,
@@ -419,12 +419,23 @@ impl LayaClassifier {
         state: &serde_json::Value,
         questions: &BTreeMap<String, Question>,
     ) -> Result<DecisionResult> {
+        self.classify_with_units(state, &[], questions)
+    }
+
+    /// [`Self::classify`] for a state whose evidence `units` (trajectory turns) the answers'
+    /// evidence names.
+    fn classify_with_units(
+        &self,
+        state: &serde_json::Value,
+        units: &[EvidenceUnit],
+        questions: &BTreeMap<String, Question>,
+    ) -> Result<DecisionResult> {
         let plan = self.plan(state, questions)?;
         let start = Instant::now();
         let batched = self
             .score_plans(std::slice::from_ref(&plan), questions)?
             .remove(0);
-        self.finish(&plan, questions, batched, start)
+        self.finish(&plan, units, questions, batched, start)
     }
 
     /// Everything `classify` settles before scoring: the checkpoint (its weights loaded), each
@@ -565,10 +576,12 @@ impl LayaClassifier {
         Ok(out)
     }
 
-    /// Temperature, probabilities, and answers for one planned item. `latency_ms` runs from `start`.
+    /// Temperature, probabilities, and answers for one planned item, whose state text `units`
+    /// divide. `latency_ms` runs from `start`.
     fn finish(
         &self,
         plan: &Plan,
+        units: &[EvidenceUnit],
         questions: &BTreeMap<String, Question>,
         mut batched: Vec<Option<crate::model::native::Scored>>,
         start: Instant,
@@ -620,6 +633,7 @@ impl LayaClassifier {
                 }
             };
             total_tokens += scored.input_tokens;
+            let evidence = crate::model::chunking::top_evidence(scored.evidence, state_text, units);
             let eval_logits = scored.logits;
             // A probe scores every option, so there is nothing to expand.
             let raw_logits = if let (None, Some(s)) = (probe, shortlist) {
@@ -786,6 +800,7 @@ impl LayaClassifier {
                                 confidence,
                                 probabilities: prob_map,
                                 logits: logits_out.clone(),
+                                evidence,
                                 act_probability: Some(
                                     (act_probability * 10000.0).round() / 10000.0,
                                 ),
@@ -824,6 +839,7 @@ impl LayaClassifier {
                                 confidence,
                                 probabilities: prob_map,
                                 logits: logits_out.clone(),
+                                evidence,
                                 act_probability: Some(
                                     (act_probability * 10000.0).round() / 10000.0,
                                 ),
@@ -848,6 +864,7 @@ impl LayaClassifier {
                             confidence,
                             probabilities: prob_map,
                             logits: logits_out.clone(),
+                            evidence,
                             act_probability: Some((act_probability * 10000.0).round() / 10000.0),
                         },
                     );
@@ -883,6 +900,7 @@ impl LayaClassifier {
                             confidence,
                             probabilities: prob_map,
                             logits: logits_out.clone(),
+                            evidence,
                             act_probability: Some((act_probability * 10000.0).round() / 10000.0),
                         },
                     );
@@ -925,7 +943,7 @@ impl LayaClassifier {
             return self.classify_in_batches(items, questions, size);
         }
         crate::model::native::map_items(items, |item| {
-            let res = self.classify(&item.state, questions)?;
+            let res = self.classify_with_units(&item.state, &item.evidence_units, questions)?;
             Ok((item.id.clone(), res))
         })
         .into_iter()
@@ -956,7 +974,7 @@ impl LayaClassifier {
                     .unwrap_or_else(Instant::now);
                 out.push((
                     item.id.clone(),
-                    self.finish(plan, questions, batched, start)?,
+                    self.finish(plan, &item.evidence_units, questions, batched, start)?,
                 ));
             }
         }
@@ -1032,6 +1050,7 @@ impl LayaClassifier {
         Ok(crate::model::native::Scored {
             logits: probe.logits(&embedding, zero_shot.as_deref()),
             input_tokens,
+            evidence: Vec::new(),
         })
     }
 
@@ -1137,6 +1156,7 @@ impl LayaClassifier {
         Ok(crate::model::native::Scored {
             logits,
             input_tokens: option_tokens + estimate_tokens(state_text).min(ctx_window) + 10,
+            evidence: Vec::new(),
         })
     }
 

@@ -26,10 +26,11 @@ use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
 
 use super::adapter::PeftBackend;
+use super::chunking::window_evidence;
 use super::eurobert::EuroBert;
 use super::native::{
-    ScoreRequest, Scored, device, encoder_config, framed, in_passes, load_tokenizer, pool,
-    read_json, state_windows_capped,
+    ScoreRequest, Scored, Windows, device, encoder_config, framed, in_passes, load_tokenizer,
+    pooled, read_json, text_windows,
 };
 use super::neobert::NeoBert;
 use super::safetensors::inspect_safetensors;
@@ -91,10 +92,12 @@ struct Head {
     offset: usize,
 }
 
-/// Every head's logits for each window of one text, and the tokens those windows hold.
+/// Every head's logits for each window of one text, the tokens those windows hold, and their byte
+/// spans in the text when there are several.
 struct TextLogits {
     windows: Vec<Vec<f32>>,
     tokens: usize,
+    spans: Vec<[usize; 2]>,
 }
 
 /// SHA-256 of a text and the strategy that cut it into windows.
@@ -298,7 +301,7 @@ impl DirectModel {
     pub fn score_batch(&self, reqs: &[ScoreRequest]) -> Result<Vec<Scored>> {
         let keys: Vec<TextKey> = reqs.iter().map(|r| text_key(r.state, r.strategy)).collect();
         let mut texts: HashMap<TextKey, Arc<TextLogits>> = HashMap::new();
-        let mut fresh: Vec<(TextKey, Vec<Vec<u32>>)> = Vec::new();
+        let mut fresh: Vec<(TextKey, Windows)> = Vec::new();
         let mut seen = HashSet::new();
         for (req, &key) in reqs.iter().zip(&keys) {
             if !seen.insert(key) {
@@ -311,12 +314,16 @@ impl DirectModel {
                 None => fresh.push((key, self.windows(req.state, req.strategy)?)),
             }
         }
-        let seqs: Vec<Vec<u32>> = fresh.iter().flat_map(|(_, w)| w.iter().cloned()).collect();
+        let seqs: Vec<Vec<u32>> = fresh
+            .iter()
+            .flat_map(|(_, (w, _))| w.iter().cloned())
+            .collect();
         let mut rows = self.forward(&seqs)?.into_iter();
-        for (key, windows) in fresh {
+        for (key, (windows, spans)) in fresh {
             let text = Arc::new(TextLogits {
                 windows: rows.by_ref().take(windows.len()).collect(),
                 tokens: windows.iter().map(Vec::len).sum(),
+                spans,
             });
             self.remember(key, text.clone());
             texts.insert(key, text);
@@ -336,6 +343,7 @@ impl DirectModel {
     /// The pooled encoder output of each window of `text`, for linear probes.
     pub fn window_embeddings(&self, text: &str, strategy: ChunkStrategy) -> Result<Vec<Vec<f32>>> {
         self.windows(text, strategy)?
+            .0
             .iter()
             .map(|w| {
                 Ok(self
@@ -357,14 +365,16 @@ impl DirectModel {
             .iter()
             .map(|w| columns.iter().map(|&c| f64::from(w[c])).collect())
             .collect();
-        let logits = if self.multi_label && head.qtype == QuestionType::Choice {
-            max_pool(&per_window)
-        } else {
-            pool(per_window)
-        };
+        if !(self.multi_label && head.qtype == QuestionType::Choice) {
+            return Ok(pooled(&per_window, &text.spans, input_tokens));
+        }
+        let logits = max_pool(&per_window);
+        let weights = max_pool_weights(&per_window);
+        let evidence = window_evidence(&per_window, &text.spans, &weights, &logits);
         Ok(Scored {
             logits,
             input_tokens,
+            evidence,
         })
     }
 
@@ -404,19 +414,17 @@ impl DirectModel {
         }
     }
 
-    /// `state`'s token windows (Interface 3, room = max_len - 2), each framed `[first] w [last]`.
-    fn windows(&self, state: &str, strategy: ChunkStrategy) -> Result<Vec<Vec<u32>>> {
-        let enc = self
-            .tokenizer
-            .encode(state, false)
-            .map_err(|e| anyhow!(e))?;
+    /// `state`'s token windows (Interface 3, room = max_len - 2), each framed `[first] w [last]`,
+    /// and their byte spans in `state` when there are several.
+    fn windows(&self, state: &str, strategy: ChunkStrategy) -> Result<Windows> {
         let room = self.max_len.saturating_sub(2);
-        Ok(
-            state_windows_capped(enc.get_ids(), room, strategy, self.max_windows)
-                .iter()
-                .map(|w| framed(self.first, w, self.last))
-                .collect(),
-        )
+        let (windows, spans) =
+            text_windows(&self.tokenizer, state, room, strategy, self.max_windows)?;
+        let windows = windows
+            .iter()
+            .map(|w| framed(self.first, w, self.last))
+            .collect();
+        Ok((windows, spans))
     }
 
     /// Every head's logits for each framed window.
@@ -559,6 +567,23 @@ fn max_pool(per_window: &[Vec<f64>]) -> Vec<f64> {
         }
     }
     out
+}
+
+/// Each window's weight under [`max_pool`]: how many options take their highest logit from it (on
+/// a tie, from the first of the tied windows).
+fn max_pool_weights(per_window: &[Vec<f64>]) -> Vec<f64> {
+    let mut weights = vec![0.0; per_window.len()];
+    for j in 0..per_window.first().map_or(0, Vec::len) {
+        let top = (1..per_window.len()).fold(0, |b, w| {
+            if per_window[w][j] > per_window[b][j] {
+                w
+            } else {
+                b
+            }
+        });
+        weights[top] += 1.0;
+    }
+    weights
 }
 
 #[cfg(test)]
@@ -732,6 +757,7 @@ mod tests {
                 model
                     .windows(text, ChunkStrategy::TruncatePrefix)
                     .unwrap()
+                    .0
                     .remove(0)
             };
             let seqs = [window("w4 w5"), window("w6 w7 w8 w9 w10 w11 w12 w13 w14")];
@@ -791,7 +817,7 @@ mod tests {
             std::fs::write(dir.join("training_manifest.json"), manifest.to_string()).unwrap();
             let model = DirectModel::load(&base, &dir).unwrap();
             let raw = model
-                .forward(&model.windows(text, strategy).unwrap())
+                .forward(&model.windows(text, strategy).unwrap().0)
                 .unwrap();
             assert!(raw.len() > 1, "{} windows", raw.len());
             let pooled = |columns: &[usize], max: bool| {
@@ -802,7 +828,7 @@ mod tests {
                 if max {
                     max_pool(&per_window)
                 } else {
-                    pool(per_window)
+                    crate::model::pool_window_logits(&per_window)
                 }
             };
             let score = |id: Option<&str>, q: &Question, options: &[String]| {
@@ -863,6 +889,17 @@ mod tests {
         ];
         assert_eq!(max_pool(&windows), vec![3.0, -1.0, 1.0]);
         assert_eq!(max_pool(&windows[..1]), windows[0]);
+    }
+
+    #[test]
+    fn multi_label_windows_weigh_by_the_highest_logits_they_supply() {
+        let windows = vec![
+            vec![3.0, 0.0, 1.0],
+            vec![1.0, 2.0, 1.0],
+            vec![0.0, 1.0, -1.0],
+        ];
+        // Option 0 peaks in window 0, option 1 in window 1, and option 2 in both: the first counts.
+        assert_eq!(max_pool_weights(&windows), vec![2.0, 1.0, 0.0]);
     }
 
     #[test]

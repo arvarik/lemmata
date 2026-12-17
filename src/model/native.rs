@@ -21,7 +21,8 @@ use candle_transformers::models::debertav2::{
 use candle_transformers::models::modernbert::{Config as EncoderConfig, ModernBert};
 use tokenizers::Tokenizer;
 
-use super::{Checkpoint, ChunkStrategy, Question, QuestionType, pool_window_logits};
+use super::chunking::{window_evidence, window_weights};
+use super::{Checkpoint, ChunkStrategy, Evidence, Question, QuestionType, pool_window_logits};
 
 /// Upstream `build_sequence` keeps at most this many tokens per option text.
 const MAX_OPTION_TOKENS: usize = 48;
@@ -439,6 +440,8 @@ pub struct ScoreRequest<'a> {
 pub struct Scored {
     pub logits: Vec<f64>,
     pub input_tokens: usize,
+    /// Each window's evidence, in window order, when the state was read in several windows.
+    pub evidence: Vec<Evidence>,
 }
 
 /// A loaded native model.
@@ -519,12 +522,12 @@ pub fn state_windows(state: &[u32], room: usize, strategy: ChunkStrategy) -> Vec
 /// needed, `max_windows` windows are spread evenly from the start to the end, so the head and
 /// the tail are always kept. `train.py` slices with the same rules; the
 /// `tests/fixtures/chunking_parity.json` fixture holds both to them.
-pub fn state_windows_capped(
-    state: &[u32],
+pub fn state_windows_capped<T: Clone>(
+    state: &[T],
     room: usize,
     strategy: ChunkStrategy,
     max_windows: usize,
-) -> Vec<Vec<u32>> {
+) -> Vec<Vec<T>> {
     let n = state.len();
     if n <= room || room == 0 {
         return vec![state[..n.min(room)].to_vec()];
@@ -555,6 +558,48 @@ pub fn state_windows_capped(
     }
 }
 
+/// A text's token windows and, when there are several, each window's byte span `[start, end)` in
+/// the text.
+pub type Windows = (Vec<Vec<u32>>, Vec<[usize; 2]>);
+
+/// `text`'s tokens cut into windows by [`state_windows_capped`] and, when there are several, each
+/// window's byte span `[start, end)` in `text`, from the offsets of the same encoding.
+pub fn text_windows(
+    tokenizer: &Tokenizer,
+    text: &str,
+    room: usize,
+    strategy: ChunkStrategy,
+    max_windows: usize,
+) -> Result<Windows> {
+    let enc = tokenizer.encode(text, false).map_err(|e| anyhow!(e))?;
+    let windows = state_windows_capped(enc.get_ids(), room, strategy, max_windows);
+    let spans = if windows.len() > 1 {
+        // Only sliding windows come several at a time, each one run of consecutive tokens.
+        state_windows_capped(enc.get_offsets(), room, strategy, max_windows)
+            .iter()
+            .map(|w| [w.first().map_or(0, |o| o.0), w.last().map_or(0, |o| o.1)])
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok((windows, spans))
+}
+
+/// Byte offsets into `text.replace(token, " ")` moved back onto `text`: each replaced token before
+/// an offset is `token.len() - 1` bytes longer than the space that stood in for it.
+fn unreplace_offsets(text: &str, token: &str, offsets: &mut [usize]) {
+    let grow = token.len().saturating_sub(1);
+    // Where each space landed in the replaced text.
+    let spaces: Vec<usize> = text
+        .match_indices(token)
+        .enumerate()
+        .map(|(i, (at, _))| at - i * grow)
+        .collect();
+    for o in offsets {
+        *o += grow * spaces.partition_point(|&s| s < *o);
+    }
+}
+
 pub(super) fn framed(first: u32, body: &[u32], last: u32) -> Vec<u32> {
     let mut ids = Vec::with_capacity(body.len() + 2);
     ids.push(first);
@@ -574,11 +619,15 @@ fn mean_hidden(encoder: &ModernBert, device: &Device, ids: &[u32]) -> Result<Vec
         .to_vec1::<f32>()?)
 }
 
-pub(super) fn pool(per_window: Vec<Vec<f64>>) -> Vec<f64> {
-    if per_window.len() == 1 {
-        per_window.into_iter().next().unwrap_or_default()
-    } else {
-        pool_window_logits(&per_window)
+/// One request's scores: its windows' option logits pooled by [`pool_window_logits`], with each
+/// window's evidence when there are several. `spans` are the windows' byte spans in the state.
+pub(super) fn pooled(per_window: &[Vec<f64>], spans: &[[usize; 2]], input_tokens: usize) -> Scored {
+    let logits = pool_window_logits(per_window);
+    let evidence = window_evidence(per_window, spans, &window_weights(per_window), &logits);
+    Scored {
+        logits,
+        input_tokens,
+        evidence,
     }
 }
 
@@ -812,6 +861,17 @@ impl LayaModel {
             .to_vec())
     }
 
+    /// The state's windows, read with each mask token replaced by a space (Laya would take it for
+    /// an option marker), and their byte spans in `state` itself.
+    fn windows(&self, state: &str, room: usize, strategy: ChunkStrategy) -> Result<Windows> {
+        let mask = self.mask_token.as_str();
+        let replaced = state.replace(mask, " ");
+        let (windows, mut spans) =
+            text_windows(&self.tokenizer, &replaced, room, strategy, self.max_windows)?;
+        unreplace_offsets(state, mask, spans.as_flattened_mut());
+        Ok((windows, spans))
+    }
+
     /// `[CLS] <type> question: <instructions> [SEP] [MASK] opt0 [MASK] opt1 ... [SEP]`, the part
     /// before the state. Returns the token IDs and the position of each option's `[MASK]` marker.
     fn build_prefix(
@@ -1039,9 +1099,11 @@ impl LayaModel {
         for (&i, z) in finalists.iter().zip(scored.logits) {
             logits[i] = z;
         }
+        // The winner is a finalist, so the final round's windows hold the evidence.
         Ok(Scored {
             logits,
             input_tokens,
+            evidence: scored.evidence,
         })
     }
 
@@ -1052,16 +1114,14 @@ impl LayaModel {
         }
         let mut seqs = Vec::new();
         let mut owner = Vec::new();
+        let mut spans = Vec::with_capacity(reqs.len());
         for (i, req) in reqs.iter().enumerate() {
             let q = req.question;
             let (prefix, markers) = self.build_prefix(q.qtype, &q.instructions, req.options)?;
-            let state_ids = self.encode(&req.state.replace(&self.mask_token, " "))?;
-            for window in state_windows_capped(
-                &state_ids,
-                self.state_room(prefix.len()),
-                req.strategy,
-                self.max_windows,
-            ) {
+            let (windows, window_spans) =
+                self.windows(req.state, self.state_room(prefix.len()), req.strategy)?;
+            spans.push(window_spans);
+            for window in windows {
                 let (ids, m) = self.with_state(&prefix, &markers, &window);
                 if m.len() != req.options.len() {
                     bail!(
@@ -1089,10 +1149,8 @@ impl LayaModel {
         }
         Ok(per_req
             .into_iter()
-            .map(|(windows, input_tokens)| Scored {
-                logits: pool(windows),
-                input_tokens,
-            })
+            .zip(spans)
+            .map(|((windows, input_tokens), spans)| pooled(&windows, &spans, input_tokens))
             .collect())
     }
 
@@ -1436,13 +1494,18 @@ impl NliModel {
                 .map(|h| self.encode(h))
                 .collect::<Result<Vec<_>>>()?;
             let longest = hyp_ids.iter().map(Vec::len).max().unwrap_or(0);
-            let text = self.encode(req.state)?;
             let room = self.max_len.saturating_sub(longest + 3);
-            let windows = state_windows_capped(&text, room, req.strategy, self.max_windows);
+            let (windows, spans) = text_windows(
+                &self.tokenizer,
+                req.state,
+                room,
+                req.strategy,
+                self.max_windows,
+            )?;
             for window in &windows {
                 pairs.extend(hyp_ids.iter().map(|h| self.join(window, h)));
             }
-            shapes.push((windows.len(), hyp_ids.len(), single, req.multi_label));
+            shapes.push((windows.len(), hyp_ids.len(), single, req.multi_label, spans));
         }
         let wh: Vec<(usize, usize)> = shapes.iter().map(|&(w, h, ..)| (w, h)).collect();
         let mut rows = Vec::with_capacity(pairs.len());
@@ -1451,7 +1514,7 @@ impl NliModel {
         }
         let mut rows = rows.into_iter().zip(pairs.iter().map(Vec::len));
         let mut out = Vec::with_capacity(reqs.len());
-        for (windows, hyps, single, multi_label) in shapes {
+        for (windows, hyps, single, multi_label, spans) in shapes {
             let mut input_tokens = 0;
             let mut per_window = Vec::with_capacity(windows);
             for _ in 0..windows {
@@ -1471,10 +1534,7 @@ impl NliModel {
                 }
                 per_window.push(scores);
             }
-            out.push(Scored {
-                logits: pool(per_window),
-                input_tokens,
-            });
+            out.push(pooled(&per_window, &spans, input_tokens));
         }
         Ok(out)
     }
@@ -1737,19 +1797,22 @@ impl MlmModel {
 
         let longest = labels.iter().map(Vec::len).max().unwrap_or(1);
         let overhead = self.prefix.len() + question.len() + longest + end.len() + self.suffix.len();
-        let state = self.encode(req.state)?;
+        let room = self.max_len.saturating_sub(overhead);
+        let (windows, spans) = text_windows(
+            &self.tokenizer,
+            req.state,
+            room,
+            req.strategy,
+            self.max_windows,
+        )?;
         let mut input_tokens = 0;
         let mut per_window = Vec::new();
-        let room = self.max_len.saturating_sub(overhead);
-        for window in state_windows_capped(&state, room, req.strategy, self.max_windows) {
+        for window in windows {
             let (lp, tokens) = self.label_log_probs(&window, &question, &end, &labels)?;
             input_tokens += tokens;
             per_window.push(lp.iter().zip(&prior).map(|(l, p)| l - p).collect());
         }
-        Ok(Scored {
-            logits: pool(per_window),
-            input_tokens,
-        })
+        Ok(pooled(&per_window, &spans, input_tokens))
     }
 }
 
@@ -1964,6 +2027,63 @@ mod tests {
         assert_eq!(windows.first().unwrap(), &(0..8).collect::<Vec<_>>());
         assert_eq!(windows.last().unwrap().last(), Some(&19));
         assert!(windows.iter().all(|w| w.len() <= 8));
+    }
+
+    #[test]
+    fn window_spans_come_from_the_tokens_offsets() {
+        let vocab: serde_json::Map<String, serde_json::Value> = ["[UNK]", "w4", "w5", "w6"]
+            .iter()
+            .chain(&["w7", "w8", "w9", "w10"])
+            .enumerate()
+            .map(|(i, w)| (w.to_string(), serde_json::json!(i)))
+            .collect();
+        let tokenizer = Tokenizer::from_bytes(
+            serde_json::json!({
+                "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "WhitespaceSplit"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "[UNK]"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let text = "w4 w5  w6 w7\nw8 w9 w10";
+        let spans = |max_windows| {
+            let (windows, spans) = text_windows(
+                &tokenizer,
+                text,
+                3,
+                ChunkStrategy::SlidingWindow,
+                max_windows,
+            )
+            .unwrap();
+            assert_eq!(windows.len(), spans.len());
+            spans.iter().map(|&[a, b]| &text[a..b]).collect::<Vec<_>>()
+        };
+        // Three tokens a window, two apart: each span runs from its first token to its last.
+        assert_eq!(spans(0), ["w4 w5  w6", "w6 w7\nw8", "w8 w9 w10"]);
+        assert_eq!(spans(2), ["w4 w5  w6", "w8 w9 w10"]);
+        // One window carries no spans.
+        let (windows, spans) =
+            text_windows(&tokenizer, text, 9, ChunkStrategy::SlidingWindow, 0).unwrap();
+        assert_eq!(
+            (windows, spans.len()),
+            (vec![(1..8).collect::<Vec<u32>>()], 0)
+        );
+    }
+
+    #[test]
+    fn offsets_after_the_mask_replacement_map_back_to_the_original_text() {
+        let text = "a [MASK] b [MASK] c";
+        let replaced = text.replace("[MASK]", " ");
+        let at = |s: &str, c: char| s.find(c).unwrap();
+        // The words, and both sides of the first replaced space.
+        let mut offsets = [at(&replaced, 'b'), at(&replaced, 'c'), 2, 3];
+        unreplace_offsets(text, "[MASK]", &mut offsets);
+        assert_eq!(offsets, [at(text, 'b'), at(text, 'c'), 2, 8]);
+        let mut same = [0, 3, 5];
+        unreplace_offsets("a b c", "[MASK]", &mut same);
+        assert_eq!(same, [0, 3, 5]);
     }
 
     #[test]

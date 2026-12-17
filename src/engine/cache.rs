@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+use crate::datasource::DataItem;
 use crate::engine::attest::to_hex;
 use crate::engine::classifier::LayaClassifier;
 use crate::model::{Checkpoint, DecisionResult, Question};
@@ -80,6 +81,17 @@ impl DecisionCache {
         to_hex(&Sha256::digest(format!("{schema_hash}\n{text}").as_bytes()))
     }
 
+    /// The text a decision about `item` is cached under: its state text, then its evidence units
+    /// when it has any, because the decision's evidence names their turns.
+    pub fn item_text(item: &DataItem) -> String {
+        let text = item.state_text();
+        if item.evidence_units.is_empty() {
+            return text.into_owned();
+        }
+        let units = serde_json::to_string(&item.evidence_units).unwrap_or_default();
+        format!("{text}\0{units}")
+    }
+
     pub fn lookup(&mut self, text: &str, schema_hash: &str) -> Option<DecisionResult> {
         match self.entries.get(&Self::key(text, schema_hash)) {
             Some(result) => {
@@ -144,15 +156,22 @@ pub fn cache_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".lemmata-cache"))
 }
 
-/// A SHA-256 over everything that changes a decision: the lemmata version, the backend, the
-/// device, the model settings (saved calibration included), the probe, the base Safetensors
-/// header fingerprint, any active PEFT adapter config + weights SHA-256, and any
+/// Changes whenever cached decisions change shape, so no cache serves an older one: 2 added
+/// `evidence`.
+const CACHE_FORMAT: u32 = 2;
+
+/// A SHA-256 over everything that changes a decision: the lemmata version and cache format, the
+/// backend, the device, the model settings (saved calibration included), the probe, the base
+/// Safetensors header fingerprint, any active PEFT adapter config + weights SHA-256, and any
 /// `--trajectory-format` / `--preprocessor` (the latter can change evidence units alone).
 pub fn fingerprint(classifier: &LayaClassifier) -> Result<String> {
     use crate::model::{native, safetensors_header_sha256, sha256_file};
     let cfg = classifier.config();
     let mut h = Sha256::new();
-    h.update(env!("CARGO_PKG_VERSION"));
+    h.update(format!(
+        "{}|format={CACHE_FORMAT}",
+        env!("CARGO_PKG_VERSION")
+    ));
     if let Some(record) = crate::datasource::trajectory::item_transform().record() {
         h.update(serde_json::to_vec(&record)?);
     }
@@ -310,6 +329,7 @@ mod tests {
                 probabilities: BTreeMap::new(),
                 act_probability: None,
                 logits: None,
+                evidence: None,
             },
         );
         DecisionResult {
@@ -337,6 +357,24 @@ mod tests {
         );
         assert_eq!(cache.stats().hits, 1);
         assert_eq!(cache.stats().misses, 3);
+    }
+
+    #[test]
+    fn an_items_key_holds_its_evidence_units() {
+        use crate::datasource::EvidenceUnit;
+        let mut item = DataItem::new("a", serde_json::json!("[T01 USER] hi"), "test");
+        assert_eq!(DecisionCache::item_text(&item), "[T01 USER] hi");
+        let turn = |end| EvidenceUnit {
+            id: "T01".into(),
+            label: None,
+            error: false,
+            char_span: [0, end],
+        };
+        item.evidence_units = vec![turn(13)];
+        let whole = DecisionCache::item_text(&item);
+        item.evidence_units = vec![turn(4)];
+        // Other units name other turns in the evidence, so the same text misses.
+        assert_ne!(DecisionCache::item_text(&item), whole);
     }
 
     #[test]
