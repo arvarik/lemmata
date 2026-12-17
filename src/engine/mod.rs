@@ -14,6 +14,7 @@ pub mod guardrail;
 pub mod hierarchical;
 pub mod learn;
 pub mod learn_visuals;
+pub mod ledger;
 pub mod metrics;
 pub mod model_calibration;
 pub mod ood;

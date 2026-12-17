@@ -102,6 +102,20 @@ pub fn calculate_brier_score(probabilities: &[Vec<f64>], targets: &[usize]) -> f
     sum_squared_errors / probabilities.len() as f64
 }
 
+/// Mean negative log probability of the true class (NLL), with probabilities floored at 1e-12.
+/// `None` without any scored item.
+pub fn calculate_log_loss(probabilities: &[Vec<f64>], targets: &[usize]) -> Option<f64> {
+    if probabilities.is_empty() || probabilities.len() != targets.len() {
+        return None;
+    }
+    let sum: f64 = probabilities
+        .iter()
+        .zip(targets)
+        .map(|(p, &t)| -p.get(t).copied().unwrap_or(0.0).max(1e-12).ln())
+        .sum();
+    Some(sum / probabilities.len() as f64)
+}
+
 /// Winning predicted probability for top-label calibration (ECE).
 ///
 /// Uses the predicted option probability (`p_win` for `Choice`, accounting for `cost_weights`;
@@ -266,10 +280,16 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
 
 /// Format current system time as an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
 pub fn format_utc_iso8601() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    format_utc_secs(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    )
+}
+
+/// `secs` since the Unix epoch as an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_utc_secs(secs: u64) -> String {
     let s = secs % 60;
     let m = (secs / 60) % 60;
     let h = (secs / 3600) % 24;
@@ -291,11 +311,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn utc_timestamps_are_rfc3339() {
+        assert_eq!(format_utc_secs(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc_secs(1_797_621_262), "2026-12-18T19:14:22Z");
+        assert_eq!(format_utc_secs(1_709_251_199), "2024-02-29T23:59:59Z");
+        assert_eq!(format_utc_secs(951_868_800), "2000-03-01T00:00:00Z");
+    }
+
+    #[test]
     fn test_perfect_ece() {
         let confs = vec![1.0, 1.0, 0.5, 0.5];
         let correct = vec![true, true, true, false];
         let ece = calculate_ece(&confs, &correct, 10);
         assert!(ece < 0.01);
+    }
+
+    #[test]
+    fn log_loss_is_the_mean_negative_log_probability_of_the_truth() {
+        let probs = vec![vec![0.8, 0.2], vec![0.25, 0.75], vec![1.0, 0.0]];
+        let nll = calculate_log_loss(&probs, &[0, 1, 1]).unwrap();
+        let expected = (-(0.8f64).ln() - (0.75f64).ln() - (1e-12f64).ln()) / 3.0;
+        assert!((nll - expected).abs() < 1e-9, "{nll}");
+        assert_eq!(calculate_log_loss(&[], &[]), None);
     }
 
     #[test]

@@ -112,6 +112,9 @@ pub struct DeferFit {
     pub policy: Option<DeferPolicy>,
     /// Kept items, all correct, that the smallest certifiable set needs.
     pub min_items_needed: usize,
+    /// System 1's latency on each scored item, for the run ledger's cost columns.
+    #[serde(skip)]
+    pub latencies_ms: Vec<f64>,
 }
 
 pub struct CascadeRouter {
@@ -200,14 +203,21 @@ impl CascadeRouter {
         {
             bail!("--target-accuracy and --confidence must be strictly between 0 and 1");
         }
-        let samples = collect_samples(items, questions, classifier)?;
-        Ok(fit_samples(
-            &samples,
-            target_accuracy,
-            confidence,
-            system2_cost,
-            classifier.config().checkpoint.repo_id(),
-        ))
+        if items.is_empty() {
+            bail!("Cannot fit a deferral threshold on an empty dataset");
+        }
+        let results = classifier.classify_batch(items, questions)?;
+        let samples = collect_samples(items, questions, &results)?;
+        Ok(DeferFit {
+            latencies_ms: results.iter().map(|(_, r)| r.latency_ms).collect(),
+            ..fit_samples(
+                &samples,
+                target_accuracy,
+                confidence,
+                system2_cost,
+                classifier.config().checkpoint.repo_id(),
+            )
+        })
     }
 }
 
@@ -279,6 +289,7 @@ pub fn fit_samples(
             points,
             policy,
             min_items_needed: (alpha.ln() / safe_target.ln()).ceil().max(1.0) as usize,
+            latencies_ms: Vec::new(),
         }
     }
 }
@@ -298,16 +309,10 @@ fn top_probability(answer: &DecisionAnswer) -> f64 {
 fn collect_samples(
     items: &[DataItem],
     questions: &BTreeMap<String, Question>,
-    classifier: &LayaClassifier,
+    results: &[(String, DecisionResult)],
 ) -> Result<Vec<(f64, bool)>> {
-    if items.is_empty() {
-        bail!("Cannot fit a deferral threshold on an empty dataset");
-    }
     let mut samples = Vec::new();
-    for (item, (_, res)) in items
-        .iter()
-        .zip(classifier.classify_batch(items, questions)?.iter())
-    {
+    for (item, (_, res)) in items.iter().zip(results.iter()) {
         let Some(gt) = item.ground_truth.as_ref().filter(|gt| !gt.is_empty()) else {
             continue;
         };

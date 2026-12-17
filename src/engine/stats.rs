@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::datasource::DataItem;
 use crate::engine::classifier::LayaClassifier;
 use crate::engine::metrics::{
-    calculate_brier_score, calculate_ece, resolve_ground_truth_for_question,
+    calculate_brier_score, calculate_ece, calculate_log_loss, resolve_ground_truth_for_question,
 };
 use crate::model::{Question, QuestionType};
 
@@ -45,6 +45,9 @@ pub struct AccuracyStats {
     pub soft_accuracy: f64,
     pub expected_calibration_error: f64,
     pub brier_score: f64,
+    /// Mean negative log probability of the true option (choice and noul questions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nll: Option<f64>,
     /// Area under the risk-coverage curve over all labelled decisions (lower is better).
     pub aurc: f64,
 }
@@ -554,6 +557,7 @@ impl StatsEngine {
                 self.config.ece_bins,
             ),
             brier_score: calculate_brier_score(&probs_all, &targets_all),
+            nll: calculate_log_loss(&probs_all, &targets_all),
             aurc: risk_coverage(
                 &confidences_all
                     .iter()
@@ -1175,7 +1179,7 @@ impl StatsEngine {
 }
 
 /// Compute interpolated percentile between ranks.
-fn interpolated_percentile(sorted: &[f64], pct: f64) -> f64 {
+pub(crate) fn interpolated_percentile(sorted: &[f64], pct: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
     }
@@ -1378,6 +1382,7 @@ mod tests {
         let acc = report.accuracy.as_ref().unwrap();
         assert!(acc.overall_accuracy >= 0.0 && acc.overall_accuracy <= 1.0);
         assert!(acc.soft_accuracy >= 0.0 && acc.soft_accuracy <= 1.0);
+        assert!(acc.nll.is_some_and(|v| v > 0.0), "{:?}", acc.nll);
 
         // Check formatters
         let table = StatsEngine::format_table(&report);
