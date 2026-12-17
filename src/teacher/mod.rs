@@ -11,13 +11,7 @@ use std::path::Path;
 
 use crate::datasource::DataItem;
 
-/// Whether `item` carries a teacher label (`metadata.label_source = "teacher:..."`).
-pub fn is_teacher_row(item: &DataItem) -> bool {
-    item.metadata
-        .get("label_source")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| s.starts_with("teacher:"))
-}
+pub use crate::finetune::is_teacher_row;
 
 /// Val, cal, and test hold gold labels only: refuse a teacher row in `file`.
 fn ensure_gold_only(items: &[DataItem], file: &Path) -> Result<()> {
