@@ -861,3 +861,64 @@ fn resume_reruns_what_another_max_len_or_item_transform_changes() {
     ));
     assert_eq!(ledger(&ledger_path).len(), 3);
 }
+
+#[test]
+fn a_failed_fine_tune_still_counts_against_the_budget() {
+    if !repo("models/eurobert/model.safetensors").exists() {
+        eprintln!("skipped: needs models/eurobert");
+        return;
+    }
+    let dir = workdir("failspend");
+    splits(&dir);
+    std::os::unix::fs::symlink(repo("models"), dir.join("models")).unwrap();
+    // A uv that takes 0.3 s to fail: a fine-tune that fails after spending GPU time.
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("uv"), "#!/bin/sh\nsleep 0.3\nexit 1\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(bin.join("uv"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    // At $3,600 an hour, a fine-tune with nothing like it in the ledger is estimated at $3,600:
+    // $3,600.10 fits the second only if the first's failed seconds cost nothing.
+    let plan = write_plan(
+        &dir.join("climb.json"),
+        &dir,
+        rates(3600.0),
+        serde_json::json!([{"name": "ft", "candidates": [
+            {"id": "eurobert_a", "finetune": {"checkpoint": "eurobert", "max_len": 128}},
+            {"id": "eurobert_b", "finetune": {"checkpoint": "eurobert", "max_len": 256}}]}]),
+    );
+    let run = [
+        "climb",
+        "run",
+        "--plan",
+        &plan,
+        "--budget-usd",
+        "3600.1",
+        "--smoke-test",
+        "--cpu",
+    ];
+    let text = |out: Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    let out = text(lemmata_env(&dir, &run, "PATH", &path));
+    assert!(
+        out.contains("❌ eurobert_a") && out.contains("Stopped before eurobert_b"),
+        "{out}"
+    );
+    // The ledger keeps what the failed attempt cost, so --resume counts it too.
+    let failed: Vec<Value> = ledger(&dir.join("runs/ledger.jsonl"))
+        .into_iter()
+        .filter(|r| r["kind"] == "climb_failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{out}");
+    let cost = failed[0]["training"]["estimated_train_cost_usd"].as_f64();
+    assert!(cost.is_some_and(|c| c >= 0.3), "{}", failed[0]);
+    let resumed = [&run[..], &["--resume"]].concat();
+    let out = text(lemmata_env(&dir, &resumed, "PATH", &path));
+    assert!(out.contains("Stopped before eurobert_a"), "{out}");
+}

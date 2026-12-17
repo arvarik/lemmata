@@ -649,8 +649,9 @@ A plan is a file people share, so climb runs one only as data. A fine-tune candi
 lemmata climb init --split-dir splits --schema schema/questions.json
 # Baselines, fine-tunes, recipes on the best two, an ensemble of the best three (weights fit on
 # cal, written to runs/climb/<run id>.json), and deferral policies on the champion.
-# Stops cleanly before a fine-tune that would pass the budget; a step that fails is reported and
-# the climb goes on; --resume skips what the ledger has and runs the failed steps again
+# Stops cleanly before a fine-tune that would pass the budget (a failed fine-tune's GPU time
+# counts, kept in the ledger as climb_failed); a step that fails is reported and the climb goes
+# on; --resume skips what the ledger has and runs the failed steps again
 lemmata climb run --plan climb.json --budget-usd 10 --max-hours 2
 lemmata climb board --pareto --format md          # runs no other run beats on accuracy, $/1k correct, and p95, then the training spend
 lemmata climb diff <run_a> <run_b>                # paired flips, McNemar, and bootstrap CIs on val

@@ -725,12 +725,17 @@ fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<
                 return Ok(ClimbOutcome::Stopped(why));
             }
             println!("\n==> {}: {}", stage.name, cand.id);
+            let attempt = Instant::now();
             let rec = match run_candidate(b, opts, &cand, &run_id, parent, &stage.name) {
                 Ok(ControlFlow::Continue(rec)) => rec,
                 Ok(ControlFlow::Break(checkpoints)) => {
                     return Ok(ClimbOutcome::Interrupted { checkpoints });
                 }
                 Err(e) => {
+                    if let Some(map) = &cand.finetune {
+                        let secs = attempt.elapsed().as_secs_f64();
+                        record_failed_spend(b, &stage.name, &cand, map, &run_id, secs, &e)?;
+                    }
                     failed_step(failed, &cand.id, &e);
                     crate::model::native::release_models();
                     continue;
@@ -837,9 +842,14 @@ fn stop_reason(
         .as_ref()
         .map_or(0.0, |m| estimate_secs(m, records, opts.smoke_test));
     if let Some(budget) = opts.budget_usd {
+        // This plan's fine-tunes, and the GPU time its failed attempts took.
         let spent: f64 = records
             .iter()
-            .filter(|r| keys.contains(&r.run_id))
+            .filter(|r| {
+                keys.contains(&r.run_id)
+                    || (r.kind == "climb_failed"
+                        && r.parent_run_id.as_ref().is_some_and(|p| keys.contains(p)))
+            })
             .filter_map(|r| r.training.as_ref())
             .map(|t| t.estimated_train_cost_usd)
             .sum();
@@ -971,6 +981,34 @@ fn check_eval_spec(spec: &str) -> Result<()> {
         return Ok(());
     }
     ModelSpec::resolve(spec, None).map(drop)
+}
+
+/// The GPU time a failed fine-tune took, kept in the ledger as `climb_failed` so that
+/// `--budget-usd` counts it now and after `--resume`. Never ranked; the candidate runs again.
+fn record_failed_spend(
+    b: &Bench,
+    stage: &str,
+    cand: &Candidate,
+    map: &Map<String, Value>,
+    run_id: &str,
+    secs: f64,
+    e: &anyhow::Error,
+) -> Result<()> {
+    let checkpoint = map.get("checkpoint").and_then(Value::as_str);
+    let mut rec = LedgerRecord::new(
+        "climb_failed",
+        ledger::content_id(&format!("{}_failed", cand.id), &(run_id, secs.to_bits())),
+        checkpoint.unwrap_or_default(),
+    );
+    rec.parent_run_id = Some(run_id.to_string());
+    rec.split_eval = "-".into();
+    rec.config = json!({"stage": stage, "candidate": cand, "error": format!("{e:#}")});
+    rec.training = Some(ledger::LedgerTraining {
+        gpu_name: String::new(),
+        wall_secs: secs,
+        estimated_train_cost_usd: ledger::training_cost_usd(secs, &b.plan.rates),
+    });
+    ledger::append(&b.plan.ledger, &rec)
 }
 
 /// Report a step that failed and keep it for the end of the run; the climb goes on.
