@@ -375,6 +375,127 @@ def get_temperature_bucket(qtype: str, k: int) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Long-Input Chunking (100% Parity with `state_windows_capped` in `native.rs` and
+# `pool_window_logits` in `chunking.rs`; `--self-test-chunking` checks both)
+# ---------------------------------------------------------------------------
+
+CHUNK_STRATEGIES = ("truncate-prefix", "head-tail", "sliding-window")
+
+
+def state_windows(ids: list[int], room: int, strategy: str, max_windows: int = 0) -> list[list[int]]:
+    """Cut state tokens into the windows native inference reads, each at most `room` tokens."""
+    n = len(ids)
+    if n <= room or room == 0:
+        return [ids[: min(n, room)]]
+    if strategy == "truncate-prefix":
+        return [ids[:room]]
+    if strategy == "head-tail":
+        head = room // 4
+        return [ids[:head] + ids[n - (room - head) :]]
+    step = max(room * 2 // 3, 1)
+    starts = [0]
+    while starts[-1] + room < n:
+        starts.append(starts[-1] + step)
+    if max_windows > 0 and len(starts) > max_windows:
+        last = n - room
+        starts = [i * last // max(max_windows - 1, 1) for i in range(max_windows)]
+    return [ids[s : min(s + room, n)] for s in starts]
+
+
+def window_pool_coefficients(
+    window_logits: list[list[float]],
+) -> tuple[list[float], int, list[float]]:
+    """Per-window weights, the best window, and per-window logit scales of the pooling."""
+    n = len(window_logits)
+    weights: list[float] = []
+    scales: list[float] = []
+    for w_idx, z in enumerate(window_logits):
+        top = max(z)
+        exps = [math.exp(v - top) for v in z]
+        total = sum(exps)
+        probs = [e / total for e in exps]
+        conf = 1.0
+        if len(z) >= 2:
+            ent = -sum(p * math.log(p) for p in probs if p > 1e-12)
+            conf = min(max(1.0 - ent / math.log(len(z)), 0.0), 1.0)
+        weights.append(conf**2 * (1.0 + 0.5 * (w_idx / (n - 1))) + 1e-6)
+        span = max(top - min(z), 1e-6)
+        scales.append(4.5 / span if span > 4.5 else 1.0)
+    return weights, weights.index(max(weights)), scales
+
+
+def pool_window_logits(window_logits: list[list[float]]) -> list[float]:
+    """One question's option logits pooled over its windows (float64 reference)."""
+    if len(window_logits) <= 1:
+        return list(window_logits[0]) if window_logits else []
+    weights, best, scales = window_pool_coefficients(window_logits)
+    norm = [[min(z) + (v - min(z)) * s for v in z] for z, s in zip(window_logits, scales)]
+    total = max(sum(weights), 1e-9)
+    return [
+        0.85 * norm[best][i] + 0.15 * sum(zn[i] * w for zn, w in zip(norm, weights)) / total
+        for i in range(len(norm[0]))
+    ]
+
+
+def pool_window_logits_torch(z: Any) -> Any:
+    """`pool_window_logits` on a [windows, options] tensor. The weights, the best window, and
+    the scales are constants of the forward values, so gradients flow through the logits."""
+    if z.size(0) == 1:
+        return z[0]
+    import torch
+
+    weights, best, scales = window_pool_coefficients(z.detach().cpu().tolist())
+    w = torch.tensor(weights, dtype=z.dtype, device=z.device).unsqueeze(1)
+    s = torch.tensor(scales, dtype=z.dtype, device=z.device).unsqueeze(1)
+    lo = z.min(dim=1, keepdim=True).values
+    zn = lo + (z - lo) * s
+    return 0.85 * zn[best] + 0.15 * (zn * w).sum(0) / max(sum(weights), 1e-9)
+
+
+def self_test_chunking(fixture_arg: str) -> int:
+    """Check the windows and the pooling against the native parity fixture."""
+    fixture = (
+        Path(fixture_arg)
+        if fixture_arg
+        else Path(__file__).resolve().parents[3] / "tests" / "fixtures" / "chunking_parity.json"
+    )
+    if not fixture.is_file():
+        print(f"Parity fixture not found: {fixture} (pass its path)", file=sys.stderr)
+        return 2
+    data = json.loads(fixture.read_text(encoding="utf-8"))
+    for case in data["windows"]:
+        got = state_windows(
+            list(range(case["n"])), case["room"], case["strategy"], case["max_windows"]
+        )
+        if got != case["expected"]:
+            print(f"Window mismatch: {json.dumps(case)} got {got}", file=sys.stderr)
+            return 1
+    impls: dict[str, Any] = {"python": pool_window_logits}
+    try:
+        import torch
+
+        impls["torch"] = lambda c: pool_window_logits_torch(
+            torch.tensor(c, dtype=torch.float64)
+        ).tolist()
+    except ImportError:
+        pass
+    for case in data["pooling"]:
+        for name, fn in impls.items():
+            got = fn(case["window_logits"])
+            if len(got) != len(case["expected"]) or not all(
+                math.isclose(g, e, rel_tol=1e-9, abs_tol=1e-12)
+                for g, e in zip(got, case["expected"])
+            ):
+                print(f"Pooling mismatch ({name}): {json.dumps(case)} got {got}", file=sys.stderr)
+                return 1
+    print(
+        f"Chunking parity OK: {len(data['windows'])} window cases and {len(data['pooling'])} "
+        f"pooling cases ({' + '.join(impls)}) match {fixture}"
+    )
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # AWS EC2 Spot Interruption Monitor (Stdlib IMDSv2 + SIGTERM/SIGINT)
 # ---------------------------------------------------------------------------
 
@@ -1895,6 +2016,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional shell command run after saving a resumable checkpoint",
     )
+    p.add_argument(
+        "--self-test-chunking",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="FIXTURE",
+        help="Check the chunking rules against tests/fixtures/chunking_parity.json (or FIXTURE), then exit",
+    )
     return p
 
 
@@ -1931,6 +2060,8 @@ def check_cuda() -> int:
 def main() -> int:
     parser = build_arg_parser()
     args = parser.parse_args()
+    if args.self_test_chunking is not None:
+        return self_test_chunking(args.self_test_chunking)
     if args.check_cuda:
         return check_cuda()
     if args.dry_validate:
