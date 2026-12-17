@@ -787,6 +787,19 @@ def model_type_of(model_dir: Path) -> str | None:
     return json.loads(cfg.read_text(encoding="utf-8")).get("model_type")
 
 
+def position_limit(model_dir: Path) -> int | None:
+    """Longest input the checkpoint's position table covers (`max_length` for NeoBERT), from the
+    encoder's own config.json, as native.rs reads it."""
+    enc_cfg = model_dir / "encoder" / "config.json"
+    cfg = json.loads(
+        (enc_cfg if enc_cfg.exists() else model_dir / "config.json").read_text(encoding="utf-8")
+    )
+    return next(
+        (int(cfg[k]) for k in ("max_position_embeddings", "max_length") if isinstance(cfg.get(k), int)),
+        None,
+    )
+
+
 def needs_remote_code(model_dir: Path) -> bool:
     """Run a checkpoint's own modeling code only when transformers has no native class for it.
 
@@ -1106,8 +1119,8 @@ def run_training(args: argparse.Namespace) -> int:
 
     if paradigm == "laya_joint_decision":
         base_model: nn.Module = LayaDecisionModule(base_dir)
-        max_seq_len = int(bm.get("max_len") or base_model.max_len)
-        head_max_len = int(bm.get("head_max_len") or base_model.head_max_len)
+        default_max_len = base_model.max_len
+        head_max_len = int(args.head_max_len or bm.get("head_max_len") or base_model.head_max_len)
     elif paradigm == "nli_cross_encoder":
         # transformers 5 loads the stored dtype by default (bf16 for some checkpoints). Train F32
         # master weights; autocast runs the bf16/fp16 math.
@@ -1133,7 +1146,7 @@ def run_training(args: argparse.Namespace) -> int:
             else next(i for i in cfg_id2label if i != entail_idx)
         )
         non_entail_indices = [i for i in sorted(cfg_id2label) if i != entail_idx]
-        max_seq_len = int(bm.get("max_len") or 512)
+        default_max_len = 512
         head_max_len = 256
     elif paradigm == "mlm_cloze":
         base_model = AutoModelForMaskedLM.from_pretrained(
@@ -1149,10 +1162,45 @@ def run_training(args: argparse.Namespace) -> int:
         )
         mlm_prefix_ids = with_sp[:start]
         mlm_suffix_ids = with_sp[start + len(bare_sp) :]
-        max_seq_len = min(int(bm.get("max_len") or 2048), 2048)
+        default_max_len = 2048
         head_max_len = 256
     else:
         raise RuntimeError(f"Unsupported paradigm: {paradigm}")
+
+    # The bundle's (or `--max-len`'s) length, capped only by the model's position table.
+    requested_len = int(args.max_len or bm.get("max_len") or default_max_len)
+    pos_limit = position_limit(base_dir)
+    max_seq_len = min(requested_len, pos_limit) if pos_limit else requested_len
+    if max_seq_len < requested_len:
+        print(
+            f"[warn] max_len {requested_len} exceeds the model's {pos_limit} positions; "
+            f"training at {max_seq_len}.",
+            file=sys.stderr,
+        )
+
+    # Activation checkpointing on the Hugging Face encoder, before PEFT wraps it. transformers
+    # already picks SDPA attention for every model that supports it.
+    hp = bundle["hyperparameters"]
+    hf_encoder = base_model.encoder if paradigm == "laya_joint_decision" else base_model
+    gc_mode = args.grad_checkpointing or str(hp.get("grad_checkpointing") or "auto")
+    if gc_mode not in ("auto", "on", "off"):
+        raise RuntimeError(f"grad_checkpointing must be auto, on, or off, not '{gc_mode}'")
+    grad_checkpointing = False
+    if gc_mode == "on" or (
+        gc_mode == "auto"
+        and (max_seq_len > 1024 or (device.type == "cuda" and vram_gb <= 24.0))
+    ):
+        try:
+            hf_encoder.activation_checkpointing_enable(
+                activation_checkpointing_kwargs={"use_reentrant": False}
+            )
+            grad_checkpointing = bool(hf_encoder.is_activation_checkpointing)
+        except (ValueError, NotImplementedError, AttributeError) as e:
+            print(
+                f"[warn] Gradient checkpointing is unavailable for {type(hf_encoder).__name__} "
+                f"({e}); training without it.",
+                file=sys.stderr,
+            )
 
     # 5. Apply PEFT (`lora` / `dora`) or `full` fine-tuning
     method_cfg = bundle["method"]
@@ -1201,7 +1249,6 @@ def run_training(args: argparse.Namespace) -> int:
     model.to(device)
 
     # 6. Register NEFTune noisy-embedding hook during `model.train()`
-    hp = bundle["hyperparameters"]
     neftune_alpha = float(hp.get("neftune_alpha", 5.0))
     emb_owner = model.get_base_model() if hasattr(model, "get_base_model") else model
     try:
@@ -1942,11 +1989,15 @@ def run_training(args: argparse.Namespace) -> int:
         },
         "hyperparameters": {
             **hp,
+            "grad_checkpointing": gc_mode,
             "effective_batch_size": batch_size * grad_accum,
             "precision": precision,
-            "attn_implementation": "sdpa",
+            "attn_implementation": getattr(hf_encoder.config, "_attn_implementation", None)
+            or "eager",
             "early_stopping_metric": "val_nll",
         },
+        "grad_checkpointing": grad_checkpointing,
+        "preprocessor": bundle.get("preprocessor"),
         "results": {
             "best_step": best_step,
             "val_pre_train": val_pre_metrics,
@@ -2003,6 +2054,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Validate bundle digests, schema options, and leakage filter using Python stdlib only",
     )
     p.add_argument("--cpu", action="store_true", help="Force CPU execution")
+    p.add_argument(
+        "--max-len",
+        type=int,
+        default=None,
+        help="Sequence length (default: the bundle's base_model.max_len), capped at the model's positions",
+    )
+    p.add_argument(
+        "--head-max-len",
+        type=int,
+        default=None,
+        help="Laya option-head token budget (default: the bundle's base_model.head_max_len)",
+    )
+    p.add_argument(
+        "--grad-checkpointing",
+        choices=("auto", "on", "off"),
+        default=None,
+        help="Activation checkpointing (default: the bundle's; auto = on past 1024 tokens or on a <=24 GB GPU)",
+    )
     p.add_argument(
         "--check-cuda",
         action="store_true",
