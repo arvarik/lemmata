@@ -1096,6 +1096,8 @@ fn end_to_end_dataset_finetune_adapter_merge_and_paired_experiment_cli() {
     }
     let out = native(&[
         "experiment",
+        "--base",
+        base_dir.to_str().unwrap(),
         "--candidate",
         ens_file,
         "--split-dir",
