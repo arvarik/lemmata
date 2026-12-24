@@ -33,6 +33,11 @@ use lemmata::engine::{ClassifierConfig, ConsensusEngine};
 use lemmata::model::{Checkpoint, ModelSpec};
 use lemmata::{create_inline_question, load_questions_from_file};
 
+/// The one line that a command of 0.1 with a new name prints before it runs.
+pub fn deprecated(old: &str, new: &str) {
+    eprintln!("deprecated: use {new}. v0.3 removes 'lemmata {old}'");
+}
+
 fn log_status(quiet: bool, msg: impl std::fmt::Display) {
     if quiet {
         eprintln!("{msg}");

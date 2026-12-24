@@ -76,7 +76,7 @@ The robustness, consistency, and probe tests pass on both devices (`LEMMATA_DEVI
 
 **Masked-LM checkpoints** are pretrained encoders without a classification head, so lemmata uses cloze scoring (Schick & Schütze 2021). The prompt is `{text}\nQuestion: {instructions}\nAnswer:` with one mask per label token. An option's score is the log-probability of its label tokens (their sum), minus the same score for the content-free input "N/A" (contextual calibration, Zhao et al. 2021). Without that subtraction, common words such as "other" win regardless of the text. The prompt does not list the options, because the model then copies whichever option has the right number of tokens. `noul` uses the words "no" and "yes", and `score` uses each level's description. Input is capped at 2048 tokens, because the full attention matrix at 8k tokens needs gigabytes.
 
-Zero-shot accuracy, measured with `lemmata test` on public Hugging Face datasets: 1,000 seeded random items from the AG News and Banking77 test splits, the full SST-2 validation split (872), and 900 tweets from `cardiffnlp/tweet_sentiment_multilingual` (300 each in German, Spanish, and Arabic, 3 classes). Brackets give the 95% Wilson interval:
+Zero-shot accuracy, measured with `lemmata eval` on public Hugging Face datasets: 1,000 seeded random items from the AG News and Banking77 test splits, the full SST-2 validation split (872), and 900 tweets from `cardiffnlp/tweet_sentiment_multilingual` (300 each in German, Spanish, and Arabic, 3 classes). Brackets give the 95% Wilson interval:
 
 | Checkpoint | AG News, 1,000 | SST-2, 872 | Banking77, 1,000 | Multilingual sentiment, 900 |
 |---|---|---|---|---|
@@ -284,11 +284,11 @@ Verify question definitions and ensure candidate options fit within ModernBERT (
 lemmata schema validate schema/questions.json --checkpoint english
 ```
 
-### 7. Evaluate & Test Accuracy (`lemmata test`)
-Compute statistical metrics against labeled ground truth data. For a CI gate, use `--min-accuracy`, `--min-macro-f1`, `--max-nll`, `--max-ece`, or a saved `--baseline`. `--predictions-out` writes every answer, and `--html-out` a web page with charts:
+### 7. Evaluate a Model (`lemmata eval`)
+Measure a model on labelled data: accuracy, macro-F1, NLL, calibration (ECE), and the risk-coverage curve. For a CI gate, use `--min-accuracy`, `--min-macro-f1`, `--max-nll`, `--max-ece`, or a saved `--baseline`. `--predictions-out` writes every answer, and `--html-out` a web page with charts:
 
 ```bash
-lemmata test --file data/customer_support.jsonl --schema schema/questions.json --min-accuracy 0.60
+lemmata eval --file data/customer_support.jsonl --schema schema/questions.json --min-accuracy 0.60
 ```
 
 ### 8. Benchmark Performance (`lemmata bench`)
@@ -447,7 +447,7 @@ lemmata calibrate \
   --schema schema/questions.json \
   --fit-label-bias \
   --export-config config/eurobert_bias.json
-lemmata test -c eurobert --file data/test.jsonl --schema schema/questions.json --config config/eurobert_bias.json
+lemmata eval -c eurobert --file data/test.jsonl --schema schema/questions.json --config config/eurobert_bias.json
 ```
 
 Zero-shot accuracy, then accuracy with `--fit-label-bias` fitted on 500 separate training items (600 for multilingual sentiment) and tested on the same sets as the accuracy table above:
@@ -490,7 +490,7 @@ Accuracy (%) as zero-shot / `--fit-label-bias` / probe, each fitted on the same 
 lemmata probe fit -c eurobert --data data/train.jsonl --schema schema/topics.json --output probes/eurobert-topics.json
 
 # Use the probe
-lemmata test -c eurobert --file data/test.jsonl --schema schema/topics.json --probe probes/eurobert-topics.json
+lemmata eval -c eurobert --file data/test.jsonl --schema schema/topics.json --probe probes/eurobert-topics.json
 lemmata classify -c eurobert --text "Stocks fell after the earnings report" --schema schema/topics.json --probe probes/eurobert-topics.json
 ```
 
@@ -511,14 +511,14 @@ lemmata ood fit -f data/system1_golden_benchmark.jsonl -s schema/system1_benchma
 lemmata ood score --profile runs/ood.json -f data/customer_support.jsonl
 ```
 
-### 20. Evaluation Report (`lemmata report`)
-A report on one checkpoint and one labelled file, for a person to read: the numbers of `lemmata test`, plus latency percentiles, throughput, the most confused label pairs, and the risk-coverage curve with its area (AURC, lower is better). It writes a table, Markdown, CSV, JSON, or a web page (`--output report.html`). `lemmata test` gives the same numbers as a gate for CI, and `lemmata bench` measures the speed.
+### 20. Evaluation Report (`lemmata eval --output`)
+`lemmata eval` prints a table, or with `--format` Markdown, CSV, JSON, or one line for a log. `--output` also writes the evaluation to a file: `.md`, `.csv`, `.json`, or `.html` for a web page with charts. `--iterations` times that many passes, and adds latency percentiles and throughput. `lemmata bench` measures only the speed.
 
 ```bash
-# Full report, a one-line summary, or Markdown for a PR or model card
-lemmata report --file data/customer_support.jsonl --schema schema/questions.json
-lemmata report --file data/customer_support.jsonl --schema schema/questions.json --format compact
-lemmata report --file data/customer_support.jsonl --schema schema/questions.json --format md --output report.md
+# A table, one line for a log, or a web page with charts
+lemmata eval --file data/customer_support.jsonl --schema schema/questions.json
+lemmata eval --file data/customer_support.jsonl --schema schema/questions.json --format compact
+lemmata eval --file data/customer_support.jsonl --schema schema/questions.json --output report.html
 ```
 
 ### 21. Dataset Lifecycle & Leakage-Safe Splitting (`lemmata dataset`)

@@ -299,8 +299,8 @@ fn test_command_aliases_model_flags_and_positional_ergonomics() {
     ])
     .expect("`lemmata eval --model` must parse");
     match cli_eval.command {
-        Commands::Test(args) => assert_eq!(args.checkpoint, "eurobert"),
-        _ => panic!("Expected Commands::Test"),
+        Commands::Eval(args) => assert_eq!(args.checkpoint, "eurobert"),
+        _ => panic!("Expected Commands::Eval"),
     }
 
     let cli_pull = Cli::try_parse_from(["lemmata", "pull", "--all", "--verify-only"])

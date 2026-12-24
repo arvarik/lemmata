@@ -21,7 +21,7 @@ use commands::{
     dataset::handle_dataset,
     defer::handle_defer,
     ensemble::handle_ensemble,
-    eval::{handle_report, handle_test},
+    eval::handle_eval,
     explain::handle_explain,
     finetune::handle_finetune,
     gpu::handle_gpu,
@@ -92,7 +92,15 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Download(args) => handle_download(args),
         Commands::Classify(args) => handle_classify(args),
         Commands::Compare(args) => handle_compare(args),
-        Commands::Test(args) => handle_test(args),
+        Commands::Eval(args) => handle_eval(args, false),
+        Commands::Test(args) => {
+            commands::deprecated("test", "'lemmata eval'");
+            handle_eval(args, false)
+        }
+        Commands::Report(args) => {
+            commands::deprecated("report", "'lemmata eval --iterations 3 --warmup 2'");
+            handle_eval(args, true)
+        }
         Commands::Bench(args) => handle_bench(args),
         Commands::Info(args) => handle_info(args),
         Commands::Inspect(args) => handle_inspect(args),
@@ -111,7 +119,6 @@ fn run(cli: Cli) -> Result<()> {
             lemmata::cli::ProbeCommands::Refresh(r) => handle_probe_refresh(r),
         },
         Commands::Ood(args) => handle_ood(args),
-        Commands::Report(args) => handle_report(args),
         Commands::Dataset(args) => handle_dataset(args),
         Commands::Finetune(args) => handle_finetune(args, cli.max_len),
         Commands::Gpu(args) => handle_gpu(args),

@@ -129,12 +129,24 @@ pub enum Commands {
     )]
     Classify(ClassifyArgs),
 
-    /// Evaluate classification accuracy and calibration against ground-truth labels
+    /// Evaluate a model on labelled data: accuracy, calibration, and gates for CI
     #[command(
-        visible_alias = "eval",
-        after_help = "Examples:\n  lemmata test --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json\n  lemmata test -c deberta-v3 --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --json\n  lemmata test --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --predictions-out runs/preds.jsonl --min-macro-f1 0.7 --max-ece 0.2"
+        after_help = "Examples:\n  lemmata eval --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json\n  lemmata eval -c deberta-v3 --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --output report.html\n  lemmata eval --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --predictions-out runs/preds.jsonl --min-macro-f1 0.7 --max-ece 0.2"
     )]
-    Test(TestArgs),
+    Eval(EvalArgs),
+
+    /// The name of `eval` in 0.1. v0.3 removes it
+    #[command(hide = true)]
+    Test(EvalArgs),
+
+    /// `eval` with timed passes and the formats of 0.1. v0.3 removes it
+    #[command(
+        hide = true,
+        mut_arg("schema", |arg| arg.required(true)),
+        mut_arg("iterations", |arg| arg.default_value("3")),
+        mut_arg("warmup", |arg| arg.default_value("2"))
+    )]
+    Report(EvalArgs),
 
     /// Time a model: the latency of one request, or the throughput of a batch, with its memory
     #[command(
@@ -212,12 +224,6 @@ pub enum Commands {
         after_help = "Examples:\n  lemmata ood fit -f data/system1_golden_benchmark.jsonl -s schema/system1_benchmark_questions.json --question department -o runs/ood.json\n  lemmata ood score --profile runs/ood.json -f data/customer_support.jsonl"
     )]
     Ood(OodArgs),
-
-    /// Full evaluation report for one checkpoint: accuracy, calibration, speed, and escalation
-    #[command(
-        after_help = "Examples:\n  lemmata report --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json\n  lemmata report --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --format md --output report.md"
-    )]
-    Report(ReportArgs),
 
     /// Head-to-head System 1 model arena comparing accuracy, agreement, Cohen's kappa, McNemar's chi2, and speedup
     #[command(
@@ -533,14 +539,22 @@ pub struct CompareArgs {
 }
 
 #[derive(Args, Debug)]
-pub struct TestArgs {
-    /// Directory to ingest labeled data from (default: data)
+pub struct EvalArgs {
+    /// Directory to read labelled data from
     #[arg(long, default_value = "data")]
     pub data_dir: PathBuf,
 
-    /// Specific labeled file to evaluate (must contain ground_truth or label field)
+    /// Labelled file to evaluate: its rows have a `ground_truth` or a `label` field
     #[arg(short, long)]
     pub file: Option<PathBuf>,
+
+    /// Read the rows from standard input
+    #[arg(long)]
+    pub stdin: bool,
+
+    /// One inline text. It has no label, so --iterations can only time it
+    #[arg(short, long)]
+    pub text: Option<String>,
 
     /// Path to questions schema JSON file
     #[arg(short, long)]
@@ -573,6 +587,28 @@ pub struct TestArgs {
     #[arg(long)]
     pub config: Option<PathBuf>,
 
+    /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
+    /// zero-shot scoring for its question
+    #[arg(long)]
+    pub probe: Option<PathBuf>,
+
+    /// Custom NLI hypothesis or MLM verbalizer template (e.g. "This support ticket is about {label}.")
+    #[arg(long)]
+    pub hypothesis_template: Option<String>,
+
+    /// Long text: auto (the strategy a fine-tuned model was trained with, else truncate-prefix),
+    /// truncate-prefix, head-tail, or sliding-window
+    #[arg(long, default_value = "auto")]
+    pub chunk_strategy: String,
+
+    /// An answer counts as escalated when its escalation probability is at least this
+    #[arg(long, default_value_t = 0.50)]
+    pub escalate_threshold: f64,
+
+    /// Also measure each slice of the items (auto, prefix, script, length, or `field:<name>`)
+    #[arg(long)]
+    pub slice_by: Option<String>,
+
     /// Minimum required accuracy (exits with error if accuracy falls below this threshold, e.g. 0.85)
     #[arg(long, visible_alias = "fail-under")]
     pub min_accuracy: Option<f64>,
@@ -580,6 +616,14 @@ pub struct TestArgs {
     /// Minimum required macro-F1, the mean over the questions
     #[arg(long)]
     pub min_macro_f1: Option<f64>,
+
+    /// Maximum allowed Expected Calibration Error (ECE) before failing CI
+    #[arg(long)]
+    pub max_ece: Option<f64>,
+
+    /// Maximum allowed mean negative log-likelihood (NLL, in nats) before failing CI
+    #[arg(long)]
+    pub max_nll: Option<f64>,
 
     /// Path to baseline evaluation metrics JSON to compare against for CI regression gating
     #[arg(long)]
@@ -594,26 +638,35 @@ pub struct TestArgs {
     #[arg(long, default_value_t = 0.0)]
     pub max_regression: f64,
 
-    /// Maximum allowed Expected Calibration Error (ECE) before failing CI
-    #[arg(long)]
-    pub max_ece: Option<f64>,
+    /// Time this many passes over the items. The output then also has the speed, and how sure the
+    /// answers are. Without it, one pass evaluates all items as fast as it can
+    #[arg(short, long, value_name = "N")]
+    pub iterations: Option<usize>,
 
-    /// Maximum allowed mean negative log-likelihood (NLL, in nats) before failing CI
-    #[arg(long)]
-    pub max_nll: Option<f64>,
+    /// Passes before the timed ones
+    #[arg(short, long, value_name = "N")]
+    pub warmup: Option<usize>,
 
-    /// Write every answer to this JSONL file, with its label and probabilities. Later comparisons
-    /// read it in place of running the model again
-    #[arg(long, value_name = "FILE")]
-    pub predictions_out: Option<PathBuf>,
+    /// What to print
+    #[arg(long, value_enum, default_value_t = ReportFormat::Table)]
+    pub format: ReportFormat,
+
+    /// The same as --format json
+    #[arg(long, conflicts_with = "format")]
+    pub json: bool,
+
+    /// Also write the evaluation to this file: .csv, .md, .html (a web page with charts, which
+    /// opens offline), or JSON for any other extension
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
 
     /// Write the evaluation as one web page with charts, which opens offline
     #[arg(long, value_name = "FILE")]
     pub html_out: Option<PathBuf>,
 
-    /// Print evaluation output as JSON instead of table
-    #[arg(long)]
-    pub json: bool,
+    /// Write every answer to this JSONL file, with its label and probabilities
+    #[arg(long, value_name = "FILE")]
+    pub predictions_out: Option<PathBuf>,
 
     /// Comma-separated file extensions to ingest from directory
     #[arg(long)]
@@ -622,24 +675,6 @@ pub struct TestArgs {
     /// Do not recursively traverse subdirectories
     #[arg(long)]
     pub no_recursive: bool,
-
-    /// Custom NLI hypothesis or MLM verbalizer template (e.g. "This support ticket is about {label}.")
-    #[arg(long)]
-    pub hypothesis_template: Option<String>,
-
-    /// Disaggregate evaluation metrics by diagnostic slice (auto, prefix, script, length, or `field:<name>`)
-    #[arg(long)]
-    pub slice_by: Option<String>,
-
-    /// Long text: auto (the strategy a fine-tuned model was trained with, else truncate-prefix),
-    /// truncate-prefix, head-tail, or sliding-window
-    #[arg(long, default_value = "auto")]
-    pub chunk_strategy: String,
-
-    /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
-    /// zero-shot scoring for its question
-    #[arg(long)]
-    pub probe: Option<PathBuf>,
 
     /// Override hard failure when evaluating a fine-tuned adapter on items that overlap with its training split
     #[arg(long)]
@@ -1412,108 +1447,6 @@ pub struct CalibrateArgs {
     pub adapter: Option<PathBuf>,
 }
 
-#[derive(Args, Debug)]
-pub struct ReportArgs {
-    /// Directory to ingest data from (default: data)
-    #[arg(long, default_value = "data")]
-    pub data_dir: PathBuf,
-
-    /// Specific file to evaluate (JSON, JSONL, CSV)
-    #[arg(short, long)]
-    pub file: Option<PathBuf>,
-
-    /// Read inputs from standard input (stdin)
-    #[arg(long)]
-    pub stdin: bool,
-
-    /// Inline text string to classify and evaluate
-    #[arg(short, long)]
-    pub text: Option<String>,
-
-    /// Path to question schema JSON file
-    #[arg(short, long)]
-    pub schema: PathBuf,
-
-    /// Model checkpoint slug or local checkpoint directory (english, multilingual, typed-decisions, route, modernbert-zeroshot, modernbert-nli, deberta-v3, eurobert, neobert, or `<DIR>`)
-    #[arg(
-        short,
-        long,
-        short_alias = 'm',
-        visible_alias = "model",
-        default_value = "english"
-    )]
-    pub checkpoint: String,
-
-    /// Path to a fine-tuned PEFT adapter directory (`adapter_config.json` + `adapter_model.safetensors`) folded at load time
-    #[arg(long, value_name = "DIR")]
-    pub adapter: Option<PathBuf>,
-
-    /// Score with an ensemble file from `lemmata ensemble --export-ensemble`, in place of -c and
-    /// --adapter. Its members are served as they were trained
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "probe", "config", "temperature", "chunk_strategy", "hypothesis_template"])]
-    pub ensemble: Option<PathBuf>,
-
-    /// Temperature scaling factor
-    #[arg(long)]
-    pub temperature: Option<f64>,
-
-    /// Path to custom JSON model/agent config (e.g. calibrated config with temperature & cost_weights)
-    #[arg(long)]
-    pub config: Option<PathBuf>,
-
-    /// Custom NLI hypothesis or MLM verbalizer template (e.g. "This support ticket is about {label}.")
-    #[arg(long)]
-    pub hypothesis_template: Option<String>,
-
-    /// Long text: auto (the strategy a fine-tuned model was trained with, else truncate-prefix),
-    /// truncate-prefix, head-tail, or sliding-window
-    #[arg(long, default_value = "auto")]
-    pub chunk_strategy: String,
-
-    /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
-    /// zero-shot scoring for its question
-    #[arg(long)]
-    pub probe: Option<PathBuf>,
-
-    /// Number of benchmark passes for timing stability (default: 3)
-    #[arg(short, long, default_value_t = 3)]
-    pub iterations: usize,
-
-    /// Number of warmup passes before recording timing metrics (default: 2)
-    #[arg(short, long, default_value_t = 2)]
-    pub warmup: usize,
-
-    /// Supervisor escalation probability threshold (default: 0.50)
-    #[arg(long, default_value_t = 0.50)]
-    pub escalate_threshold: f64,
-
-    /// Comma-separated file extensions to ingest from directory
-    #[arg(long)]
-    pub extensions: Option<String>,
-
-    /// Do not recursively traverse subdirectories
-    #[arg(long)]
-    pub no_recursive: bool,
-
-    /// Output report format
-    #[arg(long, value_enum, default_value_t = ReportFormat::Table)]
-    pub format: ReportFormat,
-
-    /// Also write the report to this file: .csv, .md, .html (a web page with charts, which opens
-    /// offline), or JSON for any other extension
-    #[arg(short, long)]
-    pub output: Option<PathBuf>,
-
-    /// Write every answer to this JSONL file, with its label and probabilities. Later comparisons
-    /// read it in place of running the model again
-    #[arg(long, value_name = "FILE")]
-    pub predictions_out: Option<PathBuf>,
-
-    /// Override hard failure when evaluating a fine-tuned adapter on items that overlap with its training split
-    #[arg(long)]
-    pub allow_leakage: bool,
-}
-
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputFormat {
     Table,
@@ -1524,12 +1457,15 @@ pub enum OutputFormat {
     Jsonl,
 }
 
-/// Output formats for `lemmata report`.
+/// Output formats for `lemmata eval`.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReportFormat {
     Table,
+    /// Every number and curve
     Json,
+    /// One line with the main metrics, for a log
     Compact,
+    /// One line per metric
     Csv,
     /// Markdown, for a PR description or a model card
     Md,
@@ -2127,7 +2063,7 @@ pub struct FinetuneRunArgs {
     #[arg(long)]
     pub on_checkpoint_cmd: Option<String>,
 
-    /// After verification, run `lemmata report` with the fine-tuned model on `val.jsonl`
+    /// After verification, evaluate the fine-tuned model on `val.jsonl`
     #[arg(long)]
     pub auto_eval: bool,
 
