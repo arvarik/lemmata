@@ -1,0 +1,148 @@
+{
+  "questions": {
+    "dept": {"type": "choice", "instructions": "Which team handles this message?", "criteria": {"billing": "invoice, charge, or refund", "technical": "bug, error, or outage", "sales": "pricing, demo, or contract", "none": "no request"}},
+    "refund": {"type": "noul", "instructions": "Does the customer ask for a refund?"},
+    "severity": {"type": "score", "instructions": "How severe is the problem?", "criteria": ["no problem", "minor", "moderate", "major", "critical outage"]},
+    "tags": {"type": "choice", "instructions": "Which topics does the message mention?", "criteria": {"billing": "invoice, charge, or refund", "bug": "error or crash", "access": "login or password", "churn": "cancel or leave"}},
+    "urgency": {"type": "score", "instructions": "How urgent is the message?", "criteria": ["can wait", "normal queue", "urgent"]}
+  },
+  "datasets": {
+    "mixed": {
+      "questions": ["dept", "refund", "severity", "tags", "urgency"],
+      "items": [
+        {"id": "bill_01", "state": "I was charged twice for invoice 4417. Please refund the second payment.", "ground_truth": {"dept": "billing", "refund": true, "severity": 2, "tags": ["billing"], "urgency": 1}},
+        {"id": "bill_02", "state": "I never got an invoice for March.", "ground_truth": {"dept": "billing", "refund": false, "severity": 1, "tags": ["billing"], "urgency": 1}},
+        {"id": "bill_03", "state": "This is not a refund request. I only need a copy of the last invoice.", "ground_truth": {"dept": "billing", "refund": false, "severity": 0, "tags": ["billing"], "urgency": 0}},
+        {"id": "bill_04", "state": "The payment page shows an error and I cannot pay.", "ground_truth": {"dept": "technical", "refund": false, "severity": 3, "tags": ["billing", "bug"], "urgency": 2}},
+        {"id": "bill_05", "state": "Cancel my subscription and refund this year.", "ground_truth": {"dept": "billing", "refund": true, "severity": 3, "tags": ["billing", "churn"], "urgency": 1}},
+        {"id": "bill_06", "state": "This is not an outage. I have a question about my receipt.", "ground_truth": {"dept": "billing", "refund": false, "severity": 0, "tags": ["billing"], "urgency": 1}},
+        {"id": "tech_01", "state": "The app crashes every time I open the export page.", "ground_truth": {"dept": "technical", "refund": false, "severity": 3, "tags": ["bug"], "urgency": 2}},
+        {"id": "tech_02", "state": "Production outage: nobody can log in since 9:00. This is urgent.", "ground_truth": {"dept": "technical", "refund": false, "severity": 4, "tags": ["access", "bug"], "urgency": 2}},
+        {"id": "tech_03", "state": "There is no error any more. The update fixed the crash.", "ground_truth": {"dept": "none", "refund": false, "severity": 0, "tags": ["bug"], "urgency": 0}},
+        {"id": "tech_04", "state": "An error appears when I upload a file, and a second try works.", "ground_truth": {"dept": "technical", "refund": false, "severity": 1, "tags": ["bug"], "urgency": 1}},
+        {"id": "tech_05", "state": "Someone stole my password and my account is compromised.", "ground_truth": {"dept": "technical", "refund": false, "severity": 4, "tags": ["access"], "urgency": 2}},
+        {"id": "sale_01", "state": "Can we get a demo and the pricing for the enterprise plan?", "ground_truth": {"dept": "sales", "refund": false, "severity": 0, "tags": ["billing"], "urgency": 1}},
+        {"id": "sale_02", "state": "A competitor offers a lower price. Send a new contract by tomorrow.", "ground_truth": {"dept": "sales", "urgency": 2}},
+        {"id": "sale_03", "state": "We do not want a demo. Please stop the calls.", "ground_truth": {"dept": "none", "refund": false}},
+        {"id": "misc_01", "state": "Meeting notes from Tuesday, no action needed."},
+        {"id": "misc_02", "state": "We want a quote for 200 seats."}
+      ]
+    },
+    "laya": {
+      "questions": ["dept", "refund", "severity"],
+      "items": [
+        {"id": "bill_01", "state": "I was charged twice for invoice 4417. Please refund the second payment.", "ground_truth": {"dept": "billing", "refund": true, "severity": 2}},
+        {"id": "bill_04", "state": "The payment page shows an error and I cannot pay.", "ground_truth": {"dept": "technical", "refund": false, "severity": 3}},
+        {"id": "bill_05", "state": "Cancel my subscription and refund this year.", "ground_truth": {"dept": "billing", "refund": true, "severity": 3}},
+        {"id": "tech_03", "state": "There is no error any more. The update fixed the crash.", "ground_truth": {"dept": "none", "refund": false, "severity": 0}},
+        {"id": "tech_04", "state": "An error appears when I upload a file, and a second try works.", "ground_truth": {"dept": "technical", "refund": false, "severity": 1}},
+        {"id": "misc_02", "state": "We want a quote for 200 seats."}
+      ]
+    },
+    "choice": {
+      "questions": ["dept"],
+      "items": [
+        {"id": "a_1", "state": "Please refund invoice 88.", "ground_truth": {"default": "billing"}},
+        {"id": "a_2", "state": "The server returns an error.", "ground_truth": {"dept": "technical"}},
+        {"id": "a_3", "state": "What is the pricing for ten seats?", "ground_truth": {"default": "sales"}},
+        {"id": "a_4", "state": "There is no bug and the invoice is fine.", "ground_truth": {"default": "none"}},
+        {"id": "a_5", "state": "The quote has an error.", "ground_truth": {"default": "sales"}},
+        {"id": "a_6", "state": "I need a receipt for the payment.", "ground_truth": {"default": "Billing"}},
+        {"id": "b_1", "state": "The export is broken.", "ground_truth": {"default": " technical "}},
+        {"id": "b_2", "state": "Who owns the contract?", "ground_truth": {"default": "legal"}},
+        {"id": "b_3", "state": "The charge on my card is wrong.", "ground_truth": {"default": ["billing"]}},
+        {"id": "b_4", "state": "An outage and a wrong invoice.", "ground_truth": {"default": ["billing", "technical"]}},
+        {"id": "c_1", "state": "Good morning."}
+      ]
+    },
+    "multi_label": {
+      "questions": ["tags"],
+      "items": [
+        {"id": "a_1", "state": "Refund the invoice and fix the crash. There is no login trouble, and we do not leave.", "ground_truth": {"tags": ["billing", "bug"]}},
+        {"id": "a_2", "state": "My password does not work. I see no crash, no charge, and we do not leave.", "ground_truth": {"tags": ["access"]}},
+        {"id": "a_3", "state": "The app shows an error. There is no login trouble, no charge, and we do not leave.", "ground_truth": {"tags": ["bug"]}},
+        {"id": "a_4", "state": "We cancel because of the price. There is no crash, and no login trouble.", "ground_truth": {"tags": ["churn", "billing"]}},
+        {"id": "a_5", "state": "I like the new look. There is no crash, no login trouble, no charge, and we do not leave.", "ground_truth": {"tags": []}},
+        {"id": "b_1", "state": "Login fails with an error, and the invoice is missing. We do not leave.", "ground_truth": {"tags": ["access"]}},
+        {"id": "b_2", "state": "A duplicate charge. There is no crash, no login trouble, and we do not leave.", "ground_truth": {"tags": ["billing", "legal"]}},
+        {"id": "c_1", "state": "Good morning."}
+      ]
+    },
+    "one_label": {
+      "questions": ["tags"],
+      "items": [
+        {"id": "a_1", "state": "The invoice is wrong. There is no crash, no login trouble, and we do not leave.", "ground_truth": {"tags": "billing"}},
+        {"id": "a_2", "state": "The login page shows an error. There is no charge, and we do not leave.", "ground_truth": {"tags": "access"}},
+        {"id": "a_3", "state": "Login fails with an error. There is no charge, and we do not leave.", "ground_truth": {"tags": "bug"}},
+        {"id": "a_4", "state": "Stop the subscription.", "ground_truth": {"tags": "legal"}}
+      ]
+    },
+    "scores": {
+      "questions": ["severity", "urgency"],
+      "items": [
+        {"id": "a_1", "state": "Urgent: the whole site is down, critical outage.", "ground_truth": {"severity": 4, "urgency": 2}},
+        {"id": "a_2", "state": "Please archive this informational note.", "ground_truth": {"severity": 0, "urgency": 0}},
+        {"id": "a_3", "state": "I was billed twice.", "ground_truth": {"severity": "2", "urgency": 1}},
+        {"id": "a_4", "state": "The logo looks odd.", "ground_truth": {"severity": 1.0, "urgency": 0}},
+        {"id": "a_5", "state": "There is no outage, and the page loads slowly.", "ground_truth": {"severity": 1, "urgency": 1}},
+        {"id": "a_6", "state": "A security breach leaked customer data.", "ground_truth": {"severity": 3, "urgency": "2"}},
+        {"id": "a_7", "state": "We saw no crash today, only one late report.", "ground_truth": {"severity": 1, "urgency": 1}},
+        {"id": "b_1", "state": "The report is late.", "ground_truth": {"severity": 1.5, "urgency": 1}},
+        {"id": "b_2", "state": "The printer is slow.", "ground_truth": {"severity": 9, "urgency": "high"}},
+        {"id": "b_3", "state": "Unauthorized login from another country.", "ground_truth": {"severity": 4, "urgency": 2.0}},
+        {"id": "b_4", "state": "A copy of the minutes.", "ground_truth": {"urgency": 0}},
+        {"id": "b_5", "state": "The light on the door is not critical.", "ground_truth": {"severity": 1, "urgency": 1}},
+        {"id": "c_1", "state": "Good morning."}
+      ]
+    },
+    "noul": {
+      "questions": ["refund"],
+      "items": [
+        {"id": "a_1", "state": "Please refund my last payment.", "ground_truth": {"refund": true}},
+        {"id": "a_2", "state": "I want my money back. Refund the charge.", "ground_truth": {"default": "yes"}},
+        {"id": "a_3", "state": "The app crashes at login.", "ground_truth": {"refund": false}},
+        {"id": "a_4", "state": "This is not a refund request.", "ground_truth": {"refund": "no"}},
+        {"id": "a_5", "state": "Where is my receipt?", "ground_truth": {"refund": "TRUE"}},
+        {"id": "a_6", "state": "The refund arrived, thank you.", "ground_truth": {"refund": "0"}},
+        {"id": "b_1", "state": "Refund the order.", "ground_truth": {"refund": 1}},
+        {"id": "b_2", "state": "The page is slow.", "ground_truth": {"refund": 0.0}},
+        {"id": "b_3", "state": "Can I get a refund for June?", "ground_truth": {"refund": "maybe"}},
+        {"id": "b_4", "state": "Send the refund today.", "ground_truth": {"refund": "t"}},
+        {"id": "c_1", "state": "Good morning."}
+      ]
+    },
+    "unlabelled": {
+      "questions": ["dept"],
+      "items": [
+        {"id": "a_1", "state": "Please refund invoice 88."},
+        {"id": "a_2", "state": "The server returns an error."}
+      ]
+    },
+    "literal": {
+      "questions": ["dept", "refund", "urgency"],
+      "items": [
+        {"id": "a_1", "state": "one", "ground_truth": {"dept": "billing", "refund": true, "urgency": 1}, "decisions": [["dept_uniform", "refund_half", "urgency_uniform"], ["dept_billing", "refund_yes", "urgency_uniform"]]},
+        {"id": "a_2", "state": "two", "ground_truth": {"dept": "none", "refund": false, "urgency": 2}, "decisions": [["dept_uniform", "refund_half", "urgency_half"], ["dept_uniform", "refund_no", "urgency_2"]]},
+        {"id": "a_3", "state": "three", "ground_truth": {"dept": "technical", "refund": true, "urgency": 2}, "decisions": [["dept_two_way", "refund_yes", "urgency_half"], ["dept_two_way", "refund_half", "urgency_uniform"]]},
+        {"id": "a_4", "state": "four", "ground_truth": {"dept": "sales", "refund": false, "urgency": 2}, "decisions": [["dept_two_way", "refund_yes", "urgency_2"], ["dept_sales", "refund_no", "urgency_half"]]},
+        {"id": "b_1", "state": "five", "ground_truth": {"dept": "billing", "refund": true, "urgency": 1}, "decisions": [["dept_billing", "refund_yes", "urgency_2"], ["dept_sales", "refund_no", "urgency_uniform"]]},
+        {"id": "b_2", "state": "six", "ground_truth": {"dept": "sales", "refund": false, "urgency": 2}, "decisions": [["dept_sales", "refund_bare", "urgency_2"], ["dept_two_way", "refund_half", "urgency_uniform"]]},
+        {"id": "b_3", "state": "seven", "ground_truth": {"dept": "billing", "refund": true}, "decisions": [["dept_billing"], ["dept_billing"]]},
+        {"id": "c_1", "state": "eight", "decisions": [["dept_uniform", "refund_half", "urgency_uniform"], ["dept_two_way", "refund_yes", "urgency_half"]]}
+      ]
+    }
+  },
+  "answers": {
+    "dept_uniform": {"type": "choice", "choice": "billing", "confidence": 0.0, "act_probability": 0.95, "probabilities": {"billing": 0.25, "technical": 0.25, "sales": 0.25, "none": 0.25}, "logits": [1.0, 1.0, 1.0, 1.0]},
+    "dept_two_way": {"type": "choice", "choice": "technical", "confidence": 0.375, "act_probability": 0.5, "probabilities": {"billing": 0.0, "technical": 0.5, "sales": 0.5, "none": 0.0}, "logits": [-200.0, 1e-9, 0.0, -200.0]},
+    "dept_billing": {"type": "choice", "choice": "billing", "confidence": 1.0, "act_probability": 0.05, "probabilities": {"billing": 1.0, "technical": 0.0, "sales": 0.0, "none": 0.0}, "logits": [200.0, 0.0, 0.0, 0.0]},
+    "dept_sales": {"type": "choice", "choice": "sales", "confidence": 1.0, "probabilities": {"billing": 0.0, "technical": 0.0, "sales": 1.0, "none": 0.0}, "logits": [0.0, 0.0, 200.0, 0.0]},
+    "refund_half": {"type": "noul", "noul": 0.5, "confidence": 0.0, "act_probability": 0.95, "probabilities": {"false": 0.5, "true": 0.5}, "logits": [0.0, 1e-9]},
+    "refund_yes": {"type": "noul", "noul": 1.0, "confidence": 1.0, "act_probability": 0.05, "probabilities": {"false": 0.0, "true": 1.0}, "logits": [0.0, 200.0]},
+    "refund_no": {"type": "noul", "noul": 0.0, "confidence": 1.0, "act_probability": 0.05, "probabilities": {"false": 1.0, "true": 0.0}, "logits": [200.0, 0.0]},
+    "refund_bare": {"type": "noul", "confidence": 0.6, "probabilities": {}, "logits": [0.0, 1e-9]},
+    "urgency_uniform": {"type": "score", "score": 1.0, "confidence": 0.0, "act_probability": 0.95, "probabilities": {"0": 0.3333, "1": 0.3333, "2": 0.3333}, "logits": [1.0, 1.0, 1.0]},
+    "urgency_half": {"type": "score", "score": 1.5, "confidence": 0.2798, "act_probability": 0.6178, "probabilities": {"0": 0.0, "1": 0.5, "2": 0.5}, "logits": [-200.0, 1e-9, 0.0]},
+    "urgency_2": {"type": "score", "score": 2.0, "confidence": 1.0, "act_probability": 0.05, "probabilities": {"0": 0.0, "1": 0.0, "2": 1.0}, "logits": [0.0, 0.0, 200.0]}
+  }
+}
