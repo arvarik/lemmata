@@ -95,7 +95,11 @@ fn main() -> Result<()> {
         {
             return Ok(());
         }
-        return Err(e);
+        // The message can quote a downloaded file, and a terminal acts on control characters.
+        let unsafe_char = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
+        let shown = format!("Error: {e:?}").replace(unsafe_char, "");
+        let _ = writeln!(std::io::stderr(), "{shown}");
+        std::process::exit(1);
     }
     Ok(())
 }

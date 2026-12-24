@@ -84,6 +84,7 @@ The old names work until v0.3, with the same flags, stdout, and exit code. Each 
 - **lemmata could change files in the Hugging Face cache** through a link in a model directory, with `finetune merge` or `calibrate --persist-to-model`. Other projects read that cache. lemmata now replaces a file and never writes through a link, and it refuses a target directory in that cache.
 - **A model outside `models/` took its temperatures from `./models/laya`.** They come from the model's own directory.
 - **A probe was used when nothing could tell whether it was fitted on that model.** That is an error now.
+- **An error message could send control characters of a downloaded file to the terminal.** They are left out.
 
 ### Removed
 Each of these commands and flags ends with exit code 2, and the error names what replaces it.

@@ -459,3 +459,20 @@ fn a_training_manifest_that_cannot_be_read_is_an_error() {
     write(&lora.join("training_manifest.json"), r#"{"epochs": 3}"#);
     on_base().unwrap();
 }
+
+// A terminal acts on control characters, and the config of a download can hold them.
+#[test]
+fn a_config_cannot_write_to_the_terminal() {
+    let host = Host::new("escape");
+    let dir = host.path("m");
+    write(
+        &dir.join("config.json"),
+        r#"{"model_type": "\u001b]0;owned\u0007"}"#,
+    );
+    let classify = ["classify", "-c", dir.to_str().unwrap(), "-s", SCHEMA];
+    let error = host.lemmata(&[], &[&classify[..], &["--text", "Refund me"]].concat());
+    let error = error.unwrap_err();
+    assert!(error.contains("Unsupported model_type"), "{error}");
+    let written: Vec<char> = error.chars().filter(|c| c.is_control()).collect();
+    assert!(written.iter().all(|&c| c == '\n'), "{error:?}");
+}
