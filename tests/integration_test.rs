@@ -845,11 +845,13 @@ fn test_calibration_tuner_fit_and_metrics() {
     for b in &report.buckets {
         assert!(b.sample_count > 0);
         assert!(b.optimal_temperature > 0.0);
-        assert!(b.calibrated_ece <= b.raw_ece + 1e-4);
+        let has_ece = !b.bucket.starts_with("score");
+        assert_eq!(b.raw_ece.is_some(), has_ece, "{}", b.bucket);
+        assert!(!has_ece || b.calibrated_ece.unwrap() <= b.raw_ece.unwrap() + 1e-4);
     }
 
-    assert!(report.average_calibrated_ece < report.average_raw_ece);
-    assert!(report.overall_improvement_pct > 0.0);
+    assert!(report.average_calibrated_ece.unwrap() < report.average_raw_ece.unwrap());
+    assert!(report.overall_improvement_pct.unwrap() > 0.0);
 
     // Check rendered outputs
     let table = CalibrationTuner::format_table(&report, None);
@@ -893,7 +895,7 @@ fn test_calibrated_config_roundtrip_and_losses() {
         .fit(&items, &questions, "customer_support")
         .unwrap();
     assert_eq!(report_brier.loss_function, CalibrationLoss::Brier);
-    assert!(report_brier.average_calibrated_ece < report_brier.average_raw_ece);
+    assert!(report_brier.average_calibrated_ece.unwrap() < report_brier.average_raw_ece.unwrap());
 
     // Test ECE Loss
     let tuner_ece = CalibrationTuner::new(Checkpoint::English)
@@ -903,8 +905,8 @@ fn test_calibrated_config_roundtrip_and_losses() {
         .fit(&items, &questions, "customer_support")
         .unwrap();
     assert_eq!(report_ece.loss_function, CalibrationLoss::Ece);
-    assert!(report_ece.average_calibrated_ece < report_ece.average_raw_ece);
-    assert!(report_ece.average_calibrated_ece < 0.10);
+    assert!(report_ece.average_calibrated_ece.unwrap() < report_ece.average_raw_ece.unwrap());
+    assert!(report_ece.average_calibrated_ece.unwrap() < 0.10);
 
     // Test JSON roundtrip of CalibratedAgentConfig
     let serialized = serde_json::to_string(&config_ece).unwrap();

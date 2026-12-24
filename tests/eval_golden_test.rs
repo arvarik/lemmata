@@ -26,17 +26,17 @@
 //!
 //! | Metric | Definition | Differs today |
 //! |---|---|---|
-//! | Noul answer | true when `p >= 0.5` | `calibrate` takes false on a tie |
+//! | Noul answer | true when `p >= 0.5` | |
 //! | Two options with equal probability | the first option of the schema wins | |
-//! | Score answer is right | `abs(score - y) < 0.5` | `calibrate` takes the most likely level |
+//! | Score answer is right | `abs(score - y) < 0.5` | |
 //! | Label set is right | the selected set equals the true set | `teacher_audit`: two or more true labels are always wrong, because the teacher may give only one. One true label as text: `probe_refresh` compares only the first selected label |
-//! | A label that the question cannot read: no option, no level of a Score, neither yes nor no | left out of every metric, counted, and reported in one warning | No option: the answer is wrong for `probe_refresh`. Above the last level: `calibrate` takes the last level |
+//! | A label that the question cannot read: no option, no level of a Score, neither yes nor no | left out of every metric, counted, and reported in one warning | No option: the answer is wrong for `probe_refresh` |
 //! | A rate without a decision to score | `None`: `null` in JSON, `N/A` in a table | `compare`: ECE 0.0, and an accuracy of 0.0 in the slice table |
 //! | A gate or a baseline | fails without a judged answer, on its own metric when that is `None`, and on data with a label that a question cannot read. A baseline's metric that is `None` now does not count | |
 //! | ECE and ACE | one-label Choice and Noul decisions, by the probability of the answer without cost weights | |
-//! | NLL | every type, without cost weights, and with 5e-5 as the lowest p. A Score takes the level nearest to its label. A label set takes the mean over its labels | `calibrate`: 1e-12 as the lowest p, and it weights the rows |
+//! | NLL | every type, without cost weights, and with 5e-5 as the lowest p. A Score takes the level nearest to its label. A label set takes the mean over its labels | The fit of `calibrate`, as in `train.py`, has 1e-12 as the lowest p, because a higher one hides which temperature is better. Its report has 5e-5 |
 //! | Brier, one label and Score | sum over the options of `(p - y)^2`, 0 to 2 | |
-//! | Brier, Noul | `(p - y)^2`, 0 to 1 | `calibrate`: `2(p - y)^2` |
+//! | Brier, Noul | `(p - y)^2`, 0 to 1 | |
 //! | Brier, label set | mean over the labels of `(p - y)^2`, 0 to 1 | |
 //! | AURC | mean risk over all coverages, by the largest option probability, overall and per question. Equal confidences share their average rank | |
 //! | Risk of an item | 1 minus the smallest of its answers' largest option probabilities. All its answers count, labelled or not | |
@@ -69,7 +69,7 @@ use lemmata::engine::slicing::{SliceBy, evaluate_slices_with_results};
 use lemmata::engine::stats::{StatsEngine, SystemStatsReport};
 use lemmata::engine::{
     Baseline, CalibrationTuner, ConformalEngine, EvalEngine, EvalOptions, EvalReport,
-    ExperimentRunner, Gates, LayaClassifier, check_gates, fit_label_bias,
+    ExperimentRunner, Gates, LayaClassifier, check_gates,
 };
 use lemmata::model::native::{self, Backend, DeviceChoice};
 use lemmata::model::{Checkpoint, ModelSpec, Question, QuestionType};
@@ -213,7 +213,6 @@ const LOOPS: &[(&str, bool, Loop)] = &[
     ("ensemble", true, ensemble),
     ("ensemble_served", false, ensemble_served),
     ("calibrate", false, calibrate),
-    ("label_bias", false, label_bias),
     ("probe_refresh", false, probe_refresh),
     ("ledger", false, ledger),
     ("teacher_audit", false, teacher_audit),
@@ -404,11 +403,6 @@ fn calibrate(c: &Case) -> Result<Value> {
     Ok(json!({"report": report, "config": config, "label_bias": bias}))
 }
 
-fn label_bias(c: &Case) -> Result<Value> {
-    let bias = fit_label_bias(&c.classifier(0), &c.items, &c.questions)?;
-    Ok(json!({"weights": bias.weights, "questions": bias.questions}))
-}
-
 fn probe_refresh(c: &Case) -> Result<Value> {
     let score = |m: usize| val_metrics(&c.classifier(m), &c.items, &c.questions);
     let (current, candidate) = (score(0)?.0, score(1)?.0);
@@ -482,20 +476,19 @@ fn teacher_audit(c: &Case) -> Result<Value> {
     Ok(json!({ "audit": summary.audit }))
 }
 
-/// Every loop's report on every case, as `<loop>/<case>`. `skip` names loops or such pairs.
+/// Every loop's report on every case, as `<loop>/<case>`. `skip` names loops.
 fn run(cases: &[Case], skip: &[&str]) -> Map<String, Value> {
     let mut golden = Map::new();
     for (name, literal, f) in LOOPS {
         for c in cases.iter().filter(|c| *literal || !c.literal) {
-            let path = format!("{name}/{}", c.name);
-            if skip.contains(name) || skip.contains(&path.as_str()) {
+            if skip.contains(name) {
                 continue;
             }
             let report = f(c).unwrap_or_else(|e| {
                 let message = format!("{e:#}").replace(TMP, "");
                 json!({ "error": message })
             });
-            golden.insert(path, stable(report));
+            golden.insert(format!("{name}/{}", c.name), stable(report));
         }
     }
     golden
@@ -705,9 +698,7 @@ fn mock_numbers_match_the_golden() {
         Case::load("unlabelled", "unlabelled", &models, None),
         Case::load("literal", "literal", &models[..2], None),
     ];
-    // `experiment` computes the probabilities again from the logits, so the order of equal ones
-    // (and with it the AURC) depends on the last digit of the platform's `exp`.
-    let mut golden = run(&cases, &["experiment/ties"]);
+    let mut golden = run(&cases, &[]);
     // When a digest changes, the decisions changed, and the loops above may only follow them.
     for c in &cases {
         let digests = c.decisions.iter().map(|d| {
@@ -740,8 +731,8 @@ fn real_weight_numbers_match_the_golden() {
         );
         return;
     }
-    // These repeat the numbers of `calibrate`, `report`, `defer_fit`, and `probe_refresh`.
-    let mut skip = vec!["bench", "label_bias", "ledger"];
+    // These repeat the numbers of `report`, `defer_fit`, and `probe_refresh`.
+    let mut skip = vec!["bench", "ledger"];
     if !blessing() && !native::runs_on_gpu() {
         // These run both models again, and two of them also load the weights again. That takes
         // minutes on a busy CPU, so only a GPU checks them.

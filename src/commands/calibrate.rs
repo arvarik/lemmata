@@ -87,14 +87,18 @@ pub fn handle_calibrate(args: CalibrateArgs) -> Result<()> {
         return Ok(());
     }
 
+    // Scores and label sets have no ECE.
+    let number = |v: Option<f64>, digits: usize, none: &str| {
+        v.map_or(none.to_string(), |v| format!("{v:.digits$}"))
+    };
     match args.format {
         OutputFormat::Json => println!("{}", CalibrationTuner::format_json(&report)?),
         OutputFormat::Jsonl => println!("{}", serde_json::to_string(&report)?),
         OutputFormat::Compact => println!(
-            "ECE: {:.4} -> {:.4} (-{:.1}%) | Buckets: {} | Samples: {}",
-            report.average_raw_ece,
-            report.average_calibrated_ece,
-            report.overall_improvement_pct,
+            "ECE: {} -> {} (-{}%) | Buckets: {} | Samples: {}",
+            number(report.average_raw_ece, 4, "N/A"),
+            number(report.average_calibrated_ece, 4, "N/A"),
+            number(report.overall_improvement_pct, 1, "N/A"),
             report.buckets.len(),
             report.total_samples
         ),
@@ -112,8 +116,8 @@ pub fn handle_calibrate(args: CalibrateArgs) -> Result<()> {
                     b.bucket.as_str(),
                     &b.sample_count.to_string(),
                     &format!("{:.4}", b.optimal_temperature),
-                    &format!("{:.4}", b.raw_ece),
-                    &format!("{:.4}", b.calibrated_ece),
+                    &number(b.raw_ece, 4, ""),
+                    &number(b.calibrated_ece, 4, ""),
                 ])?;
             }
             wtr.flush()?;

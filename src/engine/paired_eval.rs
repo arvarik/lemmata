@@ -22,7 +22,7 @@ use crate::engine::ConsensusEngine;
 use crate::engine::cache::compute_schema_hash;
 use crate::engine::calibrate::{
     MAX_TEMPERATURE, MIN_TEMPERATURE, ValidationSample, compute_bucket_metrics,
-    golden_section_search,
+    golden_section_search, softmax,
 };
 use crate::engine::cascade::{defer_samples, fit_samples};
 use crate::engine::classifier::{ClassifierConfig, LayaClassifier};
@@ -2068,7 +2068,7 @@ fn fit_temperatures(
         if samples.len() < MIN_BUCKET_SAMPLES {
             all.insert(bucket, served);
         } else {
-            let t = fit_temperature(&samples, served);
+            let t = fit_temperature(&samples, served, qtype != QuestionType::Score);
             all.insert(bucket.clone(), t);
             fitted.insert(bucket, t);
         }
@@ -2076,9 +2076,9 @@ fn fit_temperatures(
     Ok((all, fitted))
 }
 
-/// The temperature with the lowest NLL, among those with an ECE at most 0.03 above the ECE at
-/// `prior`.
-fn fit_temperature(samples: &[ValidationSample], prior: f64) -> f64 {
+/// The temperature with the lowest NLL. When the bucket `has_ece`, among those with an ECE at most
+/// 0.03 above the ECE at `prior`.
+fn fit_temperature(samples: &[ValidationSample], prior: f64, has_ece: bool) -> f64 {
     let nll_and_ece = |t: f64| {
         let (ece, nll, _) = compute_bucket_metrics(samples, t, BINS);
         (nll, ece)
@@ -2102,7 +2102,7 @@ fn fit_temperature(samples: &[ValidationSample], prior: f64) -> f64 {
     for t in grid {
         let t = (t * 1000.0).round() / 1000.0;
         let (nll, ece) = nll_and_ece(t);
-        if nll < lowest - 1e-6 && ece <= prior_ece + 0.03 {
+        if nll < lowest - 1e-6 && (!has_ece || ece <= prior_ece + 0.03) {
             (chosen, lowest) = (t, nll);
         }
     }
@@ -2175,16 +2175,6 @@ fn answer_at(
     let probs = probs.into_iter().map(round4);
     answer.probabilities = labels.iter().cloned().zip(probs).collect();
     answer
-}
-
-fn softmax(logits: &[f64], t: f64) -> Vec<f64> {
-    let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let e: Vec<f64> = logits
-        .iter()
-        .map(|z| ((z - max) / t.max(0.01)).exp())
-        .collect();
-    let sum: f64 = e.iter().sum();
-    e.into_iter().map(|e| e / sum).collect()
 }
 
 /// The conformal quantiles and the deferral threshold of a model with the answers `cal`.

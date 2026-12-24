@@ -60,22 +60,20 @@ fn test_calibrate_and_persist_checkpoints_e2e() {
             .get(ckpt.repo_id())
             .unwrap_or_else(|| panic!("Missing calibration report for {}", ckpt.repo_id()));
 
+        let (raw_ece, cal_ece) = (report.average_raw_ece, report.average_calibrated_ece);
         assert!(
-            report.average_calibrated_ece <= report.average_raw_ece + 1e-9,
-            "Expected non-increasing average ECE for {}: raw={:.4}, cal={:.4}",
+            cal_ece.unwrap() <= raw_ece.unwrap() + 1e-9,
+            "Expected non-increasing average ECE for {}: raw={raw_ece:?}, cal={cal_ece:?}",
             ckpt.repo_id(),
-            report.average_raw_ece,
-            report.average_calibrated_ece
         );
 
         for bucket in &report.buckets {
+            let (raw_ece, cal_ece) = (bucket.raw_ece, bucket.calibrated_ece);
             assert!(
-                bucket.calibrated_ece <= bucket.raw_ece + 1e-9,
-                "Expected non-increasing bucket ECE for {} [{}]: raw={:.4}, cal={:.4}",
+                cal_ece.unwrap_or(0.0) <= raw_ece.unwrap_or(0.0) + 1e-9,
+                "Expected non-increasing bucket ECE for {} [{}]: raw={raw_ece:?}, cal={cal_ece:?}",
                 ckpt.repo_id(),
                 bucket.bucket,
-                bucket.raw_ece,
-                bucket.calibrated_ece
             );
             assert!(
                 bucket.calibrated_nll <= bucket.raw_nll + 1e-9,
