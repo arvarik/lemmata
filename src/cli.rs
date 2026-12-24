@@ -245,8 +245,12 @@ pub enum Commands {
     )]
     Climb(ClimbArgs),
 
-    /// Interactive 5-phase System 1 mastery curriculum, live concept labs, glossary, and Socratic quizzes
-    #[command(visible_alias = "educate", alias = "tutorial", alias = "course")]
+    /// Removed. Use `lemmata guide` for workflow recipes, and `lemmata guide --samples DIR` for sample data
+    #[command(
+        hide = true,
+        disable_help_flag = true,
+        aliases = ["educate", "tutorial", "course"]
+    )]
     Learn(LearnArgs),
 
     /// Practical end-to-end CLI workflow recipes and quickstart cookbook
@@ -1492,39 +1496,11 @@ pub enum ReportFormat {
     Md,
 }
 
+/// Any arguments, so that `lemmata learn` can always say what replaced it.
 #[derive(Args, Debug)]
 pub struct LearnArgs {
-    /// Optional phase number (`1`..`5`), topic slug (`foundations`, `paradigms`, `scaling`, `calibration`, `production`), `all`, `glossary`, or `reading`. For recipes, run `lemmata guide`
-    #[arg(value_name = "PHASE_OR_TOPIC")]
-    pub topic: Option<String>,
-
-    /// Specific curriculum phase (`1`..`5`, `foundations`, `paradigms`, `scaling`, `calibration`, `production`, or `all`)
-    #[arg(short, long)]
-    pub phase: Option<String>,
-
-    /// Launch step-by-step interactive terminal tutor with live labs and graded Socratic checkpoints
-    #[arg(short, long)]
-    pub interactive: bool,
-
-    /// Run Socratic diagnostic multiple-choice quiz to test conceptual intuition
-    #[arg(short, long)]
-    pub quiz: bool,
-
-    /// Display A-to-Z System 1 concept and mathematical glossary (optionally filtered by topic)
-    #[arg(short, long)]
-    pub glossary: bool,
-
-    /// Display curated reading trail of foundational papers, blogs, and practitioner guides
-    #[arg(short = 'r', long)]
-    pub reading: bool,
-
-    /// Render all 5 curriculum phases sequentially
-    #[arg(short, long)]
-    pub all: bool,
-
-    /// Output curriculum, lesson, glossary, reading list, or quiz as structured JSON
-    #[arg(long)]
-    pub json: bool,
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub args: Vec<String>,
 }
 
 #[derive(Args, Debug)]

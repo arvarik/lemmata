@@ -462,39 +462,63 @@ fn test_positional_classify_auto_explain_and_download_all_e2e() {
     }
 }
 
+/// Without weights, `native` exits 1 and names the download command, and `auto` says that its
+/// decisions are simulated.
 #[test]
-fn test_learn_never_panics_under_real_backends() {
-    let bin = env!("CARGO_BIN_EXE_lemmata");
-    // `auto` runs real weights where installed and the labelled mock elsewhere.
-    for phase in ["2", "3"] {
-        let out = Command::new(bin)
-            .env("LEMMATA_BACKEND", "auto")
-            .args(["learn", phase])
+fn test_missing_weights_are_an_error_or_a_labelled_simulation() {
+    let dir = std::env::temp_dir().join(format!("lemmata_no_weights_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |backend: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_lemmata"))
+            .current_dir(&dir)
+            .args(["--backend", backend, "classify", "I was charged twice"])
+            .args(["--labels", "billing,technical"])
             .output()
             .unwrap();
-        assert!(
-            out.status.success(),
-            "learn {phase} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    // `native` either runs every lesson model or stops with an error (exit 1), never a panic (101).
-    let out = Command::new(bin)
-        .env("LEMMATA_BACKEND", "native")
-        .args(["learn", "3"])
-        .output()
-        .unwrap();
-    match out.status.code() {
-        Some(0) => {}
-        Some(1) => assert!(String::from_utf8_lossy(&out.stderr).contains("--backend auto")),
-        other => panic!(
-            "learn under native exited with {other:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ),
-    }
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), err)
+    };
+    let (code, err) = run("native");
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("`lemmata download --checkpoint "), "{err}");
+    assert!(err.contains("`--backend mock`"), "{err}");
+    let (code, err) = run("auto");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("simulated by the keyword mock"), "{err}");
 }
 
-/// Every command in the README, in `lemmata guide`, in the lessons, and in `--help` must parse.
+/// `lemmata learn` was removed. With any arguments, it says what replaced it.
+#[test]
+fn test_learn_names_its_replacement() {
+    let run = |args: &str| {
+        Command::new(env!("CARGO_BIN_EXE_lemmata"))
+            .args(args.split(' '))
+            .output()
+            .unwrap()
+    };
+    for args in [
+        "learn",
+        "learn 2",
+        "learn --interactive --phase 2",
+        "learn -q -p all --json",
+        "learn --help",
+        "--backend auto educate glossary",
+        "tutorial",
+        "course",
+    ] {
+        let out = run(args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args}: {err}");
+        for part in ["removed", "`lemmata guide`", "--samples"] {
+            assert!(err.contains(part), "{args}: {err}");
+        }
+    }
+    let help = String::from_utf8(run("--help").stdout).unwrap();
+    assert!(help.contains("\n  guide "), "{help}");
+    assert!(!help.contains("\n  learn "), "{help}");
+}
+
+/// Every command in the README, in `lemmata guide`, and in `--help` must parse.
 #[test]
 fn test_documented_commands_parse() {
     let commands = common::documented_commands();
