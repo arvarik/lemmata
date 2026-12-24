@@ -169,7 +169,7 @@ const RENAMED: [(&str, &str); 10] = [
     ("download --verify-only ", "models inspect"),
     ("pull ", "models inspect"),
     ("download ", "models download"),
-    ("info ", "models "),
+    ("info ", "models list"),
     ("inspect ", "models inspect"),
 ];
 
@@ -195,6 +195,16 @@ fn a_command_of_0_1_6_prints_and_returns_the_same() {
         if !named {
             unnamed.push(format!("{line}: {stderr}"));
         }
+    }
+    // `models info` asks the Hub, and `info` never did.
+    for (line, new) in [
+        ("info --inspect-dir x", "models inspect DIR"),
+        ("info --local-dir x", "models inspect DIR"),
+        ("info -c ./x", "models inspect <model>"),
+    ] {
+        let (_, _, stderr) = run(&dir, line);
+        let named = stderr.contains(&format!("use 'lemmata {new}'"));
+        assert!(named, "{line}: {stderr}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
     if std::env::var_os("LEMMATA_BLESS").is_some() {
@@ -434,6 +444,9 @@ fn a_removed_flag_names_its_replacement() {
         ),
         ("calibrate --adaptive", "--fit-label-bias"),
         ("tune --adaptive-gamma 0.1", "--fit-label-bias"),
+        ("models -c english", "'lemmata models inspect <model>'"),
+        ("models --inventory", "'lemmata models list'"),
+        ("models --local-dir laya", "'lemmata models inspect DIR'"),
     ] {
         let (code, stdout, stderr) = run(&dir, line);
         assert_eq!((code, stdout.as_str()), (2, ""), "{line}");
@@ -442,8 +455,13 @@ fn a_removed_flag_names_its_replacement() {
             "{line}: {stderr}"
         );
     }
-    // clap still answers for a flag that never was, or that another command has.
-    for line in ["classify --urls x", "taxonomy show -s q.json --beam 1"] {
+    // clap still answers for a flag that never was, or that another command has, and for a word that
+    // is no subcommand.
+    for line in [
+        "classify --urls x",
+        "taxonomy show -s q.json --beam 1",
+        "classify refund learn --labels a,b",
+    ] {
         let (code, _, stderr) = run(&dir, line);
         assert!(
             code == 2 && stderr.contains("unexpected argument"),

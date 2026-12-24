@@ -49,7 +49,10 @@ pub fn removal_notice(error: &clap::Error) -> Option<&'static str> {
     let command = usage.split_whitespace().nth(2).unwrap_or_default();
     let unknown = text(ContextKind::InvalidSubcommand) + &text(ContextKind::InvalidArg);
     Some(match (command, unknown.as_str()) {
-        (_, "learn" | "educate" | "tutorial" | "course") => {
+        // A text to classify can hold these words too.
+        (_, "learn" | "educate" | "tutorial" | "course")
+            if error.get(ContextKind::InvalidSubcommand).is_some() =>
+        {
             "removed in v0.2: use 'lemmata guide' for workflow recipes, and 'lemmata guide --samples DIR' for sample data"
         }
         ("classify", "--url" | "-u") => {
@@ -60,6 +63,14 @@ pub fn removal_notice(error: &clap::Error) -> Option<&'static str> {
         }
         (_, "--shortlist-k") => {
             "removed in v0.2: Laya scores a long option list in rounds by itself. For a tree of labels, use 'lemmata taxonomy run'"
+        }
+        // `models` was a second name of `info`.
+        ("models", "-c" | "-m" | "--checkpoint" | "--model") => {
+            "removed in v0.2: use 'lemmata models list' for every model, or 'lemmata models inspect <model>' for one that is installed"
+        }
+        ("models", "--inventory") => "removed in v0.2: use 'lemmata models list'",
+        ("models", "--inspect-dir" | "--local-dir") => {
+            "removed in v0.2: use 'lemmata models inspect DIR'"
         }
         ("calibrate", "--adaptive" | "--adaptive-gamma") => {
             "removed in v0.2: 'lemmata calibrate' fits a temperature per question type and option count. Add '--fit-label-bias' to also fit the bias of each label"

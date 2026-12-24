@@ -1010,8 +1010,8 @@ pub struct EnsembleArgs {
     pub fit_weights: Option<PathBuf>,
 
     /// Write the members and their weights (fitted, given, or equal) to this ensemble file, which
-    /// `--ensemble` and `experiment --candidate` take. Without --file, --stdin, or --text, lemmata
-    /// writes it and stops
+    /// `--ensemble` and `compare --paired --candidate` take. Without --file, --stdin, or --text,
+    /// lemmata writes it and stops
     #[arg(long, value_name = "FILE")]
     pub export_ensemble: Option<PathBuf>,
 

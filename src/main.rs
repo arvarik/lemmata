@@ -5,9 +5,11 @@ mod commands;
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches};
 use std::io::Write;
+use std::path::Path;
 
 use lemmata::cli::{Cli, Commands, CompareCommand, CompletionsArgs};
 use lemmata::datasource::trajectory::unhashed_script;
+use lemmata::model::Checkpoint;
 
 use commands::{
     attest::handle_attest,
@@ -128,10 +130,18 @@ fn run(cli: Cli) -> Result<()> {
         }
         Commands::Bench(args) => handle_bench(args),
         Commands::Info(args) => {
-            commands::deprecated(
-                "info",
-                "'lemmata models list' or 'lemmata models info <model>'",
-            );
+            let name = &args.checkpoint;
+            let is_built_in =
+                name.eq_ignore_ascii_case("all") || name.parse::<Checkpoint>().is_ok();
+            // `models info` asks the Hub, and `info` never did.
+            let new = if args.inspect_dir.is_some() || args.local_dir != Path::new("models/laya") {
+                "'lemmata models inspect DIR'"
+            } else if is_built_in {
+                "'lemmata models list'"
+            } else {
+                "'lemmata models inspect <model>'"
+            };
+            commands::deprecated("info", new);
             handle_info(args)
         }
         Commands::Inspect(args) => {

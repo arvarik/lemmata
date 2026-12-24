@@ -15,23 +15,23 @@ The first part of 0.2: one evaluation engine for the commands that score answers
 - **`--models-dir` and `LEMMATA_MODELS_DIR`** name the directory of the downloaded checkpoints.
 
 ### Changed: commands with a new name
-The old names work until v0.3, with the same flags, stdout, and exit code. Each one prints one line on stderr that names the new command.
+The old names work until v0.3, with the same flags and exit codes. Each one prints one line on stderr that names the new command. The text tables are not those of 0.1.6, so a script must read the JSON.
 
 | 0.1.6 | Now |
 |---|---|
 | `lemmata download -c MODEL`, `lemmata pull` | `lemmata models download MODEL` |
 | `lemmata download --verify-only -c MODEL` | `lemmata models inspect MODEL` |
-| `lemmata info`, `lemmata info --inventory` | `lemmata models` |
-| `lemmata info -c MODEL` | `lemmata models info MODEL` |
+| `lemmata info`, `lemmata info -c MODEL`, `lemmata info --inventory` | `lemmata models` |
+| `lemmata info --inspect-dir DIR`, `lemmata info --local-dir DIR` | `lemmata models inspect DIR` |
 | `lemmata inspect -c MODEL` | `lemmata models inspect MODEL` |
 | `lemmata test ...` | `lemmata eval ...` |
 | `lemmata report ...` | `lemmata eval --iterations 3 --warmup 2 ...` |
 | `lemmata experiment ...`, `lemmata ab ...` | `lemmata compare --paired ...` |
 | `lemmata teacher refresh ...` | `lemmata probe refresh ...` |
 
-- **`eval` is `test` and `report` in one command.** It has the flags, the text, and the gates of `test`, and `--format`, `--output`, and the timed passes of `report`. `--format json` gives the JSON of `test --json`, and `--iterations` adds `speed`, `uncertainty`, and `performance` to it. The JSON, CSV, and compact formats of `report` stay as they were only under that name.
+- **`eval` is `test` and `report` in one command.** It has the flags, the text, and the gates of `test`, and `--format`, `--output`, and the timed passes of `report`. `--format json` gives the JSON of `test --json`, and `--iterations` adds `speed`, `uncertainty`, and `performance` to it. The JSON, CSV, and compact formats of `report` stay as they were only under that name. A path of `--output` that ends in `.html` gets a web page, also from `report`, which wrote JSON to it.
 - **`compare --paired`** takes every flag of `experiment`. Without `--paired`, `compare` ranks models side by side, as before.
-- **`lemmata models` lists the recommended models.** In 0.1.6 it was a second name of `info`, so a script that reads its output has to change.
+- **`lemmata models` lists the recommended models.** In 0.1.6 it was a second name of `info`, so a script that reads its output has to change. It has no `-c`, `--inventory`, `--inspect-dir`, or `--local-dir` any more, and the error names what replaces each one.
 - **`finetune run --auto-eval` scores with `eval`.** `val_report.json` beside the artifacts is now the JSON of `eval`: the metrics are at the top level, and the timed passes are in `speed`. It was the JSON of `report`, so a script that reads the file has to change.
 
 ### Changed: numbers that differ from 0.1.6
