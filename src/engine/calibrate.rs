@@ -346,7 +346,7 @@ impl CalibrationTuner {
                                     .map(|s| s.split(':').next().unwrap_or(s).trim().to_string())
                                     .collect()
                             };
-                            let target_str = target_val.as_str().unwrap_or("");
+                            let target_str = target_val.as_str().unwrap_or("").trim();
                             let opt_idx = keys
                                 .iter()
                                 .position(|k| k.eq_ignore_ascii_case(target_str))
@@ -370,11 +370,12 @@ impl CalibrationTuner {
                             }
                         }
                         QuestionType::Score => {
-                            let score_val = target_val
-                                .as_u64()
-                                .or_else(|| target_val.as_str().and_then(|s| s.parse::<u64>().ok()))
-                                .unwrap_or(0) as usize;
-                            let clamped = score_val.min(raw_logits.len().saturating_sub(1));
+                            let Some(level) = super::metrics::parse_score_ground_truth(target_val)
+                            else {
+                                continue;
+                            };
+                            let clamped =
+                                (level.round() as usize).min(raw_logits.len().saturating_sub(1));
                             (
                                 clamped,
                                 clamped.to_string(),
@@ -1201,7 +1202,7 @@ pub fn fit_label_bias(
                 q,
                 questions.len(),
             )
-            .and_then(|v| v.as_str().map(str::to_lowercase));
+            .and_then(|v| v.as_str().map(|s| s.trim().to_lowercase()));
             let Some(target) =
                 truth.and_then(|t| labels.iter().position(|l| l.to_lowercase() == t))
             else {

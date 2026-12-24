@@ -342,7 +342,8 @@ impl StatsEngine {
                     }
 
                     let opt_gt =
-                        resolve_ground_truth_for_question(gt_map, qid, question, questions.len());
+                        resolve_ground_truth_for_question(gt_map, qid, question, questions.len())
+                            .filter(|v| super::metrics::is_ground_truth_for(question.qtype, v));
 
                     if let Some(acc) = q_accumulators.get_mut(qid) {
                         acc.sample_count += 1;
@@ -362,17 +363,7 @@ impl StatsEngine {
                                     if let Some(target_set) =
                                         super::metrics::extract_multi_label_targets(target_val)
                                     {
-                                        let mut pred_set: Vec<String> = if let Some(sel) =
-                                            &ans.selected_labels
-                                        {
-                                            sel.iter().map(|s| s.trim().to_lowercase()).collect()
-                                        } else if let Some(c) = &ans.choice {
-                                            vec![c.trim().to_lowercase()]
-                                        } else {
-                                            Vec::new()
-                                        };
-                                        pred_set.sort();
-                                        pred_set.dedup();
+                                        let pred_set = super::metrics::predicted_label_set(ans);
 
                                         // Record exact per-label TP / FN / FP into truth_predicted
                                         for t in &target_set {
@@ -413,19 +404,15 @@ impl StatsEngine {
                                         (correct, soft, false)
                                     } else {
                                         let pred_str = ans.choice.as_deref().unwrap_or("");
-                                        let target_str = target_val.as_str().unwrap_or("");
-                                        if !target_str.is_empty() {
-                                            acc.truth_predicted.push((
-                                                target_str.to_lowercase(),
-                                                pred_str.to_lowercase(),
-                                            ));
-                                        }
-                                        let correct = !target_str.is_empty()
-                                            && (pred_str.eq_ignore_ascii_case(target_str)
-                                                || ans.selected_labels.as_ref().is_some_and(|v| {
-                                                    v.iter()
-                                                        .any(|s| s.eq_ignore_ascii_case(target_str))
-                                                }));
+                                        let target_str = target_val.as_str().unwrap_or("").trim();
+                                        acc.truth_predicted.push((
+                                            target_str.to_lowercase(),
+                                            pred_str.to_lowercase(),
+                                        ));
+                                        let correct = pred_str.eq_ignore_ascii_case(target_str)
+                                            || ans.selected_labels.as_ref().is_some_and(|v| {
+                                                v.iter().any(|s| s.eq_ignore_ascii_case(target_str))
+                                            });
                                         let soft = ans
                                             .probabilities
                                             .iter()
@@ -456,12 +443,9 @@ impl StatsEngine {
                                 }
                                 QuestionType::Score => {
                                     let pred_num = ans.score.unwrap_or(0.0);
-                                    let target_num = target_val.as_f64().unwrap_or_else(|| {
-                                        target_val
-                                            .as_str()
-                                            .and_then(|s| s.parse::<f64>().ok())
-                                            .unwrap_or(0.0)
-                                    });
+                                    let target_num =
+                                        super::metrics::parse_score_ground_truth(target_val)
+                                            .unwrap_or(0.0);
                                     let err = (pred_num - target_num).abs();
                                     (err < 0.5, 1.0 - (err / 5.0).min(1.0), true)
                                 }
