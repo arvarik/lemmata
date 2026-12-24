@@ -267,7 +267,6 @@ fn compare(c: &Case) -> Result<Value> {
         3,
         None,
         None,
-        0,
         Some(&SliceBy::AutoPrefix),
     )?;
     Ok(json!({"arena": arena, "slices": slices}))
