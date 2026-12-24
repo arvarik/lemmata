@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use lemmata::engine::cache::compute_schema_hash;
 use lemmata::engine::dataset::sha256_hex;
+use lemmata::engine::save_checkpoint_calibration_at;
 use lemmata::model::{Checkpoint, TRAINING_MANIFEST_VERSION};
 use serde_json::{Value, json};
 
@@ -226,7 +227,14 @@ fn from_base64(text: &str) -> Vec<u8> {
 
 /// The Hub with the public repo `org/model`, which has these files.
 fn hub_of(files: BTreeMap<&'static str, Vec<u8>>) -> Server {
+    let files = files.into_iter().map(|(name, body)| (name.into(), body));
+    hub_at(Arc::new(Mutex::new((COMMIT.into(), files.collect()))))
+}
+
+/// The same, with a commit and files that the test can change.
+fn hub_at(repo: Arc<Mutex<(String, BTreeMap<String, Vec<u8>>)>>) -> Server {
     Server::start(move |r| {
+        let (commit, files) = &*repo.lock().unwrap();
         if r.what.starts_with("GET /api/models/org/model/revision/") {
             let siblings = files.iter().map(|(name, body)| {
                 let lfs = json!({"sha256": sha256_hex(body)});
@@ -234,14 +242,14 @@ fn hub_of(files: BTreeMap<&'static str, Vec<u8>>) -> Server {
                        "lfs": name.ends_with(".safetensors").then_some(lfs)})
             });
             return ok(
-                json!({"sha": COMMIT, "private": false, "gated": false, "downloads": 7,
+                json!({"sha": commit, "private": false, "gated": false, "downloads": 7,
                 "pipeline_tag": "zero-shot-classification", "cardData": {"license": "mit"},
                 "siblings": siblings.collect::<Vec<_>>()}),
             );
         }
         let name = r
             .what
-            .strip_prefix(&format!("GET /org/model/resolve/{COMMIT}/"));
+            .strip_prefix(&format!("GET /org/model/resolve/{commit}/"));
         match name.and_then(|name| files.get(name)) {
             Some(body) => Reply(200, String::new(), body.clone()),
             None => status(404),
@@ -932,6 +940,101 @@ fn inspect_shows_what_a_model_is_and_which_commands_take_it() {
         "{missing}"
     );
     assert!(hub.take().is_empty());
+}
+
+#[test]
+fn an_update_keeps_what_the_user_changed() {
+    let repo = Arc::new(Mutex::new((String::new(), BTreeMap::new())));
+    let hub = hub_at(repo.clone());
+    let user = User::new("update", &hub);
+    let base = user
+        .path("models")
+        .join(Checkpoint::ModernBertNli.home_subdir());
+    write_all(&base, &nli());
+    fine_tune(&user.path("ft"));
+    let shipped = tree(&user.path("ft"));
+    let dir = user.path("models/hf/org--model");
+    let [calibration, manifest, settings] = [
+        "lemmata_calibration.json",
+        "training_manifest.json",
+        "tokenizer_config.json",
+    ];
+    // A new commit of the repo, downloaded over the old one. Returns the messages.
+    let update = |commit: char, edit: &dyn Fn(&mut BTreeMap<String, Vec<u8>>)| -> String {
+        let mut files = shipped.clone();
+        files.insert(settings.into(), format!("{{\"v\": \"{commit}\"}}").into());
+        edit(&mut files);
+        *repo.lock().unwrap() = (commit.to_string().repeat(40), files);
+        let (code, _, messages) = user.run(&["download", "hf:org/model"]);
+        assert_eq!(code, Some(0), "{messages}");
+        // The manifest records the SHA-256 of the calibration beside it.
+        let (code, out, err) =
+            user.lemmata(&["finetune", "verify", "--artifact", dir.to_str().unwrap()]);
+        assert_eq!(code, Some(0), "{commit}: {out}{err}");
+        messages
+    };
+    // What `calibrate --persist-to-model` does.
+    let calibrate = |temperature: f64| -> Vec<u8> {
+        let profile = json!({"checkpoint": "modernbert-nli", "temperature": temperature,
+            "temperature_by_options": {}, "loss_function": "nll",
+            "metadata": {"dataset": "", "samples_evaluated": 9, "calibrated_at": ""}});
+        let profile = serde_json::from_value(profile).unwrap();
+        save_checkpoint_calibration_at(&dir, &profile).unwrap();
+        tree(&dir)[calibration].clone()
+    };
+
+    update('a', &|_| {});
+    let mine = calibrate(2.5);
+    write(&dir.join(settings), "{\"mine\": true}");
+
+    // The weights are the same, so the temperatures still fit them. The other file does not stay.
+    let messages = update('b', &|_| {});
+    let now = tree(&dir);
+    assert_eq!(now[calibration], mine);
+    assert!(messages.contains("lemmata_calibration.json: yours is kept"));
+    assert_eq!(now[settings], b"{\"v\": \"b\"}");
+    assert_eq!(
+        now["tokenizer_config.json.before-update"],
+        b"{\"mine\": true}"
+    );
+    assert!(messages.contains("tokenizer_config.json.before-update"));
+    // `calibrate` changed the manifest, not the user.
+    assert!(!now.contains_key("training_manifest.json.before-update"));
+
+    // The new version has no calibration of its own.
+    update('c', &|files| {
+        let mut doc: Value = serde_json::from_slice(&files[manifest]).unwrap();
+        doc["artifacts"]["calibration_sha256"] = Value::Null;
+        files.insert(manifest.into(), doc.to_string().into());
+        files.remove(calibration);
+    });
+    assert_eq!(tree(&dir)[calibration], mine);
+
+    // New weights: the temperatures do not fit them.
+    let new_weights = |files: &mut BTreeMap<String, Vec<u8>>| {
+        let weights = safetensors("base_model.model.x.lora_A.weight", &[75_001]);
+        let mut doc: Value = serde_json::from_slice(&files[manifest]).unwrap();
+        doc["artifacts"]["adapter_safetensors_sha256"] = sha256_hex(&weights).into();
+        files.insert(manifest.into(), doc.to_string().into());
+        files.insert("adapter_model.safetensors".into(), weights);
+    };
+    let messages = update('d', &new_weights);
+    let now = tree(&dir);
+    assert_eq!(now[calibration], shipped[calibration]);
+    assert_eq!(now["lemmata_calibration.json.before-update"], mine);
+    assert!(messages.contains("lemmata_calibration.json.before-update"));
+
+    // "Delete it to download it again" holds for each of the two files that `calibrate` writes.
+    for name in [calibration, manifest] {
+        let mine = calibrate(3.5);
+        std::fs::remove_file(dir.join(name)).unwrap();
+        update('d', &new_weights);
+        let want = match name == calibration {
+            true => &shipped[calibration],
+            false => &mine,
+        };
+        assert_eq!(&tree(&dir)[calibration], want, "{name}");
+    }
 }
 
 /// `download --verify-only` names `models inspect` as its new name, so a CI step relies on the exit

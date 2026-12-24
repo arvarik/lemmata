@@ -467,7 +467,15 @@ fn an_unsupported_model_is_refused_before_any_weight_request() {
     pickles.insert("pytorch_model.bin".into(), blob(1));
     let mut slow_tokenizer = plain_repo();
     slow_tokenizer.remove("tokenizer.json");
+    let mut in_folders = plain_repo();
+    in_folders.remove(WEIGHTS);
+    in_folders.insert(format!("small/{WEIGHTS}"), blob(1));
+    in_folders.insert(format!("large/{WEIGHTS}"), blob(2));
     for (repo_files, says) in [
+        (
+            in_folders,
+            "in these folders: large, small. Name one with `lemmata models download --subfolder <folder>`",
+        ),
         (roberta, "xlm[2J-roberta"),
         (pickles, "no safetensors weights"),
         (slow_tokenizer, "no tokenizer.json"),
@@ -716,6 +724,14 @@ fn an_update_switches_versions_at_once_and_the_same_commit_keeps_edited_files() 
         "a failed update leaves the old version whole"
     );
 
+    // A switch that stops in the middle leaves files of both versions, so no record may say that
+    // the directory is complete.
+    std::fs::create_dir_all(dir.join("s-1.safetensors/x")).unwrap();
+    hub.download(&next, &dir).unwrap_err();
+    assert_ne!(tree(&dir), on_disk, "the switch had begun");
+    assert_eq!(SourceRecord::load(&dir), None);
+    std::fs::remove_dir_all(dir.join("s-1.safetensors")).unwrap();
+
     hub.download(&next, &dir).unwrap();
     let on_disk = tree(&dir);
     assert!(
@@ -724,8 +740,23 @@ fn an_update_switches_versions_at_once_and_the_same_commit_keeps_edited_files() 
     );
     assert_eq!(on_disk["s-1.safetensors"], blob(20));
     assert_eq!(on_disk["tokenizer_config.json"], b"{}");
+    assert_eq!(
+        on_disk["tokenizer_config.json.before-update"],
+        b"{\"edited\": 1}"
+    );
     assert_eq!(on_disk["mine.txt"], b"notes");
-    assert_eq!(SourceRecord::load(&dir).unwrap().revision, "f".repeat(40));
+    let mut record = SourceRecord::load(&dir).unwrap();
+    assert_eq!(record.revision, "f".repeat(40));
+
+    // An import recorded a file of another commit. The Hub knows the size of the right one.
+    let wrong = b"{\"from\": \"another commit\"}";
+    let name = "tokenizer_config.json";
+    record.files.insert(name.into(), sha256_hex(wrong));
+    std::fs::write(dir.join(name), wrong).unwrap();
+    let record = serde_json::to_string(&record).unwrap();
+    std::fs::write(dir.join(SourceRecord::FILE), record).unwrap();
+    hub.download(&next, &dir).unwrap();
+    assert_eq!(tree(&dir)[name], b"{}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

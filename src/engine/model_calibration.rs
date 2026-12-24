@@ -181,34 +181,40 @@ pub fn save_checkpoint_calibration_at(dir: &Path, cfg: &CalibratedAgentConfig) -
     let payload = serde_json::to_string_pretty(cfg)
         .context("Failed to serialize CalibratedAgentConfig to JSON")?;
     replace_text(&path, &payload)?;
-    record_calibration_sha256(dir, &path)?;
+    if record_calibration_sha256(dir)? {
+        eprintln!(
+            "⚠️  Replaced the profile that training fitted, and its SHA-256 in {}",
+            dir.join("training_manifest.json").display()
+        );
+    }
     Ok(path)
 }
 
 /// When training calibrated the model, `training_manifest.json` holds the profile's SHA-256, and
-/// every command that scores with the model checks it. Record the profile that replaced it.
-fn record_calibration_sha256(dir: &Path, profile: &Path) -> Result<()> {
+/// every command that scores with the model checks it. Record the profile that is in `dir` now.
+/// Returns whether the manifest changed.
+pub(crate) fn record_calibration_sha256(dir: &Path) -> Result<bool> {
     let path = dir.join("training_manifest.json");
+    let profile = dir.join(MODEL_CALIBRATION_FILENAME);
     let Ok(text) = std::fs::read_to_string(&path) else {
-        return Ok(());
+        return Ok(false);
     };
+    if !profile.is_file() {
+        return Ok(false);
+    }
+    let actual = crate::engine::file_sha256_hex(&profile)?;
     let manifest: serde_json::Value = serde_json::from_str(&text)
         .with_context(|| format!("Malformed training manifest in {}", path.display()))?;
     let Some(recorded) = manifest
         .pointer("/artifacts/calibration_sha256")
         .and_then(serde_json::Value::as_str)
-        .filter(|sha| !sha.is_empty())
+        .filter(|sha| !sha.is_empty() && *sha != actual)
     else {
-        return Ok(());
+        return Ok(false);
     };
     // Every other byte stays: the fingerprint that probes record covers them.
-    let text = text.replace(recorded, &crate::engine::file_sha256_hex(profile)?);
-    replace_text(&path, &text)?;
-    eprintln!(
-        "⚠️  Replaced the profile that training fitted, and its SHA-256 in {}",
-        path.display()
-    );
-    Ok(())
+    replace_text(&path, &text.replace(recorded, &actual))?;
+    Ok(true)
 }
 
 /// The persisted calibration of a stock checkpoint, if any (see [`load_model_calibration`]).

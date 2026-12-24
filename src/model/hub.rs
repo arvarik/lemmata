@@ -41,6 +41,7 @@ use super::adapter::{AdapterConfig, detect_checkpoint_family, sha256_file};
 use super::direct::{HEAD_CONFIG, HEAD_WEIGHTS};
 use super::downloader::HfRepo;
 use crate::engine::dataset::sha256_hex;
+use crate::engine::model_calibration::{MODEL_CALIBRATION_FILENAME, record_calibration_sha256};
 
 /// The largest JSON document read into memory: an API answer, a config, or a shard index.
 const JSON_LIMIT: u64 = 16 << 20;
@@ -55,6 +56,7 @@ const LONGEST_WAIT: Duration = Duration::from_secs(60);
 const LOCK_FILE: &str = ".lemmata.lock";
 
 const INDEX: &str = "model.safetensors.index.json";
+const MANIFEST: &str = "training_manifest.json";
 /// The questions of a fine-tune, which `lemmata models push` publishes with it.
 pub const SCHEMA: &str = "schema.json";
 const ADAPTER_WEIGHTS: &str = "adapter_model.safetensors";
@@ -1150,7 +1152,7 @@ fn choose(
         }
     }
     if let Some(hint) = check {
-        check_runnable(what, &names, &config, read, hint)?;
+        check_runnable(what, listed, &names, &config, read, hint)?;
     }
 
     let indexes: Vec<String> = names
@@ -1218,7 +1220,7 @@ fn install(plan: &Plan, target: &Path, obtain: Obtain) -> Result<SourceRecord> {
         return Ok(same.clone());
     }
 
-    let mut verified: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut verified: Vec<(PathBuf, PathBuf, &str)> = Vec::new();
     for (file, path) in missing {
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder)
@@ -1226,7 +1228,7 @@ fn install(plan: &Plan, target: &Path, obtain: Obtain) -> Result<SourceRecord> {
         }
         let (part, sha256) = obtain(file, &path, &progress).inspect_err(|_| {
             // The start of a download can go on later. A copy starts again, so it only takes space.
-            for (copy, _) in &verified {
+            for (copy, ..) in &verified {
                 if copy.extension().is_some_and(|e| e == "cached") {
                     let _ = std::fs::remove_file(copy);
                 }
@@ -1234,23 +1236,65 @@ fn install(plan: &Plan, target: &Path, obtain: Obtain) -> Result<SourceRecord> {
         })?;
         progress.finish(file);
         files.insert(file.name.clone(), sha256);
-        verified.push((part, path));
+        verified.push((part, path, &file.name));
     }
 
+    // Files that only the old version had are deleted: a loader would pick a stale
+    // model.safetensors over new shards.
+    let old_files = old.map(|old| old.files).unwrap_or_default();
+    let dropped = old_files.keys().filter(|name| !files.contains_key(*name));
+    let dropped: Vec<(PathBuf, &str)> = dropped
+        .filter_map(|name| Some((local_path(&root, name).ok()?, name.as_str())))
+        .collect();
+    let edits = edited(&root, &old_files, &files, &verified, &dropped)?;
+    let new_weights = verified
+        .iter()
+        .map(|(.., name)| *name)
+        .chain(dropped.iter().map(|(_, name)| *name))
+        .any(|name| name.ends_with(".safetensors") && old_files.get(name) != files.get(name));
+
     // The switch to the new version. There is no record while it is going on, so a crash here
-    // shows as an incomplete directory. Files that only the old version had are deleted: a
-    // loader would pick a stale model.safetensors over new shards.
+    // shows as an incomplete directory.
     let record_path = root.join(SourceRecord::FILE);
     remove_if_there(&record_path)?;
-    for name in old.iter().flat_map(|old| old.files.keys()) {
-        if !files.contains_key(name)
-            && let Ok(path) = local_path(&root, name)
-        {
+    let mut kept = None;
+    for (path, name) in edits {
+        if name == MODEL_CALIBRATION_FILENAME && !new_weights {
+            progress.say(&format!(
+                "{name}: yours is kept, because the weights did not change"
+            ));
+            kept = Some(path);
+            continue;
+        }
+        let aside = (1..)
+            .map(|n| match n {
+                1 => with_suffix(&path, ".before-update"),
+                n => with_suffix(&path, &format!(".before-update-{n}")),
+            })
+            .find(|aside| !aside.exists())
+            .expect("a free name");
+        rename(&path, &aside)?;
+        progress.say(&format!(
+            "{name}: not the file that lemmata downloaded, so it is now {}",
+            aside.display()
+        ));
+    }
+    for (path, _) in dropped {
+        if kept.as_ref() != Some(&path) {
             remove_if_there(&path)?;
         }
     }
-    for (part, path) in verified {
-        rename(&part, &path)?;
+    for (part, path, _) in verified {
+        match kept.as_ref() == Some(&path) {
+            true => remove_if_there(&part)?,
+            false => rename(&part, &path)?,
+        }
+    }
+    // The manifest holds the SHA-256 of the calibration, and one of the two can be the user's.
+    let is_edited =
+        |name: &str| sha256_file(&root.join(name)).is_ok_and(|sha| files.get(name) != Some(&sha));
+    if is_edited(MODEL_CALIBRATION_FILENAME) || is_edited(MANIFEST) {
+        record_calibration_sha256(&root)?;
     }
     let record = SourceRecord {
         schema_version: 1,
@@ -1268,6 +1312,37 @@ fn install(plan: &Plan, target: &Path, obtain: Obtain) -> Result<SourceRecord> {
     out.sync_all()?;
     rename(&part, &record_path)?;
     Ok(record)
+}
+
+/// The files that an update replaces or deletes and that the user changed: they are neither what
+/// was downloaded nor what comes now. Nobody edits weights by hand, so those are not read.
+fn edited<'a>(
+    root: &Path,
+    old: &BTreeMap<String, String>,
+    new: &BTreeMap<String, String>,
+    verified: &[(PathBuf, PathBuf, &'a str)],
+    dropped: &[(PathBuf, &'a str)],
+) -> Result<Vec<(PathBuf, &'a str)>> {
+    let mine = sha256_file(&root.join(MODEL_CALIBRATION_FILENAME)).ok();
+    let mut edits = Vec::new();
+    let replaced = verified.iter().map(|(_, path, name)| (path, *name));
+    for (path, name) in replaced.chain(dropped.iter().map(|(path, name)| (path, *name))) {
+        if name.ends_with(".safetensors") || !path.is_file() {
+            continue;
+        }
+        let mut here = sha256_file(path)?;
+        // `calibrate` writes the SHA-256 of its profile into the manifest. That is not an edit.
+        if name == MANIFEST
+            && let (Some(mine), Some(theirs)) = (&mine, old.get(MODEL_CALIBRATION_FILENAME))
+            && let Ok(text) = std::fs::read_to_string(path)
+        {
+            here = sha256_hex(text.replace(mine.as_str(), theirs).as_bytes());
+        }
+        if ![old.get(name), new.get(name)].contains(&Some(&here)) {
+            edits.push((path.clone(), name));
+        }
+    }
+    Ok(edits)
 }
 
 /// Run `attempt` until it works, stops, or has failed [`ATTEMPTS`] times.
@@ -1446,6 +1521,7 @@ impl Read for Counted<'_> {
 /// Refuse a checkpoint that lemmata cannot run while only its small configs are here.
 fn check_runnable(
     what: &str,
+    listed: &BTreeMap<String, PlanFile>,
     names: &BTreeSet<String>,
     config: &[u8],
     read: &dyn Fn(&str) -> Result<Vec<u8>>,
@@ -1458,8 +1534,25 @@ fn check_runnable(
             && name != HEAD_WEIGHTS
     });
     if !base && !(has("adapter_config.json") && has(ADAPTER_WEIGHTS)) {
+        let folders: BTreeSet<&str> = listed
+            .keys()
+            .filter(|name| name.ends_with(".safetensors"))
+            .filter_map(|name| Some(name.rsplit_once('/')?.0))
+            .collect();
+        let Some(first) = folders.first() else {
+            bail!(
+                "{what} has no safetensors weights (it may hold only PyTorch .bin files). lemmata loads only safetensors"
+            );
+        };
+        // Only a folder on this computer comes without a hint.
+        let advice = match hint {
+            "" => format!("Import one of them, such as {what}/{first}"),
+            _ => "Name one with `lemmata models download --subfolder <folder>`".into(),
+        };
+        let folders: Vec<&str> = folders.iter().copied().collect();
         bail!(
-            "{what} has no safetensors weights (it may hold only PyTorch .bin files, or its checkpoint may be in a subfolder). lemmata loads only safetensors"
+            "{what} has no weights at its top, but in these folders: {}. {advice}",
+            folders.join(", ")
         );
     }
     if has(HEAD_CONFIG) && !has(HEAD_WEIGHTS) {
@@ -1607,14 +1700,18 @@ fn in_place(
         // The Hub gives no hash for a small file, so the record of this same commit decides. A file
         // that was edited since (a temperature, for example) is the user's: keep it.
         None => {
-            let recorded = same.and_then(|r| r.files.get(&file.name)).cloned();
-            if recorded.is_some() && recorded != Some(sha256_file(path)?) {
+            let Some(recorded) = same.and_then(|r| r.files.get(&file.name)) else {
+                return Ok(None);
+            };
+            if *recorded != sha256_file(path)? {
                 progress.say(&format!(
                     "{}: changed since it was downloaded, so it is kept. Delete it to download it again",
                     file.name
                 ));
+                return Ok(Some(recorded.clone()));
             }
-            Ok(recorded)
+            // An import records what its folder held, which can be a file of another commit.
+            Ok((meta.len() == file.size).then(|| recorded.clone()))
         }
     }
 }
