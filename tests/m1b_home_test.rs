@@ -8,8 +8,8 @@ use std::process::Command;
 use candle_core::{DType, Device, Tensor};
 use lemmata::engine::{CalibratedAgentConfig, save_checkpoint_calibration_at};
 use lemmata::model::{
-    Downloader, HfCli, HfRepo, ModelSpec, TRAINING_MANIFEST_VERSION, merge_adapter_to_dir,
-    safetensors_header_sha256,
+    Checkpoint, Downloader, HfCli, HfRepo, ModelSpec, TRAINING_MANIFEST_VERSION,
+    merge_adapter_to_dir, safetensors_header_sha256,
 };
 use serde_json::{Value, json};
 
@@ -291,14 +291,32 @@ fn a_linked_file_is_replaced_and_its_other_name_keeps_the_old_content() {
         assert!(err.to_string().contains("Hugging Face cache"), "{err:#}");
         assert!(!dir.exists());
     }
-    // Up to version 1.0, the Hugging Face CLI writes into the file that is there.
-    write(&out.join("lemmata_source.json"), "{}");
+}
+
+// It would name the commit of files that are gone, and `finetune prepare` would pin that one.
+#[test]
+fn a_download_with_the_hf_cli_drops_the_record_of_the_one_before() {
+    let host = Host::new("record");
+    let dir = host.path("laya");
+    // The repo of `english` also holds `multilingual`.
+    let records = ["", "multilingual"].map(|sub| dir.join(sub).join("lemmata_source.json"));
+    let cli = || Downloader {
+        cli: HfCli::named("true"),
+    };
+    for dry_run in [true, false] {
+        for record in &records {
+            write(record, "{}");
+        }
+        // This CLI downloads nothing, so the check that follows fails.
+        let _ = cli().download(Checkpoint::English, &dir, dry_run);
+        for record in &records {
+            assert_eq!(record.exists(), dry_run, "{}", record.display());
+        }
+    }
+    write(&records[0], "{}");
     let hf = HfRepo::parse("hf:acme/enc").unwrap().unwrap();
-    let cli = HfCli::named("true");
-    let err = Downloader { cli }
-        .download_hf(&hf, &out, false)
-        .unwrap_err();
-    assert!(err.to_string().contains("Delete that directory"), "{err:#}");
+    let _ = cli().download_hf(&hf, &dir, false);
+    assert!(!records[0].exists());
 }
 
 // v0.1.6: an adapter loads only on the base that it was trained on.

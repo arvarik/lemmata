@@ -1659,7 +1659,7 @@ fn parse_safetensors_dtype(dtype_str: &str) -> DType {
 
 /// Delete what `path` names, if anything, so that the next write makes a new file. Writing into a
 /// link would change the file of another directory, such as the Hugging Face cache.
-fn unlink(path: &Path) -> Result<()> {
+pub(super) fn unlink(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             Err(e).with_context(|| format!("Failed to replace {}", path.display()))

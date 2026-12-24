@@ -207,20 +207,16 @@ fn route_dirs(target_dir: &Path) -> [PathBuf; 2] {
     }
 }
 
-/// Refuse a directory that the Hugging Face CLI must not write into: the Hugging Face cache, or a
-/// download of [`super::hub::Hub`]. That one's weights can be hard links to the cache, and CLIs up
-/// to 1.0 write into a file that is there. Its record would also name the wrong commit afterwards.
-fn check_cli_target(dir: &Path) -> Result<()> {
+/// Make `dir` ready for a download with the Hugging Face CLI. Its cache is refused, and the
+/// record of a download by [`super::hub::Hub`] is deleted: it would name the wrong commit
+/// afterwards.
+fn prepare_cli_target(dir: &Path) -> Result<()> {
     home::refuse_hf_cache(dir)?;
-    // `english` is a repo that also holds the folders of the other Laya checkpoints.
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("Failed to create directory: {}", dir.display()))?;
+    // The repo of `english` also holds the folders of the other Laya checkpoints.
     for ckpt in Checkpoint::laya_checkpoints() {
-        let dir = dir.join(ckpt.local_subdir());
-        if dir.join(SourceRecord::FILE).exists() {
-            bail!(
-                "{} holds a download that the Hugging Face CLI did not make, and the CLI would write over it. Delete that directory first.",
-                dir.display()
-            );
-        }
+        super::adapter::unlink(&dir.join(ckpt.local_subdir()).join(SourceRecord::FILE))?;
     }
     Ok(())
 }
@@ -262,7 +258,6 @@ impl Downloader {
         }
 
         let effective_dir = dir_for(checkpoint, target_dir);
-        check_cli_target(&effective_dir)?;
         let repo_id = checkpoint.repo_id();
         let target_str = effective_dir.display().to_string();
 
@@ -287,9 +282,7 @@ impl Downloader {
             return Ok(());
         }
 
-        std::fs::create_dir_all(&effective_dir)
-            .with_context(|| format!("Failed to create directory: {}", target_str))?;
-
+        prepare_cli_target(&effective_dir)?;
         println!("\n📥 Downloading model files via {}...", self.cli);
         let mut cmd = self.cli.command();
         cmd.args([
@@ -336,7 +329,6 @@ impl Downloader {
     /// Download what the native loaders read from `hf` (the files in `HF_FILES`) into `dir`, then check
     /// that the repo had a single `model.safetensors` and a backbone lemmata runs.
     pub fn download_hf(&self, hf: &HfRepo, dir: &Path, dry_run: bool) -> Result<()> {
-        check_cli_target(dir)?;
         let mut cmd = self.cli.command();
         // Two or more file names make the CLI skip the ones the repo does not have.
         cmd.arg("download")
@@ -355,8 +347,7 @@ impl Downloader {
             println!("[DRY RUN] Would execute command:\n   {shown}");
             return Ok(());
         }
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("Failed to create directory: {}", dir.display()))?;
+        prepare_cli_target(dir)?;
         println!("📥 Downloading {hf} into {}...\n   {shown}", dir.display());
         let status = cmd
             .status()
