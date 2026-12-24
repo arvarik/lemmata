@@ -261,7 +261,7 @@ lemmata classify -c hf:vllm-sr/d3-edge --trust-remote-code --file data/customer_
 - The first start needs `uv` and the network, and installs PyTorch (about 7 GB with CUDA). Later starts are offline. `--device auto` takes the first NVIDIA GPU, else the CPU.
 - lemmata runs only the commit that `lemmata models download` recorded. At each start it checks the hashes of its code and configs, and of weights that are newer than that record.
 - An input that is too long is an error for that item, and never a cut text.
-- vega-U reads its input with a second model, so download `hf:Qwen/Qwen3.5-0.8B` too. Its answers have `abstained` when the model itself did not decide, and `unbound` when the input is unlike its calibration data.
+- vega-U reads its input with a second model, so download `hf:Qwen/Qwen3.5-0.8B` too. In its answers, `abstained` says whether the model itself did not decide, and `unbound` whether the input is unlike its calibration data.
 
 #### Models on a server
 
@@ -496,6 +496,26 @@ lemmata defer fit \
 lemmata defer run -c typed-decisions --file data/customer_support.jsonl --schema schema/questions.json --policy runs/policy.json
 ```
 
+#### A model that abstains (`allow_abstain`)
+`defer` judges the answers from outside. With `"allow_abstain": true` on a choice, the model itself can say that it cannot decide:
+
+```json
+{
+  "department": {
+    "type": "choice",
+    "instructions": "Which department answers this ticket?",
+    "criteria": {"billing": "invoices and refunds", "technical": "bugs and outages"},
+    "allow_abstain": true
+  }
+}
+```
+
+The choice gets one more option, `abstain`, unless it has an option of that name with a text of your own. To train it, label the rows that no other option fits with `abstain`. An answer then has `abstain_prob`, and `abstained` says whether the model picked the option. A score or a yes/no question gets no such option, so the flag works there only with a model that has an abstain signal of its own: vega-U, or a server that sends `abstain`. Without either, an answer has no `abstained`, and no command shows an abstain rate, because such a model cannot say that it would rather not decide.
+
+`eval` adds the abstain rate, the accuracy of the decided answers, and the overall selective risk, which is the share of all answers that are decided and wrong. The risk-coverage curve and its area are about the decided answers. `compare --paired` measures both models on the same answers, so its area counts an abstention as any other answer.
+
+An item with an abstention goes to System 2 before the threshold, however sure the model is, and `classify --escalate-only` lists it. `defer fit` and `defer run` report four numbers that do not mix the two: the coverage (the share of the items that System 1 keeps), the abstain rate, the deferral rate (the share that the threshold defers), and the accuracy of the kept items. The first three add up to 100%.
+
 ### Items that Do Not Belong (`lemmata ood`)
 `ood fit` fits an out-of-distribution profile on in-distribution items, from two signals: the free energy of one question's logits, and the Mahalanobis distance between the item's embedding from the frozen encoder and the nearest class centroid (the labels of that question name the classes, and an unlabelled item joins the class that the model picks). An item's score is the larger of the two z-scores. One threshold comes from 20 cross-fitting folds, so that new in-distribution items are flagged at the rate `--fpr` (default 0.05). That is an average: one profile from 100 items can flag 2% to 9%. It needs at least 19 items for 0.05, and 99 for 0.01. Rows with the same `leakage_group_id`, such as three wordings of one case, count as one item, here and in `conformal fit`, so the rate holds for new cases. A low rate of false alarms does not mean that all foreign text is found: text on a near topic can pass, so score some of your own foreign examples before you rely on it. The profile records the model, and `ood score` refuses another model's profile, because both signals depend on the model.
 
@@ -505,7 +525,7 @@ lemmata ood score --profile runs/ood.json -f data/customer_support.jsonl
 ```
 
 ### Label Taxonomies (`lemmata taxonomy`)
-Classifies against a label taxonomy: a coarse question first, then a finer question inside the chosen branch, down to 10 levels. At each level the router follows the top `--beam` options (default 2) and scores each path as the product of its probabilities, so a near miss at the coarse level can still reach the right leaf. The best path wins, and the item escalates when that path's probability is below `--path-threshold` (default 0.5).
+Classifies against a label taxonomy: a coarse question first, then a finer question inside the chosen branch, down to 10 levels. At each level the router follows the top `--beam` options (default 2) and ranks each path by the product of its probabilities, so a near miss at the coarse level can still reach the right leaf. The item escalates when the score of the best path is below `--path-threshold` (default 0.5). The score is the geometric mean of the probabilities on the path, so that a deep path does not escalate for its length alone. `--raw-path-product` compares the product.
 
 ```bash
 # Print the taxonomy as a tree with its token budgets, and check them
@@ -516,6 +536,23 @@ lemmata taxonomy validate --schema schema/banking_hierarchy.json
 lemmata taxonomy run --schema schema/banking_hierarchy.json --file data/banking_tickets.jsonl --beam 2 --path-threshold 0.50
 lemmata taxonomy bench --schema schema/banking_hierarchy.json --file data/banking_tickets.jsonl
 ```
+
+#### Train and measure a taxonomy
+A label is a path, `"label": "cards/lost_or_stolen"`, or one label per level, `"ground_truth": {"coarse": "cards", "fine": "lost_or_stolen"}`. The levels below `fine` are `level_2`, `level_3`, and so on:
+
+```bash
+lemmata dataset split --file data/banking.jsonl --schema schema/banking_hierarchy.json --out-dir splits
+lemmata finetune run --split-dir splits --schema schema/banking_hierarchy.json -c english --out runs/banking
+lemmata taxonomy eval --schema schema/banking_hierarchy.json --file splits/test.jsonl -c english --adapter runs/banking/artifacts
+```
+
+`taxonomy eval` prints hierarchical precision, recall, and F1, the share of whole paths that are right, and the accuracy at each depth. Hierarchical F1 gives a part of the credit to a path that is right at the top and wrong below: it compares all labels on the predicted path with all labels on the gold path.
+
+Every `--schema` takes a taxonomy file, except the one of `schema optimize`. Each node is then a question of its own: `coarse` is the first one, and every other one has the name of its path, such as `cards`. A row has a label only for the nodes on its path. A column called `cards` holds the labels of that node when one of its values is an option there. Otherwise it can be a number of cards, so the model reads it as input, and a warning names it. `dataset import` writes these labels, `dataset split` keeps the leaves in proportion (a leaf with too few rows follows its branch), `dataset verify` expects no label on the other nodes, and `dataset doctor` reports a label that is no path through the tree.
+
+`finetune run` trains a taxonomy in the same way: a row trains the questions on its path, and no other one. The labels of a row share its weight, so a deep path does not count more than a shallow one. `--taxonomy-depth-weights 2,1` sets the weight of a label at each depth instead, here twice the weight for the first question, where a mistake costs the whole path. Axolotl and NeMo AutoModel have no such weights and count every label in full.
+
+Each question of a taxonomy can have [`allow_abstain`](#a-model-that-abstains-allow_abstain). A path that ends in `abstain` is escalated at any score, and counts only the labels above it. `defer`, `teacher select`, and `classify --escalate-only` look only at the nodes on the path of an item. It does not reach the others, so an unsure answer there says nothing about it.
 
 ### Schemas (`lemmata schema`)
 `infer` writes a schema from labelled data in any format that `dataset import` reads: the questions, and a description of each option from the words of its texts. `validate` checks that the options fit the head token budget of a checkpoint (192 tokens for `english`, 256 for `multilingual`). `optimize` drops the least useful clauses of long descriptions until the instructions and all options of a question fit into that budget. It counts with the tokenizer of the model, so the model must be downloaded:
@@ -790,7 +827,7 @@ Each successful `finetune run`, `probe fit`, `probe refresh`, `ensemble --fit-we
 
 Costs use `--gpu-hourly-usd` (env `LEMMATA_GPU_HOURLY_USD`, default $0.805, an AWS g6.xlarge on demand):
 - System 1 per 1k items: `avg_latency_secs * gpu_hourly / 3600 * 1000` (20 ms an item on the L4: $0.0045).
-- System 2 per 1k items: `deferral_rate * 1000 * cost_per_call` (`defer fit --system2-cost`).
+- System 2 per 1k items: `(1 - coverage) * 1000 * cost_per_call` (`defer fit --system2-cost`). It reads the deferred items, and those on which the model abstained.
 - Per 1k correct: `(S1 + S2) / (coverage * kept_accuracy + (1 - coverage) * system2_accuracy)`.
 - Training: `wall_secs / 3600 * gpu_hourly`.
 
@@ -828,7 +865,7 @@ Fields that you can add to `climb.json`:
 | `"seeds": [1, 2, 3]` in a stage | Trains each fine-tune once per seed, and ranks it by the mean. The champion is the best seed that keeps the constraints itself. |
 | `"schemas": ["b.json"]` in a stage | Runs the stage's models again with the words of `b.json`, which asks the same questions with the same options. One candidate can have its own `"schema"`. |
 
-The best of many runs looks good by luck alone. So `climb run` ends with a paired test of the champion against the best stock model, and multiplies its p-value by the number of models that were ranked on the same rows (Bonferroni's correction). A fine-tune also picks its best checkpoint on val, so its score there is a little better than on new data. With `confirm_fraction`, the test uses the held-out rows, which did neither, and the number is that of all models that they may ever have judged, also under another `confirm_fraction`. Where the gold labels are sets, stock models are asked for sets too. Pass `--multi-label` when you serve one.
+The best of many runs looks good by luck alone. So `climb run` ends with a paired test of the champion against the best stock model, and multiplies its p-value by the number of models that were ranked on the same rows (Bonferroni's correction). A fine-tune also picks its best checkpoint on val, so its score there is a little better than on new data. With `confirm_fraction`, the test uses the held-out rows, which did neither, and the number is that of all models that they may ever have judged, also under another `confirm_fraction`. Where at least half of the gold labels of val are sets, or the plan uses `micro_f1`, the climb asks its stock models for sets too. Pass `--multi-label` when you serve one.
 
 Each run keeps its answers in `runs/climb/preds`, so `diff` and the comparisons do not run the model again. Every run is scored on test with the `--max-len` that ranked it. New weights of an `eval` candidate, or of the checkpoint under its adapter, are another model: `--resume` scores them as a new trial. One `climb run` at a time works in a directory.
 
@@ -847,7 +884,7 @@ lemmata climb run --provider aws --max-parallel 4 --budget-usd 20 --max-hours 3
 - When a climb was killed, a machine may still train. `climb run` without `--provider` then refuses to train the same run here, and names the job and the `lemmata provider aws kill` command.
 
 ### Teacher LLM Labelling (`lemmata teacher`)
-`teacher select` queues the unlabeled items System 1 is least sure of. An item is flagged when its deferral risk `1 − min_q max_c p_c` passes the `--policy` threshold (0.45 without one), its prediction set holds more than one label or none (`--conformal`, a profile of `conformal fit`), the `--ensemble` models disagree (mutual information above 0.15 nats), or the `--ood` profile calls it out of distribution (a profile fitted with another model than `-c` is refused, as in `ood score`). Items with more flags come first, then higher risk, then pool order. A near-duplicate (MinHash Jaccard at or above `--near-dup-threshold`, 0.85) of a higher-ranked item is dropped, and `--max-queries` caps the queue. With `--only-flagged`, items without a flag never fill the queue up to that number. `--exclude <queue.jsonl>` (repeat it for several) leaves out the items of earlier queues, and `--probe <bundle.json>` scores with a probe bundle. Each queue line carries `system1_priors` and `escalation_reasons`.
+`teacher select` queues the unlabeled items System 1 is least sure of. An item is flagged when the model [abstains](#a-model-that-abstains-allow_abstain) on it, its deferral risk `1 − min_q max_c p_c` passes the `--policy` threshold (0.45 without one), its prediction set holds more than one label or none (`--conformal`, a profile of `conformal fit`), the `--ensemble` models disagree (mutual information above 0.15 nats), or the `--ood` profile calls it out of distribution (a profile fitted with another model than `-c` is refused, as in `ood score`). Items with more flags come first, then higher risk, then pool order. A near-duplicate (MinHash Jaccard at or above `--near-dup-threshold`, 0.85) of a higher-ranked item is dropped, and `--max-queries` caps the queue. With `--only-flagged`, items without a flag never fill the queue up to that number. `--exclude <queue.jsonl>` (repeat it for several) leaves out the items of earlier queues, and `--probe <bundle.json>` scores with a probe bundle. Each queue line carries `system1_priors` and `escalation_reasons`.
 
 `teacher label` speaks one JSONL protocol: queue lines `{"id", "state", "schema", "system1_priors", "escalation_reasons"}` go to the teacher's stdin, and answer lines `{"id", "ground_truth": {question: option}, "teacher_probs"?: {question: {option: p}}, "teacher_confidence"?: {question: c}, "rationale"?, "cost_usd", "input_tokens"?, "output_tokens"?, "latency_ms"?}` come back on its stdout. An answer line can also be `{"id", "error"}` (no valid answer this time) or `{"id", "terminal_error"}` (no try can answer the item), each with its cost. A line with a null id only reports a cost. With `"lost_reply": true`, it is the most that a request can cost whose reply never came.
 - `--teacher-cmd "<cmd>"` runs any program with `sh -c`. Under `--max-teacher-usd` each of its answer lines needs a `cost_usd` (0 if it was free): the first line without one stops the run, since the budget could not hold.

@@ -530,12 +530,32 @@ fn a_run_belongs_to_the_weights_of_its_base() {
     assert_eq!(runs(2.0, false), 4, "and scored once");
 }
 
-/// Where the gold labels are sets, a stock model is asked for sets too. Asked for one label, it
-/// would lose to a fine-tune that serves sets by the form of its answers. Here both answer the same.
+/// What `-c` takes for a fine-tune on the rows of train that serves sets of labels.
+fn trained_for_sets(dir: &Path) -> String {
+    let tuned = trained_on(dir, "tuned", "train");
+    let manifest = dir.join("tuned/training_manifest.json");
+    let mut trained: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    trained["hyperparameters"] = json!({"multi_label": true});
+    std::fs::write(&manifest, trained.to_string()).unwrap();
+    tuned
+}
+
+/// Where at least half of the gold labels are sets, a stock model is asked for sets too. Asked for
+/// one label, it would lose to a fine-tune that serves sets by the form of its answers. Here both
+/// answer the same. Where fewer are sets, one label is right more often.
 #[test]
 fn a_stock_model_is_asked_for_sets_when_the_gold_labels_are_sets() {
+    // How many of 30 rows have one label, and how many the fine-tune and the stock model get right.
     // Without a row of one label in cal, a fit for one label has nothing to fit on.
-    for single in [0, 2] {
+    let cases = [
+        (0, [30, 30]),
+        (2, [28, 28]),
+        (14, [16, 16]),
+        (15, [15, 15]),
+        (28, [2, 28]),
+    ];
+    for (single, right) in cases {
+        let sets = single <= 15;
         let dir = teams(&format!("label_sets_{single}"), &[]);
         for split in ["train", "val", "cal", "test"] {
             let mut text = String::new();
@@ -551,47 +571,75 @@ fn a_stock_model_is_asked_for_sets_when_the_gold_labels_are_sets() {
             }
             std::fs::write(dir.join(format!("splits/{split}.jsonl")), text).unwrap();
         }
-        let tuned = trained_on(&dir, "tuned", "train");
-        let manifest = dir.join("tuned/training_manifest.json");
-        let mut trained: Value =
-            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
-        trained["hyperparameters"] = json!({"multi_label": true});
-        std::fs::write(&manifest, trained.to_string()).unwrap();
+        let tuned = trained_for_sets(&dir);
 
         let candidates = [eval("tuned", &tuned), eval("stock", "eurobert")];
         let stages = json!([{"name": "b", "candidates": candidates}]);
-        plan(&dir, json!({}), stages);
+        plan(&dir, json!({}), stages.clone());
         let out = ok(&run(&dir, &["climb", "run"]));
-        assert!(closing(&out).contains("statistically tied"), "{out}");
-        let right = f64::from(30 - single) / 30.0;
+        assert_eq!(out.contains("stock model is asked for sets"), sets, "{out}");
+        assert!(
+            !sets || closing(&out).contains("statistically tied"),
+            "{out}"
+        );
         // A report has 4 decimals.
-        let is_right = |accuracy: &Value| (accuracy.as_f64().unwrap() - right).abs() < 1e-4;
+        let is_right = |accuracy: &Value, right: i32| {
+            (accuracy.as_f64().unwrap() - f64::from(right) / 30.0).abs() < 1e-4
+        };
         let runs = ledger(&dir);
-        for r in &runs {
-            assert!(is_right(&r["metrics"]["accuracy"]), "{r}");
+        for (r, right) in runs.iter().zip(right) {
+            assert!(is_right(&r["metrics"]["accuracy"], right), "{r}");
         }
-        let [tuned, stock] = [id(&runs[0]), id(&runs[1])];
-        let diff = ["climb", "diff", stock, tuned, "--format", "json"];
-        let test = "climb finalize --test splits/test.jsonl --format json";
+        let [run_id, stock] = [id(&runs[0]), id(&runs[1])];
+        let diff = ["climb", "diff", stock, run_id, "--format", "json"];
+        let test = "climb finalize --force --test splits/test.jsonl --format json";
         let mut finalize: Vec<&str> = test.split(' ').collect();
-        finalize.extend(["--run", tuned, "--baseline", stock]);
-        for (args, of) in [
-            (&diff[..], "/diff/primary/accuracy"),
-            (&finalize, "/primary/accuracy"),
-        ] {
+        finalize.extend(["--run", run_id, "--baseline", stock]);
+        let compare =
+            "compare --paired --base eurobert -f splits/val.jsonl -s schema.json --json -k";
+        let mut compare: Vec<&str> = compare.split(' ').collect();
+        compare.push(&tuned);
+        let is_as_ranked = |args: &[&str], of: &str| {
             let report = stdout_json(&run(&dir, args));
             let accuracy = report.pointer(of).unwrap();
-            assert!(is_right(&accuracy["base"]), "{accuracy}");
-            assert!(is_right(&accuracy["candidate"]), "{accuracy}");
+            assert!(
+                is_right(&accuracy["base"], right[1]),
+                "{args:?}: {accuracy}"
+            );
+            assert!(
+                is_right(&accuracy["candidate"], right[0]),
+                "{args:?}: {accuracy}"
+            );
+        };
+        is_as_ranked(&diff, "/diff/primary/accuracy");
+        is_as_ranked(&finalize, "/primary/accuracy");
+        is_as_ranked(&compare, "/primary/accuracy");
+
+        if !sets {
+            // An answer of one label has a micro-F1 only on the rows of sets. So a plan that uses it
+            // asks for sets, and scores the stock model again. The first run keeps its form.
+            plan(&dir, json!({"objective": "micro_f1"}), stages);
+            let out = ok(&run(&dir, &["climb", "run", "--resume"]));
+            assert!(closing(&out).contains("statistically tied"), "{out}");
+            let runs = ledger(&dir);
+            let runs: Vec<&Value> = runs.iter().filter(|r| r["kind"] == "climb").collect();
+            assert_eq!(runs.len(), 3, "{runs:?}");
+            assert!(
+                is_right(&runs[2]["metrics"]["accuracy"], right[0]),
+                "{}",
+                runs[2]
+            );
+            is_as_ranked(&finalize, "/primary/accuracy");
         }
 
-        // An ensemble file cannot ask its stock models for sets.
-        let candidates = [eval("stock", "eurobert"), eval("other", "deberta-v3")];
+        // An ensemble file cannot ask a model for sets.
+        let one_label = trained_on(&dir, "one_label", "train");
+        let candidates = [eval("stock", "eurobert"), eval("one", &one_label)];
         let stages = json!([{"name": "b", "candidates": candidates},
             {"name": "e", "ensemble_top_k": 2}]);
         plan(&dir, json!({"ledger": "runs/stock.jsonl"}), stages);
         let out = ok(&run(&dir, &["climb", "run"]));
-        assert!(out.contains("no ensemble to pool"), "{out}");
+        assert_eq!(out.contains("no ensemble to pool"), sets, "{out}");
 
         let init = "climb init --split-dir splits --schema schema.json --out new.json --candidate";
         let mut init: Vec<&str> = init.split(' ').collect();
@@ -601,6 +649,73 @@ fn a_stock_model_is_asked_for_sets_when_the_gold_labels_are_sets() {
             serde_json::from_slice(&std::fs::read(dir.join("new.json")).unwrap()).unwrap();
         let tuned = &new["stages"][1]["candidates"][0]["finetune"];
         assert_eq!(tuned["multi_label"], true, "{new}");
+    }
+}
+
+/// Where nearly every gold label is one label, a stock model is asked for one, by each command, and
+/// also against a fine-tune that serves sets. Asked for sets, it would be wrong on all those rows.
+#[test]
+fn an_odd_gold_label_does_not_change_how_a_stock_model_is_asked() {
+    for odd in [0, 1] {
+        let dir = teams(&format!("odd_label_{odd}"), &[]);
+        // In test they are more than 1 in 20. The climb asks as it did on val.
+        let odd_in_test = 2 * odd;
+        for (split, odd) in [
+            ("train", odd),
+            ("val", odd),
+            ("cal", odd),
+            ("test", odd_in_test),
+        ] {
+            let mut text = String::new();
+            for i in 0..30 {
+                let (id, state) = (format!("{split}_{i}"), format!("apple {split} {i}"));
+                let gold = if i < odd { json!([]) } else { json!("north") };
+                let row = json!({"id": id, "text": state, "ground_truth": {"team": gold}});
+                text += &format!("{row}\n");
+            }
+            std::fs::write(dir.join(format!("splits/{split}.jsonl")), text).unwrap();
+        }
+        let tuned = trained_for_sets(&dir);
+        let candidates = [eval("tuned", &tuned), eval("stock", "eurobert")];
+        plan(
+            &dir,
+            json!({}),
+            json!([{"name": "b", "candidates": candidates}]),
+        );
+        ok(&run(&dir, &["climb", "run"]));
+        let runs = ledger(&dir);
+        let is_right = |accuracy: &Value, odd: i32| {
+            // A report has 4 decimals.
+            (accuracy.as_f64().unwrap() - f64::from(30 - odd) / 30.0).abs() < 1e-4
+        };
+        assert!(
+            is_right(&runs[1]["metrics"]["accuracy"], odd),
+            "{}",
+            runs[1]
+        );
+
+        let compare =
+            "compare --paired --base eurobert -f splits/val.jsonl -s schema.json --json -k";
+        let mut compare: Vec<&str> = compare.split(' ').collect();
+        compare.push(&tuned);
+        let finalize = "climb finalize --test splits/test.jsonl --format json --run";
+        let mut finalize: Vec<&str> = finalize.split(' ').collect();
+        finalize.extend([id(&runs[0]), "--baseline", id(&runs[1])]);
+        for (args, odd) in [(compare, odd), (finalize, odd_in_test)] {
+            let report = stdout_json(&run(&dir, &args));
+            let accuracy = &report["primary"]["accuracy"];
+            assert!(is_right(&accuracy["base"], odd), "{args:?}: {accuracy}");
+        }
+
+        let init = "climb init --split-dir splits --schema schema.json --out new.json --candidate";
+        let mut init: Vec<&str> = init.split(' ').collect();
+        init.push("english");
+        ok(&run(&dir, &init));
+        let new = std::fs::read_to_string(dir.join("new.json")).unwrap();
+        assert!(
+            new.contains("finetune") && !new.contains("multi_label"),
+            "{new}"
+        );
     }
 }
 

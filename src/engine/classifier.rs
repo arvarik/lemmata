@@ -941,6 +941,9 @@ impl LayaClassifier {
                     );
                 }
             }
+            if let Some(answer) = answers.get_mut(qid) {
+                q.note_abstention(answer);
+            }
         }
 
         let elapsed = start.elapsed();
@@ -1058,11 +1061,13 @@ impl LayaClassifier {
                 let scored = remote_scores(&reply);
                 let mut result =
                     self.finish(plan, &item.evidence_units, questions, scored, start)?;
-                // The server would rather not decide these, so its best guess goes to a person.
-                for id in &reply.abstained {
+                for (id, &abstains) in &reply.abstained {
                     if let Some(answer) = result.answers.get_mut(id) {
-                        answer.abstained = true;
-                        answer.act_probability = Some(1.0);
+                        answer.abstained = Some(abstains || answer.abstained == Some(true));
+                        if abstains {
+                            // Its best guess goes to a person.
+                            answer.act_probability = Some(1.0);
+                        }
                     }
                 }
                 Ok((item.id.clone(), result))

@@ -37,6 +37,11 @@ fn a_run_survives_a_kill_a_small_gpu_and_nan() {
 }
 
 #[test]
+fn a_label_of_a_taxonomy_counts_by_the_weight_of_its_node() {
+    self_test("--self-test-taxonomy", "Taxonomy self-test OK");
+}
+
+#[test]
 fn no_python_code_from_the_folder_of_a_base_runs() {
     self_test("--self-test-foreign-code", "Foreign-code self-test OK");
 }

@@ -557,6 +557,11 @@ fn every_family_answers_and_survives_bad_items() {
         ),
     );
     questions.insert("leaves".into(), Question::new_noul("Will they leave?"));
+    // A node of a taxonomy, whose last option is the one to abstain.
+    let node = json!({"type": "choice", "instructions": "Which card?",
+        "criteria": ["stolen", "lost"], "allow_abstain": true});
+    let node = serde_json::from_value(node).unwrap();
+    questions.insert("cards/debit".into(), node);
     let long = "word ".repeat(1000);
     let states = [
         json!("I was charged twice."),
@@ -629,10 +634,19 @@ fn every_family_answers_and_survives_bad_items() {
         assert_eq!(a.probabilities["sales"], 0.3333);
         assert_eq!(first.answers["anger"].score, Some(1.3333));
         assert_eq!(first.answers["leaves"].noul, Some(0.6667));
-        // The stub of vega-U abstains from each answer, and says that none is unbound.
+        // The stub of vega-U abstains from each answer, and says that none is unbound. The others
+        // abstain only by the option.
         let vega = family == "vega";
-        for answer in first.answers.values() {
-            assert_eq!(answer.abstained, vega, "{repo}");
+        for (id, answer) in &first.answers {
+            let picked = id == "cards/debit";
+            assert_eq!(answer.abstain_prob, picked.then_some(0.5), "{repo}: {id}");
+            let said = json!(answer)["abstained"].clone();
+            let want = if picked || vega {
+                json!(true)
+            } else {
+                Value::Null
+            };
+            assert_eq!(said, want, "{repo}: {id}");
             assert_eq!(answer.unbound, vega.then_some(false), "{repo}");
         }
 
@@ -910,11 +924,14 @@ fn the_cli_runs_a_worker_only_with_the_flag() {
         assert!(!ok && out.contains("cannot apply to"), "{setting:?}: {out}");
     }
     // A command that reads the model itself cannot use this one.
-    let (ok, out) = lemmata(&fx, &["explain", "I was charged twice."]);
-    assert!(
-        !ok && out.contains("This command cannot use the model"),
-        "{out}"
-    );
+    let tree = "schema/banking_hierarchy.json";
+    for command in [&["explain"][..], &["taxonomy", "run", "-s", tree, "-t"]] {
+        let (ok, out) = lemmata(&fx, &[command, &["I was charged twice."]].concat());
+        assert!(
+            !ok && out.contains("This command cannot use the model"),
+            "{command:?}: {out}"
+        );
+    }
 }
 
 /// `./models` is part of the current folder, so whoever made that folder chose what is in it.

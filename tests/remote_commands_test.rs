@@ -158,16 +158,29 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
                 let yes = if text.contains("now") { 0.9 } else { 0.25 };
                 let abstain = text.contains("hard") && body["model"] != "a";
                 let answer = match q["type"].as_str().unwrap() {
+                    // Model `silent` never says whether it would rather not decide.
+                    "noul" if body["model"] == "silent" => json!({"type": "noul", "noul": yes}),
                     "noul" => json!({"type": "noul", "noul": yes, "abstain": abstain}),
                     _ => {
+                        let options = q["criteria"].as_object().unwrap();
+                        let named = options.keys().find(|o| text.contains(o.as_str()));
                         // Model `b` is right less often.
                         let wrong = body["model"] == "b" && text.contains("hard");
-                        let best = if wrong { "sales" } else { team(text) };
-                        let p = |t: &str| if t == best { 0.7 } else { 0.15 };
-                        let options = q["criteria"].as_object().unwrap().keys();
+                        let best = if wrong {
+                            "sales"
+                        } else {
+                            named.map_or("abstain", |o| o)
+                        };
+                        let rest = 0.3 / (options.len() - 1) as f64;
+                        let p = |t: &str| if t == best { 0.7 } else { rest };
                         let p: serde_json::Map<String, Value> =
-                            options.map(|t| (t.clone(), json!(p(t)))).collect();
-                        json!({"type": "choice", "choice": best, "probabilities": p})
+                            options.keys().map(|t| (t.clone(), json!(p(t)))).collect();
+                        let mut answer =
+                            json!({"type": "choice", "choice": best, "probabilities": p});
+                        if text.contains("unsure") {
+                            answer["abstain"] = json!(true);
+                        }
+                        answer
                     }
                 };
                 (id.clone(), answer)
@@ -253,6 +266,84 @@ fn classify_keeps_the_probabilities_of_the_server_and_names_it() {
         .unwrap();
     let want = 0.7f64.sqrt() / (0.7f64.sqrt() + 2.0 * 0.15f64.sqrt());
     assert!((p - want).abs() < 1e-4, "{p}, and not {want}");
+}
+
+/// A taxonomy asks the server one question per node. The server abstains there by the option
+/// `abstain`, or by a flag of its own, and both send the item to a person.
+#[test]
+fn a_server_answers_the_nodes_of_a_taxonomy_and_abstains_there() {
+    let w = World::new("taxonomy", &[]);
+    let node = |options: Value| json!({"type": "choice", "instructions": "Which?", "criteria": options, "allow_abstain": true});
+    let tree = json!({
+        "coarse": node(json!(["billing", "tech"])),
+        "branches": {"billing": node(json!(["refund", "invoice"]))},
+    });
+    std::fs::write(w.dir.join("tree.json"), tree.to_string()).unwrap();
+    let rows = [
+        ("billing refund", "billing/refund"),
+        ("tech", "tech"),
+        ("billing", "billing/abstain"),
+        ("hello", "abstain"),
+        ("unsure billing invoice", "billing/invoice"),
+    ];
+    let lines = rows.map(|(text, label)| json!({"text": text, "label": label}).to_string() + "\n");
+    std::fs::write(w.dir.join("rows.jsonl"), lines.concat()).unwrap();
+
+    let from = "-s tree.json -f rows.jsonl -c @|m --path-threshold 0";
+    let (out, _) = w.ok(&format!("taxonomy run {from} --format jsonl"));
+    let routed: Vec<Value> = out
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let paths = routed.iter().map(|r| {
+        let path = r["path"].as_array().unwrap().iter();
+        path.map(|l| l.as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("/")
+    });
+    assert!(paths.eq(rows.map(|(_, label)| label)), "{out}");
+    let escalated: Vec<_> = routed.iter().map(|r| r["escalated"] == true).collect();
+    assert_eq!(escalated, [false, false, true, true, true], "{out}");
+
+    let (out, _) = w.ok(&format!("taxonomy eval {from} --json"));
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["abstain_rate"], 0.6);
+    assert_eq!(report["taxonomy"]["hierarchical_f1"], 1.0);
+    // The same nodes as ordinary questions.
+    let (out, _) = w.ok("defer run -s tree.json -f rows.jsonl -c @|m --risk-threshold 1");
+    let kept = out.matches("System 1").count();
+    assert_eq!(kept, 2, "{out}");
+}
+
+/// A server that does not send `abstain` does not look like a model that always decides.
+#[test]
+fn a_server_without_an_abstain_signal_has_no_abstain_rate() {
+    let w = World::new("silent", &TEXTS);
+    let schema = json!({
+        "urgent": {"type": "noul", "instructions": "Is it urgent?", "allow_abstain": true}
+    });
+    std::fs::write(w.dir.join("schema.json"), schema.to_string()).unwrap();
+    let mut seen = Vec::new();
+    for model in ["silent", "a", "m"] {
+        let (out, _) = w.ok(&format!("eval {LABELLED} -c @|{model} --json"));
+        let report: Value = serde_json::from_str(&out).unwrap();
+        let (out, _) = w.ok(&format!("{CLASSIFY} -c @|{model}"));
+        let rows: Value = serde_json::from_str(&out).unwrap();
+        let defer = format!("defer run {LABELLED} --risk-threshold 1 -c @|{model}");
+        let (_, said) = w.ok(&defer);
+        seen.push((
+            report["abstain_rate"].clone(),
+            rows[0][1]["answers"]["urgent"]["abstained"].clone(),
+            said.contains("The model abstained on"),
+        ));
+    }
+    let (none, no) = (Value::Null, json!(false));
+    let want = [
+        (none.clone(), none, false),
+        (json!(0.0), no.clone(), true),
+        (json!(0.25), no, true),
+    ];
+    assert_eq!(seen, want);
 }
 
 #[test]

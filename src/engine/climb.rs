@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 
 use crate::cli::FinetuneRunArgs;
 use crate::engine::cascade::CascadeRouter;
+use crate::engine::classifier::ClassifierConfig;
 use crate::engine::consensus::{ConsensusEngine, EnsembleFit};
 use crate::engine::dataset::{
     DatasetVerifier, DatasetVerifyConfig, TrainedInputsFilter, compute_item_set_digest,
@@ -27,6 +28,7 @@ use crate::engine::eval::{EvalOptions, cluster_key};
 use crate::engine::ledger::{
     self, Constraint, LedgerCascade, LedgerMetrics, LedgerRecord, LedgerTraining, Metric, Rates,
 };
+use crate::engine::metrics::{SETS_FOR_FINETUNE, has_label_sets};
 use crate::engine::paired_eval::{
     ExperimentParticipant, PairedExperimentConfig, PairedExperimentReport, PairedExperimentRunner,
 };
@@ -629,7 +631,14 @@ pub fn init(o: &InitOptions) -> Result<String> {
     )?
     .tokenizer
     .state_tokens_p95;
-    let label_sets = bench::has_label_sets(&train["train"], &questions);
+    // As in `climb run`, val decides whether the models give sets.
+    let val = o.split_dir.join("val.jsonl");
+    let label_sets = val.exists()
+        && has_label_sets(
+            &read_dataset_items(&val, &questions)?,
+            &questions,
+            SETS_FOR_FINETUNE,
+        );
     let gpu = crate::gpu::gpus().into_iter().next();
     let batch = gpu
         .as_ref()
@@ -681,7 +690,7 @@ pub fn init(o: &InitOptions) -> Result<String> {
         gpu.as_ref().map_or("the CPU", |g| g.name.as_str())
     );
     if label_sets {
-        summary += ". The gold labels are sets, so each fine-tune learns sets (multi_label)";
+        summary += ". At least 1 in 20 gold labels of val is a set, so each fine-tune learns sets (multi_label)";
     }
     let mut plan = ClimbPlan {
         version: PLAN_VERSION,
@@ -860,7 +869,7 @@ pub fn run(opts: &RunOptions) -> Result<ClimbOutcome> {
             .any(|c| c.eval.as_deref().is_some_and(is_stock))
     {
         println!(
-            "ℹ️  The gold labels of val are sets, so each stock model is asked for a set of labels. Pass --multi-label where you serve one"
+            "ℹ️  Each stock model is asked for sets, because at least half of the gold labels of val are sets, or the plan uses micro_f1. Pass --multi-label where you serve one"
         );
     }
     if listed.iter().any(|c| c.finetune.is_some()) {
@@ -1642,9 +1651,13 @@ fn ensemble_top_k(
         println!("ℹ️  Fewer than 2 models scored on val: no ensemble to pool");
         return Ok(None);
     }
-    if b.label_sets && top.iter().all(|r| is_stock(&r.model_spec)) {
+    let serves_sets = |r: &LedgerRecord| {
+        ModelSpec::resolve_in_file(&r.model_spec, &b.plan.ledger)
+            .is_ok_and(|spec| ClassifierConfig::with_model_spec(&spec).multi_label)
+    };
+    if b.label_sets && !top.iter().any(serves_sets) {
         println!(
-            "ℹ️  The gold labels are sets, and an ensemble file asks its stock models for one label: no ensemble to pool"
+            "ℹ️  The gold labels are sets, and an ensemble file cannot ask these models for sets: no ensemble to pool"
         );
         return Ok(None);
     }
@@ -1902,10 +1915,11 @@ pub fn finalize(
     let _settings = [as_scored(&target)?, as_scored(&base)?];
     let questions = b.questions_of(&target)?;
     let participant = |r: &LedgerRecord| -> Result<ExperimentParticipant> {
-        // In the words that it was ranked with.
+        // In the words, and the form, that it was ranked with.
         let own = b.questions_of(r)?;
         let model = b.classifier(r, &own)?;
-        let p = ExperimentParticipant::new(r.run_id.clone(), model).with_questions(own);
+        let p = ExperimentParticipant::new(r.run_id.clone(), model);
+        let p = p.with_questions(own).as_configured();
         Ok(match &r.artifact_dir {
             Some(dir) => p.with_artifact_dir(dir),
             None => p,
@@ -2053,8 +2067,12 @@ mod tests {
         let mut in_sample = LedgerRecord::new("climb", "r_ensemble", "ensemble.json");
         in_sample.metrics.accuracy = Some(0.95);
         in_sample.config["weights_fit_on"] = json!("val");
+        // Another plan asked this one for sets. This plan asks for one label.
+        let mut other_form = LedgerRecord::new("climb", "r_sets", "english");
+        other_form.metrics.accuracy = Some(0.95);
+        other_form.config[SETTINGS] = json!({"label_sets": true});
         let real = finetune("real", "r_real", 0.80, 600.0, json!({}));
-        let records: Vec<LedgerRecord> = [smoke, measured_there, in_sample, real]
+        let records: Vec<LedgerRecord> = [smoke, measured_there, in_sample, other_form, real]
             .into_iter()
             .map(|mut r| {
                 r.split_sha256 = "val".into();

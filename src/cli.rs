@@ -1507,6 +1507,8 @@ pub enum TaxonomyCommands {
     Show(TaxonomyShowArgs),
     /// Validate token budgets across all coarse and fine hierarchical nodes
     Validate(TaxonomyValidateArgs),
+    /// Measure a labelled file: hierarchical F1, whole paths, and accuracy at each depth
+    Eval(TaxonomyEvalArgs),
     /// Benchmark hierarchical coarse vs fine latency and throughput
     Bench(TaxonomyBenchArgs),
 }
@@ -1529,9 +1531,14 @@ pub struct TaxonomyRunArgs {
     #[arg(short, long)]
     pub text: Option<String>,
 
-    /// Escalate an item when its best path probability is below this value
+    /// Escalate an item when the score of its best path is below this value. The score is the
+    /// geometric mean of the probabilities on the path
     #[arg(long, default_value_t = 0.50)]
     pub path_threshold: f64,
+
+    /// Score a path by the product of its probabilities, which falls with the depth of the path
+    #[arg(long)]
+    pub raw_path_product: bool,
 
     /// How many top options to follow at each level (1 is greedy top-down)
     #[arg(long, default_value_t = 2)]
@@ -1603,6 +1610,53 @@ pub struct TaxonomyValidateArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct TaxonomyEvalArgs {
+    /// Path to the taxonomy schema JSON file
+    #[arg(short, long)]
+    pub schema: PathBuf,
+
+    /// Labelled file. A label is a path (`cards/lost_or_stolen`), or one label per level
+    /// (`{"coarse": "cards", "fine": "lost_or_stolen"}`)
+    #[arg(short, long)]
+    pub file: PathBuf,
+
+    /// Escalate an item when the score of its best path is below this value. The score is the
+    /// geometric mean of the probabilities on the path
+    #[arg(long, default_value_t = 0.50)]
+    pub path_threshold: f64,
+
+    /// Score a path by the product of its probabilities, which falls with the depth of the path
+    #[arg(long)]
+    pub raw_path_product: bool,
+
+    /// How many top options to follow at each level (1 is greedy top-down)
+    #[arg(long, default_value_t = 2)]
+    pub beam: usize,
+
+    /// Print the evaluation as JSON instead of tables
+    #[arg(long)]
+    pub json: bool,
+
+    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert)
+    #[arg(
+        short,
+        long,
+        short_alias = 'm',
+        visible_alias = "model",
+        default_value = "english"
+    )]
+    pub checkpoint: String,
+
+    /// Path to a fine-tuned PEFT adapter directory folded at load time
+    #[arg(long, value_name = "DIR")]
+    pub adapter: Option<PathBuf>,
+
+    /// Evaluate even when the data overlaps with the adapter's training data
+    #[arg(long)]
+    pub allow_leakage: bool,
+}
+
+#[derive(Args, Debug)]
 pub struct TaxonomyBenchArgs {
     /// Path to the taxonomy schema JSON file
     #[arg(short, long)]
@@ -1620,9 +1674,14 @@ pub struct TaxonomyBenchArgs {
     #[arg(short, long, default_value_t = 20)]
     pub iterations: usize,
 
-    /// Escalate an item when its best path probability is below this value
+    /// Escalate an item when the score of its best path is below this value. The score is the
+    /// geometric mean of the probabilities on the path
     #[arg(long, default_value_t = 0.50)]
     pub path_threshold: f64,
+
+    /// Score a path by the product of its probabilities, which falls with the depth of the path
+    #[arg(long)]
+    pub raw_path_product: bool,
 
     /// How many top options to follow at each level (1 is greedy top-down)
     #[arg(long, default_value_t = 2)]
@@ -2576,6 +2635,12 @@ pub struct FinetunePrepareArgs {
     #[arg(long, default_value_t = 0.7)]
     pub teacher_weight: f64,
 
+    /// With a taxonomy as the schema: the loss weight of a label at each depth, the first question
+    /// first (`2,1`; the last number holds for every deeper label). Without it, the labels of a row
+    /// share a weight of 1, so that a deep path does not count more than a shallow one
+    #[arg(long, value_name = "W,...", value_delimiter = ',')]
+    pub taxonomy_depth_weights: Vec<f64>,
+
     /// Fine-tuning adaptation strategy: `lora` (rsLoRA), `dora`, or `full`
     #[arg(long, default_value = "lora")]
     pub method: String,
@@ -3038,7 +3103,8 @@ pub struct ExperimentArgs {
     pub hypothesis_template: Option<String>,
 
     /// Enable multi-label sigmoid scoring for both models (on by itself for a model that was
-    /// fine-tuned multi-label, and for a stock base that it is compared with)
+    /// fine-tuned multi-label, and for a stock model against it when at least half of the gold
+    /// labels are sets)
     #[arg(long)]
     pub multi_label: bool,
 

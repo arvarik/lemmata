@@ -353,6 +353,10 @@ fn accuracy_table(title: String, groups: &[(&str, &Metrics)]) -> Section {
             number(m.exact_match),
             number(m.soft_accuracy),
             number(m.score_mae),
+            number(m.abstain_rate),
+            number(m.decided_accuracy),
+            number(m.overall_selective_risk),
+            number(m.unbound_rate),
         ]
     };
     let header = [
@@ -366,11 +370,19 @@ fn accuracy_table(title: String, groups: &[(&str, &Metrics)]) -> Section {
         "Exact match",
         "Soft accuracy",
         "Score MAE",
+        "Abstain rate",
+        "Decided accuracy",
+        "Overall selective risk",
+        "Unbound rate",
     ];
     Section::new(title, &header, groups.iter().map(row).collect()).without_empty(&[
         "Micro-F1",
         "Exact match",
         "Score MAE",
+        "Abstain rate",
+        "Decided accuracy",
+        "Overall selective risk",
+        "Unbound rate",
     ])
 }
 

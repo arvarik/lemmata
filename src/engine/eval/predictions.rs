@@ -15,6 +15,7 @@ use crate::datasource::DataItem;
 use crate::engine::cache::{compute_schema_hash, fingerprint, write_output};
 use crate::engine::classifier::LayaClassifier;
 use crate::engine::dataset::compute_item_set_digest;
+use crate::engine::hierarchical::deciding_answers;
 use crate::engine::metrics::resolve_ground_truth_for_question;
 use crate::engine::slicing::{SliceBy, extract_item_slice};
 use crate::model::{DecisionAnswer, DecisionResult, Question};
@@ -101,6 +102,11 @@ impl Prediction {
             SliceBy::LengthBucket => &self.length,
             SliceBy::Field(key) => self.fields.get(key).map_or("unknown", String::as_str),
         }
+    }
+
+    /// The item's [`deciding_answers`].
+    pub(crate) fn deciding_answers(&self) -> BTreeMap<&str, &DecisionAnswer> {
+        deciding_answers(self.answers.iter().map(|(id, p)| (id, &p.answer)))
     }
 }
 

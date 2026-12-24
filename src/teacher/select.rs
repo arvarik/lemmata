@@ -12,13 +12,13 @@ use crate::engine::conformal::prediction_sets;
 use crate::engine::{
     CascadeConfig, CascadeRouter, ClassifierConfig, ConformalProfile, ConformalReport,
     ConsensusEngine, ConsensusStatus, DeferPolicy, LayaClassifier, MinHashIndex, OodDetector,
-    ProbeBundle, TrainedInputsFilter, file_sha256_hex, normalize_state_for_leakage,
-    read_dataset_items,
+    ProbeBundle, TrainedInputsFilter, deciding_answers, file_sha256_hex,
+    normalize_state_for_leakage, read_dataset_items,
 };
 use crate::model::{ModelSpec, Question};
 
 /// How rows are ranked, as the summary records it.
-pub const RANKING: &str = "rows flagged by more signals first (defer_risk, conformal_set_size, ensemble_mi, ood_anomaly); equal counts by higher deferral risk; then pool order";
+pub const RANKING: &str = "rows flagged by more signals first (abstained, defer_risk, conformal_set_size, ensemble_mi, ood_anomaly); equal counts by higher deferral risk; then pool order";
 
 /// Estimated 5-gram Jaccard at or above which a row is a near-duplicate (`--near-dup-threshold`).
 pub const NEAR_DUP_THRESHOLD: f64 = 0.85;
@@ -183,26 +183,30 @@ pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
 
     let mut ranked = Vec::with_capacity(pool.len());
     for (i, (_, res)) in results.iter().enumerate() {
+        let decides = deciding_answers(&res.answers);
         let risk = CascadeRouter::risk(res);
         let mut reasons = Vec::new();
+        if decides.values().any(|a| a.abstained == Some(true)) {
+            reasons.push("abstained".to_string());
+        }
         if risk > defer_threshold {
             reasons.push(format!("defer_risk={risk:.4}"));
         }
         if let Some(sets) = &sets {
-            let sizes = sets[i].values().map(Vec::len);
+            let sets = sets[i].iter();
+            let sets = sets.filter(|(id, _)| decides.contains_key(id.as_str()));
+            let sizes = sets.map(|(_, set)| set.len());
             if let Some(k) = sizes.filter(|&k| k != 1).max_by_key(|k| k.abs_diff(1)) {
                 reasons.push(format!("conformal_set_size={k}"));
             }
         }
-        if let Some(consensus) = &ensemble
-            && consensus[i].overall_status == ConsensusStatus::Disputed
-        {
-            let mi = consensus[i]
-                .questions
-                .values()
-                .map(|q| q.disagreement)
-                .fold(0.0, f64::max);
-            reasons.push(format!("ensemble_mi={mi:.4}"));
+        if let Some(consensus) = &ensemble {
+            let disputed = consensus[i].questions.values().filter(|q| {
+                q.status == ConsensusStatus::Disputed && decides.contains_key(q.qid.as_str())
+            });
+            if let Some(mi) = disputed.map(|q| q.disagreement).reduce(f64::max) {
+                reasons.push(format!("ensemble_mi={mi:.4}"));
+            }
         }
         if let Some(eval) = ood.get(i).filter(|e| e.is_ood) {
             reasons.push(format!("ood_anomaly={:.4}", eval.anomaly_score));

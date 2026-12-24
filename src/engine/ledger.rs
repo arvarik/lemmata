@@ -387,6 +387,9 @@ impl From<&crate::engine::probe::ValMetrics> for LedgerMetrics {
 pub struct LedgerCascade {
     pub target_accuracy: f64,
     pub coverage_s1: f64,
+    /// The share on which the model abstained. With the coverage and the deferral rate it makes 1.
+    #[serde(default, skip_serializing_if = "crate::engine::cascade::is_zero")]
+    pub abstain_rate: f64,
     pub deferral_rate: f64,
     /// Accuracy of the two systems together: kept items as measured, deferred ones at the assumed
     /// [`Rates::system2_accuracy`]. None when System 1 keeps every item. Records before v0.1.6
@@ -799,7 +802,8 @@ impl LedgerRecord {
         lat.sort_by(f64::total_cmp);
         let mean_ms = lat.iter().sum::<f64>() / lat.len().max(1) as f64;
         let s1 = system1_cost_per_1k(mean_ms / 1000.0, r);
-        let s2 = system2_cost_per_1k(p.deferral_rate, r);
+        // Every item that System 1 does not keep, abstentions included.
+        let s2 = system2_cost_per_1k(1.0 - p.coverage, r);
         let config = serde_json::json!({
             "target_accuracy": p.target_accuracy,
             "confidence": p.confidence,
@@ -812,14 +816,14 @@ impl LedgerRecord {
             content_id("defer", &(model_spec, &config)),
             model_spec,
         );
-        // No item's risk is above the last threshold tested, so that point keeps them all.
-        rec.metrics.accuracy = fit.points.last().and_then(|all| all.kept_accuracy);
+        rec.metrics.accuracy = fit.accuracy;
         rec.metrics.p50_ms = Some(interpolated_percentile(&lat, 0.50));
         rec.metrics.p95_ms = Some(interpolated_percentile(&lat, 0.95));
         rec.config = config;
         rec.cascade = Some(LedgerCascade {
             target_accuracy: p.target_accuracy,
             coverage_s1: p.coverage,
+            abstain_rate: p.abstain_rate,
             deferral_rate: p.deferral_rate,
             effective_accuracy: Some(
                 p.coverage * p.kept_accuracy + (1.0 - p.coverage) * r.system2_accuracy,
@@ -873,6 +877,7 @@ impl LedgerCascade {
         (accuracy > 0.0).then(|| Self {
             target_accuracy: 0.0,
             coverage_s1: 1.0,
+            abstain_rate: 0.0,
             deferral_rate: 0.0,
             effective_accuracy: None,
             system1_cost_per_1k_usd: s1,

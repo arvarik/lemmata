@@ -257,6 +257,7 @@ impl SchemaSynthesizer {
             ),
             criteria: Some(serde_json::Value::Object(criteria_map)),
             hypothesis_template: None,
+            allow_abstain: false,
         };
 
         // Iterative pruning to guarantee fitting into head_budget

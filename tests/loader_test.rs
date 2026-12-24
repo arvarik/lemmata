@@ -173,6 +173,7 @@ fn forbid_test_finds_the_training_rows_in_every_csv_layout() {
             distill_alpha: 0.5,
             distill_temp: 2.0,
             teacher_weight: 0.7,
+            taxonomy_depth_weights: Vec::new(),
             cuda: CudaBackend::Cu126,
             seed: 42,
             create_tar: false,

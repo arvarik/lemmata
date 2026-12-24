@@ -12,7 +12,7 @@ use super::predictions::{InvalidLabel, JudgedAnswer, Prediction, Predictions};
 use crate::engine::dataset::DeterministicRng;
 use crate::engine::metrics::calculate_ece;
 use crate::engine::slicing::SliceBy;
-use crate::engine::stats::{ConfusedPair, interpolated_percentile};
+use crate::engine::stats::{ConfusedPair, escalate_rate, interpolated_percentile};
 use crate::model::QuestionType;
 
 /// Confidence bins of ECE, ACE, and MCE.
@@ -142,7 +142,8 @@ pub struct Metrics {
     pub avg_confidence: Option<f64>,
     /// Area under the risk-coverage curve, 0 to 1: the error rate of the answers with the highest
     /// [`Judged::top_probability`](super::Judged::top_probability), averaged over every number of
-    /// them. Lower is better.
+    /// them. Lower is better. An answer in which the model abstained is not on the curve, because
+    /// `defer` never keeps it.
     pub aurc: Option<f64>,
     /// `aurc` minus that of a perfect ranking, which puts every wrong answer last. At least 0.
     pub excess_aurc: Option<f64>,
@@ -151,6 +152,21 @@ pub struct Metrics {
     pub roc_auc: Option<f64>,
     /// `noul` questions only: average precision of `true`, 0 to 1.
     pub pr_auc: Option<f64>,
+    /// Share of the answers in which the model abstained, 0 to 1. As the next two, it is only there
+    /// when an answer says whether the model abstained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abstain_rate: Option<f64>,
+    /// `accuracy` of the other answers, which the model decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_accuracy: Option<f64>,
+    /// Share of all answers that the model decided and got wrong, 0 to 1:
+    /// `(1 - abstain_rate) * (1 - decided_accuracy)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_selective_risk: Option<f64>,
+    /// Share of the answers with [`DecisionAnswer::unbound`](crate::model::DecisionAnswer::unbound)
+    /// set. `None` for a model that does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unbound_rate: Option<f64>,
 }
 
 /// One question's metrics.
@@ -218,7 +234,7 @@ pub struct ReliabilityBin {
 /// What stays when only the answers with the highest top probabilities are kept.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoverageLevel {
-    /// Share of the answers to keep: 0.1, 0.2, and so on to 1.
+    /// Share of the decided answers to keep: 0.1, 0.2, and so on to 1.
     pub coverage: f64,
     /// Answers kept: `coverage` of them, rounded up.
     #[serde(default)]
@@ -324,12 +340,8 @@ impl Predictions {
             .collect();
 
         let all: Vec<&JudgedAnswer> = judged.iter().collect();
-        let escalate: Vec<bool> = self
-            .rows
-            .iter()
-            .flat_map(|row| row.answers.values())
-            .filter_map(|p| Some(p.answer.act_probability? >= self.header.escalate_threshold))
-            .collect();
+        let decides = self.rows.iter().map(Prediction::deciding_answers);
+        let decides: Vec<_> = decides.flat_map(BTreeMap::into_values).collect();
         let mut latencies: Vec<f64> = self.rows.iter().map(|row| row.latency_ms).collect();
         latencies.sort_by(f64::total_cmp);
         let invalid_label_count = invalid.len();
@@ -348,7 +360,7 @@ impl Predictions {
             invalid_label_count,
             invalid_labels: invalid,
             overall: groups.measure(&all).0,
-            act_escalate_rate: mean(escalate.into_iter().map(f64::from)),
+            act_escalate_rate: escalate_rate(&decides, header.escalate_threshold),
             avg_latency_ms: mean(latencies.iter().copied()),
             latency: (!latencies.is_empty()).then(|| Latency {
                 min_ms: latencies[0],
@@ -359,7 +371,7 @@ impl Predictions {
                 max_ms: latencies[latencies.len() - 1],
             }),
             reliability: reliability(&all),
-            risk_coverage: risk_coverage(&ranked(&all, |j| j.top_probability)),
+            risk_coverage: risk_coverage(&ranked(&decided(&all), |j| j.top_probability)),
             questions,
             slice_by: options.slice_by.clone(),
             slices,
@@ -434,10 +446,13 @@ impl<'a> Groups<'a> {
             .sum();
         let labels: usize = sets().map(|j| j.gold.len() + j.predicted.len()).sum();
 
-        let ranked_answers = ranked(answers, |j| j.top_probability);
+        let decided = decided(answers);
+        let ranked_answers = ranked(&decided, |j| j.top_probability);
         let aurc = mean(risks(&ranked_answers));
-        let right = judged().filter(|j| j.correct).count();
-        let perfect = (1..=answers.len()).map(|k| k.saturating_sub(right) as f64 / k as f64);
+        let right = decided.iter().filter(|a| a.judged.correct).count();
+        let perfect = (1..=decided.len()).map(|k| k.saturating_sub(right) as f64 / k as f64);
+        let says = answers.iter().any(|a| a.answer.abstained.is_some());
+        let of_all = says.then_some(answers.len());
 
         let curves: Vec<Curve> = self
             .labels
@@ -478,6 +493,14 @@ impl<'a> Groups<'a> {
             aurc,
             roc_auc: mean(curves.iter().filter_map(Curve::roc_auc)),
             pr_auc: mean(curves.iter().filter_map(Curve::pr_auc)),
+            abstain_rate: of_all.and_then(|n| ratio(n - decided.len(), n)),
+            decided_accuracy: of_all.and_then(|_| ratio(right, decided.len())),
+            overall_selective_risk: of_all.and_then(|n| ratio(decided.len() - right, n)),
+            unbound_rate: mean(
+                answers
+                    .iter()
+                    .filter_map(|a| a.answer.unbound.map(f64::from)),
+            ),
         };
         (metrics, all.labels)
     }
@@ -683,9 +706,16 @@ fn question_report(
         confusion,
         confused_pairs,
         reliability: reliability(answers),
-        risk_coverage: risk_coverage(&ranked(answers, |j| j.top_probability)),
+        risk_coverage: risk_coverage(&ranked(&decided(answers), |j| j.top_probability)),
         thresholds: Curve::new(answers.iter().copied()).map(|c| c.thresholds(judge.noul_costs())),
     }
+}
+
+/// The answers in which the model did not abstain.
+fn decided<'a>(answers: &[&'a JudgedAnswer<'a>]) -> Vec<&'a JudgedAnswer<'a>> {
+    let answers = answers.iter().copied();
+    let decided = answers.filter(|a| a.answer.abstained != Some(true));
+    decided.collect()
 }
 
 fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {

@@ -637,7 +637,8 @@ fn operating_point(fit: &DeferFit, target: f64, r: &Rates) -> LedgerCascade {
     LedgerCascade {
         target_accuracy: target,
         coverage_s1: 0.0,
-        deferral_rate: 1.0,
+        abstain_rate: fit.abstain_rate,
+        deferral_rate: 1.0 - fit.abstain_rate,
         effective_accuracy: Some(r.system2_accuracy),
         system1_cost_per_1k_usd: s1,
         system2_cost_per_1k_usd: s2,
@@ -916,10 +917,12 @@ mod tests {
         let r = Rates::default();
         let fit = DeferFit {
             labelled_items: 8,
+            abstain_rate: 0.0,
             alpha: 0.0025,
             points: Vec::new(),
             policy: None,
             min_items_needed: 16,
+            accuracy: None,
             latencies_ms: vec![10.0, 30.0],
         };
         let c = operating_point(&fit, 0.9, &r);

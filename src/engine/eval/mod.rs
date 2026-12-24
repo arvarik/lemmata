@@ -10,6 +10,7 @@ mod judge;
 mod predictions;
 mod render;
 mod report;
+mod taxonomy;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -26,6 +27,7 @@ pub use report::{
     CoverageLevel, EvalOptions, EvalReport, Interval, LabelReport, Latency, Metrics,
     OperatingPoint, QuestionReport, ReliabilityBin, SliceReport, Thresholds,
 };
+pub use taxonomy::{DepthAccuracy, TaxonomyMetrics};
 
 pub(crate) use render::{Section, number};
 pub(crate) use report::wilson;

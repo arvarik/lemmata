@@ -1,14 +1,24 @@
 //! `lemmata taxonomy`.
 
+use std::path::Path;
+
 use anyhow::{Result, bail};
 
 use lemmata::cli::{OutputFormat, TaxonomyCommands};
-use lemmata::datasource::DataSource;
+use lemmata::datasource::{DataItem, DataSource};
 use lemmata::engine::{ClassifierConfig, DecisionCache, HierarchicalRouter, LayaClassifier};
 use lemmata::model::{HierarchicalSchema, ModelSpec};
 use lemmata::resolve_data_source;
 
-use super::{keep_data_dir, keep_inputs, parse_checkpoint, resolve_model_spec, write_output};
+use super::{
+    guard_leakage, keep_data_dir, keep_inputs, log_status, parse_checkpoint, resolve_model_spec,
+    write_output,
+};
+
+/// The items of `source`, without the label columns that `schema` knows.
+fn read_items(source: &dyn DataSource, schema: &HierarchicalSchema) -> Result<Vec<DataItem>> {
+    source.read_items_for(&schema.node_questions()?)
+}
 
 fn run_taxonomy_classification(
     schema_path: &std::path::Path,
@@ -16,13 +26,14 @@ fn run_taxonomy_classification(
     spec: &ModelSpec,
     beam: usize,
     path_threshold: f64,
+    raw_path_product: bool,
     cache_enabled: bool,
     escalate_only: bool,
     format: OutputFormat,
     output: Option<&std::path::Path>,
 ) -> Result<()> {
     let schema = HierarchicalSchema::load_from_file(schema_path)?;
-    let items = source.read_items()?;
+    let items = read_items(source.as_ref(), &schema)?;
     if items.is_empty() {
         eprintln!("⚠️  No data items found to classify.");
         return Ok(());
@@ -38,7 +49,8 @@ fn run_taxonomy_classification(
     };
     let mut router = HierarchicalRouter::new(schema, classifier)
         .with_beam(beam)
-        .with_path_threshold(path_threshold);
+        .with_path_threshold(path_threshold)
+        .with_raw_path_product(raw_path_product);
     if let Some(cache) = &cache {
         router = router.with_cache(cache.clone());
     }
@@ -69,8 +81,9 @@ fn run_taxonomy_classification(
             results.len(),
             out_path.display()
         );
-    } else {
-        println!("{}", rendered);
+    } else if !rendered.is_empty() {
+        // JSONL and CSV end their last line themselves, and an empty line is no row.
+        println!("{}", rendered.trim_end_matches('\n'));
     }
     Ok(())
 }
@@ -98,6 +111,7 @@ pub fn handle_taxonomy(args: lemmata::cli::TaxonomyArgs) -> Result<()> {
                 &spec,
                 run_args.beam,
                 run_args.path_threshold,
+                run_args.raw_path_product,
                 run_args.cache,
                 run_args.escalate_only,
                 run_args.format,
@@ -154,16 +168,59 @@ pub fn handle_taxonomy(args: lemmata::cli::TaxonomyArgs) -> Result<()> {
                 }
             }
         }
+        TaxonomyCommands::Eval(args) => {
+            let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
+            let schema = HierarchicalSchema::load_from_file(&args.schema)?;
+            let source = resolve_data_source(Path::new("data"), Some(&args.file), false, None)?;
+            let items = read_items(source.as_ref(), &schema)?;
+            let config = ClassifierConfig::with_model_spec(&spec);
+            guard_leakage(
+                std::slice::from_ref(&spec),
+                &config,
+                Some(&args.file),
+                &items,
+                &schema.node_questions()?,
+                args.allow_leakage,
+            )?;
+            log_status(
+                args.json,
+                format!(
+                    "🔬 Evaluating {} items against their paths with {}...",
+                    items.len(),
+                    spec.display_model_id()
+                ),
+            );
+            let router = HierarchicalRouter::new(schema, LayaClassifier::new(config))
+                .with_beam(args.beam)
+                .with_path_threshold(args.path_threshold)
+                .with_raw_path_product(args.raw_path_product);
+            let (evaluation, metrics) = router.evaluate(&items, Some(&args.file))?;
+            let report = &evaluation.report;
+            if metrics.items == 0 {
+                let why = report.label_warning().unwrap_or_default();
+                bail!(
+                    "No item has a label that is a leaf of the taxonomy. Write a label as a path (`cards/lost_or_stolen`), or as one label per level. {why}"
+                );
+            }
+            if args.json {
+                let mut json = serde_json::to_value(report)?;
+                json["taxonomy"] = serde_json::to_value(&metrics)?;
+                println!("{}", serde_json::to_string_pretty(&json)?);
+            } else {
+                println!("{}\n{}", metrics.to_table(), report.to_table());
+            }
+            Ok(())
+        }
         TaxonomyCommands::Bench(bench_args) => {
             let spec = resolve_model_spec(&bench_args.checkpoint, bench_args.adapter.as_deref())?;
             let schema = HierarchicalSchema::load_from_file(&bench_args.schema)?;
-            let items = resolve_data_source(
+            let source = resolve_data_source(
                 &bench_args.data_dir,
                 bench_args.file.as_deref(),
                 false,
                 None,
-            )?
-            .read_items()?;
+            )?;
+            let items = read_items(source.as_ref(), &schema)?;
             if items.is_empty() {
                 bail!("No data items found for benchmarking");
             }
@@ -173,7 +230,8 @@ pub fn handle_taxonomy(args: lemmata::cli::TaxonomyArgs) -> Result<()> {
                 LayaClassifier::new(ClassifierConfig::with_model_spec(&spec)),
             )
             .with_beam(bench_args.beam)
-            .with_path_threshold(bench_args.path_threshold);
+            .with_path_threshold(bench_args.path_threshold)
+            .with_raw_path_product(bench_args.raw_path_product);
 
             if !bench_args.json {
                 println!(

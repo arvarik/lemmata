@@ -415,11 +415,12 @@ impl Worker {
             if answer.abstain.is_some() != answer.unbound.is_some() {
                 bail!("'{name}' has only one of abstain and unbound");
             }
-            let flagged = DecisionAnswer {
-                abstained: answer.abstain == Some(true),
+            let mut flagged = DecisionAnswer {
+                abstained: answer.abstain,
                 unbound: answer.unbound,
                 ..decision_answer(q.qtype, &labels, &probs)
             };
+            q.note_abstention(&mut flagged);
             answers.insert(name.clone(), flagged);
         }
         if let Some(name) = raw.keys().next() {

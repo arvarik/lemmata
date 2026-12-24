@@ -9,6 +9,7 @@ use std::path::Path;
 use super::attest::model_provenance_id;
 use super::classifier::{ClassifierConfig, LayaClassifier, confidence_from_probs};
 use super::eval::{InvalidLabel, P_FLOOR, QuestionJudge};
+use super::hierarchical::deciding_answers;
 use super::metrics::{label_warning, resolve_ground_truth_for_question};
 use super::probe::probe_labels;
 use crate::datasource::DataItem;
@@ -442,7 +443,6 @@ impl ConsensusEngine {
         served: &DecisionResult,
     ) -> ConsensusResult {
         let mut q_consensus_map = BTreeMap::new();
-        let mut overall_disputed = false;
 
         for (qid, q) in questions {
             let mut votes: BTreeMap<String, String> = BTreeMap::new();
@@ -485,7 +485,6 @@ impl ConsensusEngine {
                 ((best_p - (1.0 - best_p) / (k - 1.0)).max(0.0) * 10000.0).round() / 10000.0;
 
             let status = if disagreement > self.disagreement_threshold {
-                overall_disputed = true;
                 ConsensusStatus::Disputed
             } else {
                 ConsensusStatus::Agreed
@@ -523,14 +522,18 @@ impl ConsensusEngine {
             );
         }
 
+        let decides = deciding_answers(&served.answers);
+        let disputed = |q: &QuestionConsensus| {
+            q.status == ConsensusStatus::Disputed && decides.contains_key(q.qid.as_str())
+        };
         ConsensusResult {
             item_id: item_id.to_string(),
-            questions: q_consensus_map,
-            overall_status: if overall_disputed {
+            overall_status: if q_consensus_map.values().any(disputed) {
                 ConsensusStatus::Disputed
             } else {
                 ConsensusStatus::Agreed
             },
+            questions: q_consensus_map,
             total_latency_ms: (served.latency_ms * 100.0).round() / 100.0,
         }
     }
@@ -841,11 +844,13 @@ fn pool_answer(q: &Question, members: &[(f64, &DecisionAnswer)], threshold: f64)
     let heaviest = members
         .iter()
         .fold(&members[0], |h, m| if m.0 > h.0 { m } else { h });
-    // A member that would rather not decide sends the item to a person, also when the others are
-    // sure.
-    let abstained = members.iter().any(|(w, a)| *w > 0.0 && a.abstained);
+    // A member with a signal of its own that would rather not decide sends the item to a person,
+    // also when the others are sure. The option to abstain is one of the pooled ones.
+    let signals = members.iter().filter(|(w, _)| *w > 0.0);
+    let signals = signals.filter_map(|(_, a)| Some(a.abstained? && !q.picks_abstain(a)));
+    let abstained = signals.reduce(|a, b| a || b);
     let act = (0.05 + 0.9 * (1.0 - negentropy)).clamp(0.0, 1.0);
-    DecisionAnswer {
+    let mut answer = DecisionAnswer {
         qtype: q.qtype,
         choice,
         selected_labels,
@@ -853,12 +858,18 @@ fn pool_answer(q: &Question, members: &[(f64, &DecisionAnswer)], threshold: f64)
         noul,
         confidence: round4((0.25 * negentropy + 0.75 * margin).clamp(0.0, 1.0)),
         probabilities,
-        act_probability: Some(if abstained { 1.0 } else { round4(act) }),
+        act_probability: Some(if abstained == Some(true) {
+            1.0
+        } else {
+            round4(act)
+        }),
         logits: Some(logits),
         evidence: heaviest.1.evidence.clone(),
         abstained,
         ..Default::default()
-    }
+    };
+    q.note_abstention(&mut answer);
+    answer
 }
 
 /// A probability map scaled to sum to 1.
@@ -1101,6 +1112,42 @@ mod tests {
         let wrong = vec![member([0.0; 3]), member([0.0; 3])];
         let fit = engine().fit_weights(&items, &noul, &wrong).unwrap();
         assert!((fit.log_loss - 9.9035).abs() < 1e-4, "{fit:?}");
+    }
+
+    #[test]
+    fn a_dispute_about_a_node_that_the_item_does_not_reach_is_none() {
+        let choice = |a: &str, b: &str| Question::new_choice("?", vec![a.into(), b.into()]);
+        let questions = BTreeMap::from([
+            ("coarse".to_string(), choice("cards", "loans")),
+            ("cards".to_string(), choice("pin", "lost")),
+            ("loans".to_string(), choice("rate", "early")),
+        ]);
+        let member = |cards: f64, loans: f64| {
+            let ps = [("coarse", 0.9), ("cards", cards), ("loans", loans)];
+            let answers = ps.map(|(id, p)| {
+                let q = &questions[id];
+                let options = probe_labels(q);
+                let ps = [(options[0].as_str(), p), (options[1].as_str(), 1.0 - p)];
+                (id.to_string(), given(q, &ps))
+            });
+            let result = DecisionResult {
+                model: "m".into(),
+                answers: answers.into(),
+                input_tokens: 1,
+                latency_ms: 1.0,
+            };
+            vec![("i".to_string(), result)]
+        };
+        let items = [DataItem::new("i", "text".into(), "test")];
+        let engine = ConsensusEngine::new([Checkpoint::English, Checkpoint::DebertaV3ZeroShot]);
+        for (other, status) in [
+            (member(0.99, 0.01), ConsensusStatus::Agreed),
+            (member(0.01, 0.99), ConsensusStatus::Disputed),
+        ] {
+            let members: MemberResults = vec![member(0.99, 0.99), other];
+            let pooled = &engine.pool(&items, &questions, &members)[0];
+            assert_eq!(pooled.overall_status, status, "{pooled:?}");
+        }
     }
 
     /// `pool` and `pool_decision` report one decision, so they must agree: 0.5 is true, a tie goes

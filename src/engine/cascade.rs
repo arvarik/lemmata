@@ -14,6 +14,7 @@ use crate::datasource::DataItem;
 use crate::engine::attest::model_provenance_id;
 use crate::engine::classifier::LayaClassifier;
 use crate::engine::eval::{JudgedAnswer, Predictions};
+use crate::engine::hierarchical::deciding_answers;
 use crate::engine::metrics::label_warning;
 use crate::model::{DecisionAnswer, DecisionResult, Question};
 
@@ -58,11 +59,37 @@ pub struct CascadeDecision {
     pub tier: SystemTier,
     /// 1 minus the smallest top-option probability across the item's questions.
     pub risk: f64,
+    /// The model abstained on a question of the item, so the item goes to System 2 at any risk.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub abstained: bool,
     pub system1_result: DecisionResult,
     pub cost_usd: f64,
     /// A prompt for System 2 with the System 1 probabilities, for deferred items only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_seed: Option<String>,
+}
+
+impl CascadeDecision {
+    /// Where the item goes, and in a word why.
+    pub fn badge(&self) -> &'static str {
+        match self.abstained {
+            true => "🤷 ABSTAIN (System 2)",
+            false => self.tier.badge(),
+        }
+    }
+}
+
+/// How a run divides its items: the three shares add up to 1.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeferSummary {
+    /// Share of the items that System 1 keeps, the total coverage.
+    pub coverage: f64,
+    /// Share of the items in which the model abstained. `None` when no answer says whether it did.
+    pub abstain_rate: Option<f64>,
+    /// Share of the items that the threshold defers.
+    pub deferral_rate: f64,
+    /// Accuracy of the kept items that have a label. `None` without any.
+    pub kept_accuracy: Option<f64>,
 }
 
 /// The fixed risk thresholds that `fit` tests. Fixing them before the data arrives keeps the
@@ -78,7 +105,8 @@ pub struct DeferPoint {
     pub threshold: f64,
     pub kept: usize,
     pub kept_correct: usize,
-    /// Share of the labelled items that System 1 keeps.
+    /// Share of the labelled items that System 1 keeps. An item in which the model abstained is
+    /// never one of them.
     pub coverage: f64,
     /// `None` when the threshold keeps no item.
     pub kept_accuracy: Option<f64>,
@@ -102,20 +130,37 @@ pub struct DeferPolicy {
     pub coverage: f64,
     pub kept_accuracy: f64,
     pub accuracy_lower_bound: f64,
+    /// Share of the labelled items in which the model abstained. They go to System 2 before the
+    /// threshold. `coverage`, `abstain_rate`, and `deferral_rate` add up to 1.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub abstain_rate: f64,
+    /// Share of the labelled items that the threshold defers.
     pub deferral_rate: f64,
+    /// What System 2 costs for 1000 items, abstentions included.
     pub deferral_cost_per_1000: f64,
+}
+
+pub(crate) fn is_zero(share: &f64) -> bool {
+    *share == 0.0
 }
 
 /// The result of `fit`: every tested threshold, and the chosen one when one is certified.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeferFit {
     pub labelled_items: usize,
+    /// As [`DeferPolicy::abstain_rate`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub abstain_rate: f64,
     /// Per-threshold error level: (1 - confidence) / number of thresholds.
     pub alpha: f64,
     pub points: Vec<DeferPoint>,
     pub policy: Option<DeferPolicy>,
     /// Kept items, all correct, that the smallest certifiable set needs.
     pub min_items_needed: usize,
+    /// System 1's accuracy on every labelled item, for the run ledger. An abstention is right only
+    /// when it is the label.
+    #[serde(skip)]
+    pub accuracy: Option<f64>,
     /// System 1's latency on each scored item, for the run ledger's cost columns.
     #[serde(skip)]
     pub latencies_ms: Vec<f64>,
@@ -135,15 +180,18 @@ impl CascadeRouter {
     }
 
     /// 1 minus the smallest top-option probability across the questions: an item is only as safe
-    /// as its least certain answer. An answer without option probabilities uses its confidence.
+    /// as its least certain answer, in a taxonomy on its path. An answer without option
+    /// probabilities uses its confidence.
     pub fn risk(result: &DecisionResult) -> f64 {
-        risk_of(result.answers.values())
+        risk_of(deciding_answers(&result.answers).into_values())
     }
 
     /// Build a keep-or-defer decision from an already-computed `DecisionResult`.
     pub fn route_with_result(&self, item: &DataItem, res: DecisionResult) -> CascadeDecision {
         let risk = Self::risk(&res);
-        let tier = if risk <= self.config.risk_threshold {
+        let decides = deciding_answers(&res.answers);
+        let abstained = decides.values().any(|a| a.abstained == Some(true));
+        let tier = if !abstained && risk <= self.config.risk_threshold {
             SystemTier::System1Fast
         } else {
             SystemTier::System2Deliberative
@@ -164,6 +212,7 @@ impl CascadeRouter {
             item_id: item.id.clone(),
             tier,
             risk: (risk * 10000.0).round() / 10000.0,
+            abstained,
             system1_result: res,
             cost_usd,
             prompt_seed,
@@ -179,6 +228,38 @@ impl CascadeRouter {
     ) -> Result<CascadeDecision> {
         let res = classifier.classify(&item.state, questions)?;
         Ok(self.route_with_result(item, res))
+    }
+
+    /// How [`Self::route_with_result`] divided `items`. `classifier` gave the results.
+    pub fn summarize(
+        decisions: &[CascadeDecision],
+        items: &[DataItem],
+        questions: &BTreeMap<String, Question>,
+        classifier: &LayaClassifier,
+    ) -> Result<DeferSummary> {
+        let keeps = |d: &&CascadeDecision| d.tier == SystemTier::System1Fast;
+        let share = |n: usize| n as f64 / decisions.len().max(1) as f64;
+        let kept = decisions.iter().filter(keeps).count();
+        let abstained = decisions.iter().filter(|d| d.abstained).count();
+        let mut answers = decisions
+            .iter()
+            .flat_map(|d| d.system1_result.answers.values());
+        let says = answers.any(|a| a.abstained.is_some());
+        let results: Vec<_> = decisions
+            .iter()
+            .map(|d| (d.item_id.clone(), d.system1_result.clone()))
+            .collect();
+        let predictions = Predictions::from_results(classifier, items, questions, &results, None)?;
+        let samples = defer_samples(&predictions, &predictions.judged()?.0);
+        let labelled = decisions.iter().zip(samples).filter(|(d, _)| keeps(d));
+        let right: Vec<bool> = labelled.filter_map(|(_, s)| Some(s?.1)).collect();
+        Ok(DeferSummary {
+            coverage: share(kept),
+            abstain_rate: says.then(|| share(abstained)),
+            deferral_rate: share(decisions.len() - kept - abstained),
+            kept_accuracy: (!right.is_empty())
+                .then(|| right.iter().filter(|r| **r).count() as f64 / right.len() as f64),
+        })
     }
 
     /// Test every threshold in `RISK_GRID` on labelled items, and choose the loosest one whose
@@ -232,7 +313,8 @@ impl CascadeRouter {
     }
 }
 
-/// `fit` on (risk, correct) pairs that are already scored.
+/// `fit` on (risk, correct) pairs that are already scored. An infinite risk is an abstention, which
+/// no threshold keeps.
 pub fn fit_samples(
     samples: &[(f64, bool)],
     target_accuracy: f64,
@@ -242,6 +324,9 @@ pub fn fit_samples(
 ) -> DeferFit {
     {
         let n = samples.len();
+        let share = |count: usize| count as f64 / n.max(1) as f64;
+        let abstain_rate = share(samples.iter().filter(|(r, _)| r.is_infinite()).count());
+        let accuracy = share(samples.iter().filter(|(_, right)| *right).count());
         let alpha = ((1.0 - confidence) / RISK_GRID.len() as f64).clamp(1e-15, 1.0);
         let safe_target = target_accuracy.clamp(1e-9, 1.0 - 1e-9);
 
@@ -287,16 +372,19 @@ pub fn fit_samples(
                 coverage: p.coverage,
                 kept_accuracy: p.kept_correct as f64 / p.kept as f64,
                 accuracy_lower_bound: p.accuracy_lower_bound,
-                deferral_rate: 1.0 - p.coverage,
+                abstain_rate,
+                deferral_rate: (1.0 - p.coverage - abstain_rate).max(0.0),
                 deferral_cost_per_1000: p.deferral_cost_per_1000,
             });
 
         DeferFit {
             labelled_items: n,
+            abstain_rate,
             alpha,
             points,
             policy,
             min_items_needed: (alpha.ln() / safe_target.ln()).ceil().max(1.0) as usize,
+            accuracy: (n > 0).then_some(accuracy),
             latencies_ms: Vec::new(),
         }
     }
@@ -324,7 +412,8 @@ fn risk_of<'a>(answers: impl Iterator<Item = &'a DecisionAnswer>) -> f64 {
 
 /// The risk of each row of `predictions`, and whether all its `judged` answers are right: `None`
 /// for a row without one. The risk takes the answers without a label too, because `defer run`
-/// decides on every answer, and a threshold holds only for the risk that it was fitted on.
+/// decides on all [`deciding_answers`], and a threshold holds only for the risk that it was fitted
+/// on. It is infinite where the model abstained: the row counts, and no threshold keeps it.
 pub(crate) fn defer_samples(
     predictions: &Predictions,
     judged: &[JudgedAnswer],
@@ -335,8 +424,15 @@ pub(crate) fn defer_samples(
         *right = Some(right.unwrap_or(true) && answer.judged.correct);
     }
     let rows = predictions.rows.iter().zip(right);
-    rows.map(|(row, right)| Some((risk_of(row.answers.values().map(|p| &p.answer)), right?)))
-        .collect()
+    rows.map(|(row, right)| {
+        let answers = row.deciding_answers();
+        let risk = match answers.values().any(|a| a.abstained == Some(true)) {
+            true => f64::INFINITY,
+            false => risk_of(answers.into_values()),
+        };
+        Some((risk, right?))
+    })
+    .collect()
 }
 
 fn ln_factorials(n: usize) -> Vec<f64> {

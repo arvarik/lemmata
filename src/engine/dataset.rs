@@ -28,6 +28,7 @@ use crate::engine::conformal::min_calibration_items;
 use crate::engine::doctor::{
     CONFLICTS_FILE, REPORT_FILE, SUSPECTS_FILE, drop_invisible, same_file,
 };
+use crate::engine::hierarchical::{expected_labels, label_nodes, node_columns};
 use crate::engine::metrics::{
     fnv1a64, format_utc_iso8601, parse_noul_ground_truth, parse_time_ms,
     resolve_ground_truth_for_question,
@@ -901,7 +902,9 @@ impl<'a> Loader<'a> {
         let mut class_labels = self.class_labels.clone();
         class_labels.extend(file.class_labels);
         let prefix = self.several_files.then_some(stem);
+        let records = file.rows.iter().filter_map(|(_, row)| row.as_ref().ok());
         let mut notes = LabelNotes::default();
+        notes.nodes = columns_of_nodes(records, config, &class_labels);
         let mut skipped: Vec<usize> = Vec::new();
         let mut reasons: Vec<String> = Vec::new();
         let mut renamed = 0;
@@ -2174,11 +2177,11 @@ fn canonicalize_gt_value(
     let vmap = config.value_map.get(qid);
     let question = config.schema.as_ref().and_then(|s| s.get(qid));
     // "none" or "n/a" marks a missing label, unless the question has an option by that name. A label
-    // under `default` can be for each question.
+    // under `default`, or under a level of a taxonomy, can be for each question.
     if let serde_json::Value::String(ref s) = raw_val
         && is_nullish_str(s)
         && !(config.schema.iter().flatten())
-            .filter(|(id, _)| *id == qid || qid == "default")
+            .filter(|(id, _)| *id == qid || qid == "default" || question.is_none())
             .flat_map(|(_, q)| q.render_options())
             .any(|o| {
                 let key = o.split(':').next().unwrap_or(&o);
@@ -2387,6 +2390,25 @@ fn canonicalize_gt_value(
     }
 }
 
+/// [`node_columns`] of `rows`, by what [`canonicalize_gt_value`] reads as a label.
+fn columns_of_nodes<'a>(
+    rows: impl Iterator<Item = &'a RawRecord>,
+    config: &'a ImportConfig,
+    class_labels: &ClassLabelMap,
+) -> BTreeMap<String, (String, Option<bool>)> {
+    let Some(questions) = &config.schema else {
+        return BTreeMap::new();
+    };
+    let strict = ImportConfig {
+        strict: true,
+        ..config.clone()
+    };
+    node_columns(rows, questions, |id, column, value| {
+        let (value, notes) = (value.clone(), &mut LabelNotes::default());
+        canonicalize_gt_value(id, Some(column), value, &strict, class_labels, notes).is_ok()
+    })
+}
+
 fn canonicalize_record(
     mut map: RawRecord,
     default_id: &str,
@@ -2467,6 +2489,7 @@ fn canonicalize_record(
     let taken = |col: &str| state_or_meta(col) || consumed_cols.contains(col);
     let columns = label_columns(&map, schema, beside_state, taken, notes);
     consumed_cols.extend(columns.iter().map(|(col, _)| col.clone()));
+    let nodes = notes.nodes.clone();
     let mut convert = |qid: &str, col: &str, val: serde_json::Value| {
         read_label(qid, col, val, config, hf_class_labels, notes)
     };
@@ -2475,9 +2498,13 @@ fn canonicalize_record(
     // 2c. Columns that are called like a question, unless `--label-map` says which ones are labels
     if config.label_map.is_empty() {
         let mut bare: Vec<(String, Option<String>)> = Vec::new();
+        let mut others = Vec::new();
         for col in map.keys() {
             let reserved = ["text", "state", "metadata", "evidence_units"].contains(&col.as_str());
-            if let Some(qid) = find_question(col, schema)
+            let node = nodes.get(col).map(|(id, labels)| (id.as_str(), *labels));
+            if let Some((_, Some(false))) = node {
+                others.push(col.clone());
+            } else if let Some(qid) = find_question(col, schema).or(node.map(|(id, _)| id))
                 && !reserved
                 && !state_or_meta(col)
                 && !consumed_cols.contains(col)
@@ -2495,21 +2522,30 @@ fn canonicalize_record(
             schema,
             &mut convert,
         )?);
-
-        if config.strict && !against.is_empty() {
-            bail!(
-                "Item '{id}' has labels that disagree: {}",
-                against.join(", ")
-            );
-        }
-        notes.add_conflict(&id, &against);
         notes.answers.extend(bare.into_iter().map(|(col, _)| col));
-    } else if !beside_state {
-        let shown = |c: &&String| !consumed_cols.contains(*c) && !state_or_meta(c);
-        let called_like_a_question = |c: &&String| find_question(c, schema).is_some();
-        let named = map.keys().filter(shown).filter(called_like_a_question);
-        notes.named.extend(named.cloned());
+        if !beside_state {
+            let shown = |c: &String| !consumed_cols.contains(c) && !state_or_meta(c);
+            notes.others.extend(others.into_iter().filter(shown));
+        }
+    } else {
+        // The user chose the columns, so another one may disagree.
+        against.clear();
+        if !beside_state {
+            let shown = |c: &&String| !consumed_cols.contains(*c) && !state_or_meta(c);
+            let called_like_a_question =
+                |c: &&String| nodes.contains_key(*c) || find_question(c, schema).is_some();
+            let named = map.keys().filter(shown).filter(called_like_a_question);
+            notes.named.extend(named.cloned());
+        }
     }
+    against.extend(schema.and_then(|s| label_nodes(&mut gt_map, s).err()));
+    if config.strict && !against.is_empty() {
+        bail!(
+            "Item '{id}' has labels that disagree: {}",
+            against.join(", ")
+        );
+    }
+    notes.add_conflict(&id, &against);
 
     // 3. Resolve `metadata` (strictly kept out of model-visible `state`)
     let mut metadata: BTreeMap<String, serde_json::Value> = BTreeMap::new();
@@ -4055,7 +4091,6 @@ impl DatasetVerifier {
             });
         }
 
-        let all_items_total: usize = splits.values().map(Vec::len).sum();
         let support_map = compute_per_question_support(splits, questions);
         let mut q_stats_map = BTreeMap::new();
 
@@ -4065,6 +4100,8 @@ impl DatasetVerifier {
                 valid_choices.iter().map(|s| s.to_lowercase()).collect();
             let num_score_levels = q.render_options().len();
 
+            let items = splits.values().flatten();
+            let all_items_total = expected_labels(qid, items, questions);
             let mut labeled_total = 0usize;
             let mut oov_samples = Vec::new();
             let mut malformed_samples = Vec::new();
@@ -4755,6 +4792,12 @@ fn audit_structured_state_leakage(
             }
         }
     }
+
+    let states = all_items.iter().filter_map(|item| item.state.as_object());
+    let config = ImportConfig::reading(Some(questions));
+    let nodes = columns_of_nodes(states, &config, &BTreeMap::new()).into_iter();
+    let labels = nodes.filter(|(_, (_, labels))| *labels == Some(true));
+    suspect_key_hits.extend(labels.map(|(k, _)| k));
 
     if !suspect_key_hits.is_empty() {
         findings.push(PreflightFinding {

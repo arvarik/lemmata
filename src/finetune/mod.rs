@@ -314,6 +314,9 @@ pub struct PrepareOptions {
     pub distill_temp: f64,
     /// Loss weight of a teacher-labelled row (times its confidence), 0 to 1.
     pub teacher_weight: f64,
+    /// In a taxonomy, the loss weight of a label at each depth, the root first. Empty: the labels of
+    /// a row share one weight.
+    pub taxonomy_depth_weights: Vec<f64>,
     pub cuda: CudaBackend,
     pub seed: u64,
     pub create_tar: bool,
@@ -843,6 +846,7 @@ fn options_on(
         distill_alpha: prep.distill_alpha,
         distill_temp: prep.distill_temp,
         teacher_weight: prep.teacher_weight,
+        taxonomy_depth_weights: prep.taxonomy_depth_weights.clone(),
         cuda,
         seed: prep.seed,
         create_tar: prep.tar,
@@ -1299,6 +1303,9 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
 
     let mut splits_map = BTreeMap::new();
 
+    let mut train_items = train_items;
+    let depths = &opts.taxonomy_depth_weights;
+    crate::engine::hierarchical::weigh_labels(&mut train_items, &questions, depths)?;
     let train_dst = data_dir.join("train.jsonl");
     write_canonical_jsonl(&train_items, &train_dst)?;
     splits_map.insert(
@@ -1390,7 +1397,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         "target_modules": defaults.target_modules,
         "modules_to_save": defaults.modules_to_save,
     });
-    let hyperparameters = serde_json::json!({
+    let mut hyperparameters = serde_json::json!({
         "seed": opts.seed,
         "epochs": opts.epochs,
         "batch_size": opts.batch_size,
@@ -1411,6 +1418,10 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         "distill_temp": opts.distill_temp,
         "teacher_weight": opts.teacher_weight,
     });
+    // Only when given, so that the id of every other run stays what it was.
+    if !depths.is_empty() {
+        hyperparameters["taxonomy_depth_weights"] = serde_json::json!(depths);
+    }
     let chunking = serde_json::json!({
         "strategy": opts.chunk_strategy.as_str(),
         "max_windows": opts.max_windows,

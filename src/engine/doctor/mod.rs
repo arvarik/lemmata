@@ -30,6 +30,7 @@ use super::dataset::{
     normalize_state_for_leakage, read_bytes, read_parquet_rows, read_text_rows, sha256_hex,
     unpacked,
 };
+use super::hierarchical::{is_path_label, label_names, label_nodes, node_columns};
 use super::metrics::parse_time_ms;
 use super::probe::choice_labels;
 use crate::datasource::DataItem;
@@ -244,7 +245,7 @@ type Rule = (
 
 use CheckSeverity::{Fail, Pass, Warn};
 #[rustfmt::skip]
-const RULES: [Rule; 22] = [
+const RULES: [Rule; 23] = [
     ("invalid_utf8", "INVALID_UTF8", Fail, "bytes are not UTF-8", "read them as Windows-1252, which includes Latin-1"),
     ("nan", "NAN_IN_JSON", Fail, "the JSON has a bare NaN or Infinity, which JSON forbids", "read it as a missing value"),
     ("unreadable_row", "UNREADABLE_ROW", Fail, "the row cannot be read", "leave it out"),
@@ -257,6 +258,7 @@ const RULES: [Rule; 22] = [
     ("label_typo", "LABEL_TYPO", Fail, "the label is within two edits of one option only", "use that option"),
     ("label_form", "LABEL_FORM", Pass, "the label is an answer in another form, such as \"yes\" for true or \"2\" for 2", "write it as `dataset import` does"),
     ("label_placeholder", "LABEL_PLACEHOLDER", Pass, "a text such as `n/a` or `NULL` stands for no label", "remove it"),
+    ("label_off_path", "LABEL_OFF_PATH", Warn, "the item does not reach this question of the taxonomy, because its other labels lead elsewhere", "remove it. If this label is the right one, correct the others"),
     ("score_offset", "SCORE_ONE_INDEXED", Fail, "the scores count from 1, and lemmata counts levels from 0", "subtract 1"),
     ("leaky_column", "TARGET_KEY_IN_STATE", Fail, "a column of the model's text gives the label away", "move it to `metadata`, which the model does not read"),
     ("conflict_moved", "CONFLICTING_DUPLICATE_LABELS", Warn, "the same text has different labels", "move the rows to conflicts.jsonl"),
@@ -1081,6 +1083,10 @@ impl<'a> Doctor<'a> {
             ..Repair::new(row, id, "unreadable_row", "row", before, Value::Null)
         };
         let rows = std::mem::take(&mut file.rows);
+        let records = rows.iter().filter_map(|(_, row)| row.as_ref().ok());
+        let inputs = self.inputs_named_like_nodes(records);
+        let mut names = label_names(self.questions);
+        names.retain(|name| !inputs.values().any(|node| node == name));
         // What the file has where a row cannot be read: an element of its list, or its lines.
         let places: Vec<usize> = rows.iter().map(|(place, _)| *place).collect();
         let broken = rows.iter().any(|(_, row)| row.is_err());
@@ -1135,9 +1141,9 @@ impl<'a> Doctor<'a> {
         }
 
         // It keeps each label as it is, because these questions have no options to match.
-        let open = |qid: &String| (qid.clone(), Question::new_choice("", Vec::new()));
+        let open = |name| (name, Question::new_choice("", Vec::new()));
         let config = ImportConfig {
-            schema: Some(self.questions.keys().map(open).collect()),
+            schema: Some(names.into_iter().map(open).collect()),
             id_col: self.opts.id_col.clone(),
             text_col: self.opts.text_col.clone(),
             state_cols: self.opts.state_cols.clone(),
@@ -1826,6 +1832,24 @@ impl Doctor<'_> {
                     repairs.push(Repair::new(*row, &item.id, rule, &field, before, after));
                 }
             }
+            let given = labels.clone();
+            // `check_labels` reports the labels that this leaves, because they fit no path.
+            if label_nodes(labels, questions).is_err() {
+                for (qid, label) in given {
+                    if questions.contains_key(&qid) && !labels.contains_key(&qid) {
+                        let field = format!("ground_truth.{qid}");
+                        let rule = "label_off_path";
+                        repairs.push(Repair::new(
+                            *row,
+                            &item.id,
+                            rule,
+                            &field,
+                            label,
+                            Value::Null,
+                        ));
+                    }
+                }
+            }
             if labels.is_empty() {
                 item.ground_truth = None;
             }
@@ -1954,9 +1978,28 @@ impl Doctor<'_> {
         (columns.into_keys().map(String::from).collect(), rows)
     }
 
+    /// The columns with the name of a taxonomy's node and none of its labels, such as a number of
+    /// `cards`, each with that node.
+    fn inputs_named_like_nodes<'m>(
+        &self,
+        rows: impl Iterator<Item = &'m Map<String, Value>>,
+    ) -> BTreeMap<String, String> {
+        let columns = node_columns(rows, self.questions, |id, _, value| {
+            !matches!(read_label(&self.questions[id], value), Label::Unknown)
+        });
+        let columns = columns.into_iter();
+        let inputs = columns.filter(|(_, (_, labels))| *labels == Some(false));
+        inputs.map(|(column, (node, _))| (column, node)).collect()
+    }
+
     /// The columns of the model's text that are named like a label.
     fn label_columns(&self) -> BTreeMap<String, Vec<&str>> {
+        let states = self.rows.iter().filter_map(|r| r.item.state.as_object());
+        let inputs = self.inputs_named_like_nodes(states);
         let names_label = |key: &str| {
+            if inputs.contains_key(key) {
+                return false;
+            }
             let key = key.to_lowercase();
             let prefixes = ["gt_", "gt:", "label_", "label:", "target_", "target:"];
             let bare = prefixes
@@ -2574,7 +2617,13 @@ impl Doctor<'_> {
         let qids: Vec<String> = self.questions.keys().cloned().collect();
         for (key, ids) in orphans {
             let near = nearest(key, &qids).map(|(i, _)| qids[i].as_str());
-            let (message, remedy) = if key == "default" {
+            let (message, remedy) = if is_path_label(key, self.questions) {
+                (
+                    format!("The labels under '{key}' are no path through the taxonomy"),
+                    "write each one as a path of options (`cards/lost_or_stolen`), or as one label per level"
+                        .to_string(),
+                )
+            } else if key == "default" {
                 (
                     "The `label` column does not say which question it answers".to_string(),
                     "name it: `--label-map <question>=label`".to_string(),

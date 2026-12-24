@@ -187,6 +187,7 @@ fn options(dir: &Path, base: &str) -> PrepareOptions {
         distill_alpha: 0.5,
         distill_temp: 2.0,
         teacher_weight: 0.7,
+        taxonomy_depth_weights: vec![],
         cuda: CudaBackend::Cu126,
         seed: 42,
         create_tar: false,

@@ -26,7 +26,7 @@ use crate::engine::eval::{
     write_predictions,
 };
 use crate::engine::ledger::{self, Constraint, LedgerRecord, Metric};
-use crate::engine::metrics::resolve_ground_truth_for_question;
+use crate::engine::metrics::{SETS_FOR_FINETUNE, SETS_FOR_STOCK, has_label_sets};
 use crate::engine::model_calibration::apply_persisted_calibration;
 use crate::engine::paired_eval::{
     MIN_PROMOTE_UNITS, MetricDeltaCi, PairedComparisonSummary, PairedExperimentConfig,
@@ -88,7 +88,7 @@ pub(super) struct Bench {
     pub held_out: Option<Rows>,
     /// SHA-256 of the whole val split.
     whole_val: String,
-    /// Whether val has gold labels that are sets. A stock model is asked for sets then.
+    /// Whether a stock model is asked for sets: val decides it, for every command of the climb.
     pub label_sets: bool,
     pub cal: Option<(Vec<DataItem>, String)>,
     /// [`Self::leaks_of_fine_tunes`], for the record of each one.
@@ -137,8 +137,15 @@ impl Bench {
             .items
             .iter()
             .chain(held_out.iter().flat_map(|r| &r.items));
+        // A one-label answer has a micro-F1 only on the rows whose gold label is a set.
+        let mut bounds = plan.constraints.iter().map(Constraint::metric);
+        let one_in = match plan.objective == Metric::MicroF1 || bounds.any(|m| m == Metric::MicroF1)
+        {
+            true => SETS_FOR_FINETUNE,
+            false => SETS_FOR_STOCK,
+        };
         Ok(Self {
-            label_sets: has_label_sets(judges, &questions),
+            label_sets: has_label_sets(judges, &questions, one_in),
             schema_sha: compute_schema_hash(&questions),
             slice_by: plan.slice_by()?,
             plan,
@@ -265,9 +272,7 @@ impl Bench {
             return Ok(LayaClassifier::new(ensemble.into_config()));
         }
         let spec = ModelSpec::resolve_in_file(&r.model_spec, &self.plan.ledger)?;
-        // A stock model gives one label or a set, as it is asked. Asked for one label, it would lose
-        // to a fine-tune that serves sets by the form of its answers.
-        let sets = self.label_sets && is_stock(&r.model_spec);
+        let sets = asked_for_sets(r);
         let mut cfg = ClassifierConfig::with_model_spec(&spec);
         cfg.multi_label |= sets;
         if !spec.is_custom_or_adapted()
@@ -335,6 +340,7 @@ impl Bench {
                 "max_len": native::max_len_override(),
                 "transform": item_transform().record(),
                 "model": fingerprint(&rec.model_spec, &self.plan.ledger)?,
+                "label_sets": self.label_sets && is_stock(&rec.model_spec),
             });
             self.current.borrow_mut().insert(rec.run_id.clone(), true);
         }
@@ -445,6 +451,9 @@ impl Bench {
         let scored = self
             .trials(records)
             .filter(|r| r.config["eval_source"] != "train_py_val")
+            // Asked in the other form, a stock model has other numbers: before the plan used
+            // `micro_f1`, or by an older lemmata.
+            .filter(|r| !is_stock(&r.model_spec) || asked_for_sets(r) == self.label_sets)
             .cloned()
             .collect();
         let mut scored = ledger::fold_seeds(scored, by, &self.plan.constraints);
@@ -949,6 +958,11 @@ pub(super) fn changed(r: &LedgerRecord, ledger: &Path) -> Option<String> {
     (now != then && !is_gone).then_some(now)
 }
 
+/// Whether the stock model of `r` was asked for sets, not for one label.
+fn asked_for_sets(r: &LedgerRecord) -> bool {
+    r.config[SETTINGS]["label_sets"] == json!(true)
+}
+
 /// The `--max-len` that `r` was scored with, if any. `None` when an older lemmata scored it.
 pub(super) fn max_len_of(r: &LedgerRecord) -> Option<Option<usize>> {
     let max_len = r.config.get(SETTINGS)?["max_len"].as_u64();
@@ -1076,21 +1090,6 @@ fn write_whole(path: &Path, text: &str) -> Result<()> {
     std::fs::rename(&tmp, path).with_context(|| format!("Cannot write {}", path.display()))
 }
 
-/// Whether `items` have a gold label that is a set: more than one label, or none of them.
-pub(super) fn has_label_sets<'a>(
-    items: impl IntoIterator<Item = &'a DataItem>,
-    questions: &Questions,
-) -> bool {
-    let is_set = |i: &DataItem, qid: &str, q: &Question| {
-        let gold = i.ground_truth.as_ref();
-        let gold = resolve_ground_truth_for_question(gold, qid, q, questions.len());
-        let set = gold.and_then(Value::as_array);
-        q.qtype == QuestionType::Choice && set.is_some_and(|labels| labels.len() != 1)
-    };
-    let mut items = items.into_iter();
-    items.any(|i| questions.iter().any(|(qid, q)| is_set(i, qid, q)))
-}
-
 /// Refuse an objective or a constraint that no run can have a value for. It would show only once
 /// the first model is trained and scored.
 pub(super) fn check_metrics(
@@ -1109,7 +1108,7 @@ pub(super) fn check_metrics(
     let has = |t: QuestionType| questions.values().any(|q| q.qtype == t);
     let label_sets = || {
         let mut settings = plan.stages.iter().flat_map(|s| &s.candidates);
-        has_label_sets(val, questions)
+        has_label_sets(val, questions, SETS_FOR_FINETUNE)
             || settings.any(|c| {
                 let finetune = c.finetune.as_ref();
                 finetune.is_some_and(|f| f.get("multi_label") == Some(&json!(true)))

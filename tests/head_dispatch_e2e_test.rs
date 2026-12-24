@@ -51,6 +51,7 @@ fn test_render_nli_hypothesis_templates() {
             "technical": "bugs, outages, integrations"
         })),
         hypothesis_template: None,
+        allow_abstain: false,
     };
 
     // 1. Default template fallback
@@ -98,6 +99,7 @@ fn test_score_head_paradigm_adjustment_nli_and_mlm_contrast() {
             "account": "login, username, sso, permissions"
         })),
         hypothesis_template: None,
+        allow_abstain: false,
     };
 
     let state_billing =
