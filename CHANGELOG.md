@@ -19,14 +19,14 @@ The first part of 0.2: one evaluation engine for the commands that score answers
   - Macro-F1 is the mean over the questions of every type. NLL covers every type.
   - The Brier score of a yes/no question is 0 to 1, as documented. It was twice that.
 - **`ood fit` and `ood score` read the embeddings of the frozen encoder.** They measured the distance on hashed words, and `--fpr 0.05` flagged 11 to 12 % of new support tickets that belong. One threshold for both signals now keeps the rate. A profile from an older version is refused, with the command that fits a new one.
-- **An ensemble answers yes at a probability of exactly 0.5**, as every other command does, and a tie goes to the first option of the schema. Its latency is the slowest member's in every path.
+- **An ensemble answers yes at a probability of exactly 0.5**, as every other command does, and a tie goes to the first option of the schema. Its latency is the sum of its members' times in every path, because they run one after the other.
 
 ### Fixed
 - **A truncated `trained_inputs.sha256.bin` passed the leakage check.** A file cut to 0, 8, or 16 bytes read as a filter that knows no trained row, so `finetune verify` printed PASS on test rows that the model had trained on. It is an error now.
 
 ### Removed
 - **`lemmata learn`.** `lemmata guide` keeps the workflow recipes, and `guide --samples DIR` the sample files.
-- **`classify --url`.** It read a page with a home-made HTML parser, and could be pointed at local files. Pipe the text in: `curl -s URL | your-html-to-text | lemmata classify --stdin`.
+- **`classify --url`.** It read a page with a home-made HTML parser, and could be pointed at local files. Extract the text yourself and pass it as one text: `lemmata classify "$(curl -s URL | your-html-to-text)" --labels billing,technical`. (`--stdin` reads one item per line.)
 - **`--shortlist-k`.** It dropped options by matching words against a fixed list of support-ticket synonyms, and could drop the right one. Schemas with many options run in rounds without it.
 - **`calibrate --adaptive` and `--adaptive-gamma`** (Q-ATS). The scaling read hashed words. Temperatures for each question type and `--fit-label-bias` stay.
 - From the Rust library: the guardrail policy engine, the web page reader, the option shortlist, hashed word features, the MLM prompt renderer, `email_questions`, and the second `TrainedInputsFilter`.
