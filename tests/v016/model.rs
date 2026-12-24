@@ -655,6 +655,10 @@ fn the_inventory_lists_hf_downloads() {
     let out = Command::new(env!("CARGO_BIN_EXE_lemmata"))
         .args(["info", "--inventory", "--json"])
         .current_dir(&tmp)
+        // Without the models of the user who runs this test.
+        .env("HOME", &tmp)
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("LEMMATA_MODELS_DIR")
         .output()
         .unwrap();
     let models: Value = serde_json::from_slice(&out.stdout).unwrap();

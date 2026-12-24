@@ -1,0 +1,378 @@
+//! The model home: where lemmata looks for a checkpoint, and the files that it never writes to.
+
+use std::collections::HashMap;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use candle_core::{DType, Device, Tensor};
+use lemmata::engine::{CalibratedAgentConfig, save_checkpoint_calibration_at};
+use lemmata::model::{
+    Downloader, HfCli, HfRepo, ModelSpec, TRAINING_MANIFEST_VERSION, merge_adapter_to_dir,
+    safetensors_header_sha256,
+};
+use serde_json::{Value, json};
+
+const SCHEMA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/schema/questions.json");
+
+/// A user with a home and a working directory of their own.
+struct Host(PathBuf);
+
+impl Host {
+    fn new(test: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("lemmata_home_{test}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["home", "work"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        Self(root)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    /// The output of a lemmata command on the mock backend, or its error message.
+    fn lemmata(&self, env: &[(&str, &Path)], args: &[&str]) -> Result<String, String> {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_lemmata"));
+        for name in ["LEMMATA_MODELS_DIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"] {
+            cmd.env_remove(name);
+        }
+        let out = cmd
+            .env("HOME", self.path("home"))
+            .env("LEMMATA_BACKEND", "mock")
+            .envs(env.iter().copied())
+            .args(args)
+            .current_dir(self.path("work"))
+            .output()
+            .unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        match out.status.success() {
+            true => Ok(text(&out.stdout)),
+            false => Err(text(&out.stderr)),
+        }
+    }
+
+    fn json(&self, env: &[(&str, &Path)], args: &[&str]) -> Value {
+        serde_json::from_str(&self.lemmata(env, args).unwrap()).unwrap()
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+/// What an installed Laya checkpoint has, with one empty tensor of this name.
+fn laya(dir: &Path, tensor: &str) {
+    for file in ["rl_agent_config.json", "tokenizer/tokenizer.json"] {
+        write(&dir.join(file), "{}");
+    }
+    write(&dir.join("encoder/config.json"), r#"{"vocab_size": 32}"#);
+    let header =
+        json!({tensor: {"dtype": "F32", "shape": [0], "data_offsets": [0, 0]}}).to_string();
+    let mut weights = (header.len() as u64).to_le_bytes().to_vec();
+    weights.extend(header.as_bytes());
+    std::fs::write(dir.join("model.safetensors"), weights).unwrap();
+}
+
+/// A rank-1 adapter of the 2x2 tensor `x.weight`.
+fn adapter(dir: &Path) {
+    let config = r#"{"peft_type": "LORA", "r": 1, "lora_alpha": 1.0}"#;
+    write(&dir.join("adapter_config.json"), config);
+    let ones = |shape: (usize, usize)| Tensor::ones(shape, DType::F32, &Device::Cpu).unwrap();
+    let tensors = HashMap::from([
+        ("base_model.model.x.lora_A.weight", ones((1, 2))),
+        ("base_model.model.x.lora_B.weight", ones((2, 1))),
+    ]);
+    candle_core::safetensors::save(&tensors, dir.join("adapter_model.safetensors")).unwrap();
+}
+
+#[test]
+fn a_checkpoint_comes_from_the_first_home_that_has_it() {
+    let host = Host::new("order");
+    let cache = host.path("home/.cache/lemmata/models");
+    let (local, shared) = (PathBuf::from("models"), host.path("shared"));
+    // Where lemmata looks for these checkpoints, and whether they are installed.
+    let find = |env: &[(&str, &Path)], want: &[(&str, PathBuf, bool)]| {
+        let info = host.json(env, &["info", "--json"]);
+        for (repo, dir, installed) in want {
+            let ckpts = info["checkpoints"].as_array().unwrap();
+            let ckpt = ckpts.iter().find(|c| c["repo_id"] == *repo).unwrap();
+            assert_eq!(ckpt["local_dir"], dir.to_str().unwrap(), "{env:?}");
+            assert_eq!(ckpt["installed"], *installed, "{env:?} {ckpt}");
+        }
+    };
+    let (en, en_repo) = ("laya", "convaiinnovations/laya");
+    let (multi, multi_repo) = ("laya/multilingual", "convaiinnovations/laya-multilingual");
+    let (euro, euro_repo) = ("eurobert", "EuroBERT/EuroBERT-210m");
+
+    // Nothing is installed, so this is where a download goes.
+    find(
+        &[],
+        &[
+            (en_repo, cache.join(en), false),
+            (multi_repo, cache.join(multi), false),
+        ],
+    );
+    laya(&cache.join(en), "x");
+    laya(&cache.join(multi), "x");
+    // `./models` has `multilingual` and not `english`, whose directory is its parent. It also has
+    // the start of a download, which can go on there.
+    let work = host.path("work/models");
+    laya(&work.join(multi), "x");
+    write(&work.join(euro).join("config.json"), "{}");
+    find(
+        &[],
+        &[
+            (en_repo, cache.join(en), true),
+            (multi_repo, local.join(multi), true),
+            (euro_repo, local.join(euro), false),
+        ],
+    );
+    // A complete copy goes first.
+    write(&cache.join(euro).join("model.safetensors"), "");
+    find(&[], &[(euro_repo, cache.join(euro), false)]);
+
+    // A directory that the user names is the only home.
+    laya(&shared.join(en), "x");
+    let named: [(&str, &Path); 1] = [("LEMMATA_MODELS_DIR", &shared)];
+    find(
+        &named,
+        &[
+            (en_repo, shared.join(en), true),
+            (multi_repo, shared.join(multi), false),
+        ],
+    );
+    let xdg = host.path("xdg");
+    let moved = xdg.join("lemmata/models").join(en);
+    find(
+        &[("XDG_CACHE_HOME", &xdg)],
+        &[
+            (en_repo, moved, false),
+            (multi_repo, local.join(multi), true),
+        ],
+    );
+
+    // A path is not looked up.
+    let path = local.join(multi);
+    let info = host.json(&named, &["info", "--json", "-c", path.to_str().unwrap()]);
+    assert_eq!(info["local_path"], path.to_str().unwrap());
+
+    // The inventory has each model once, where lemmata reads it.
+    laya(&cache.join("hf/acme--enc"), "x");
+    write(&work.join("hf/acme--enc/config.json"), "{}");
+    for home in [&cache, &work] {
+        std::fs::remove_dir_all(home.join(euro)).unwrap();
+    }
+    let inventory = host.json(&[], &["info", "--inventory", "--json"]);
+    let listed: Vec<(&str, &Path)> = inventory
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            let dir = Path::new(m["local_path"].as_str().unwrap());
+            (m["model_id"].as_str().unwrap(), dir)
+        })
+        .collect();
+    let want = [
+        (en_repo, cache.join(en)),
+        (multi_repo, local.join(multi)),
+        ("acme/enc", cache.join("hf/acme--enc")),
+    ];
+    assert_eq!(
+        listed,
+        want.each_ref().map(|(id, dir)| (*id, dir.as_path()))
+    );
+}
+
+#[test]
+fn temperatures_come_from_the_directory_of_the_model() {
+    let host = Host::new("temperatures");
+    let shared = host.path("shared");
+    laya(&shared.join("laya"), "x");
+    let probabilities = || {
+        let args = ["classify", "-s", SCHEMA, "--text", "Refund my invoice"];
+        let env: [(&str, &Path); 1] = [("LEMMATA_MODELS_DIR", &shared)];
+        let out = host.json(&env, &[&args[..], &["--format", "json"]].concat());
+        let answer = &out[0][1]["answers"]["department"]["probabilities"];
+        assert!(answer.is_object(), "{out}");
+        answer.clone()
+    };
+    let stock = probabilities();
+    // This file was read for every `english`, wherever its weights were.
+    let flat = r#"{"temperature_by_options": {"choice:3-5": 9.0}}"#;
+    write(&host.path("work/models/laya/rl_agent_config.json"), flat);
+    assert_eq!(probabilities(), stock);
+    write(&shared.join("laya/rl_agent_config.json"), flat);
+    let flattened = probabilities();
+    assert_ne!(flattened, stock);
+    save_checkpoint_calibration_at(&shared.join("laya"), &profile(2.0)).unwrap();
+    assert_ne!(probabilities(), flattened);
+}
+
+/// A calibration with this temperature for the questions of `SCHEMA`.
+fn profile(temperature: f64) -> CalibratedAgentConfig {
+    let metadata = json!({"dataset": "d", "samples_evaluated": 1, "raw_mean_ece": 0.1,
+        "calibrated_mean_ece": 0.1, "improvement_pct": 0.0, "calibrated_at": ""});
+    serde_json::from_value(json!({"checkpoint": "c", "temperature": temperature,
+        "temperature_by_options": {"choice:3-5": temperature}, "loss_function": "nll",
+        "metadata": metadata}))
+    .unwrap()
+}
+
+// The Hugging Face cache is shared by every project of the user. A download can leave links to it.
+#[test]
+fn a_linked_file_is_replaced_and_its_other_name_keeps_the_old_content() {
+    let host = Host::new("links");
+    let (base, lora, out) = (host.path("base"), host.path("lora"), host.path("out"));
+    let x = Tensor::ones((2, 2), DType::F32, &Device::Cpu).unwrap();
+    write(&base.join("encoder/config.json"), "encoder of the base");
+    write(
+        &base.join("tokenizer/tokenizer.json"),
+        "tokenizer of the base",
+    );
+    write(&base.join("tokenizer.json"), "of the base");
+    write(&base.join("vocab.json"), "of the base");
+    candle_core::safetensors::save(
+        &HashMap::from([("x.weight", x)]),
+        base.join("model.safetensors"),
+    )
+    .unwrap();
+    adapter(&lora);
+
+    let hub = host.path("hub/models--acme--enc");
+    let (blob, snapshot) = (hub.join("blobs/0"), hub.join("snapshots/1"));
+    write(&blob, "shared");
+    write(&snapshot.join("tokenizer/tokenizer.json"), "shared");
+    std::fs::create_dir_all(out.join("encoder")).unwrap();
+    for name in ["model.safetensors", "tokenizer.json", "encoder/config.json"] {
+        std::fs::hard_link(&blob, out.join(name)).unwrap();
+    }
+    symlink(&blob, out.join("vocab.json")).unwrap();
+    symlink(snapshot.join("tokenizer"), out.join("tokenizer")).unwrap();
+    merge_adapter_to_dir(&base, &lora, &out, false).unwrap();
+    for name in [
+        "tokenizer.json",
+        "vocab.json",
+        "encoder/config.json",
+        "tokenizer/tokenizer.json",
+    ] {
+        assert_eq!(read(&out.join(name)), read(&base.join(name)), "{name}");
+    }
+
+    let profile_path = out.join("lemmata_calibration.json");
+    std::fs::hard_link(&blob, &profile_path).unwrap();
+    save_checkpoint_calibration_at(&out, &profile(2.0)).unwrap();
+    assert!(read(&profile_path).contains("temperature"));
+    assert_eq!(read(&blob), "shared");
+    assert_eq!(read(&snapshot.join("tokenizer/tokenizer.json")), "shared");
+
+    // Nor into the cache itself, also by another name.
+    symlink(&snapshot, host.path("link")).unwrap();
+    for dir in [snapshot.join("merged"), host.path("link/merged")] {
+        let err = merge_adapter_to_dir(&base, &lora, &dir, false).unwrap_err();
+        assert!(err.to_string().contains("Hugging Face cache"), "{err:#}");
+        let hf = HfRepo::parse("hf:acme/enc").unwrap().unwrap();
+        let cli = HfCli::named("true");
+        let err = Downloader { cli }
+            .download_hf(&hf, &dir, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("Hugging Face cache"), "{err:#}");
+        assert!(!dir.exists());
+    }
+    // Up to version 1.0, the Hugging Face CLI writes into the file that is there.
+    write(&out.join("lemmata_source.json"), "{}");
+    let hf = HfRepo::parse("hf:acme/enc").unwrap().unwrap();
+    let cli = HfCli::named("true");
+    let err = Downloader { cli }
+        .download_hf(&hf, &out, false)
+        .unwrap_err();
+    assert!(err.to_string().contains("Delete that directory"), "{err:#}");
+}
+
+// v0.1.6: an adapter loads only on the base that it was trained on.
+#[test]
+fn an_adapter_is_checked_against_the_copy_that_is_used() {
+    let host = Host::new("two_homes");
+    let (local, shared, lora) = (
+        host.path("work/models"),
+        host.path("shared"),
+        host.path("lora"),
+    );
+    laya(&local.join("laya"), "x");
+    laya(&shared.join("laya"), "another revision");
+    adapter(&lora);
+    let header = safetensors_header_sha256(&local.join("laya/model.safetensors")).unwrap();
+    let manifest = json!({"manifest_version": TRAINING_MANIFEST_VERSION, "run_id": "ft_x",
+        "status": "completed", "method": {"mode": "lora"},
+        "base_model": {"checkpoint_slug": "english", "repo_id": "convaiinnovations/laya",
+            "remote_base_header_sha256": header}});
+    write(&lora.join("training_manifest.json"), &manifest.to_string());
+
+    let args = [
+        "classify",
+        "-s",
+        SCHEMA,
+        "--text",
+        "hi",
+        "--adapter",
+        lora.to_str().unwrap(),
+    ];
+    host.lemmata(&[], &args).unwrap();
+    let err = host
+        .lemmata(&[("LEMMATA_MODELS_DIR", &shared)], &args)
+        .unwrap_err();
+    let used = shared.join("laya/model.safetensors");
+    assert!(err.contains("was trained on a base with"), "{err}");
+    assert!(err.contains(used.to_str().unwrap()), "{err}");
+}
+
+// Every check that needs the manifest was skipped, and the model was served.
+#[test]
+fn a_training_manifest_that_cannot_be_read_is_an_error() {
+    let host = Host::new("manifest");
+    let (base, lora) = (host.path("base"), host.path("lora"));
+    laya(&base, "x.weight");
+    adapter(&lora);
+    let on_base = || {
+        let adapter = ModelSpec::resolve(base.to_str().unwrap(), Some(&lora));
+        adapter.map_err(|e| format!("{e:#}"))
+    };
+    let truncated = r#"{"manifest_version": "lemmata-ft-2026.1", "run_id": "ft"#;
+    let mistyped =
+        r#"{"manifest_version": "lemmata-ft-2026.1", "run_id": 7, "status": "completed"}"#;
+    for bad in [truncated, mistyped] {
+        write(&lora.join("training_manifest.json"), bad);
+        let err = on_base().unwrap_err();
+        assert!(err.contains("Malformed training manifest"), "{err}");
+        let out = host.path("merged");
+        let err = merge_adapter_to_dir(&base, &lora, &out, false).unwrap_err();
+        assert!(
+            err.to_string().contains("Malformed training manifest"),
+            "{err:#}"
+        );
+        assert!(!out.exists());
+
+        write(&base.join("training_manifest.json"), bad);
+        let err = ModelSpec::resolve(base.to_str().unwrap(), None).unwrap_err();
+        assert!(
+            err.to_string().contains("Malformed training manifest"),
+            "{err:#}"
+        );
+        std::fs::remove_file(base.join("training_manifest.json")).unwrap();
+    }
+    // A file of that name from another tool says nothing about this model.
+    write(&lora.join("training_manifest.json"), r#"{"epochs": 3}"#);
+    on_base().unwrap();
+}

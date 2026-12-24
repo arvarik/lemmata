@@ -11,22 +11,16 @@ use lemmata::model::Checkpoint;
 
 #[test]
 fn test_calibration_path_for_heterogeneous_checkpoints() {
-    assert_eq!(
-        calibration_path_for(Checkpoint::DebertaV3ZeroShot),
-        Path::new("models/deberta-v3/lemmata_calibration.json")
-    );
-    assert_eq!(
-        calibration_path_for(Checkpoint::ModernBertZeroShot),
-        Path::new("models/modernbert-zeroshot/lemmata_calibration.json")
-    );
-    assert_eq!(
-        calibration_path_for(Checkpoint::EuroBert),
-        Path::new("models/eurobert/lemmata_calibration.json")
-    );
-    assert_eq!(
-        calibration_path_for(Checkpoint::NeoBert),
-        Path::new("models/neobert/lemmata_calibration.json")
-    );
+    // Below the model home, which depends on the machine.
+    for (ckpt, dir) in [
+        (Checkpoint::DebertaV3ZeroShot, "deberta-v3"),
+        (Checkpoint::ModernBertZeroShot, "modernbert-zeroshot"),
+        (Checkpoint::EuroBert, "eurobert"),
+        (Checkpoint::NeoBert, "neobert"),
+    ] {
+        let want = Path::new(dir).join("lemmata_calibration.json");
+        assert!(calibration_path_for(ckpt).ends_with(want), "{ckpt}");
+    }
 }
 
 #[test]

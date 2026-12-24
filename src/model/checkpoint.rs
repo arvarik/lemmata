@@ -144,18 +144,24 @@ impl Checkpoint {
         }
     }
 
-    /// Canonical local directory where this checkpoint's weights & configs reside.
-    pub fn local_dir(&self) -> std::path::PathBuf {
+    /// Where a model home keeps this checkpoint. Not a folder of its Hub repo.
+    pub fn home_subdir(&self) -> &'static str {
         match self {
-            Self::English | Self::AutoRoute => std::path::PathBuf::from("models/laya"),
-            Self::Multilingual => std::path::PathBuf::from("models/laya/multilingual"),
-            Self::TypedDecisions => std::path::PathBuf::from("models/laya/typed-decisions"),
-            Self::ModernBertZeroShot => std::path::PathBuf::from("models/modernbert-zeroshot"),
-            Self::ModernBertNli => std::path::PathBuf::from("models/modernbert-nli"),
-            Self::DebertaV3ZeroShot => std::path::PathBuf::from("models/deberta-v3"),
-            Self::EuroBert => std::path::PathBuf::from("models/eurobert"),
-            Self::NeoBert => std::path::PathBuf::from("models/neobert"),
+            Self::English | Self::AutoRoute => "laya",
+            Self::Multilingual => "laya/multilingual",
+            Self::TypedDecisions => "laya/typed-decisions",
+            Self::ModernBertZeroShot => "modernbert-zeroshot",
+            Self::ModernBertNli => "modernbert-nli",
+            Self::DebertaV3ZeroShot => "deberta-v3",
+            Self::EuroBert => "eurobert",
+            Self::NeoBert => "neobert",
         }
+    }
+
+    /// The directory with this checkpoint's weights and configs, or where a download puts them
+    /// (see [`super::home::checkpoint_dir`]).
+    pub fn local_dir(&self) -> std::path::PathBuf {
+        super::home::checkpoint_dir(self.home_subdir())
     }
 
     /// Per-qtype temperatures `[choice, score, noul]` from `rl_agent_config.json` or model profile.
@@ -311,6 +317,7 @@ impl std::str::FromStr for Checkpoint {
             | "meta-router"
             | "meta_router"
             | "router"
+            | "laya-route"
             | "laya-router"
             | "convaiinnovations/laya-router" => Ok(Self::AutoRoute),
             "modernbert-zeroshot"
@@ -321,6 +328,7 @@ impl std::str::FromStr for Checkpoint {
             "deberta-v3"
             | "deberta"
             | "deberta-zs"
+            | "deberta-v3-zs"
             | "deberta-zeroshot"
             | "deberta-v3-zeroshot"
             | "moritzlaurer/deberta-v3-large-zeroshot-v2.0" => Ok(Self::DebertaV3ZeroShot),
@@ -359,5 +367,20 @@ pub trait DecisionModel: Send + Sync {
         res.answers
             .remove("single")
             .ok_or_else(|| anyhow::anyhow!("Failed to extract decision answer"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Checkpoint;
+
+    // Manifests and ledgers record `short_name`, and `-c` refused some of them.
+    #[test]
+    fn every_name_of_a_checkpoint_selects_it() {
+        for ckpt in Checkpoint::all() {
+            for name in [ckpt.short_name(), ckpt.repo_id()] {
+                assert_eq!(name.parse(), Ok(*ckpt), "{name}");
+            }
+        }
     }
 }

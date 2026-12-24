@@ -3,9 +3,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::checkpoint::Checkpoint;
+use super::home;
+use super::hub::SourceRecord;
 
-/// A Hugging Face model repo named on the command line as `hf:<org>/<repo>`. lemmata keeps its
-/// download in `models/hf/<org>--<repo>`.
+/// A Hugging Face model repo named on the command line as `hf:<org>/<repo>`. A model home keeps
+/// its download in `hf/<org>--<repo>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HfRepo {
     pub org: String,
@@ -48,13 +50,14 @@ impl HfRepo {
         format!("{}/{}", self.org, self.repo)
     }
 
-    /// Where the download lives under `models/`: `hf/<org>--<repo>`.
+    /// Where a model home keeps the download: `hf/<org>--<repo>`.
     pub fn local_subdir(&self) -> String {
         format!("hf/{}--{}", self.org, self.repo)
     }
 
+    /// The directory of the download, or where a new one goes (see [`home::checkpoint_dir`]).
     pub fn local_dir(&self) -> PathBuf {
-        Path::new("models").join(self.local_subdir())
+        home::checkpoint_dir(&self.local_subdir())
     }
 
     /// Check that `dir` holds what lemmata's native loaders read from this repo: config.json,
@@ -184,6 +187,44 @@ impl std::fmt::Display for HfCli {
     }
 }
 
+/// The CLI's default for `--target-dir` and `--local-dir`. It stands for the directory that each
+/// checkpoint has in a model home.
+const OWN_DIR: &str = "models/laya";
+
+/// Where `checkpoint` is when the command line gives `target_dir`.
+fn dir_for(checkpoint: Checkpoint, target_dir: &Path) -> PathBuf {
+    match target_dir == Path::new(OWN_DIR) {
+        true => checkpoint.local_dir(),
+        false => target_dir.to_path_buf(),
+    }
+}
+
+/// Where `english` and `multilingual` are, the two checkpoints of `route`.
+fn route_dirs(target_dir: &Path) -> [PathBuf; 2] {
+    match target_dir == Path::new(OWN_DIR) {
+        true => [Checkpoint::English, Checkpoint::Multilingual].map(|c| c.local_dir()),
+        false => [target_dir.to_path_buf(), target_dir.join("multilingual")],
+    }
+}
+
+/// Refuse a directory that the Hugging Face CLI must not write into: the Hugging Face cache, or a
+/// download of [`super::hub::Hub`]. That one's weights can be hard links to the cache, and CLIs up
+/// to 1.0 write into a file that is there. Its record would also name the wrong commit afterwards.
+fn check_cli_target(dir: &Path) -> Result<()> {
+    home::refuse_hf_cache(dir)?;
+    // `english` is a repo that also holds the folders of the other Laya checkpoints.
+    for ckpt in Checkpoint::laya_checkpoints() {
+        let dir = dir.join(ckpt.local_subdir());
+        if dir.join(SourceRecord::FILE).exists() {
+            bail!(
+                "{} holds a download that the Hugging Face CLI did not make, and the CLI would write over it. Delete that directory first.",
+                dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 pub struct Downloader {
     pub cli: HfCli,
 }
@@ -215,25 +256,13 @@ impl Downloader {
             println!(
                 "⚡ `route` dispatches across English + Multilingual Laya checkpoints; downloading both..."
             );
-            let en_dir = if target_dir == Path::new("models/laya") {
-                Checkpoint::English.local_dir()
-            } else {
-                target_dir.to_path_buf()
-            };
-            let multi_dir = if target_dir == Path::new("models/laya") {
-                Checkpoint::Multilingual.local_dir()
-            } else {
-                target_dir.join("multilingual")
-            };
+            let [en_dir, multi_dir] = route_dirs(target_dir);
             self.download(Checkpoint::English, &en_dir, dry_run)?;
             return self.download(Checkpoint::Multilingual, &multi_dir, dry_run);
         }
 
-        let effective_dir = if target_dir == Path::new("models/laya") {
-            checkpoint.local_dir()
-        } else {
-            target_dir.to_path_buf()
-        };
+        let effective_dir = dir_for(checkpoint, target_dir);
+        check_cli_target(&effective_dir)?;
         let repo_id = checkpoint.repo_id();
         let target_str = effective_dir.display().to_string();
 
@@ -307,6 +336,7 @@ impl Downloader {
     /// Download what the native loaders read from `hf` (the files in `HF_FILES`) into `dir`, then check
     /// that the repo had a single `model.safetensors` and a backbone lemmata runs.
     pub fn download_hf(&self, hf: &HfRepo, dir: &Path, dry_run: bool) -> Result<()> {
+        check_cli_target(dir)?;
         let mut cmd = self.cli.command();
         // Two or more file names make the CLI skip the ones the repo does not have.
         cmd.arg("download")
@@ -361,16 +391,7 @@ impl Downloader {
         target_dir: &Path,
     ) -> Result<VerificationReport> {
         if checkpoint == Checkpoint::AutoRoute {
-            let en_dir = if target_dir == Path::new("models/laya") {
-                Checkpoint::English.local_dir()
-            } else {
-                target_dir.to_path_buf()
-            };
-            let multi_dir = if target_dir == Path::new("models/laya") {
-                Checkpoint::Multilingual.local_dir()
-            } else {
-                target_dir.join("multilingual")
-            };
+            let [en_dir, multi_dir] = route_dirs(target_dir);
             let mut en_rep = self.verify(&en_dir)?;
             let multi_rep = self.verify(&multi_dir)?;
             for (f, sz) in multi_rep.found {
@@ -382,9 +403,8 @@ impl Downloader {
             en_rep.is_valid = en_rep.missing.is_empty();
             return Ok(en_rep);
         }
-        if target_dir == Path::new("models/laya") {
-            let ckpt_dir = checkpoint.local_dir();
-            return self.verify(&ckpt_dir);
+        if target_dir == Path::new(OWN_DIR) {
+            return self.verify(&checkpoint.local_dir());
         }
         let sub = checkpoint.local_subdir();
         if !sub.is_empty() && !target_dir.ends_with(sub) {
@@ -446,7 +466,6 @@ pub struct VerificationReport {
 #[cfg(test)]
 mod hf_repo_tests {
     use super::HfRepo;
-    use std::path::Path;
 
     #[test]
     fn hf_specs_name_a_repo_and_its_download_dir() {
@@ -456,10 +475,7 @@ mod hf_repo_tests {
         assert_eq!(hf.repo_id(), "jhu-clsp/ettin-encoder-17m");
         assert_eq!(hf.to_string(), "hf:jhu-clsp/ettin-encoder-17m");
         assert_eq!(hf.local_subdir(), "hf/jhu-clsp--ettin-encoder-17m");
-        assert_eq!(
-            hf.local_dir(),
-            Path::new("models/hf/jhu-clsp--ettin-encoder-17m")
-        );
+        assert!(hf.local_dir().ends_with(hf.local_subdir()));
         let upper = HfRepo::parse(" HF:answerdotai/ModernBERT-base ").unwrap();
         assert_eq!(upper.unwrap().repo_id(), "answerdotai/ModernBERT-base");
         for not_hf in ["english", "models/hf/a--b", "runs/x/artifacts", ""] {
@@ -467,7 +483,7 @@ mod hf_repo_tests {
         }
     }
 
-    // The names become a directory under models/hf, so nothing may climb out of it, and
+    // The names become a directory of the model home, so nothing may climb out of it, and
     // `<org>--<repo>` must name one repo only (Hugging Face forbids `--` and `..` too).
     #[test]
     fn hf_specs_that_are_not_one_safe_org_and_repo_are_rejected() {

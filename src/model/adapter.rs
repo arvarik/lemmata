@@ -338,6 +338,25 @@ impl TrainingManifest {
             .with_context(|| format!("Malformed training manifest in {}", p.display()))
     }
 
+    /// The `training_manifest.json` in `dir`, if there is one. One that cannot be read is an
+    /// error: the checks that need it would be skipped without a word.
+    pub fn load_if_present(dir: &Path) -> Result<Option<Self>> {
+        let path = dir.join("training_manifest.json");
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let malformed = || format!("Malformed training manifest in {}", path.display());
+        let raw = std::fs::read(&path).with_context(malformed)?;
+        let json: serde_json::Value = serde_json::from_slice(&raw).with_context(malformed)?;
+        // Another tool's file of that name, as an `hf:` download can have.
+        if json.get("manifest_version").is_none() {
+            return Ok(None);
+        }
+        serde_json::from_value(json)
+            .map(Some)
+            .with_context(malformed)
+    }
+
     /// Load `training_manifest.json` if present and valid in `dir`.
     pub fn load_opt(dir: &Path) -> Option<Self> {
         Self::load(dir).ok()
@@ -705,7 +724,7 @@ impl ModelSpec {
         if !whole {
             validate_adapter_directory(&adir)?;
         }
-        let manifest = TrainingManifest::load_opt(&adir);
+        let manifest = TrainingManifest::load_if_present(&adir)?;
         // `-c` kept its default, so the base is the one the adapter names.
         let by_default = !given && trimmed.eq_ignore_ascii_case("english");
         // Trained on an hf: base: that download is the base, unless -c names one.
@@ -854,7 +873,7 @@ fn recorded_base(dir: &Path, manifest: Option<&TrainingManifest>) -> Option<(Str
         "" => repo_of(slug)?,
         repo => repo.to_string(),
     };
-    // `-c` does not take every slug a manifest records, such as `deberta-v3-zs`.
+    // `-c` does not take every slug a manifest records: a newer version can have more.
     let name = repo_of(slug).map_or(&repo, |_| slug);
     Some((name.clone(), repo))
 }
@@ -1006,7 +1025,7 @@ pub fn is_base_encoder(dir: &Path) -> bool {
 
 /// Detect the native `Checkpoint` loader family for an arbitrary local model directory.
 pub fn detect_checkpoint_family(dir: &Path) -> Result<Checkpoint> {
-    if let Some(manifest) = TrainingManifest::load_opt(dir) {
+    if let Some(manifest) = TrainingManifest::load_if_present(dir)? {
         if let Ok(c) = Checkpoint::from_str(&manifest.base_model.checkpoint_slug) {
             return Ok(c);
         }
@@ -1638,11 +1657,20 @@ fn parse_safetensors_dtype(dtype_str: &str) -> DType {
     }
 }
 
+/// Delete what `path` names, if anything, so that the next write makes a new file. Writing into a
+/// link would change the file of another directory, such as the Hugging Face cache.
+fn unlink(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("Failed to replace {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn copy_if_exists(src: &Path, dst: &Path) -> Result<()> {
     if src.is_file() {
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        unlink(dst)?;
         std::fs::copy(src, dst)
             .with_context(|| format!("Failed to copy {} to {}", src.display(), dst.display()))?;
     }
@@ -1653,14 +1681,13 @@ fn copy_subdir_files_if_exists(src_dir: &Path, dst_dir: &Path) -> Result<()> {
     if !src_dir.is_dir() {
         return Ok(());
     }
+    if dst_dir.is_symlink() {
+        unlink(dst_dir)?;
+    }
     std::fs::create_dir_all(dst_dir)?;
     for entry in std::fs::read_dir(src_dir)? {
         let entry = entry?;
-        let p = entry.path();
-        if p.is_file() {
-            let dst = dst_dir.join(entry.file_name());
-            std::fs::copy(&p, &dst)?;
-        }
+        copy_if_exists(&entry.path(), &dst_dir.join(entry.file_name()))?;
     }
     Ok(())
 }
@@ -1692,6 +1719,8 @@ pub fn merge_adapter_to_dir(
         );
     }
     validate_adapter_directory(adapter_dir)?;
+    let manifest = TrainingManifest::load_if_present(adapter_dir)?;
+    super::home::refuse_hf_cache(output_dir)?;
     std::fs::create_dir_all(output_dir)
         .with_context(|| format!("Failed to create output directory {}", output_dir.display()))?;
     // Copying a base's file onto itself empties it, and an adapter left beside the merged
@@ -1762,11 +1791,7 @@ pub fn merge_adapter_to_dir(
     })?;
     // Nothing of the model that --force overwrites may describe the new weights.
     for filename in ARTIFACT_FILES.iter().chain(&["training_manifest.json"]) {
-        let old = output_dir.join(filename);
-        if old.exists() {
-            std::fs::remove_file(&old)
-                .with_context(|| format!("Failed to replace {}", old.display()))?;
-        }
+        unlink(&output_dir.join(filename))?;
     }
     std::fs::rename(&tmp_st, &out_st)?;
 
@@ -1811,7 +1836,7 @@ pub fn merge_adapter_to_dir(
     let merged_bytes = std::fs::metadata(&out_st)?.len();
     let merged_header_sha256 = safetensors_header_sha256(&out_st)?;
 
-    if TrainingManifest::load_opt(adapter_dir).is_some() {
+    if manifest.is_some() {
         // Edit the file's own JSON: the struct does not hold every field train.py writes.
         let raw = std::fs::read(adapter_dir.join("training_manifest.json"))?;
         let mut manifest: serde_json::Value = serde_json::from_slice(&raw)?;
@@ -2057,7 +2082,7 @@ mod tests {
         let repo = Checkpoint::DebertaV3ZeroShot.repo_id();
         let manifest = json!({"manifest_version": TRAINING_MANIFEST_VERSION, "run_id": "ft_x",
             "status": "completed",
-            "base_model": {"checkpoint_slug": "deberta-v3-zs", "repo_id": repo}});
+            "base_model": {"checkpoint_slug": "deberta-v9", "repo_id": repo}});
         std::fs::write(lora.join("training_manifest.json"), manifest.to_string()).unwrap();
         let err = locate(true, false).unwrap_err().to_string();
         assert!(err.contains(&format!("pass -c {repo}")), "{err}");

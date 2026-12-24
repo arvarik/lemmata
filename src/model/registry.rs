@@ -5,7 +5,9 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use super::checkpoint::Checkpoint;
 use super::head_dispatch::HeadParadigm;
+use super::home;
 use super::safetensors::inspect_safetensors;
 
 /// Dynamically inspected Hugging Face / Laya checkpoint specification.
@@ -45,28 +47,16 @@ fn read_json_opt(path: &Path) -> Option<Value> {
         .and_then(|s| serde_json::from_str(&s).ok())
 }
 
+/// The repo of the built-in checkpoint in `dir`, which its place in a model home names.
 fn canonical_model_id(dir: &Path) -> Option<&'static str> {
-    let norm = dir.to_string_lossy().replace('\\', "/");
-    let trimmed = norm.trim_end_matches('/');
-    if trimmed.ends_with("models/laya/multilingual") {
-        Some("convaiinnovations/laya-multilingual")
-    } else if trimmed.ends_with("models/laya/typed-decisions") {
-        Some("convaiinnovations/laya-typed-decisions")
-    } else if trimmed.ends_with("models/laya") {
-        Some("convaiinnovations/laya")
-    } else if trimmed.ends_with("models/modernbert-zeroshot") {
-        Some("MoritzLaurer/ModernBERT-large-zeroshot-v2.0")
-    } else if trimmed.ends_with("models/modernbert-nli") {
-        Some("tasksource/ModernBERT-large-nli")
-    } else if trimmed.ends_with("models/deberta-v3") {
-        Some("MoritzLaurer/deberta-v3-large-zeroshot-v2.0")
-    } else if trimmed.ends_with("models/eurobert") {
-        Some("EuroBERT/EuroBERT-210m")
-    } else if trimmed.ends_with("models/neobert") {
-        Some("chandar-lab/NeoBERT")
-    } else {
-        None
-    }
+    let homes = home::model_homes();
+    let is_at = |name: &str| {
+        dir.ends_with(Path::new("models").join(name)) || homes.iter().any(|h| dir == h.join(name))
+    };
+    Checkpoint::downloadable_checkpoints()
+        .iter()
+        .find(|ckpt| is_at(ckpt.home_subdir()))
+        .map(|ckpt| ckpt.repo_id())
 }
 
 /// Inspect a local checkpoint directory (`config.json`, `encoder/config.json`,
@@ -259,62 +249,42 @@ pub fn inspect_model_directory(dir: &Path) -> Result<DynamicModelSpec> {
     })
 }
 
-/// Scan all distinct registered checkpoint directories under `models/` plus any custom
-/// subdirectories containing `config.json`, `hf:` downloads (`models/hf/`) included.
+/// Every model in the model homes: the built-in checkpoints, then each other directory with a
+/// config, `hf:` downloads included. A model in two homes is listed once, where lemmata reads it.
 pub fn scan_registered_models() -> Vec<DynamicModelSpec> {
-    let canonical_dirs = [
-        "models/laya",
-        "models/laya/multilingual",
-        "models/laya/typed-decisions",
-        "models/modernbert-zeroshot",
-        "models/modernbert-nli",
-        "models/deberta-v3",
-        "models/eurobert",
-        "models/neobert",
-    ];
+    let homes = home::model_homes();
+    let mut names: Vec<String> = Checkpoint::downloadable_checkpoints()
+        .iter()
+        .map(|ckpt| ckpt.home_subdir().to_string())
+        .collect();
+    for (home, folder) in homes.iter().flat_map(|h| [(h, ""), (h, "hf/")]) {
+        let mut found: Vec<String> = std::fs::read_dir(home.join(folder))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| home::CONFIGS.iter().any(|f| e.path().join(f).exists()))
+            .map(|e| format!("{folder}{}", e.file_name().to_string_lossy()))
+            .collect();
+        found.sort();
+        names.extend(found);
+    }
 
     let mut visited = HashSet::new();
     let mut specs = Vec::new();
-
-    for rel in canonical_dirs {
-        let p = PathBuf::from(rel);
-        let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+    for name in names {
+        let dir = home::checkpoint_dir(&name);
+        let key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
         if visited.insert(key)
-            && p.exists()
-            && let Ok(spec) = inspect_model_directory(&p)
+            && let Ok(mut spec) = inspect_model_directory(&dir)
         {
+            // An hf: download's directory names its repository, and its config.json often names
+            // the model it was tuned from.
+            if let Some(repo) = name.strip_prefix("hf/") {
+                spec.model_id = repo.replacen("--", "/", 1);
+            }
             specs.push(spec);
         }
     }
-
-    for entries in ["models", "models/hf"].iter().flat_map(std::fs::read_dir) {
-        let mut extra_paths: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_dir()
-                    && (p.join("config.json").exists()
-                        || p.join("encoder/config.json").exists()
-                        || p.join("rl_agent_config.json").exists())
-            })
-            .collect();
-        extra_paths.sort();
-
-        for p in extra_paths {
-            let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-            if visited.insert(key)
-                && let Ok(mut spec) = inspect_model_directory(&p)
-            {
-                // An hf: download's directory names its repository, and its config.json often
-                // names the model it was tuned from.
-                if let Ok(repo) = p.strip_prefix("models/hf") {
-                    spec.model_id = repo.to_string_lossy().replacen("--", "/", 1);
-                }
-                specs.push(spec);
-            }
-        }
-    }
-
     specs
 }
 

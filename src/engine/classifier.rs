@@ -47,40 +47,28 @@ pub struct ClassifierConfig {
     pub ensemble: Option<std::sync::Arc<crate::engine::ConsensusEngine>>,
 }
 
+/// `temperature_by_options` from the `rl_agent_config.json` in `dir`.
+fn temperatures_in(dir: &std::path::Path) -> BTreeMap<String, f64> {
+    std::fs::read_to_string(dir.join("rl_agent_config.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|config| config.get("temperature_by_options")?.as_object().cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|(bucket, t)| Some((bucket, t.as_f64()?)))
+        .collect()
+}
+
 impl ClassifierConfig {
     pub fn with_checkpoint(checkpoint: Checkpoint) -> Self {
+        let dir = checkpoint.local_dir();
         let mut temp_map: BTreeMap<String, f64> = checkpoint
             .default_temperature_by_options()
             .into_iter()
             .collect();
+        temp_map.extend(temperatures_in(&dir));
 
-        // Load from local rl_agent_config.json if available on disk
-        let sub = checkpoint.local_subdir();
-        let cfg_path = if sub.is_empty() {
-            std::path::PathBuf::from("models/laya/rl_agent_config.json")
-        } else {
-            std::path::PathBuf::from(format!("models/laya/{sub}/rl_agent_config.json"))
-        };
-        if matches!(
-            checkpoint,
-            Checkpoint::English
-                | Checkpoint::Multilingual
-                | Checkpoint::TypedDecisions
-                | Checkpoint::AutoRoute
-        ) && let Ok(content) = std::fs::read_to_string(&cfg_path)
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&content)
-            && let Some(obj) = val
-                .get("temperature_by_options")
-                .and_then(|v| v.as_object())
-        {
-            for (k, v) in obj {
-                if let Some(t) = v.as_f64() {
-                    temp_map.insert(k.clone(), t);
-                }
-            }
-        }
-
-        let local_safetensors = checkpoint.local_dir().join("model.safetensors");
+        let local_safetensors = dir.join("model.safetensors");
         let local_weights_path = local_safetensors.exists().then_some(local_safetensors);
 
         let mut cfg = Self {
@@ -114,27 +102,10 @@ impl ClassifierConfig {
             return Self::with_checkpoint(spec.family);
         }
 
-        let mut temp_map = BTreeMap::new();
         let active_dir = spec.active_config_dir();
         if let Some(mismatch) = crate::finetune::transform_mismatch(&active_dir) {
             eprintln!("⚠️  {}: {mismatch}", active_dir.display());
         }
-        let rl_cfg_path = active_dir.join("rl_agent_config.json");
-        // Only read `temperature_by_options` from `rl_agent_config.json` in the active custom/adapter
-        // directory (never from the un-finetuned base checkpoint).
-        if let Ok(content) = std::fs::read_to_string(&rl_cfg_path)
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&content)
-            && let Some(obj) = val
-                .get("temperature_by_options")
-                .and_then(|v| v.as_object())
-        {
-            for (k, v) in obj {
-                if let Some(t) = v.as_f64() {
-                    temp_map.insert(k.clone(), t);
-                }
-            }
-        }
-
         let base_st = spec.base_weights_dir().join("model.safetensors");
         let local_weights_path = Some(base_st);
         // Serve a fine-tuned model the way it was trained: its slicing and its label mode.
@@ -143,7 +114,8 @@ impl ClassifierConfig {
         let mut cfg = Self {
             checkpoint: spec.family,
             temperature: 1.0,
-            temperature_by_options: temp_map,
+            // Never those of the base checkpoint, which were fitted before the fine-tune.
+            temperature_by_options: temperatures_in(&active_dir),
             escalate_threshold: 0.5,
             multi_label: trained.as_ref().is_some_and(|m| {
                 m.hyperparameters.get("multi_label") == Some(&serde_json::Value::Bool(true))
@@ -163,9 +135,7 @@ impl ClassifierConfig {
             ensemble: None,
         };
 
-        if let Some(cal) =
-            crate::engine::model_calibration::load_checkpoint_calibration_from(&active_dir)
-        {
+        if let Some(cal) = crate::engine::model_calibration::load_model_calibration(spec) {
             crate::engine::model_calibration::apply_persisted_calibration(&mut cfg, &cal);
         }
         cfg
