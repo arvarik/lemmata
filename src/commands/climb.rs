@@ -2,8 +2,10 @@
 
 use anyhow::Result;
 
-use lemmata::cli::ExperimentFormat;
-use lemmata::engine::PairedExperimentRunner;
+use lemmata::cli::{ExperimentFormat, ProviderName};
+use lemmata::engine::{PairedExperimentReport, PairedExperimentRunner};
+use lemmata::provider::{DispatchOpts, aws::AwsProvider};
+use lemmata::ui::clean;
 
 use super::finetune::exit_interrupted;
 
@@ -18,6 +20,8 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
             candidates,
             force,
             gpu_hourly_usd,
+            objective,
+            constraints,
         } => {
             let opts = climb::InitOptions {
                 split_dir,
@@ -26,6 +30,8 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
                 candidates,
                 force,
                 gpu_hourly_usd,
+                objective,
+                constraints,
             };
             println!("{}", climb::init(&opts)?);
             println!(
@@ -41,7 +47,35 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
             cpu,
             smoke_test,
             gpu_hourly_usd,
+            allow_leakage,
+            on,
+            max_parallel,
+            pack,
+            prune_after_epoch,
+            prune_margin,
         } => {
+            let remote = match on.provider {
+                None => None,
+                Some(ProviderName::Aws) => {
+                    let aws = AwsProvider::open(on.aws.options())?;
+                    Some(climb::Remote {
+                        budget: aws.budget().clone(),
+                        provider: Box::new(aws),
+                        dispatch: DispatchOpts {
+                            pack,
+                            max_parallel: max_parallel as usize,
+                            spot: on.on_demand.then_some(false),
+                            keep_warm: on.keep_warm,
+                            ..DispatchOpts::default()
+                        },
+                        prune: prune_after_epoch.map(|after_epoch| climb::Prune {
+                            after_epoch,
+                            margin: prune_margin,
+                        }),
+                        on: *on,
+                    })
+                }
+            };
             let opts = climb::RunOptions {
                 plan,
                 budget_usd,
@@ -50,6 +84,8 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
                 cpu,
                 smoke_test,
                 gpu_hourly_usd,
+                allow_leakage,
+                remote,
             };
             match climb::run(&opts)? {
                 climb::ClimbOutcome::Done => println!(
@@ -74,7 +110,9 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
             use lemmata::engine::ledger as l;
             let all = l::read(&ledger)?;
             let spend = l::training_spend(&all);
-            let records = l::board_rows(all, sort, pareto);
+            let (objective, constraints) = climb::ranking(&plan);
+            let sort = sort.unwrap_or(objective);
+            let records = l::board_rows(all, sort, &constraints, pareto);
             let slice_by = slice_by
                 .map(|by| by.parse::<lemmata::engine::SliceBy>())
                 .transpose()
@@ -91,9 +129,9 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
                 (_, by) => {
                     match format {
                         ExperimentFormat::Md => {
-                            print!("{}\n{spend}\n", l::board_markdown(&records))
+                            print!("{}\n{spend}\n", l::board_markdown(&records, sort))
                         }
-                        _ => println!("{}\n{spend}", l::board_table(&records)),
+                        _ => println!("{}\n{spend}", l::board_table(&records, sort)),
                     }
                     if let Some(by) = by {
                         climb::slice_champion(&plan, &by)?;
@@ -107,28 +145,38 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
             plan,
             format,
         } => {
-            let (report, fixed) = climb::diff(&plan, &run_a, &run_b)?;
+            let d = climb::diff(&plan, &run_a, &run_b)?;
             match format {
-                ExperimentFormat::Json => println!(
-                    "{}",
-                    serde_json::to_string_pretty(
-                        &serde_json::json!({"diff": report, "newly_fixed": fixed})
-                    )?
-                ),
+                ExperimentFormat::Json => println!("{}", serde_json::to_string_pretty(&d)?),
                 ExperimentFormat::Md => {
-                    print!("{}", PairedExperimentRunner::format_markdown(&report))
+                    print!("{}", PairedExperimentRunner::format_markdown(&d.diff))
                 }
                 ExperimentFormat::Table => {
-                    print!("{}", PairedExperimentRunner::format_table(&report))
+                    print!("{}", PairedExperimentRunner::format_table(&d.diff))
                 }
             }
-            if format != ExperimentFormat::Json && !fixed.is_empty() {
+            if format != ExperimentFormat::Json && !d.newly_fixed.is_empty() {
                 println!("\n✅ Newly right with {run_b} (wrong with {run_a}):");
-                for c in &fixed {
-                    println!(
-                        "  {} {}: {} (was {}) {}",
+                for c in &d.newly_fixed {
+                    let line = format!(
+                        "{} {}: {} (was {}) {}",
                         c.item_id, c.question_id, c.truth, c.candidate_pred, c.snippet
                     );
+                    println!("  {}", clean(&line));
+                }
+            }
+            if format != ExperimentFormat::Json && !d.confident_errors.is_empty() {
+                println!("\n❌ The surest mistakes of {run_b}:");
+                for e in &d.confident_errors {
+                    let line = format!(
+                        "{} {}: {} at {:.0}%, but it is {}",
+                        e.item_id,
+                        e.question_id,
+                        e.predicted,
+                        e.confidence * 100.0,
+                        e.gold
+                    );
+                    println!("  {}", clean(&line));
                 }
             }
         }
@@ -143,9 +191,21 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
         } => {
             let (report, rec) =
                 climb::finalize(&plan, &test, run.as_deref(), baseline.as_deref(), force)?;
+            // The best of many on val is partly lucky there. Its test score is not, and says so.
+            let trials = rec.search_trials_count.unwrap_or_default();
             match format {
                 ExperimentFormat::Json => {
-                    println!("{}", PairedExperimentRunner::format_json(&report)?)
+                    #[derive(serde::Serialize)]
+                    struct Final<'a> {
+                        #[serde(flatten)]
+                        report: &'a PairedExperimentReport,
+                        search_trials_count: usize,
+                    }
+                    let out = Final {
+                        report: &report,
+                        search_trials_count: trials,
+                    };
+                    println!("{}", serde_json::to_string_pretty(&out)?)
                 }
                 ExperimentFormat::Md => {
                     print!("{}", PairedExperimentRunner::format_markdown(&report))
@@ -153,6 +213,12 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
                 ExperimentFormat::Table => {
                     print!("{}", PairedExperimentRunner::format_table(&report))
                 }
+            }
+            if format != ExperimentFormat::Json {
+                println!(
+                    "\n{trials} run{} compared on val before this test.",
+                    if trials == 1 { " was" } else { "s were" }
+                );
             }
             eprintln!(
                 "📒 Recorded {} for {} on {}: the test split is spent for this run",

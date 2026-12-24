@@ -249,7 +249,7 @@ pub struct JobTelemetryUpdate {
     pub name: String,
     pub job_id: String,
     pub state: JobState,
-    /// Why the job ended.
+    /// Why the job ended. While it runs, `resumed` says that it goes on from a checkpoint.
     pub reason: Option<String>,
     /// `train.py`'s exit code.
     pub exit_code: Option<i32>,
@@ -503,9 +503,12 @@ pub fn run_jobs(
                 if earlier.is_some() {
                     run.max_secs = None;
                 }
+                let from = &mut run.spec.resume_from;
                 match start_over {
-                    true => run.spec.resume_from.clear(),
-                    false => run.spec.resume_from.insert(0, h.job_id.clone()),
+                    true => from.clear(),
+                    // An earlier process named it before its own launch was refused.
+                    false if from.first() == Some(&h.job_id) => {}
+                    false => from.insert(0, h.job_id.clone()),
                 }
                 queue.push_front(vec![i]);
             }
@@ -1118,10 +1121,21 @@ mod tests {
             let mut resumed = r.clone();
             resumed.spec.resume_from = vec!["older".into()];
             died(&fake, &resumed);
+            // The next process finds no room for its launch.
+            for other in ["x", "y"] {
+                let instance = (0, other.to_string());
+                fake.running.borrow_mut().insert(other.into(), instance);
+            }
+            let run = run_jobs(&fake, std::slice::from_ref(&r), &fast(), &mut |_| {
+                ControlFlow::Continue(())
+            });
+            assert_eq!(run.unwrap()[0].state, JobState::Failed);
+            fake.running.borrow_mut().clear();
             let (end, log) = go_on(&fake, &r);
-            assert_eq!(log, [format!("launch a 2 {from}"), "fetch a-1".into()]);
+            let launch = format!("launch a 2 {from}");
+            assert_eq!(log, ["refuse a", &launch, "fetch a-2"]);
             let end = end.unwrap();
-            assert_eq!(end.job_ids, ["a-0", "a-1"]);
+            assert_eq!(end.job_ids, ["a-0", "a-2"]);
             assert_eq!((end.state, end.cost_usd), (JobState::Completed, 1.0));
         }
     }

@@ -8,7 +8,8 @@ use lemmata::model::Checkpoint;
 use lemmata::resolve_data_source;
 
 use super::{
-    keep_data_dir, keep_inputs, load_schema_or_default, resolve_model_spec, write_json_file,
+    guard_fit, keep_data_dir, keep_inputs, load_schema_or_default, resolve_model_spec,
+    write_json_file,
 };
 
 pub fn handle_calibrate(args: CalibrateArgs) -> Result<()> {
@@ -32,6 +33,13 @@ pub fn handle_calibrate(args: CalibrateArgs) -> Result<()> {
     if items.is_empty() {
         bail!("No validation items found to calibrate. Check --val-data path or data directory.");
     }
+    guard_fit(
+        std::slice::from_ref(&spec),
+        args.val_data.as_deref().unwrap_or(&args.data_dir),
+        &items,
+        "its probabilities would stay too high",
+        args.allow_leakage,
+    )?;
 
     let dataset_name = args
         .val_data

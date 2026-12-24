@@ -4,8 +4,7 @@ use lemmata::engine::{
     AttestationEngine, AttributionEngine, CalibratedAgentConfig, CalibrationLoss, CalibrationTuner,
     CascadeConfig, CascadeRouter, ClassifierConfig, ConformalEngine, ConsensusEngine,
     ConsensusStatus, DecisionCache, EvalEngine, EvalOptions, GuardAction, HierarchicalRouter,
-    LayaClassifier, SchemaKnapsackOptimizer, SchemaSynthesizer, StatsEngine, SystemStatsReport,
-    SystemTier,
+    LayaClassifier, SchemaSynthesizer, StatsEngine, SystemStatsReport, SystemTier,
 };
 use lemmata::model::{Checkpoint, HierarchicalSchema, Question, QuestionType, inspect_safetensors};
 use lemmata::resolve_data_source_filtered;
@@ -617,53 +616,80 @@ fn test_cryptographic_attestation_and_merkle_chain() {
     assert!(!conf_report.chain_intact && conf_report.invalid_receipts > 0);
 }
 
+/// It counted words, and gave each option the same share. It counts with the tokenizer of the model
+/// now, and a short option leaves its room to a long one.
 #[test]
-fn test_schema_knapsack_optimizer() {
-    let mut questions = BTreeMap::new();
+fn schema_optimize_fits_a_question_into_the_head_budget_of_the_model() {
+    let dir = std::env::temp_dir().join(format!("lemmata_optimize_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let model = dir.join("model");
+    std::fs::create_dir_all(&model).unwrap();
+    // Each word is a token, and so is each run of other signs.
+    let tokenizer = serde_json::json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+        "normalizer": null, "pre_tokenizer": {"type": "Whitespace"}, "post_processor": null,
+        "decoder": null, "model": {"type": "WordLevel", "vocab": {"?": 0}, "unk_token": "?"},
+    });
+    std::fs::write(model.join("tokenizer.json"), tokenizer.to_string()).unwrap();
+    let config = r#"{"max_len": 512, "head_max_len": 100}"#;
+    std::fs::write(model.join("rl_agent_config.json"), config).unwrap();
 
-    // Create a verbose question that exceeds the 192-token head budget
-    let mut criteria_map = serde_json::Map::new();
-    criteria_map.insert(
-        "billing".into(),
-        serde_json::json!("In the event that the customer wishes to inquire regarding an invoice, duplicate billing charges, credit card payment disputes, refund inquiries, subscription adjustments, payment receipts, accounting ledgers, or currency reconciliation."),
-    );
-    criteria_map.insert(
-        "technical".into(),
-        serde_json::json!("When a user experiences server crash errors, production stack trace exceptions, database timeout failures, application bug reports, network connectivity disruption, or API gateway failure responses."),
-    );
-    criteria_map.insert(
-        "sales".into(),
-        serde_json::json!("Inquiries concerning enterprise contracts, annual enterprise pricing, commercial quotes, software sales demos, volume licensing discussions, and account procurement."),
-    );
+    // 57 tokens for the instructions, 46 for billing, and 7 for each of the others: 17 too many.
+    let instructions = format!("Which team?{}", " please".repeat(51));
+    let billing = "invoices and refunds, a stolen card that was charged twice, late fees, \
+        tax forms, currency exchange, the date of the next payment, or anything else that has to \
+        do with this,\ngift cards bought online.";
+    let kept = "invoices and refunds, a stolen card that was charged twice, late fees, \
+        tax forms, currency exchange, gift cards bought online.";
+    let names: BTreeMap<String, &str> = (0..25).map(|i| (format!("r{i}"), "a, b")).collect();
+    let schema = serde_json::json!({
+        "dept": {"type": "choice", "instructions": instructions, "criteria": {
+            "technical": "errors and crashes.", "billing": billing, "sales": "prices and quotes.",
+        }},
+        // The model reads 49 tokens of the first option, so the second one keeps all of its own.
+        "kind": {"type": "choice", "instructions": "Which kind?", "criteria": {
+            "long": "word ".repeat(60).trim(), "fruit": "red apples, ".repeat(8).trim(),
+        }},
+        // No choice of clauses makes room for so many options.
+        "reason": {"type": "choice", "instructions": "Why?", "criteria": names},
+    });
+    let (input, output) = (dir.join("schema.json"), dir.join("short.json"));
+    std::fs::write(&input, schema.to_string()).unwrap();
+    let optimize = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_lemmata"));
+        command.args(["schema", "optimize", "--diff", "--schema"]);
+        command.arg(&input).arg("--output").arg(&output).args(args);
+        command.env("LEMMATA_MODELS_DIR", dir.join("none"));
+        let done = command.output().unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+        (
+            done.status.success(),
+            text(&done.stdout),
+            text(&done.stderr),
+        )
+    };
 
-    questions.insert(
-        "dept".into(),
-        Question {
-            qtype: QuestionType::Choice,
-            instructions: "Classify incoming support inquiry to appropriate enterprise domain"
-                .into(),
-            criteria: Some(serde_json::Value::Object(criteria_map)),
-            hypothesis_template: None,
-        },
-    );
+    // Without the files of the model, nothing is counted.
+    let (ok, _, err) = optimize(&["-c", "multilingual"]);
+    assert!(!ok && err.contains("lemmata models download"), "{err}");
+    assert!(!output.exists());
+    // More than the model reads is no budget.
+    let (ok, _, err) = optimize(&["-c", model.to_str().unwrap(), "--budget", "101"]);
+    assert!(!ok && err.contains("100 tokens"), "{err}");
 
-    let orig_tokens: usize = questions["dept"]
-        .render_options()
-        .iter()
-        .map(|o| o.split_whitespace().count() * 4 / 3 + 1)
-        .sum();
-
-    // Optimize to fit into 50 token budget
-    let result = SchemaKnapsackOptimizer::optimize(&questions, 50);
-
-    assert!(result.original_tokens >= orig_tokens);
-    assert!(result.optimized_tokens < result.original_tokens);
-    assert!(result.pruned_clauses >= 1);
-
-    // Optimized criteria still contains keywords
-    let opt_q = &result.optimized_schema["dept"];
-    let opt_opts = opt_q.render_options();
-    assert_eq!(opt_opts.len(), 3);
+    let (ok, out, err) = optimize(&["-c", model.to_str().unwrap()]);
+    assert!(ok, "{err}");
+    assert!(out.contains("dept: 117 -> 100 tokens"), "{out}");
+    assert!(err.contains("'reason' takes"), "{err}");
+    assert!(err.contains("1 option(s) of 'kind'"), "{err}");
+    let short = std::fs::read_to_string(&output).unwrap();
+    let short: serde_json::Value = serde_json::from_str(&short).unwrap();
+    let mut expected = schema.clone();
+    expected["dept"]["criteria"]["billing"] = kept.into();
+    for qid in ["dept", "kind", "reason"] {
+        assert_eq!(short[qid]["criteria"], expected[qid]["criteria"], "{qid}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

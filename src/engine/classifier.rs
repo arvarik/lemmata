@@ -141,6 +141,15 @@ impl ClassifierConfig {
         cfg
     }
 
+    /// Score the questions of `bundle` with its probes, on text split into windows as it was for
+    /// their fit. A file with a single probe does not name the split, so the model's own one stays.
+    pub fn use_probes(&mut self, bundle: std::sync::Arc<crate::engine::probe::ProbeBundle>) {
+        if bundle.max_len > 0 {
+            self.chunk_strategy = bundle.strategy;
+        }
+        self.probe = Some(bundle);
+    }
+
     /// Reconstruct the `ModelSpec` corresponding to this configuration.
     pub fn model_spec(&self) -> crate::model::ModelSpec {
         let model_dir = if self.is_custom_model {
@@ -2289,6 +2298,23 @@ mod tests {
             crate::model::ChunkStrategy::SlidingWindow
         );
         assert!(cfg.multi_label);
+    }
+
+    // `eval --probe` and `classify --probe` split long text the model's way, not the probe's.
+    #[test]
+    fn probes_read_text_in_the_windows_of_their_fit() {
+        let split_with = |max_len: usize| {
+            let bundle = serde_json::from_value(serde_json::json!({
+                "kind": "", "model": "", "fingerprint": "", "strategy": "sliding-window",
+                "max_len": max_len, "probes": {},
+            }));
+            let mut cfg = ClassifierConfig::with_checkpoint(Checkpoint::English);
+            cfg.use_probes(std::sync::Arc::new(bundle.unwrap()));
+            cfg.chunk_strategy
+        };
+        assert_eq!(split_with(512), crate::model::ChunkStrategy::SlidingWindow);
+        // A single-probe file.
+        assert_eq!(split_with(0), crate::model::ChunkStrategy::default());
     }
 
     // It answered when nothing could tell whether the probe was fitted on this model.

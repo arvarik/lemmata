@@ -350,16 +350,22 @@ const OUTPUT_FIELDS: [&str; 4] = ["tool_output", "output", "observation", "resul
 const STREAMS: [&str; 4] = ["stdout", "stderr", "output", "content"];
 
 /// One turn: who acted, what it holds, and whether it carries an error.
-struct Turn {
+pub(crate) struct Turn {
     /// Lowercase: `user`, `assistant`, `system`, `tool`, `step` (no role), or the role as written.
-    role: String,
+    pub(crate) role: String,
     /// Tool names of a `tool` turn.
     tools: Vec<String>,
-    parts: Vec<Part>,
-    error: bool,
+    pub(crate) parts: Vec<Part>,
+    pub(crate) error: bool,
+    /// The ids of its tool calls.
+    pub(crate) calls: Vec<String>,
+    /// The ids of the calls that its tool results answer.
+    pub(crate) results: Vec<String>,
+    /// The model stopped because it had no tokens left.
+    pub(crate) at_token_limit: bool,
 }
 
-enum Part {
+pub(crate) enum Part {
     Text(String),
     /// Tool name and arguments.
     Call(String, String),
@@ -390,31 +396,8 @@ pub fn serialize_state(
     format: TrajectoryFormat,
     max_tool_chars: usize,
 ) -> Option<(String, Vec<EvidenceUnit>)> {
-    let parsed: Value;
-    let obj = match state {
-        Value::Object(obj) => obj,
-        Value::String(s) if s.trim_start().starts_with('{') => {
-            parsed = serde_json::from_str(s).ok()?;
-            parsed.as_object()?
-        }
-        _ => return None,
-    };
-    let (key, turns) = TRAJECTORY_KEYS
-        .iter()
-        .find_map(|k| Some((*k, obj.get(*k)?.as_array()?)))?;
-    let has = |t: &Value, fields: &[&str]| {
-        t.as_object()
-            .is_some_and(|o| fields.iter().any(|f| o.contains_key(*f)))
-    };
-    if turns.is_empty()
-        || !turns
-            .iter()
-            .all(|t| has(t, &AGENT_FIELDS) || has(t, &CONTENT_FIELDS))
-        || !turns.iter().any(|t| has(t, &AGENT_FIELDS))
-    {
-        return None;
-    }
-
+    let (obj, key) = trajectory_of(state)?;
+    let turns = obj[key].as_array()?;
     let compact = format != TrajectoryFormat::Turns;
     let sep = if compact { "\n" } else { "\n\n" };
     let mut out = String::new();
@@ -445,6 +428,50 @@ pub fn serialize_state(
         });
     }
     Some((out, units))
+}
+
+/// The object that holds the trajectory of `state`, and the key of its turns.
+fn trajectory_of(state: &Value) -> Option<(Cow<'_, Map<String, Value>>, &'static str)> {
+    let obj = match state {
+        Value::Object(obj) => Cow::Borrowed(obj),
+        Value::String(s) if s.trim_start().starts_with('{') => {
+            Cow::Owned(serde_json::from_str(s).ok()?)
+        }
+        _ => return None,
+    };
+    let (key, turns) = TRAJECTORY_KEYS
+        .iter()
+        .find_map(|k| Some((*k, obj.get(*k)?.as_array()?)))?;
+    are_turns(turns).then_some((obj, key))
+}
+
+/// Whether each element is a turn, and one of them is that of an agent.
+fn are_turns(list: &[Value]) -> bool {
+    let has = |t: &Value, fields: &[&str]| {
+        t.as_object()
+            .is_some_and(|o| fields.iter().any(|f| o.contains_key(*f)))
+    };
+    list.iter()
+        .all(|t| has(t, &AGENT_FIELDS) || has(t, &CONTENT_FIELDS))
+        && list.iter().any(|t| has(t, &AGENT_FIELDS))
+}
+
+/// The turns of `state`, or `None` when it is not a trajectory. It is one where
+/// [`serialize_state`] reads one, and a list of turns is one too.
+pub(crate) fn read_trajectory(state: &Value) -> Option<Vec<Turn>> {
+    let holder;
+    let turns = match state {
+        Value::Array(turns) if are_turns(turns) => turns,
+        _ => {
+            holder = trajectory_of(state)?;
+            holder.0[holder.1].as_array()?
+        }
+    };
+    let mut names = HashMap::new();
+    let turns = turns.iter();
+    turns
+        .map(|t| Some(read_turn(t.as_object()?, &mut names)))
+        .collect()
 }
 
 /// Read one turn object. `names` maps tool-call ids to tool names, so a later tool result that
@@ -478,7 +505,12 @@ fn read_turn(o: &Map<String, Value>, names: &mut HashMap<String, String>) -> Tur
         tools: Vec::new(),
         parts: Vec::new(),
         error: flags_error(o),
+        calls: Vec::new(),
+        results: Vec::new(),
+        at_token_limit: hit_token_limit(o),
     };
+    let answers = o.get("tool_call_id").and_then(Value::as_str);
+    turn.results.extend(answers.map(str::to_string));
     if is_tool {
         let name = ["name", "tool", "tool_name"]
             .iter()
@@ -524,6 +556,7 @@ fn read_turn(o: &Map<String, Value>, names: &mut HashMap<String, String>) -> Tur
             .unwrap_or_default();
         if let Some(id) = c.get("id").and_then(Value::as_str) {
             names.insert(id.to_string(), name.to_string());
+            turn.calls.push(id.to_string());
         }
         turn.parts.push(Part::Call(name.to_string(), args));
     }
@@ -547,15 +580,15 @@ fn read_block(b: &Value, is_tool: bool, names: &mut HashMap<String, String>, tur
             let name = b.get("name").and_then(Value::as_str).unwrap_or("tool");
             if let Some(id) = b.get("id").and_then(Value::as_str) {
                 names.insert(id.to_string(), name.to_string());
+                turn.calls.push(id.to_string());
             }
             let args = b.get("input").map(value_text).unwrap_or_default();
             turn.parts.push(Part::Call(name.to_string(), args));
         }
         Some("tool_result") => {
-            let name = b
-                .get("tool_use_id")
-                .and_then(Value::as_str)
-                .and_then(|id| names.get(id));
+            let id = b.get("tool_use_id").and_then(Value::as_str);
+            turn.results.extend(id.map(str::to_string));
+            let name = id.and_then(|id| names.get(id));
             if let Some(n) = name.filter(|n| !turn.tools.contains(n)) {
                 turn.tools.push(n.clone());
             }
@@ -589,6 +622,21 @@ fn flags_error(o: &Map<String, Value>) -> bool {
         || o.get("status").and_then(Value::as_str).is_some_and(|s| {
             ["error", "failed", "failure"].contains(&s.to_ascii_lowercase().as_str())
         })
+}
+
+/// The stop reason of the APIs when the output or the context is full.
+fn hit_token_limit(o: &Map<String, Value>) -> bool {
+    const LIMITS: [&str; 5] = [
+        "length",
+        "max_tokens",
+        "max_output_tokens",
+        "model_length",
+        "model_context_window_exceeded",
+    ];
+    ["finish_reason", "stop_reason", "finishReason", "stopReason"]
+        .iter()
+        .filter_map(|k| o.get(*k)?.as_str())
+        .any(|reason| LIMITS.contains(&reason.to_ascii_lowercase().as_str()))
 }
 
 fn truthy(v: &Value) -> bool {

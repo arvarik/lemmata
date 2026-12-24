@@ -8,7 +8,8 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use crate::finetune::CudaBackend;
+use crate::engine::cache_dir;
+use crate::finetune::{CudaBackend, shared_train_py};
 use crate::model::native::NO_CUDA;
 use crate::model::{HfCli, hub::Hub};
 
@@ -405,29 +406,6 @@ fn env_file(env: &[(&str, PathBuf)], uv_dir: Option<&Path>) -> String {
 
 const UV_INSTALL: &str = "curl -LsSf https://astral.sh/uv/install.sh | sh";
 
-/// Writes `train.py` into a new directory only this user can open. Creating the directory fails
-/// if the path exists, so no other user can plant or swap the script that `uv` then runs.
-fn private_script(body: &str) -> Result<PathBuf> {
-    use std::io::Write;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let dir = std::env::temp_dir().join(format!("lemmata-warm-{}-{nanos}", std::process::id()));
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder
-        .create(&dir)
-        .with_context(|| format!("Cannot create {}", dir.display()))?;
-    let script = dir.join("train.py");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&script)?
-        .write_all(body.as_bytes())?;
-    Ok(script)
-}
-
 pub fn setup(opts: &SetupOptions) -> Result<()> {
     let say = |what: &str| {
         if opts.dry_run {
@@ -521,7 +499,8 @@ pub fn setup(opts: &SetupOptions) -> Result<()> {
         }
     }
 
-    // 4. Download train.py's packages now, and check that PyTorch sees the GPU.
+    // 4. Install train.py's packages where `finetune run` looks for them, and check that PyTorch
+    // sees the GPU.
     if opts.warm_uv {
         let wheels = wheels_for(&gpus);
         say(&format!(
@@ -529,16 +508,15 @@ pub fn setup(opts: &SetupOptions) -> Result<()> {
             wheels.as_str()
         ));
         if !opts.dry_run {
-            let script = private_script(&crate::finetune::render_train_py(wheels))?;
-            let dir = script.parent().map(Path::to_path_buf).unwrap_or_default();
+            let cache = env.iter().find(|(key, _)| *key == "LEMMATA_CACHE_DIR");
+            let cache = cache.map_or_else(cache_dir, |(_, dir)| dir.clone());
             let status = Command::new(&uv)
                 .args(["run", "--script"])
-                .arg(&script)
+                .arg(shared_train_py(&cache, wheels)?)
                 .arg("--check-cuda")
                 .envs(env.iter().map(|(k, v)| (*k, v.as_os_str())))
                 .status()
                 .with_context(|| format!("Cannot run {uv}"))?;
-            let _ = std::fs::remove_dir_all(&dir);
             if !status.success() {
                 bail!(
                     "PyTorch could not use the GPU (see above). Check the driver with `nvidia-smi`."
@@ -652,20 +630,6 @@ mod tests {
         assert!(file.contains("export PATH=\"/home/ubuntu/.local/bin:$PATH\"\n"));
         assert!(file.contains("export HF_HUB_CACHE=\"/opt/dlami/nvme/lemmata/hf\"\n"));
         assert!(!env_file(&env, None).contains("PATH"));
-    }
-
-    #[test]
-    fn the_warm_up_script_is_private_and_fresh() {
-        let script = private_script("print('hi')\n").unwrap();
-        assert_eq!(std::fs::read_to_string(&script).unwrap(), "print('hi')\n");
-        let dir = script.parent().unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o700);
-        }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

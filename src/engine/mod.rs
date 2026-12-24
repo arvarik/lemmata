@@ -7,6 +7,7 @@ pub mod climb;
 pub mod conformal;
 pub mod consensus;
 pub mod dataset;
+pub mod doctor;
 pub mod eval;
 pub mod experiment;
 pub mod explain;
@@ -39,7 +40,7 @@ pub use cascade::{
     SystemTier, binomial_lower_bound,
 };
 pub use classifier::{ClassifierConfig, LayaClassifier};
-pub use conformal::{ConformalEngine, ConformalReport};
+pub use conformal::{ConformalEngine, ConformalEval, ConformalProfile, ConformalReport, SetReport};
 pub use consensus::{ConsensusEngine, ConsensusResult, ConsensusStatus, EnsembleFile, EnsembleFit};
 pub use dataset::{
     CheckSeverity, DATASET_MANIFEST_VERSION, DatasetImporter, DatasetManifest, DatasetSplitter,
@@ -89,12 +90,12 @@ pub use probe::{
     fit_probe_with_spec, is_teacher_row, probe_labels, refresh, sample_weight,
 };
 pub use slicing::{
-    ArenaSliceRow, SliceBy, SliceMetricEntry, compute_arena_slice_matrix, evaluate_slices,
-    evaluate_slices_with_results, extract_item_slice, print_arena_slice_matrix, print_slice_report,
+    ArenaSliceRow, SliceBy, SliceMetricEntry, evaluate_slices, evaluate_slices_with_results,
+    extract_item_slice, print_arena_slice_matrix, print_slice_report,
 };
 pub use stats::{
-    AccuracyStats, ConfusedPair, LabelStats, PerformanceStats, QuestionStats, SpeedStats,
-    StatsEngine, SystemStatsReport, UncertaintyStats,
+    AccuracyStats, ConfusedPair, PerformanceStats, QuestionStats, SpeedStats, StatsEngine,
+    SystemStatsReport, UncertaintyStats,
 };
 pub use synthesis::{
     InferredSchemaResult, SchemaKnapsackOptimizer, SchemaOptimizationResult, SchemaSynthesizer,

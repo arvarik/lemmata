@@ -360,8 +360,9 @@ impl HierarchicalRouter {
         ]);
 
         for (i, r) in results.iter().enumerate() {
-            let snippet: String = r.input_text.chars().take(26).collect();
-            let snippet = if r.input_text.chars().count() > 26 {
+            let text = crate::ui::clean(&r.input_text);
+            let snippet: String = text.chars().take(26).collect();
+            let snippet = if text.chars().count() > 26 {
                 format!("{snippet}..")
             } else {
                 snippet

@@ -698,7 +698,7 @@ fn ratio(part: usize, whole: usize) -> Option<f64> {
 }
 
 /// The 95% Wilson score interval of a share `p` of `n`.
-fn wilson(p: f64, n: f64) -> Interval {
+pub(crate) fn wilson(p: f64, n: f64) -> Interval {
     const Z: f64 = 1.959_963_984_540_054;
     let z2 = Z * Z / n;
     let centre = (p + z2 / 2.0) / (1.0 + z2);

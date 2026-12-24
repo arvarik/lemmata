@@ -11,7 +11,8 @@ use lemmata::model::{Checkpoint, ModelSpec};
 use lemmata::resolve_data_source;
 
 use super::{
-    keep_data_dir, keep_inputs, load_questions_or_inline, log_status, scored_on, write_json_file,
+    guard_fit, keep_data_dir, keep_inputs, load_questions_or_inline, log_status, scored_on,
+    write_json_file,
 };
 
 fn is_machine_format(format: OutputFormat) -> bool {
@@ -94,6 +95,13 @@ pub fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
     let mut fit_record = None;
     if let Some(path) = &args.fit_weights {
         let labelled = prepare_file_items(path, FileSource::new(path).read_items_for(&questions)?)?;
+        guard_fit(
+            &members,
+            path,
+            &labelled,
+            "its weight would be too high",
+            args.allow_leakage,
+        )?;
         let members = engine.member_results(&labelled, &questions)?;
         let fit = engine.fit_weights(&labelled, &questions, &members)?;
         eprintln!(

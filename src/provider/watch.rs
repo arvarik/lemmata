@@ -29,7 +29,7 @@ pub struct Watch {
     /// What the same budget paid before these jobs.
     spent_before: f64,
     budget_usd: Option<f64>,
-    /// Jobs that were interrupted, so their next instance goes on and does not start over.
+    /// Jobs that were interrupted, and whose next instance does not train yet.
     interrupted: HashSet<String>,
     /// Jobs that the caller gave up.
     pruned: HashSet<String>,
@@ -60,6 +60,12 @@ impl Watch {
 
     pub fn update(&mut self, update: Option<&JobTelemetryUpdate>) -> ControlFlow<Stop> {
         if let Some(u) = update {
+            let resumed = u.reason.as_deref() == Some("resumed");
+            if u.state == JobState::Running && self.interrupted.remove(&u.name) && !resumed {
+                // This takes the progress back to step 0, before the first event of the new launch.
+                let note = "from the start, because no checkpoint was stored";
+                self.dash.state(&u.name, Shown::Starting, note);
+            }
             for event in u.events.iter().filter_map(|line| Event::parse(line)) {
                 self.dash.event(&u.name, &event);
             }
@@ -69,12 +75,14 @@ impl Watch {
                 u.hourly_usd
             };
             self.cost(&u.name, u.cost_usd, hourly);
-            let again = self.interrupted.contains(&u.name);
             let why = u.reason.as_deref().map(explain).unwrap_or_default();
             let (state, note) = match u.state {
-                JobState::Starting if again => (Shown::Resumed, "on a new instance"),
+                JobState::Starting if self.interrupted.contains(&u.name) => (
+                    Shown::Interrupted,
+                    "a new instance boots and installs PyTorch",
+                ),
                 JobState::Starting => (Shown::Starting, "the instance boots and installs PyTorch"),
-                JobState::Running if again => (Shown::Resumed, ""),
+                JobState::Running if resumed => (Shown::Resumed, ""),
                 JobState::Running => (Shown::Running, ""),
                 JobState::Completed => (Shown::Done, ""),
                 JobState::Interrupted => {
@@ -198,14 +206,14 @@ mod tests {
     }
 
     #[test]
-    fn a_spot_stop_is_shown_as_one_run_that_goes_on() {
+    fn a_spot_stop_is_shown_as_one_run_that_goes_on_or_starts_over() {
         let out = Lines::default();
         let dash = Dashboard::with_lines("test", Box::new(out.clone()));
         let mut watch = Watch::new(dash, &[], Some(5.0), 1.0);
-        let mut update = |state, reason: Option<&str>, cost_usd, events: &[&str]| {
+        let mut update = |name: &str, state, reason: Option<&str>, cost_usd, events: &[&str]| {
             let u = JobTelemetryUpdate {
-                name: "job".into(),
-                job_id: "job-1".into(),
+                name: name.into(),
+                job_id: format!("{name}-1"),
                 state,
                 reason: reason.map(String::from),
                 exit_code: None,
@@ -217,13 +225,16 @@ mod tests {
             };
             assert!(watch.update(Some(&u)).is_continue());
         };
-        let eval = r#"{"event": "eval", "step": 40, "total_steps": 80, "val_acc": 0.9}"#;
-        update(JobState::Starting, None, 0.0, &[]);
-        update(JobState::Running, None, 0.1, &[eval, "not an event"]);
-        update(JobState::Interrupted, Some("spot"), 0.2, &[]);
-        update(JobState::Starting, None, 0.2, &[]);
-        update(JobState::Running, None, 0.3, &[]);
-        update(JobState::Completed, None, 0.4, &[]);
+        let best = r#"{"event": "eval", "step": 40, "val_acc": 0.9, "is_best": true}"#;
+        let worse = r#"{"event": "eval", "step": 60, "val_acc": 0.5, "is_best": false}"#;
+        for (name, again) in [("job", Some("resumed")), ("lost", None)] {
+            update(name, JobState::Starting, None, 0.0, &[]);
+            update(name, JobState::Running, None, 0.1, &[best, "not an event"]);
+            update(name, JobState::Interrupted, Some("spot"), 0.2, &[]);
+            update(name, JobState::Starting, None, 0.2, &[]);
+            update(name, JobState::Running, again, 0.3, &[worse]);
+            update(name, JobState::Completed, None, 0.4, &[]);
+        }
         let end = |name: &str, state, error: Option<&str>| JobOutcome {
             name: name.into(),
             state,
@@ -235,6 +246,7 @@ mod tests {
         watch.pruned("slow", "behind the best trial");
         watch.finish(&[
             end("job", JobState::Completed, None),
+            end("lost", JobState::Completed, None),
             end("slow", JobState::Interrupted, Some("It was stopped.")),
             end("late", JobState::Refused, Some("over the budget")),
         ]);
@@ -262,9 +274,17 @@ mod tests {
                 "job starting",
                 "job running",
                 "job interrupted",
-                "job resumed",
+                "job interrupted",
                 "job resumed",
                 "job done",
+                "lost queued",
+                "lost starting",
+                "lost running",
+                "lost interrupted",
+                "lost interrupted",
+                "lost starting",
+                "lost running",
+                "lost done",
                 "slow queued",
                 "slow pruned",
                 "late queued",
@@ -272,12 +292,14 @@ mod tests {
             ],
             "{text}"
         );
-        // The step survives the interruption, and the cost is the budget's.
-        let done = lines.iter().find(|l| l["state"] == "done").unwrap();
+        // The best result survives an interruption, but not one that left no checkpoint.
+        let done: Vec<_> = lines.iter().filter(|l| l["state"] == "done").collect();
         assert_eq!(
-            (&done["step"], &done["cost_usd"]),
-            (&40.into(), &0.4.into())
+            (&done[0]["val_acc"], done[1].get("val_acc")),
+            (&0.9.into(), None)
         );
+        // The cost is the budget's.
+        assert_eq!(done[0]["cost_usd"], 0.4);
         let cost = &lines.iter().find(|l| l["event"] == "cost").unwrap()["cost"];
         assert_eq!(cost["spent_usd"], 1.0);
         assert_eq!(cost["budget_usd"], 5.0);

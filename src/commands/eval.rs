@@ -12,7 +12,7 @@ use lemmata::resolve_data_source_filtered;
 
 use super::{
     apply_calibrated_config, chunk_strategy_arg, ensure_parent_dir, guard_leakage, keep_data_dir,
-    keep_inputs, load_probe, load_questions_or_inline, log_status, model_name, scoring_model,
+    keep_inputs, load_questions_or_inline, log_status, model_name, scoring_model, use_probe,
     write_json_file, write_output,
 };
 
@@ -72,10 +72,10 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
     let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
     cfg.escalate_threshold = args.escalate_threshold;
     cfg.hypothesis_template = args.hypothesis_template.clone();
+    use_probe(&mut cfg, args.probe.as_deref())?;
     if let Some(s) = chunk_strategy {
         cfg.chunk_strategy = s;
     }
-    cfg.probe = load_probe(args.probe.as_deref())?;
     if let Some(config_path) = &args.config {
         apply_calibrated_config(&mut cfg, config_path, args.temperature.is_none())?;
     }

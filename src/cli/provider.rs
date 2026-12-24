@@ -56,11 +56,13 @@ pub enum AwsCommands {
         /// Job id, or instance id when several jobs share the instance
         #[arg(required_unless_present = "all")]
         target: Option<String>,
-        /// Every instance that lemmata started for a job
+        /// Every instance that lemmata started for a job in this account and region, also those of
+        /// other people
         #[arg(long, conflicts_with = "target")]
         all: bool,
     },
-    /// Terminate instances past their time limit, and old ones whose worker went silent
+    /// Terminate instances past their time limit, and old ones whose worker went silent, also those
+    /// that other people in the account started with lemmata
     Gc {
         /// Age from which a silent instance is terminated, such as 90m, 6h, or 2d
         #[arg(long, default_value = "6h", value_parser = duration)]

@@ -123,6 +123,8 @@ case "${0##*/}" in
     mkdir -p "$out/artifacts" "$out/checkpoints/last"
     echo "training $(basename "$out")"
     if [ -e "$out/checkpoints/last/state" ]; then echo "resumed from $(cat "$out/checkpoints/last/state")"; fi
+    while ! grep -q '"running"' "$out/status.json"; do /bin/sleep 0.05; done
+    cp "$out/status.json" "$dir/running.json"
     echo '{"event":"step","step":1}' >> "$out/artifacts/events.jsonl"
     echo "step 1" > "$out/checkpoints/last/state"
     sh -c "$6 "
@@ -297,11 +299,15 @@ impl Fake {
             config.join("providers.toml"),
         )
         .unwrap();
-        let path = std::env::var("PATH").unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_lemmata"));
         cmd.args(args)
             .current_dir(&self.dir)
-            .env("PATH", format!("{}/bin:{path}", self.dir.display()))
+            // Nothing of this machine: no home, no AWS session, and no session-manager-plugin. Only
+            // a CUDA build can need the path of its libraries.
+            .env_clear()
+            .envs(std::env::var_os("LD_LIBRARY_PATH").map(|v| ("LD_LIBRARY_PATH", v)))
+            .env("PATH", format!("{}/bin:/usr/bin:/bin", self.dir.display()))
+            .env("HOME", &self.dir)
             .env("XDG_CONFIG_HOME", self.dir.join("config"))
             .env("LEMMATA_MODELS_DIR", self.dir.join("models"))
             .env("AWS_REGION", REGION);
@@ -732,6 +738,14 @@ fn a_launch_without_a_clear_answer_never_starts_twice_and_keeps_its_budget() {
     kill().unwrap();
     let spent = aws.budget().committed_usd("default").unwrap();
     assert!((spent - 0.42 * 120.0 / 3600.0).abs() < 0.002, "{spent}");
+
+    // A job that ended does not hold its name, also when its instance still runs.
+    let h = again().unwrap().remove(0);
+    assert!(again().is_err());
+    let status =
+        json!({"state": "failed", "exit_code": 1, "reason": "train_error", "updated_at": now()});
+    let key = format!("runs/jobs/{}/live/status.json", h.job_id);
+    fake.store(&key, &status.to_string());
     again().unwrap();
 }
 
@@ -1279,26 +1293,32 @@ fn an_instance_that_somebody_stopped_does_not_look_like_a_spot_interruption() {
 }
 
 #[test]
-fn eight_submits_at_once_never_pass_the_budget() {
-    let fake = Fake::new("race");
-    let jobs: Vec<_> = (0..8).map(|n| fake.job(&format!("job{n}"))).collect();
-    // There is room for three jobs of $0.0671.
-    let limit = DispatchOpts {
-        budget_usd: Some(0.21),
-        ..opts()
+fn eight_submits_at_once_pass_no_budget_and_start_no_run_twice() {
+    let race = |name: &str, jobs: [&str; 8], budget_usd| {
+        let fake = Fake::new(name);
+        let jobs = jobs.map(|job| fake.job(job));
+        let limit = DispatchOpts {
+            budget_usd,
+            ..opts()
+        };
+        let started: usize = std::thread::scope(|s| {
+            let submit = |job| fake.provider().submit(std::slice::from_ref(job), &limit);
+            let all: Vec<_> = jobs
+                .iter()
+                .map(|job| s.spawn(move || submit(job)))
+                .collect();
+            all.into_iter()
+                .map(|t| t.join().unwrap().is_ok() as usize)
+                .sum()
+        });
+        assert_eq!(fake.calls("ec2", "run-instances").len(), started);
+        started
     };
-    let started: usize = std::thread::scope(|s| {
-        let submit = |job| fake.provider().submit(std::slice::from_ref(job), &limit);
-        let all: Vec<_> = jobs
-            .iter()
-            .map(|job| s.spawn(move || submit(job)))
-            .collect();
-        all.into_iter()
-            .map(|t| t.join().unwrap().is_ok() as usize)
-            .sum()
-    });
-    assert_eq!(started, 3);
-    assert_eq!(fake.calls("ec2", "run-instances").len(), 3);
+    // There is room for three jobs of $0.0671.
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    assert_eq!(race("race", names, Some(0.21)), 3);
+    // The same command in eight terminals, each with another --out.
+    assert_eq!(race("race_twice", ["a"; 8], None), 1);
 }
 
 #[test]
@@ -1372,8 +1392,6 @@ fn the_provider_commands_print_what_they_did() {
     let aws = |args: &[&str]| {
         let out = fake
             .lemmata(&[&["provider", "aws"], args].concat())
-            // Without the real session plugin, which some machines have (those of GitHub, for one).
-            .env("PATH", format!("{}/bin:/usr/bin:/bin", fake.dir.display()))
             .output()
             .unwrap();
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
@@ -2406,6 +2424,18 @@ mod worker {
             let aws = fake.provider();
             let first = submit(&aws, fake.job("spot"));
             assert_bounded(&boot(&fake, 1));
+            // What the launcher sees while the job of a launch trains.
+            let trains = |h: &JobHandle| {
+                let status = std::fs::read_to_string(fake.dir.join("running.json")).unwrap();
+                let key = format!("runs/jobs/{}/live/status.json", h.job_id);
+                let last = std::fs::read_to_string(fake.dir.join("my-bucket").join(&key)).unwrap();
+                fake.store(&key, &status);
+                let update = poll(&aws, h);
+                fake.store(&key, &last);
+                assert_eq!(update.state, JobState::Running);
+                update.reason
+            };
+            assert_eq!(trains(&first), None);
             let update = poll(&aws, &first);
             assert_eq!(update.state, JobState::Interrupted);
             assert_eq!(update.reason.as_deref(), Some("spot"));
@@ -2417,6 +2447,7 @@ mod worker {
             };
             let second = submit(&aws, again);
             assert_bounded(&boot(&fake, 2));
+            assert_eq!(trains(&second).as_deref(), Some("resumed"));
             assert_eq!(poll(&aws, &second).state, JobState::Completed);
             let log = log_of(&aws, &second);
             assert!(log.contains("resumed from step 1"), "{log}");

@@ -8,10 +8,12 @@ use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::engine::conformal::prediction_sets;
 use crate::engine::{
-    CascadeConfig, CascadeRouter, ConformalReport, ConsensusEngine, ConsensusStatus, DeferPolicy,
-    LayaClassifier, MinHashIndex, OodDetector, ProbeBundle, TrainedInputsFilter, file_sha256_hex,
-    normalize_state_for_leakage, read_dataset_items,
+    CascadeConfig, CascadeRouter, ClassifierConfig, ConformalProfile, ConformalReport,
+    ConsensusEngine, ConsensusStatus, DeferPolicy, LayaClassifier, MinHashIndex, OodDetector,
+    ProbeBundle, TrainedInputsFilter, file_sha256_hex, normalize_state_for_leakage,
+    read_dataset_items,
 };
 use crate::model::{ModelSpec, Question};
 
@@ -35,13 +37,16 @@ pub struct SelectOptions {
     /// A `defer fit --export-policy` file. Its threshold decides when `defer_risk` flags a row
     /// (default 0.45).
     pub policy: Option<PathBuf>,
-    /// A `lemmata conformal --json` report, applied to every question, or `{qid: report}`.
+    /// A profile from `lemmata conformal fit`.
     pub conformal: Option<PathBuf>,
     /// The mutual-information signal's ensemble: an ensemble file (`ensemble --export-ensemble`),
     /// or comma-separated model specs.
     pub ensemble: Option<String>,
     /// A profile from `lemmata ood fit`.
     pub ood: Option<PathBuf>,
+    /// Queue only rows that some signal flags. Otherwise the rows System 1 is surest of fill the
+    /// queue up to `max_queries`.
+    pub only_flagged: bool,
     pub max_queries: Option<usize>,
     /// Estimated 5-gram Jaccard at or above which a row is a near-duplicate of a higher one.
     pub near_dup_threshold: f64,
@@ -140,6 +145,10 @@ pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
         .transpose()?;
     let probe = opts.probe.as_deref().map(ProbeBundle::load).transpose()?;
     let classifier = crate::engine::probe::classifier(&opts.model, probe.as_ref(), None);
+    let q_hat = match &opts.conformal {
+        Some(path) => Some(load_conformal(path, &questions, classifier.config())?),
+        None => None,
+    };
     let results = classifier.classify_batch(&pool, &questions)?;
     let ood = match &detector {
         None => Vec::new(),
@@ -158,10 +167,7 @@ pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
         }
         None => CascadeConfig::default().risk_threshold,
     };
-    let q_hats = match &opts.conformal {
-        Some(path) => Some(load_conformal(path, &questions)?),
-        None => None,
-    };
+    let sets = q_hat.map(|q_hat| prediction_sets(&questions, &q_hat, &results));
     let ensemble = match opts.ensemble.as_deref() {
         None => None,
         Some(arg) => {
@@ -182,12 +188,8 @@ pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
         if risk > defer_threshold {
             reasons.push(format!("defer_risk={risk:.4}"));
         }
-        if let Some(q_hats) = &q_hats {
-            let sizes = q_hats.iter().filter_map(|(qid, &q_hat)| {
-                res.answers
-                    .get(qid)
-                    .map(|a| conformal_set_size(&a.probabilities, q_hat))
-            });
+        if let Some(sets) = &sets {
+            let sizes = sets[i].values().map(Vec::len);
             if let Some(k) = sizes.filter(|&k| k != 1).max_by_key(|k| k.abs_diff(1)) {
                 reasons.push(format!("conformal_set_size={k}"));
             }
@@ -206,6 +208,9 @@ pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
             reasons.push(format!("ood_anomaly={:.4}", eval.anomaly_score));
         }
         ranked.push((i, reasons.len() as f64 + risk, reasons));
+    }
+    if opts.only_flagged {
+        ranked.retain(|(_, _, reasons)| !reasons.is_empty());
     }
     // A stable sort: equal priorities keep pool order.
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -284,48 +289,34 @@ pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
     Ok(summary)
 }
 
-/// q̂ per question from a `lemmata conformal --json` report (every question) or `{qid: report}`.
+/// The quantile of each question, from a `conformal fit` profile of this System 1. A `conformal
+/// --json` report of 0.1 still counts, for every question or as `{question: report}`. It names no
+/// model.
 fn load_conformal(
     path: &Path,
     questions: &BTreeMap<String, Question>,
+    system1: &ClassifierConfig,
 ) -> Result<BTreeMap<String, f64>> {
-    let text = std::fs::read_to_string(path)?;
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
     if let Ok(report) = serde_json::from_str::<ConformalReport>(&text) {
-        return Ok(questions
-            .keys()
-            .map(|qid| (qid.clone(), report.quantile_threshold))
+        let all = questions.keys().cloned();
+        return Ok(all.map(|qid| (qid, report.quantile_threshold)).collect());
+    }
+    if let Ok(reports) = serde_json::from_str::<BTreeMap<String, ConformalReport>>(&text) {
+        let shown = path.display();
+        if reports.is_empty() {
+            bail!("{shown} is empty. `lemmata conformal fit` writes a profile");
+        }
+        if let Some(qid) = reports.keys().find(|qid| !questions.contains_key(*qid)) {
+            bail!("{shown} has a report for '{qid}', which is not a question of the schema");
+        }
+        let reports = reports.into_iter();
+        return Ok(reports
+            .map(|(qid, r)| (qid, r.quantile_threshold))
             .collect());
     }
-    let per_question: BTreeMap<String, ConformalReport> = serde_json::from_str(&text)
-        .with_context(|| {
-            format!(
-                "{} is neither a `lemmata conformal --json` report nor {{question: report}}",
-                path.display()
-            )
-        })?;
-    Ok(per_question
-        .into_iter()
-        .map(|(qid, r)| (qid, r.quantile_threshold))
-        .collect())
-}
-
-/// |C(x)| as `ConformalEngine::evaluate` builds the set: options by falling probability, each
-/// kept while the probability mass before it is at most q̂.
-fn conformal_set_size(probs: &BTreeMap<String, f64>, q_hat: f64) -> usize {
-    if q_hat < 0.0 {
-        return 0;
-    }
-    let sum: f64 = probs.values().sum();
-    let norm = if sum > 1e-12 { sum } else { 1.0 };
-    let mut sorted: Vec<f64> = probs.values().map(|p| (p / norm).clamp(0.0, 1.0)).collect();
-    sorted.sort_by(|a, b| b.total_cmp(a));
-    let (mut size, mut before) = (0, 0.0);
-    for p in sorted {
-        if before > q_hat + 1e-12 {
-            break;
-        }
-        size += 1;
-        before += p;
-    }
-    size
+    let profile = ConformalProfile::load(path)?;
+    profile.ensure_fits(system1, questions)?;
+    Ok(profile.q_hat)
 }

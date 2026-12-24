@@ -21,7 +21,7 @@
 //! # Metric Spec Table
 //!
 //! A loop that prints a metric and is not listed agrees with the definition. `test`, `test_slices`,
-//! `report`, `compare`, `ensemble_served`, and the `climb` row of `ledger` score with `EvalEngine`,
+//! `report`, `compare`, `ensemble_served`, `probe_refresh`, and `ledger` score with `EvalEngine`,
 //! which follows every definition.
 //!
 //! | Metric | Definition | Differs today |
@@ -29,8 +29,8 @@
 //! | Noul answer | true when `p >= 0.5` | |
 //! | Two options with equal probability | the first option of the schema wins | |
 //! | Score answer is right | `abs(score - y) < 0.5` | |
-//! | Label set is right | the selected set equals the true set | `teacher_audit`: two or more true labels are always wrong, because the teacher may give only one. One true label as text: `probe_refresh` compares only the first selected label |
-//! | A label that the question cannot read: no option, no level of a Score, neither yes nor no | left out of every metric, counted, and reported in one warning | No option: the answer is wrong for `probe_refresh` |
+//! | Label set is right | the selected set equals the true set | `teacher_audit`: two or more true labels are always wrong, because the teacher may give only one |
+//! | A label that the question cannot read: no option, no level of a Score, neither yes nor no | left out of every metric, counted, and reported in one warning | |
 //! | A rate without a decision to score | `None`: `null` in JSON, `N/A` in a table | |
 //! | A gate or a baseline | fails without a judged answer, on its own metric when that is `None`, and on data with a label that a question cannot read. A baseline's metric that is `None` now does not count | |
 //! | ECE and ACE | one-label Choice and Noul decisions, by the probability of the answer without cost weights | |
@@ -46,11 +46,6 @@
 //! | Two models differ (`compare`) | McNemar's exact p over the answers with a label, Holm-adjusted over the models that are compared with the first, is below 0.05 | |
 //! | A model is promoted (`experiment`) | a quality metric with `min_promote_units` units or more is better: its interval is clear of zero, and its p-value, Holm-adjusted over the metrics of all the candidates, is below alpha. The units of macro-F1 are those of the question with the fewest | |
 //! | Escalation rate | share of all answers, with or without a label. `None` when the model gives no act probability | |
-//!
-//! These have no agreed definition yet, and the loops disagree:
-//!
-//! - A label with spaces around it: `probe_refresh` calls the answer wrong. The command itself
-//!   trims the labels when it reads them.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

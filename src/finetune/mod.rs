@@ -20,12 +20,15 @@ use crate::datasource::trajectory::{
 };
 use crate::datasource::{DataItem, DataSource, FileSource};
 use crate::engine::cache::replace_file;
+use crate::engine::dataset::short_digest;
 use crate::engine::metrics::{
     is_ground_truth_for, parse_noul_ground_truth, parse_score_ground_truth,
     resolve_ground_truth_for_question,
 };
 use crate::engine::{TrainedInputsFilter, cache_dir, compute_schema_hash, sha256_hex};
-use crate::model::adapter::{allow_base_mismatch, refuse_stale_artifact, trained_inputs_filter};
+use crate::model::adapter::{
+    SplitProvenance, allow_base_mismatch, refuse_stale_artifact, trained_inputs_filter,
+};
 use crate::model::home::pinned_source;
 use crate::model::native::DeviceChoice;
 use crate::model::{
@@ -1079,7 +1082,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
                 .or_else(|| {
                     v.get("source_sha256")
                         .and_then(|x| x.as_str())
-                        .map(|s| s[..s.len().min(16)].to_string())
+                        .map(|s| short_digest(s, 16))
                 })
         });
         (tr, vl, cl, ts, ds_manifest_id)
@@ -1687,9 +1690,9 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
             if &local_hdr != remote_hdr {
                 let what = format!(
                     "Base checkpoint incompatibility: adapter was trained against safetensors header {}, but local {} has header {}",
-                    &remote_hdr[..remote_hdr.len().min(16)],
+                    short_digest(remote_hdr, 16),
                     bst.display(),
-                    &local_hdr[..local_hdr.len().min(16)]
+                    short_digest(&local_hdr, 16)
                 );
                 // A whole model does not load the base again.
                 if is_adapter && !allow_base_mismatch() {
@@ -1715,8 +1718,8 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
         if !manifest.schema.schema_sha256.is_empty() && cur_sha != manifest.schema.schema_sha256 {
             warnings.push(format!(
                 "Schema digest ({}) differs from training schema digest ({})",
-                &cur_sha[..12],
-                &manifest.schema.schema_sha256[..manifest.schema.schema_sha256.len().min(12)]
+                short_digest(&cur_sha, 12),
+                short_digest(&manifest.schema.schema_sha256, 12)
             ));
             Some(false)
         } else {
@@ -1753,7 +1756,7 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
         let trained = &manifest.schema.questions;
         let questions = trained
             .keys()
-            .map(|id| (id.clone(), Question::new_noul("")));
+            .map(|id| (id.clone(), Question::new_choice("", vec![])));
         let rows = FileSource::new(test_path).read_items_for(&questions.collect())?;
         let test_items = prepare_file_items(test_path, rows)?;
         let test_merkle = compute_state_merkle(&test_items);
@@ -1785,8 +1788,8 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
             warnings.push(format!(
                 "Test file {} SHA-256 ({}) differs from locked test split recorded at prepare time ({}). Running row-level overlap guard.",
                 test_path.display(),
-                &test_sha[..12],
-                &expected_test_sha[..expected_test_sha.len().min(12)]
+                short_digest(&test_sha, 12),
+                short_digest(expected_test_sha, 12)
             ));
         }
         split_hashes_verified = Some(!split_collision);
@@ -1890,8 +1893,8 @@ pub fn guard_eval_against_training_leakage(
             report.schema_verified = Some(false);
             report.warnings.push(format!(
                 "Evaluation schema digest ({}) differs from fine-tuning schema digest ({})",
-                &cur_schema_sha[..12],
-                &manifest.schema.schema_sha256[..manifest.schema.schema_sha256.len().min(12)]
+                short_digest(&cur_schema_sha, 12),
+                short_digest(&manifest.schema.schema_sha256, 12)
             ));
         } else {
             report.schema_verified = Some(true);
@@ -1943,6 +1946,45 @@ pub fn guard_eval_against_training_leakage(
         }
     }
     Ok(Some(report))
+}
+
+/// The `items` that the training of `spec` saw, for a command whose fit needs answers as unsure as
+/// those to new items. The filter of the trained texts holds val and cal too, and cannot tell their
+/// rows from those of train. So one of these splits passes only as a whole, by its digest: no weight
+/// was fitted on it.
+pub fn trained_items(spec: &ModelSpec, items: &[DataItem]) -> Result<Vec<DataItem>> {
+    let dir = spec.active_config_dir();
+    let Some(manifest) = TrainingManifest::load_if_present(&dir)? else {
+        return Ok(Vec::new());
+    };
+    let splits = manifest.dataset_provenance;
+    let name = splits.locked_test_guard.trained_inputs_filter_file;
+    let filter = trained_inputs_filter(&dir, name.as_deref())?;
+    let is_split = |split: &SplitProvenance, items: &[DataItem]| {
+        !split.state_merkle_sha256.is_empty()
+            && split.state_merkle_sha256 == compute_state_merkle(items)
+    };
+    if !filter.exists() {
+        // Only the whole of train is known without it.
+        let is_train = is_split(&splits.train, items);
+        return Ok(if is_train { items.to_vec() } else { Vec::new() });
+    }
+    let filter = TrainedInputsFilter::load_from_file(&filter)?;
+    let seen = |item: &&DataItem| {
+        filter
+            .check_overlap(std::slice::from_ref(*item))
+            .has_overlap()
+    };
+    let seen: Vec<DataItem> = items.iter().filter(seen).cloned().collect();
+    let held_out = [splits.val, splits.cal];
+    if held_out
+        .iter()
+        .flatten()
+        .any(|split| is_split(split, &seen))
+    {
+        return Ok(Vec::new());
+    }
+    Ok(seen)
 }
 
 /// The one-line verdict `finetune run` prints: which verification layers were skipped, if any
@@ -2287,19 +2329,21 @@ pub enum RunOutcome {
     Interrupted { checkpoints: PathBuf },
 }
 
-/// A copy of the bundle's train.py at `<cache>/trainers/<12 hex of its SHA-256>/train.py`. `uv`
-/// makes one environment per script path, and Python compiles PyTorch and Transformers in each new
-/// one, which takes about a minute. So all runs with the same train.py start the same file.
-fn shared_train_py(bundled: &Path) -> Result<PathBuf> {
-    let text = std::fs::read(bundled)?;
-    let dir = cache_dir().join("trainers").join(&sha256_hex(&text)[..12]);
+/// The bundle's train.py for these wheels, at `<cache>/trainers/<12 hex of its SHA-256>/train.py`.
+/// `uv` makes one environment per script path, and Python compiles PyTorch and Transformers in each
+/// new one: some seconds on an idle host, and minutes on a busy one. So `gpu setup` and all runs with
+/// the same train.py start the same file.
+pub(crate) fn shared_train_py(cache: &Path, cuda: CudaBackend) -> Result<PathBuf> {
+    let text = render_train_py(cuda);
+    let dir = cache
+        .join("trainers")
+        .join(&sha256_hex(text.as_bytes())[..12]);
     let path = dir.join("train.py");
-    let is_file = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
-    if !is_file || std::fs::read(&path).ok().as_ref() != Some(&text) {
+    if !std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("Cannot create {}", dir.display()))?;
         // This renames a new file into place, so it never writes through a link.
-        replace_file(&path, |out| Ok(out.write_all(&text)?))?;
+        replace_file(&path, |out| Ok(out.write_all(text.as_bytes())?))?;
     }
     Ok(path)
 }
@@ -2348,10 +2392,11 @@ pub fn run(opts: &RunOptions) -> Result<RunOutcome> {
     let mut cmd = Command::new("uv");
     cmd.arg("run").args(uv_with(&opts.train_args));
     let bundled = report.bundle_dir.join("train.py");
-    cmd.arg(shared_train_py(&bundled).unwrap_or_else(|e| {
+    let shared = shared_train_py(&cache_dir(), opts.prepare.cuda);
+    cmd.arg(shared.unwrap_or_else(|e| {
         println!(
-            "⚠️  This run starts about a minute later, because lemmata has no cache for train.py: \
-             {e:#}. Set LEMMATA_CACHE_DIR to a directory that you can write to."
+            "⚠️  This run starts later, because Python has to compile PyTorch again: {e:#}. Set \
+             LEMMATA_CACHE_DIR to a directory that you can write to."
         );
         bundled
     }));

@@ -390,7 +390,7 @@ mod parquet {
             ROWS = [\n\
             {'text': 'one', 'score': nan, 'low': -inf, 'half': Half(nan), 'in': {'v': [1.5, inf, (nan, 2)], 'k': {nan: 1}}},\n\
             {'text': 'NaN and Infinity are words here', 'score': 0.5, 'half': Half(0.5), 'price': decimal.Decimal('12.50'),\n\
-             'day': datetime.date(2024, 2, 29), 'raw': b'abc', 'big': 9007199254740993, 'on': True, 'none': None},\n\
+             'day': datetime.date(2024, 2, 29), 'raw': b'caf\\xc3\\xa9 \\xff', 'big': 9007199254740993, 'on': True, 'none': None},\n\
             {'text': nan, 'score': 1.0}]\n";
         let pyarrow = dir.join("with_pyarrow/pyarrow");
         std::fs::create_dir_all(&pyarrow).unwrap();
@@ -434,7 +434,7 @@ mod parquet {
             assert_eq!(second["half"], 0.5, "{package}: {second}");
             assert_eq!(second["price"], "12.50");
             assert_eq!(second["day"], "2024-02-29");
-            assert_eq!(second["raw"], "b'abc'");
+            assert_eq!(second["raw"], "café \u{FFFD}");
             assert_eq!(second["big"], json!(9007199254740993_i64));
             assert_eq!(states[2]["text"], Value::Null, "{package}");
         }
@@ -458,6 +458,57 @@ if [ "$1" = -json ]; then printf '[%s,\n%s]\n' "$a" "$b"; else printf '%s\n' "$a
                 json!({"text": "nan, \"NaN\" and 1e999 \\", "score": null, "low": null, "in": null, "big": 9007199254740993_i64}),
             ]
         );
+    }
+
+    /// SECURITY: the bridge ran in the folder of the data. Python imported a `json.py` from there,
+    /// and `uv` ran the Python of a `.venv` there.
+    #[test]
+    fn a_file_beside_the_data_never_runs() {
+        let dir = tmp("data_parquet_planted");
+        let (data, packages, bin) = (dir.join("data"), dir.join("packages"), dir.join("bin"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(packages.join("pyarrow")).unwrap();
+        std::fs::write(data.join("rows.parquet"), "PAR1").unwrap();
+        for module in ["json", "math", "numbers", "pyarrow", "duckdb"] {
+            let planted = format!("open({:?}, 'a').write('ran')\n", dir.join("planted"));
+            std::fs::write(data.join(format!("{module}.py")), planted).unwrap();
+        }
+        let reader = "class ParquetFile:\n    schema_arrow = type('S', (), {'metadata': None})\n    \
+             def __init__(self, path): open(path).close()\n    \
+             def iter_batches(self, batch_size): return [self]\n    \
+             def to_pylist(self): return [{'text': 'one row'}]\n";
+        std::fs::write(packages.join("pyarrow/__init__.py"), "").unwrap();
+        std::fs::write(packages.join("pyarrow/parquet.py"), reader).unwrap();
+        // This stand-in finds the same files as the real `uv`: the ones in its working folder.
+        program(
+            &bin,
+            "uv",
+            "ls *.py >&2; printf '{\"text\": \"one row\"}\\n'",
+        );
+        let import = |key: &str, value: OsString| {
+            Command::new(env!("CARGO_BIN_EXE_lemmata"))
+                .args(["dataset", "import", "--json", "--file", "rows.parquet"])
+                .current_dir(&data)
+                .env(key, value)
+                .output()
+                .unwrap()
+        };
+
+        // An empty entry in PYTHONPATH is the working folder too.
+        let mut with_empty = OsString::from(":");
+        with_empty.push(&packages);
+        for (key, value) in [("PYTHONPATH", with_empty), ("PATH", bin.clone().into())] {
+            if key == "PYTHONPATH" && Command::new("python3").arg("--version").output().is_err() {
+                eprintln!("skipping: needs python3");
+                continue;
+            }
+            let out = import(key, value);
+            let err = String::from_utf8_lossy(&out.stderr);
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+            assert_eq!(report["imported_items"], 1, "{key}: {err}");
+            assert!(!dir.join("planted").exists(), "{key}: a planted module ran");
+            assert!(!err.contains("json.py"), "{key}: {err}");
+        }
     }
 
     #[test]
@@ -503,9 +554,10 @@ fn unusable_rows_are_counted_and_named_by_line() {
     let good = |i: usize| format!("{{\"id\": \"r{i}\", \"text\": \"row {i}\", \"vip\": true}}\n");
     let mut body = good(1) + "\n{broken\n" + &good(4);
     body += &"not json\n".repeat(30); // lines 5 to 34
-    body += "[1]\n"; // 35: JSON, but no record
+    body += "42\n"; // 35: JSON, but no record
     body += &good(36);
-    body += "{\"id\": \"r37\", \"text\": \"row 37\", \"vip\": 7}\n"; // 37: no noul answer
+    // 37: no noul answer. The row still has a text, so it stays and a warning names its label.
+    body += "{\"id\": \"r37\", \"text\": \"row 37\", \"vip\": 7}\n";
     let file = dir.join("rows.jsonl");
     std::fs::write(&file, body).unwrap();
     let file = file.to_str().unwrap();
@@ -513,10 +565,12 @@ fn unusable_rows_are_counted_and_named_by_line() {
 
     let out = lemmata(&[&import[..], &["--json"]].concat());
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["imported_items"], 3);
-    assert_eq!(report["skipped_malformed"], 33);
-    let named = "skipped 33 row(s), at line 3, 5-35, 37";
-    assert!(report["warnings"].to_string().contains(named), "{report}");
+    assert_eq!(report["imported_items"], 4);
+    assert_eq!(report["skipped_malformed"], 32);
+    let named = "skipped 32 row(s), at line 3, 5-35";
+    let warnings = report["warnings"].to_string();
+    assert!(warnings.contains(named), "{report}");
+    assert!(warnings.contains("noul target 7 for 'vip'"), "{report}");
     let out = lemmata(&import);
     let table = String::from_utf8_lossy(&out.stdout);
     assert!(table.contains(named), "{table}");

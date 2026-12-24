@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use super::classifier::LayaClassifier;
-use super::eval::{EvalOptions, Metrics, Predictions};
+use super::eval::{EvalOptions, Predictions};
 use crate::datasource::DataItem;
 use crate::model::{Checkpoint, Question, estimate_tokens};
 
@@ -140,21 +140,6 @@ pub fn evaluate_slices_with_results(
     batch_results: &[(String, crate::model::DecisionResult)],
     mode: &SliceBy,
 ) -> Result<Vec<SliceMetricEntry>> {
-    let (_, entries) = measure_slices(classifier, items, questions, batch_results, mode)?;
-    if entries.is_empty() {
-        bail!("No ground-truth labels matched across any data slices");
-    }
-    Ok(entries)
-}
-
-/// The overall metrics, and those of each slice that has a gold label.
-fn measure_slices(
-    classifier: &LayaClassifier,
-    items: &[DataItem],
-    questions: &BTreeMap<String, Question>,
-    batch_results: &[(String, crate::model::DecisionResult)],
-    mode: &SliceBy,
-) -> Result<(Metrics, Vec<SliceMetricEntry>)> {
     let options = EvalOptions {
         bootstrap_samples: 0,
         slice_by: Some(mode.clone()),
@@ -172,8 +157,11 @@ fn measure_slices(
             avg_confidence: round(s.metrics.avg_confidence?),
         })
     };
-    let entries = report.slices.into_iter().filter_map(entry).collect();
-    Ok((report.overall, entries))
+    let entries: Vec<_> = report.slices.into_iter().filter_map(entry).collect();
+    if entries.is_empty() {
+        bail!("No ground-truth labels matched across any data slices");
+    }
+    Ok(entries)
 }
 
 /// Print a formatted diagnostic slice report table for a single checkpoint.
@@ -198,65 +186,6 @@ pub fn print_slice_report(entries: &[SliceMetricEntry]) {
     }
 
     println!("🔎 Diagnostic Slice Breakdown:\n{table}\n");
-}
-
-/// Compute a Checkpoint × Slice accuracy matrix across multiple checkpoints.
-pub fn compute_arena_slice_matrix(
-    items: &[DataItem],
-    questions: &BTreeMap<String, Question>,
-    checkpoints: &[Checkpoint],
-    mode: &SliceBy,
-) -> Result<(Vec<String>, Vec<ArenaSliceRow>)> {
-    compute_arena_slice_matrix_with_options(
-        items,
-        questions,
-        checkpoints,
-        mode,
-        crate::model::ChunkStrategy::default(),
-        None,
-    )
-}
-
-/// Compute a Checkpoint × Slice accuracy matrix with configurable chunking strategy and hypothesis template.
-pub fn compute_arena_slice_matrix_with_options(
-    items: &[DataItem],
-    questions: &BTreeMap<String, Question>,
-    checkpoints: &[Checkpoint],
-    mode: &SliceBy,
-    chunk_strategy: crate::model::ChunkStrategy,
-    hypothesis_template: Option<&str>,
-) -> Result<(Vec<String>, Vec<ArenaSliceRow>)> {
-    if items.is_empty() {
-        bail!("No items provided for arena slice matrix");
-    }
-    if checkpoints.is_empty() {
-        bail!("At least one checkpoint is required for arena slice matrix");
-    }
-
-    let mut slice_set = std::collections::BTreeSet::new();
-    for item in items {
-        slice_set.insert(extract_item_slice(item, mode));
-    }
-    let slices: Vec<String> = slice_set.into_iter().collect();
-    let mut rows = Vec::with_capacity(checkpoints.len());
-
-    for &ckpt in checkpoints {
-        let mut cls = LayaClassifier::with_checkpoint(ckpt).with_chunk_strategy(chunk_strategy);
-        if let Some(tpl) = hypothesis_template {
-            cls = cls.with_hypothesis_template(tpl);
-        }
-        let batch = cls.classify_batch(items, questions)?;
-        let (overall, entries) = measure_slices(&cls, items, questions, &batch, mode)?;
-        crate::model::native::release_models();
-
-        rows.push(ArenaSliceRow {
-            checkpoint: ckpt.repo_id().to_string(),
-            slice_accuracies: entries.into_iter().map(|e| (e.slice, e.accuracy)).collect(),
-            overall_accuracy: overall.accuracy,
-        });
-    }
-
-    Ok((slices, rows))
 }
 
 /// Print a compact Checkpoint × Slice accuracy matrix table.

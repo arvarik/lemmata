@@ -17,6 +17,9 @@ clap_complete = "4.6.12"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 csv = "1.4.0"
+# `.gz` and `.zst` data files. Without zstd's default features it reads and writes current frames only.
+flate2 = "1.1.11"
+zstd = { version = "0.14.6", default-features = false }
 rayon = "1.12.0"
 anyhow = "1.0.105"
 comfy-table = "8.0.1"
@@ -32,6 +35,7 @@ hmac = "0.13.0"
 # certificates compiled in, so the static musl binary needs neither OpenSSL nor a system CA store.
 ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 indicatif = { version = "0.18.6", default-features = false }
+unicode-normalization = "0.1.26"
 
 # `finetune run` passes SIGTERM on to train.py. libc is already in the dependency tree.
 [target.'cfg(unix)'.dependencies]

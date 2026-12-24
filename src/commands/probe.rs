@@ -165,7 +165,10 @@ pub fn handle_probe_refresh(args: lemmata::cli::ProbeRefreshArgs) -> Result<()> 
             cell(c.accuracy, n.accuracy),
             cell(c.macro_f1, n.macro_f1),
             cell(c.nll, n.nll),
-            cell(c.ece, n.ece),
+            match (c.ece, n.ece) {
+                (Some(a), Some(b)) => cell(a, b),
+                _ => "N/A".to_string(),
+            },
         ]);
     }
     println!("{table}");

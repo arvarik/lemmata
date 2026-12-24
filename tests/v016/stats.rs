@@ -729,6 +729,21 @@ fn a_value_that_is_no_label_is_not_scored() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(err.contains("on 1 labelled items"), "{err}");
+    // The fit of an ensemble's weights says which labels it leaves out, as `defer fit` does.
+    let (members, ensemble) = ("english,multilingual", format!("{file}.ensemble.json"));
+    let fit = [
+        "--backend",
+        "mock",
+        "ensemble",
+        "-c",
+        members,
+        "--no-ledger",
+    ];
+    let files = ["--fit-weights", &file, "--export-ensemble", &ensemble];
+    let out = super::lemmata(&[&fit[..], &files, &schema].concat());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("gold labels are not in the schema"), "{err}");
 }
 
 /// Two members answer `a` with 0.9 and 0.2. The best weights for a true label `a` are all on the

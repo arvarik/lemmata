@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use candle_core::{Device, Tensor};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::datasource::DataItem;
@@ -563,8 +564,8 @@ pub fn fit_probe_bundle(
         .with_chunk_strategy(opts.strategy)
         .classify_batch(&kept, &probed)?;
 
-    let mut probes = BTreeMap::new();
-    for (qid, q, (labels, rows)) in plans {
+    // Every fit below is independent and reads shared rows, so all of them share rayon's pool.
+    let fit = |(qid, q, (labels, rows)): (&String, &Question, Labelled)| {
         let k = labels.len();
         let xs: Vec<Vec<f32>> = rows.iter().map(|r| embeddings[at[&r.0]].clone()).collect();
         let ys: Vec<usize> = rows.iter().map(|r| r.1).collect();
@@ -598,10 +599,13 @@ pub fn fit_probe_bundle(
         // Keep the best held-out score. On ties, prefer the residual probe, which stays closest
         // to zero-shot, then the stacked one.
         let (fit, residual, stacked) = [
-            (fit_features(&xs, &t, Some(&zs_logits))?, true, false),
-            (fit_features(&stacked_xs, &t, None)?, false, true),
-            (fit_features(&xs, &t, None)?, false, false),
+            (&xs, Some(&zs_logits[..]), true, false),
+            (&stacked_xs, None, false, true),
+            (&xs, None, false, false),
         ]
+        .into_par_iter()
+        .map(|(xs, base, residual, stacked)| Ok((fit_features(xs, &t, base)?, residual, stacked)))
+        .collect::<Result<Vec<_>>>()?
         .into_iter()
         .reduce(|best, c| {
             if c.0.validation.score > best.0.validation.score {
@@ -615,30 +619,33 @@ pub fn fit_probe_bundle(
         let (_, valid) = stratified_train_valid_split(&ys, k);
         let valid_weight: f64 = valid.iter().map(|&i| w[i]).sum();
         let zs_correct: f64 = valid.iter().filter(|&&i| zs_hit[i]).map(|&i| w[i]).sum();
-        probes.insert(
-            qid.clone(),
-            Probe {
-                kind: PROBE_KIND.to_string(),
-                checkpoint: spec.family,
-                question_id: qid.clone(),
-                qtype: q.qtype,
-                labels,
-                mean: fit.mean,
-                std: fit.std,
-                weights: fit.weights,
-                bias: fit.bias,
-                l2: fit.l2,
-                train_samples: ys.len(),
-                validation_accuracy: fit.validation.accuracy,
-                zero_shot_validation_accuracy: zs_correct / valid_weight.max(1e-12),
-                residual,
-                stacked,
-                model_fingerprint: Some(fingerprint.clone()),
-                temperature: 1.0,
-                validation_loss: fit.validation.loss,
-                validation_brier: fit.validation.brier,
-            },
-        );
+        Ok(Probe {
+            kind: PROBE_KIND.to_string(),
+            checkpoint: spec.family,
+            question_id: qid.clone(),
+            qtype: q.qtype,
+            labels,
+            mean: fit.mean,
+            std: fit.std,
+            weights: fit.weights,
+            bias: fit.bias,
+            l2: fit.l2,
+            train_samples: ys.len(),
+            validation_accuracy: fit.validation.accuracy,
+            zero_shot_validation_accuracy: zs_correct / valid_weight.max(1e-12),
+            residual,
+            stacked,
+            model_fingerprint: Some(fingerprint.clone()),
+            temperature: 1.0,
+            validation_loss: fit.validation.loss,
+            validation_brier: fit.validation.brier,
+        })
+    };
+    let fits: Vec<Result<Probe>> = plans.into_par_iter().map(fit).collect();
+    let mut probes = BTreeMap::new();
+    for probe in fits {
+        let probe = probe?;
+        probes.insert(probe.question_id.clone(), probe);
     }
     let teacher_rows = kept.iter().filter(|it| is_teacher_row(it)).count();
     Ok(ProbeBundle {
@@ -770,8 +777,10 @@ fn fit_features(xs: &[Vec<f32>], t: &Targets, base: Option<&[Vec<f32>]>) -> Resu
     let cv_rows = standardize_rows(xs, &cv_mean, &cv_std);
 
     let mut best: Option<(Validation, f64)> = None;
-    for l2 in L2_GRID {
-        let (w, b) = fit_linear(&cv_rows, t, &train, l2, base)?;
+    for (l2, (w, b)) in L2_GRID
+        .into_iter()
+        .zip(fit_linear(&cv_rows, t, &train, &L2_GRID, base)?)
+    {
         let v = validate(&cv_rows, t, &valid, &w, &b, base);
         // On ties, prefer the stronger penalty.
         if best.as_ref().is_none_or(|(bv, _)| v.score >= bv.score) {
@@ -782,7 +791,7 @@ fn fit_features(xs: &[Vec<f32>], t: &Targets, base: Option<&[Vec<f32>]>) -> Resu
     let all: Vec<usize> = (0..n).collect();
     let (mean, std) = compute_standardization(xs, &all);
     let full_rows = standardize_rows(xs, &mean, &std);
-    let (weights, bias) = fit_linear(&full_rows, t, &all, l2, base)?;
+    let (weights, bias) = fit_linear(&full_rows, t, &all, &[l2], base)?.remove(0);
     Ok(FeatureFit {
         mean,
         std,
@@ -938,13 +947,14 @@ fn row_loss(z: &[f32], y: usize, qtype: QuestionType) -> (f64, Vec<f64>) {
 /// `1 / (L / 2 + l2)`, with `L` the largest eigenvalue of the weighted `XᵀX` (power iteration),
 /// which keeps cross-entropy's convex descent stable for any feature scale. A step that would
 /// raise the objective is halved instead: train.py's score loss curves more than cross-entropy.
+/// The result has the weights and the bias for each strength of `grid`.
 fn fit_linear(
     rows: &[Vec<f32>],
     t: &Targets,
     subset: &[usize],
-    l2: f64,
+    grid: &[f64],
     base: Option<&[Vec<f32>]>,
-) -> Result<(Vec<f32>, Vec<f32>)> {
+) -> Result<Vec<(Vec<f32>, Vec<f32>)>> {
     use candle_core::DType::F32;
     let dev = Device::Cpu;
     let (n, d, k) = (subset.len(), rows[0].len(), t.k);
@@ -980,39 +990,49 @@ fn fit_linear(
         eig = next.sqr()?.sum_all()?.sqrt()?.to_scalar::<f32>()?;
         v = (next / f64::from(eig.max(1e-12)))?;
     }
-    let mut lr = 1.0 / (f64::from(eig) / 2.0 + l2);
-
-    // The objective at (w, b), and its gradients in w and b.
-    let objective = |w: &Tensor, b: &Tensor| -> Result<(f64, Tensor, Tensor)> {
-        let z = (x.matmul(w)?.broadcast_add(b)? + &offset)?.to_vec2::<f32>()?;
-        let mut loss = 0.0;
-        let mut g = Vec::with_capacity(n * k);
-        for (r, zr) in z.iter().enumerate() {
-            let (l, grad) = row_loss(zr, t.ys[subset[r]], t.qtype);
-            loss += share[r] * l;
-            g.extend(grad.iter().map(|gj| (share[r] * gj) as f32));
-        }
-        let g = Tensor::from_vec(g, (n, k), &dev)?;
-        let penalty = l2 * f64::from(w.sqr()?.sum_all()?.to_scalar::<f32>()?);
-        let gw = (xt.matmul(&g)? + (w * (2.0 * l2))?)?;
-        Ok((loss + penalty, gw, g.sum(0)?))
+    let same = |a: &Tensor, b: &Tensor| -> Result<bool> {
+        Ok(a.flatten_all()?.to_vec1::<f32>()? == b.flatten_all()?.to_vec1::<f32>()?)
     };
-    let mut w = Tensor::zeros((d, k), F32, &dev)?;
-    let mut b = Tensor::zeros(k, F32, &dev)?;
-    let (mut obj, mut gw, mut gb) = objective(&w, &b)?;
-    for _ in 0..ITERATIONS {
-        let w_next = (&w - (&gw * lr)?)?;
-        let b_next = (&b - (&gb * lr)?)?;
-        let (o, gw_next, gb_next) = objective(&w_next, &b_next)?;
-        if o <= obj {
-            (w, b, obj, gw, gb) = (w_next, b_next, o, gw_next, gb_next);
-        } else {
-            lr /= 2.0;
+    let descend = |&l2: &f64| -> Result<(Vec<f32>, Vec<f32>)> {
+        let mut lr = 1.0 / (f64::from(eig) / 2.0 + l2);
+
+        // The objective at (w, b), and its gradients in w and b.
+        let objective = |w: &Tensor, b: &Tensor| -> Result<(f64, Tensor, Tensor)> {
+            let z = (x.matmul(w)?.broadcast_add(b)? + &offset)?.to_vec2::<f32>()?;
+            let mut loss = 0.0;
+            let mut g = Vec::with_capacity(n * k);
+            for (r, zr) in z.iter().enumerate() {
+                let (l, grad) = row_loss(zr, t.ys[subset[r]], t.qtype);
+                loss += share[r] * l;
+                g.extend(grad.iter().map(|gj| (share[r] * gj) as f32));
+            }
+            let g = Tensor::from_vec(g, (n, k), &dev)?;
+            let penalty = l2 * f64::from(w.sqr()?.sum_all()?.to_scalar::<f32>()?);
+            let gw = (xt.matmul(&g)? + (w * (2.0 * l2))?)?;
+            Ok((loss + penalty, gw, g.sum(0)?))
+        };
+        let mut w = Tensor::zeros((d, k), F32, &dev)?;
+        let mut b = Tensor::zeros(k, F32, &dev)?;
+        let (mut obj, mut gw, mut gb) = objective(&w, &b)?;
+        for _ in 0..ITERATIONS {
+            let w_next = (&w - (&gw * lr)?)?;
+            let b_next = (&b - (&gb * lr)?)?;
+            let (o, gw_next, gb_next) = objective(&w_next, &b_next)?;
+            // A step that changes nothing: the ones after it are the same step.
+            if o == obj && same(&w, &w_next)? && same(&b, &b_next)? {
+                break;
+            }
+            if o <= obj {
+                (w, b, obj, gw, gb) = (w_next, b_next, o, gw_next, gb_next);
+            } else {
+                lr /= 2.0;
+            }
         }
-    }
-    // Store `labels × dim`, so each label's weights are one contiguous row.
-    let weights = w.t()?.contiguous()?.flatten_all()?.to_vec1::<f32>()?;
-    Ok((weights, b.to_vec1::<f32>()?))
+        // Store `labels × dim`, so each label's weights are one contiguous row.
+        let weights = w.t()?.contiguous()?.flatten_all()?.to_vec1::<f32>()?;
+        Ok((weights, b.to_vec1::<f32>()?))
+    };
+    grid.par_iter().map(descend).collect()
 }
 
 #[cfg(test)]
@@ -1098,7 +1118,9 @@ mod tests {
             qtype: QuestionType::Choice,
         };
         let all: Vec<usize> = (0..40).collect();
-        let (w, b) = fit_linear(&rows, &t, &all, 1e-3, None).unwrap();
+        let (w, b) = fit_linear(&rows, &t, &all, &[1e-3], None)
+            .unwrap()
+            .remove(0);
         let correct = all
             .iter()
             .filter(|&&i| argmax(&linear(&w, &b, &rows[i], 3)) == ys[i])

@@ -43,7 +43,7 @@ fn test_chunk_text_for_window_on_golden_benchmark_long_items() {
         serde_json::from_str(&schema_str).expect("Failed to parse benchmark schema");
 
     let short_item = items.iter().find(|i| i.id == "en_01").unwrap();
-    let short_text = short_item.state["text"].as_str().unwrap();
+    let short_text = short_item.state.as_str().unwrap();
     assert!(estimate_tokens(short_text) <= 512);
     for strat in [
         ChunkStrategy::TruncatePrefix,
@@ -92,7 +92,7 @@ fn test_chunk_text_for_window_on_golden_benchmark_long_items() {
 
     for (id, tail_phrase, exp_dept, exp_urg, exp_esc) in expected {
         let item = items.iter().find(|i| i.id == id).unwrap();
-        let text = item.state["text"].as_str().unwrap();
+        let text = item.state.as_str().unwrap();
         assert!(
             estimate_tokens(text) > ctx_window,
             "{id} should exceed {ctx_window} tokens (got {})",

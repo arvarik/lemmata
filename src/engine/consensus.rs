@@ -8,11 +8,12 @@ use std::path::Path;
 
 use super::attest::model_provenance_id;
 use super::classifier::{ClassifierConfig, LayaClassifier, confidence_from_probs};
-use super::eval::{P_FLOOR, QuestionJudge};
-use super::metrics::resolve_ground_truth_for_question;
+use super::eval::{InvalidLabel, P_FLOOR, QuestionJudge};
+use super::metrics::{label_warning, resolve_ground_truth_for_question};
 use super::probe::probe_labels;
 use crate::datasource::DataItem;
 use crate::model::{DecisionAnswer, DecisionResult, ModelSpec, Question, QuestionType};
+use crate::ui::clean;
 
 /// Whether the members agree on an item or question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -543,19 +544,29 @@ impl ConsensusEngine {
         // members', so no answer is pooled or judged again for each weighting.
         let mut terms: Vec<(Vec<f64>, f64)> = Vec::new();
         let mut labelled_decisions = 0;
+        let mut invalid = Vec::new();
         for (qid, q) in questions {
             // The pool serves without cost weights.
             let judge = QuestionJudge::new(qid, q, &BTreeMap::new());
             for (i, item) in items.iter().enumerate() {
-                // A label that is no option costs every weighting the same: it says nothing about
-                // the members, and only inflates the loss.
-                let Ok(Some(gold)) = judge.gold(resolve_ground_truth_for_question(
+                let gold = match judge.gold(resolve_ground_truth_for_question(
                     item.ground_truth.as_ref(),
                     qid,
                     q,
                     questions.len(),
-                )) else {
-                    continue;
+                )) {
+                    Ok(Some(gold)) => gold,
+                    Ok(None) => continue,
+                    // A label that is no option costs every weighting the same: it says nothing
+                    // about the members, and only inflates the loss.
+                    Err(reason) => {
+                        invalid.push(InvalidLabel {
+                            item_id: item.id.clone(),
+                            question_id: qid.clone(),
+                            reason,
+                        });
+                        continue;
+                    }
                 };
                 let answers = members.iter().map(|run| run[i].1.answers.get(qid));
                 let Some(answers) = answers.collect::<Option<Vec<&DecisionAnswer>>>() else {
@@ -580,6 +591,9 @@ impl ConsensusEngine {
                 }
                 labelled_decisions += 1;
             }
+        }
+        if let Some(warning) = label_warning(&invalid) {
+            eprintln!("⚠️  {warning}");
         }
         if labelled_decisions == 0 {
             bail!(
@@ -654,7 +668,7 @@ impl ConsensusEngine {
                     })
                     .collect();
                 table.add_row(vec![
-                    Cell::new(&res.item_id),
+                    Cell::new(clean(&res.item_id)),
                     Cell::new(qid),
                     Cell::new(&qc.consensus_prediction),
                     Cell::new(format!("{:.1}%", qc.consensus_confidence * 100.0)),

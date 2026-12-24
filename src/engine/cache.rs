@@ -58,7 +58,10 @@ impl DecisionCache {
 
     /// Open the saved cache for `classifier`. A missing file gives an empty cache.
     pub fn open(classifier: &LayaClassifier) -> Result<Self> {
-        let path = cache_dir().join(format!("{}.json", fingerprint(classifier)?));
+        let dir = cache_dir();
+        // It only frees space, so a failure here is no reason to stop.
+        let _ = remove_stale_tmp(&dir);
+        let path = dir.join(format!("{}.json", fingerprint(classifier)?));
         Ok(Self {
             entries: read_entries(&path)?,
             path: Some(path),
@@ -320,35 +323,62 @@ pub fn cache_summary(dir: &Path) -> Result<Vec<CacheFileSummary>> {
     Ok(files)
 }
 
-/// Delete the cache files in `dir` and return how many were deleted. Other files stay.
+/// Delete the cache files in `dir`, with the temporary files that killed runs left, and return how
+/// many were deleted. Other files stay.
 pub fn clear_cache(dir: &Path) -> Result<usize> {
     let files = cache_files(dir)?;
     for path in &files {
         std::fs::remove_file(path)?;
     }
-    Ok(files.len())
+    Ok(files.len() + remove_stale_tmp(dir)?)
+}
+
+/// Delete the temporary files that killed runs left in `dir`, and return how many. A run that saves
+/// holds the lock of its cache file, so a temporary file whose lock is free belongs to no run.
+fn remove_stale_tmp(dir: &Path) -> Result<usize> {
+    let mut removed = 0;
+    for path in files_in(dir)? {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        // `<fingerprint>.json.<pid>-<time>.tmp`, and `<fingerprint>.json.tmp` before v0.1.6.
+        let Some((stem, rest)) = name.split_once(".json.") else {
+            continue;
+        };
+        if !is_fingerprint(stem) || !rest.ends_with("tmp") {
+            continue;
+        }
+        let lock = File::create(dir.join(format!("{stem}.json.lock")))?;
+        if lock.try_lock().is_ok() {
+            std::fs::remove_file(&path)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 /// Files named `<64 hex digits>.json`: the files that hold decisions. Each one's empty `.lock`
 /// stays, since a run may be holding it.
 fn cache_files(dir: &Path) -> Result<Vec<PathBuf>> {
-    let read = match std::fs::read_dir(dir) {
-        Ok(read) => read,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
-    };
-    let mut files = Vec::new();
-    for entry in read {
-        let path = entry?.path();
-        let is_cache_file = path.extension().is_some_and(|e| e == "json")
-            && path.file_stem().is_some_and(|s| {
-                s.len() == 64 && s.to_string_lossy().chars().all(|c| c.is_ascii_hexdigit())
-            });
-        if is_cache_file {
-            files.push(path);
-        }
-    }
+    let mut files = files_in(dir)?;
+    files.retain(|path| {
+        path.extension().is_some_and(|e| e == "json")
+            && path
+                .file_stem()
+                .is_some_and(|s| is_fingerprint(&s.to_string_lossy()))
+    });
     Ok(files)
+}
+
+fn is_fingerprint(name: &str) -> bool {
+    name.len() == 64 && name.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// What `dir` holds, nothing when it is not there.
+fn files_in(dir: &Path) -> Result<Vec<PathBuf>> {
+    match std::fs::read_dir(dir) {
+        Ok(read) => read.map(|entry| Ok(entry?.path())).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// A SHA-256 over the full question schema, stable across runs and Rust versions.

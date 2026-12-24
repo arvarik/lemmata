@@ -76,19 +76,6 @@ pub struct AccuracyStats {
     pub aurc: f64,
 }
 
-/// Precision, recall, and F1 for one label, as `probe refresh` counts them.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LabelStats {
-    pub label: String,
-    /// Items whose true label is this label.
-    pub support: usize,
-    /// Items that the model gave this label.
-    pub predicted: usize,
-    pub precision: f64,
-    pub recall: f64,
-    pub f1: f64,
-}
-
 /// A true label that the model gave another label, and how often.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfusedPair {
@@ -620,56 +607,6 @@ pub(crate) fn interpolated_percentile(sorted: &[f64], pct: f64) -> f64 {
     sorted[lower] * (1.0 - weight) + sorted[upper] * weight
 }
 
-/// Precision, recall, and F1 for every label that occurs as a true or a predicted label.
-pub(crate) fn label_stats(truth_predicted: &[(String, String)]) -> Vec<LabelStats> {
-    // (support, predicted, true positives) per label.
-    let mut counts: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::new();
-    for (truth, predicted) in truth_predicted {
-        if !truth.is_empty() {
-            counts.entry(truth).or_default().0 += 1;
-        }
-        if !predicted.is_empty() {
-            counts.entry(predicted).or_default().1 += 1;
-        }
-        if !truth.is_empty() && truth == predicted {
-            counts.entry(truth).or_default().2 += 1;
-        }
-    }
-    let ratio = |n: usize, d: usize| if d == 0 { 0.0 } else { n as f64 / d as f64 };
-    counts
-        .into_iter()
-        .map(|(label, (support, predicted, tp))| {
-            let precision = ratio(tp, predicted);
-            let recall = ratio(tp, support);
-            let f1 = if precision + recall > 0.0 {
-                2.0 * precision * recall / (precision + recall)
-            } else {
-                0.0
-            };
-            LabelStats {
-                label: label.to_string(),
-                support,
-                predicted,
-                precision,
-                recall,
-                f1,
-            }
-        })
-        .collect()
-}
-
-/// Macro F1 over the labels that occur as true labels, and F1 weighted by their support.
-pub(crate) fn f1_averages(labels: &[LabelStats]) -> (Option<f64>, Option<f64>) {
-    let present: Vec<&LabelStats> = labels.iter().filter(|l| l.support > 0).collect();
-    if present.is_empty() {
-        return (None, None);
-    }
-    let total: usize = present.iter().map(|l| l.support).sum();
-    let macro_f1 = present.iter().map(|l| l.f1).sum::<f64>() / present.len() as f64;
-    let weighted = present.iter().map(|l| l.f1 * l.support as f64).sum::<f64>() / total as f64;
-    (Some(macro_f1), Some(weighted))
-}
-
 /// Compute sample standard deviation.
 fn compute_std_dev(values: &[f64], mean: f64) -> f64 {
     if values.len() <= 1 {
@@ -793,21 +730,5 @@ mod tests {
             .retain(|k, _| k == "coverage" || k == "accuracy");
         let old: SystemStatsReport = serde_json::from_value(json).unwrap();
         assert!(StatsEngine::format_table(&old).starts_with("How sure"));
-    }
-
-    #[test]
-    fn per_label_metrics_match_hand_counts() {
-        let pairs: Vec<(String, String)> = [("a", "a"), ("a", "b"), ("b", "b"), ("b", "b")]
-            .iter()
-            .map(|(t, p)| (t.to_string(), p.to_string()))
-            .collect();
-        let labels = label_stats(&pairs);
-        // a: support 2, predicted 1, 1 correct. b: support 2, predicted 3, 2 correct.
-        assert_eq!((labels[0].support, labels[0].predicted), (2, 1));
-        assert!((labels[0].f1 - 2.0 / 3.0).abs() < 1e-9);
-        assert!((labels[1].f1 - 0.8).abs() < 1e-9);
-        let (macro_f1, weighted) = f1_averages(&labels);
-        assert!((macro_f1.unwrap() - (2.0 / 3.0 + 0.8) / 2.0).abs() < 1e-9);
-        assert!((weighted.unwrap() - macro_f1.unwrap()).abs() < 1e-9);
     }
 }

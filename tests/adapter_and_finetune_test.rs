@@ -1264,6 +1264,40 @@ fn finetune_prepare_train_py_validation_and_five_layer_verify_leakage_guards() {
     .unwrap();
     std::fs::remove_file(artifacts_dir.join("direct_head.safetensors")).unwrap();
 
+    // 4c. A digest of another machine can be any text. It is another digest, and a message shows
+    // its start.
+    let mut odd = manifest.clone();
+    for digest in [
+        "/base_model/remote_base_header_sha256",
+        "/schema/schema_sha256",
+        "/dataset_provenance/locked_test_guard/expected_test_file_sha256",
+    ] {
+        *odd.pointer_mut(digest).unwrap() = json!("é".repeat(40));
+    }
+    std::fs::write(
+        artifacts_dir.join("training_manifest.json"),
+        odd.to_string(),
+    )
+    .unwrap();
+    let odd_rep = verify_artifact(&VerifyArtifactOptions {
+        artifact_dir: artifacts_dir.clone(),
+        split_dir: Some(splits_dir.clone()),
+        test_file: None,
+        schema_path: Some(schema_path.clone()),
+        base_dir: Some(base_dir.clone()),
+    })
+    .unwrap();
+    let said = [odd_rep.errors, odd_rep.warnings].concat();
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert!(said.iter().all(|s| s.contains(&"é".repeat(12))), "{said:?}");
+    let refused = guard_eval_against_training_leakage(&spec, None, &[], &schema, false);
+    assert!(refused.unwrap_err().to_string().contains(&"é".repeat(12)));
+    std::fs::write(
+        artifacts_dir.join("training_manifest.json"),
+        manifest.to_string(),
+    )
+    .unwrap();
+
     // 5. `push` & `pull --dry-run` checks (SSH rsync + S3)
     let push_ssh = push_bundle(&out_dir, "ubuntu@gpu-box:~/runs/r1", true).unwrap();
     assert_eq!(push_ssh.program, "rsync");

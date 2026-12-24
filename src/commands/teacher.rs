@@ -1,30 +1,47 @@
 //! `lemmata teacher`.
 
+use std::path::Path;
+
 use anyhow::Result;
 
 use lemmata::engine::ledger::{LedgerRecord, record_run};
 
 use super::probe::handle_probe_refresh;
-use super::resolve_model_spec;
+use super::{keep_inputs, resolve_model_spec};
 
 pub fn handle_teacher(args: lemmata::cli::TeacherArgs, max_len: Option<u32>) -> Result<()> {
     use lemmata::cli::TeacherCommands;
     match args.action {
         TeacherCommands::Select(a) => {
+            let splits = ["train", "val", "cal", "test"];
+            let splits = splits.map(|split| a.split_dir.join(format!("{split}.jsonl")));
+            let mut inputs = vec![
+                ("--unlabeled", Some(&*a.unlabeled)),
+                ("--schema", Some(&*a.schema)),
+                ("--probe", a.probe.as_deref()),
+                ("--policy", a.policy.as_deref()),
+                ("--conformal", a.conformal.as_deref()),
+                ("--ood", a.ood.as_deref()),
+                ("--ensemble", a.ensemble.as_deref().map(Path::new)),
+            ];
+            inputs.extend(splits.iter().map(|file| ("--split-dir", Some(&**file))));
+            inputs.extend(a.exclude.iter().map(|file| ("--exclude", Some(&**file))));
+            keep_inputs(&[("--output", Some(&*a.output))], &inputs)?;
             let summary =
                 lemmata::teacher::select::run(&lemmata::teacher::select::SelectOptions {
                     unlabeled: a.unlabeled,
                     split_dir: a.split_dir,
                     schema: a.schema,
                     model: resolve_model_spec(&a.checkpoint, a.adapter.as_deref())?,
-                    probe: None,
+                    probe: a.probe,
                     policy: a.policy,
                     conformal: a.conformal,
                     ensemble: a.ensemble,
                     ood: a.ood,
+                    only_flagged: a.only_flagged,
                     max_queries: a.max_queries,
                     near_dup_threshold: a.near_dup_threshold,
-                    exclude: Vec::new(),
+                    exclude: a.exclude,
                     output: a.output,
                 })?;
             println!(
@@ -39,6 +56,12 @@ pub fn handle_teacher(args: lemmata::cli::TeacherArgs, max_len: Option<u32>) -> 
         }
         TeacherCommands::Label(a) => {
             use lemmata::teacher::label::{LabelOptions, run};
+            let inputs = [
+                ("--queue", Some(&*a.queue)),
+                ("--schema", Some(&*a.schema)),
+                ("--audit-val", a.audit_val.as_deref()),
+            ];
+            keep_inputs(&[("--output", Some(&*a.output))], &inputs)?;
             let summary = run(&LabelOptions {
                 queue: a.queue.clone(),
                 schema: a.schema,
@@ -51,7 +74,7 @@ pub fn handle_teacher(args: lemmata::cli::TeacherArgs, max_len: Option<u32>) -> 
                 min_teacher_val_acc: a.min_teacher_val_acc,
                 round: a.round,
                 output: a.output.clone(),
-                audit_cache_dir: std::path::PathBuf::from("runs/teacher/audit"),
+                audit_cache_dir: a.audit_cache_dir,
             })?;
             if let Some(audit) = &summary.audit {
                 println!(

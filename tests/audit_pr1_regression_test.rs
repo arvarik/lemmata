@@ -414,8 +414,9 @@ fn test_schema_infer_json_array_and_cjk_chunking_strategies() {
 
     let q_rating = &res.schema["rating"];
     assert_eq!(q_rating.qtype, QuestionType::Score);
-    // 1..=5 star ratings produce 6 ordinal 0-indexed levels (0..=5) so index 5 is valid
-    assert_eq!(q_rating.render_options().len(), 6);
+    // 1..=5 star ratings have 5 levels, and the user is told to move the labels to 0..=4.
+    assert_eq!(q_rating.render_options().len(), 5);
+    assert!(res.notes[0].contains("count from 1"), "{:?}", res.notes);
 
     // Long unspaced CJK text respects HeadTail and SlidingWindow instead of always prefix-cutting
     let long_cjk = "请立即检查生产环境服务器严重故障并退还重复收取的账单费用。".repeat(30);

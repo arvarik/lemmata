@@ -160,7 +160,7 @@ fn steady(text: &str) -> String {
 }
 
 /// The old names, and the command that replaces each one.
-const RENAMED: [(&str, &str); 10] = [
+const RENAMED: [(&str, &str); 11] = [
     ("test ", "eval"),
     ("report ", "eval"),
     ("experiment ", "compare --paired"),
@@ -171,6 +171,7 @@ const RENAMED: [(&str, &str); 10] = [
     ("download ", "models download"),
     ("info ", "models list"),
     ("inspect ", "models inspect"),
+    ("conformal ", "conformal fit"),
 ];
 
 /// The fixture is from the commit before v0.2 changed the first command. `LEMMATA_BLESS=1` records

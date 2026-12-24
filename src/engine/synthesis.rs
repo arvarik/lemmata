@@ -1,10 +1,17 @@
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-use crate::model::{Checkpoint, Question, QuestionType, estimate_tokens};
+use super::dataset::{read_raw_rows, resolve_ckpt_token_limits};
+use super::doctor::tokenizer;
+use crate::model::adapter::TrainingManifest;
+use crate::model::direct::is_direct_classifier;
+use crate::model::native::MAX_OPTION_TOKENS;
+use crate::model::{Checkpoint, ModelSpec, Question, QuestionType, estimate_tokens};
+
+/// Texts per option that [`InferredSchemaResult::examples`] keeps.
+const EXAMPLES: usize = 5;
 
 /// Inferred schema report with token budget analysis.
 #[derive(Debug, Clone)]
@@ -13,6 +20,11 @@ pub struct InferredSchemaResult {
     pub total_questions: usize,
     pub total_samples_analyzed: usize,
     pub token_budgets: BTreeMap<String, (usize, usize)>, // qid -> (est_tokens, max_budget)
+    /// A few texts of each option, per question: `{qid: {option: [text]}}`. A level is an option by
+    /// its index, and a yes/no question has `false` and `true`.
+    pub examples: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    /// What the user must know before the schema fits the data.
+    pub notes: Vec<String>,
 }
 
 pub struct SchemaSynthesizer {
@@ -40,26 +52,20 @@ impl SchemaSynthesizer {
         self
     }
 
-    /// Infer schema from a CSV, JSON, or JSONL file.
+    /// Infer the schema of a data file that `dataset import` can read, or of a directory of them.
     pub fn infer_from_file(&self, path: &Path) -> Result<InferredSchemaResult> {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-
-        let rows: Vec<BTreeMap<String, String>> = match ext.as_str() {
-            "csv" => self.read_csv_rows(path)?,
-            "jsonl" | "json" => self.read_json_rows(path)?,
-            _ => bail!(
-                "Unsupported data format for schema inference: {}. Use CSV or JSONL.",
-                path.display()
-            ),
-        };
-
-        if rows.is_empty() {
+        let records = read_raw_rows(path)?;
+        if records.is_empty() {
             bail!("Input file contains no rows: {}", path.display());
         }
+        // Beside `ground_truth`, the fields of the state are inputs, and never a question.
+        let labels: BTreeSet<String> = (records.iter())
+            .filter_map(|r| r.get("ground_truth")?.as_object())
+            .flat_map(|gt| gt.keys().cloned())
+            .collect();
+        let rows: Vec<_> = (records.into_iter())
+            .map(Self::flatten_json_object)
+            .collect();
 
         // Identify text column
         let text_column = if let Some(tc) = &self.text_col {
@@ -72,7 +78,7 @@ impl SchemaSynthesizer {
         let targets = if !self.target_cols.is_empty() {
             self.target_cols.clone()
         } else {
-            self.detect_target_columns(&rows, &text_column)
+            self.detect_target_columns(&rows, &text_column, &labels)
         };
 
         if targets.is_empty() {
@@ -80,22 +86,56 @@ impl SchemaSynthesizer {
         }
 
         let head_budget = self.checkpoint.head_budget();
-        let mut questions = BTreeMap::new();
-        let mut token_budgets = BTreeMap::new();
-
-        for target in &targets {
-            let (q, est_tokens) =
-                self.synthesize_question(target, &text_column, &rows, head_budget);
-            token_budgets.insert(target.clone(), (est_tokens, head_budget));
-            questions.insert(target.clone(), q);
-        }
-
-        Ok(InferredSchemaResult {
-            total_questions: questions.len(),
+        let mut result = InferredSchemaResult {
+            total_questions: targets.len(),
             total_samples_analyzed: rows.len(),
-            token_budgets,
-            schema: questions,
-        })
+            token_budgets: BTreeMap::new(),
+            schema: BTreeMap::new(),
+            examples: BTreeMap::new(),
+            notes: Vec::new(),
+        };
+        for target in &targets {
+            // Collect unique values and group texts by label
+            let mut label_texts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for r in &rows {
+                if let (Some(target_val), Some(text_val)) = (r.get(target), r.get(&text_column)) {
+                    let clean_target = target_val.trim().to_lowercase();
+                    if !clean_target.is_empty() {
+                        label_texts
+                            .entry(clean_target)
+                            .or_default()
+                            .push(text_val.clone());
+                    }
+                }
+            }
+            let (q, est_tokens) =
+                self.synthesize_question(target, &text_column, &rows, &label_texts, head_budget);
+            let from_1 = q.qtype == QuestionType::Score
+                && (q.criteria.as_ref()).is_some_and(|levels| levels[0] == "1");
+            if from_1 {
+                result.notes.push(format!(
+                    "The scores of '{target}' count from 1, and lemmata counts levels from 0. Move the labels before you use this schema: `lemmata dataset doctor --fix`, or `lemmata dataset import --score-offset -1`"
+                ));
+            }
+            let examples = label_texts.into_iter().map(|(label, texts)| {
+                let option = match q.qtype {
+                    QuestionType::Choice => label,
+                    QuestionType::Score => {
+                        let level: i64 = label.parse().unwrap_or_default();
+                        (level - i64::from(from_1)).to_string()
+                    }
+                    QuestionType::Noul => is_yes(&label).to_string(),
+                };
+                let apart = texts.len().div_ceil(EXAMPLES).max(1);
+                (option, texts.into_iter().step_by(apart).collect())
+            });
+            result.examples.insert(target.clone(), examples.collect());
+            result
+                .token_budgets
+                .insert(target.clone(), (est_tokens, head_budget));
+            result.schema.insert(target.clone(), q);
+        }
+        Ok(result)
     }
 
     fn synthesize_question(
@@ -103,22 +143,9 @@ impl SchemaSynthesizer {
         target_col: &str,
         text_col: &str,
         rows: &[BTreeMap<String, String>],
+        label_texts: &BTreeMap<String, Vec<String>>,
         head_budget: usize,
     ) -> (Question, usize) {
-        // Collect unique values and group texts by label
-        let mut label_texts: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for r in rows {
-            if let (Some(target_val), Some(text_val)) = (r.get(target_col), r.get(text_col)) {
-                let clean_target = target_val.trim().to_lowercase();
-                if !clean_target.is_empty() {
-                    label_texts
-                        .entry(clean_target)
-                        .or_default()
-                        .push(text_val.clone());
-                }
-            }
-        }
-
         let unique_labels: Vec<String> = label_texts.keys().cloned().collect();
 
         // 1. Check for boolean assertion -> Noul
@@ -144,7 +171,7 @@ impl SchemaSynthesizer {
             }
         }
 
-        // 2. Check for ordinal rubric -> Score (0-indexed integer scale 0..=max)
+        // 2. Check for ordinal rubric -> Score (an integer scale from 0, or from 1)
         let all_integers =
             !unique_labels.is_empty() && unique_labels.iter().all(|l| l.parse::<i64>().is_ok());
         if all_integers && unique_labels.len() <= 6 {
@@ -156,7 +183,9 @@ impl SchemaSynthesizer {
             let min_val = *int_vals.first().unwrap_or(&0);
             let max_val = *int_vals.last().unwrap_or(&0);
             if min_val >= 0 && (1..=6).contains(&max_val) {
-                let levels: Vec<String> = (0..=max_val).map(|v| v.to_string()).collect();
+                // On a scale from 1, nobody gives a level 0.
+                let first = min_val.min(i64::from(max_val > 1));
+                let levels: Vec<String> = (first..=max_val).map(|v| v.to_string()).collect();
                 let instructions =
                     format!("Rate {} on ordinal rubric", target_col.replace('_', " "));
                 let q = Question::new_score(instructions, levels);
@@ -184,7 +213,7 @@ impl SchemaSynthesizer {
             }
         }
 
-        for (label, texts) in &label_texts {
+        for (label, texts) in label_texts {
             let mut label_word_counts: BTreeMap<String, usize> = BTreeMap::new();
             for t in texts {
                 for w in extract_keywords(t) {
@@ -282,34 +311,6 @@ impl SchemaSynthesizer {
         (question, final_tokens)
     }
 
-    fn read_csv_rows(&self, path: &Path) -> Result<Vec<BTreeMap<String, String>>> {
-        let file = File::open(path)?;
-        let mut rdr = csv::Reader::from_reader(file);
-        let headers: Vec<String> = rdr
-            .headers()?
-            .iter()
-            .enumerate()
-            .map(|(i, h)| {
-                if i == 0 {
-                    h.trim_start_matches('\u{feff}').trim().to_string()
-                } else {
-                    h.trim().to_string()
-                }
-            })
-            .collect();
-
-        let mut rows = Vec::new();
-        for res in rdr.records() {
-            let record = res?;
-            let mut map = BTreeMap::new();
-            for (h, val) in headers.iter().zip(record.iter()) {
-                map.insert(h.clone(), val.trim().to_string());
-            }
-            rows.push(map);
-        }
-        Ok(rows)
-    }
-
     fn flatten_json_object(
         mut map: serde_json::Map<String, serde_json::Value>,
     ) -> BTreeMap<String, String> {
@@ -356,61 +357,6 @@ impl SchemaSynthesizer {
         row
     }
 
-    fn read_json_rows(&self, path: &Path) -> Result<Vec<BTreeMap<String, String>>> {
-        let content = std::fs::read_to_string(path)?;
-        let trimmed_full = content.trim();
-        if trimmed_full.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // First try standard JSON array or single JSON object (for `.json` files or pretty JSON)
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed_full) {
-            match parsed {
-                serde_json::Value::Array(arr) => {
-                    let mut rows = Vec::with_capacity(arr.len());
-                    for item in arr {
-                        if let serde_json::Value::Object(map) = item {
-                            rows.push(Self::flatten_json_object(map));
-                        }
-                    }
-                    return Ok(rows);
-                }
-                serde_json::Value::Object(map) => {
-                    return Ok(vec![Self::flatten_json_object(map)]);
-                }
-                _ => {}
-            }
-        }
-
-        // Otherwise parse as line-delimited JSONL
-        let file = File::open(path)?;
-        let reader = BufReader::new(file);
-        let mut rows = Vec::new();
-
-        for (idx, line_res) in reader.lines().enumerate() {
-            let line = line_res?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<serde_json::Value>(trimmed) {
-                Ok(serde_json::Value::Object(map)) => {
-                    rows.push(Self::flatten_json_object(map));
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    bail!(
-                        "Invalid JSON on line {} of {}: {}",
-                        idx + 1,
-                        path.display(),
-                        err
-                    );
-                }
-            }
-        }
-        Ok(rows)
-    }
-
     fn detect_text_column(&self, rows: &[BTreeMap<String, String>]) -> Result<String> {
         let candidate_names = [
             "text",
@@ -449,6 +395,7 @@ impl SchemaSynthesizer {
         &self,
         rows: &[BTreeMap<String, String>],
         text_col: &str,
+        labels: &BTreeSet<String>,
     ) -> Vec<String> {
         let mut targets = Vec::new();
         let total = rows.len().max(1);
@@ -456,7 +403,7 @@ impl SchemaSynthesizer {
         let mut unique_vals_per_col: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for r in rows {
             for (k, v) in r {
-                if k != text_col && !v.is_empty() {
+                if k != text_col && !v.is_empty() && (labels.is_empty() || labels.contains(k)) {
                     unique_vals_per_col
                         .entry(k.clone())
                         .or_default()
@@ -481,6 +428,11 @@ impl SchemaSynthesizer {
     }
 }
 
+/// Whether a label of a yes/no question says yes.
+fn is_yes(label: &str) -> bool {
+    matches!(label, "true" | "yes" | "1" | "t")
+}
+
 /// Tokenize and clean text into informative keywords (ignoring standard English stopwords).
 fn extract_keywords(text: &str) -> BTreeSet<String> {
     let stopwords = [
@@ -493,15 +445,18 @@ fn extract_keywords(text: &str) -> BTreeSet<String> {
     let mut words = BTreeSet::new();
     for raw in text.split(|c: char| !c.is_alphanumeric()) {
         let lower = raw.to_lowercase();
-        if lower.len() >= 3 && !stopwords.contains(&lower.as_str()) {
+        // Two capitals are a name, such as UI, QA, or DB.
+        let is_name = lower.len() == 2 && raw.chars().all(|c| c.is_ascii_uppercase());
+        if is_name || (lower.len() >= 3 && !stopwords.contains(&lower.as_str())) {
             words.insert(lower);
         }
     }
     words
 }
 
-/// Report detailing schema criteria knapsack compression.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// What [`SchemaKnapsackOptimizer::optimize`] did. The tokens of a question are those of its
+/// instructions and options in the prompt of the model.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct SchemaOptimizationResult {
     pub original_tokens: usize,
     pub optimized_tokens: usize,
@@ -509,158 +464,256 @@ pub struct SchemaOptimizationResult {
     pub pruned_clauses: usize,
     pub per_question_tokens: BTreeMap<String, (usize, usize)>, // qid -> (before, after)
     pub optimized_schema: BTreeMap<String, Question>,
+    /// What still does not fit, and why.
+    #[serde(default)]
+    pub notes: Vec<String>,
 }
 
-/// Knapsack dynamic programming optimizer to compact verbose option criteria
-/// into ModernBERT (192) or mmBERT (256) head token budgets.
-pub struct SchemaKnapsackOptimizer;
+/// Shortens the descriptions of options until a model reads each question in one pass. A Laya model
+/// has `head_max_len` tokens for the instructions and all options of a question together.
+pub struct SchemaKnapsackOptimizer {
+    tokenizer: tokenizers::Tokenizer,
+    head_max_len: usize,
+}
+
+/// A clause of a description, its tokens, and its keywords.
+type Clause = (String, usize, usize);
+
+/// The most that an option takes: its marker, and the tokens that the model reads of its text.
+const LONGEST_OPTION: usize = 1 + MAX_OPTION_TOKENS;
 
 impl SchemaKnapsackOptimizer {
+    /// Reads the tokenizer and the config of `spec`, and not its weights.
+    pub fn new(spec: &ModelSpec) -> Result<Self> {
+        let family = spec.family;
+        if family == Checkpoint::AutoRoute {
+            bail!("route picks a model for each text. Name one model with -c, such as english.");
+        }
+        let config_dir = spec.active_config_dir();
+        if !Checkpoint::laya_checkpoints().contains(&family) || is_direct_classifier(&config_dir) {
+            bail!(
+                "{} does not read the options of a question together, so they share no budget. `schema optimize` is for models such as english and multilingual.",
+                spec.display_model_id()
+            );
+        }
+        let dir = spec.base_weights_dir();
+        let Some(tokenizer) = tokenizer(spec)? else {
+            bail!(
+                "There is no tokenizer of {family} in {}, and nothing else can count the tokens that the model reads. Run `lemmata models download {family}`.",
+                dir.display()
+            );
+        };
+        // As the model itself does: the value of its training, else that of its config.
+        let manifest = TrainingManifest::load_opt(&config_dir);
+        let manifest = manifest.or_else(|| TrainingManifest::load_opt(&dir));
+        let trained = manifest.and_then(|m| m.base_model.head_max_len);
+        Ok(Self {
+            tokenizer,
+            head_max_len: trained.unwrap_or_else(|| resolve_ckpt_token_limits(family, &dir).1),
+        })
+    }
+
+    /// Drops the clauses with the fewest keywords until each question fits into `budget` tokens, by
+    /// default all that the model reads.
     pub fn optimize(
+        &self,
         questions: &BTreeMap<String, Question>,
-        head_budget: usize,
-    ) -> SchemaOptimizationResult {
-        let mut optimized_schema = questions.clone();
-        let mut per_question_tokens = BTreeMap::new();
-        let mut total_original = 0;
-        let mut total_optimized = 0;
-        let mut total_pruned = 0;
-
-        for (qid, q) in &mut optimized_schema {
-            let options = q.render_options();
-            let est_tokens: usize = options.iter().map(|o| estimate_tokens(o) + 1).sum();
-            total_original += est_tokens;
-
-            if est_tokens <= head_budget {
-                per_question_tokens.insert(qid.clone(), (est_tokens, est_tokens));
-                total_optimized += est_tokens;
-                continue;
+        budget: Option<usize>,
+    ) -> Result<SchemaOptimizationResult> {
+        let budget = budget.unwrap_or(self.head_max_len);
+        if budget > self.head_max_len {
+            bail!(
+                "--budget {budget} is more than the {} tokens (`head_max_len`) that this model reads. Give a smaller one, or name another model with -c.",
+                self.head_max_len
+            );
+        }
+        let mut result = SchemaOptimizationResult {
+            target_budget: budget,
+            ..Default::default()
+        };
+        for (qid, question) in questions {
+            let (head, options) = self.tokens(question)?;
+            let before = head + options.iter().sum::<usize>();
+            let mut q = question.clone();
+            if before > budget || options.iter().any(|&o| o > LONGEST_OPTION) {
+                result.pruned_clauses += self.shorten(&mut q, budget)?;
             }
-
-            // Options exceed head budget: optimize via 0/1 knapsack across criteria
-            let (new_criteria, pruned_count, after_tokens) = match q.qtype {
-                QuestionType::Choice => {
-                    if let Some(serde_json::Value::Object(map)) = &q.criteria {
-                        Self::optimize_choice_criteria(map, head_budget)
-                    } else {
-                        (q.criteria.clone(), 0, est_tokens)
-                    }
-                }
-                _ => (q.criteria.clone(), 0, est_tokens),
-            };
-
-            q.criteria = new_criteria;
-            total_pruned += pruned_count;
-            total_optimized += after_tokens;
-            per_question_tokens.insert(qid.clone(), (est_tokens, after_tokens));
+            let (_, options) = self.tokens(&q)?;
+            let after = head + options.iter().sum::<usize>();
+            let read = tokens_read(head, &options);
+            if read > budget {
+                result.notes.push(format!(
+                    "'{qid}' takes {read} tokens, {head} of them for its instructions, and {budget} fit. The model cuts the instructions, or reads the options in rounds. Shorten the instructions or the names of the options, or group the options with `lemmata taxonomy`"
+                ));
+            }
+            let long = options.iter().filter(|&&o| o > LONGEST_OPTION).count();
+            if long > 0 {
+                result.notes.push(format!(
+                    "{long} option(s) of '{qid}' are still longer than the {MAX_OPTION_TOKENS} tokens that the model reads of one. Shorten them by hand"
+                ));
+            }
+            result.original_tokens += before;
+            result.optimized_tokens += after;
+            result
+                .per_question_tokens
+                .insert(qid.clone(), (before, after));
+            result.optimized_schema.insert(qid.clone(), q);
         }
-
-        SchemaOptimizationResult {
-            original_tokens: total_original,
-            optimized_tokens: total_optimized,
-            target_budget: head_budget,
-            pruned_clauses: total_pruned,
-            per_question_tokens,
-            optimized_schema,
-        }
+        Ok(result)
     }
 
-    fn optimize_choice_criteria(
-        map: &serde_json::Map<String, serde_json::Value>,
-        budget: usize,
-    ) -> (Option<serde_json::Value>, usize, usize) {
-        let k = map.len().max(1);
-        // Reserve token budget for label names and delimiters
-        let label_overhead: usize = map.keys().map(|k| estimate_tokens(k) + 2).sum();
-        let avail_budget = budget.saturating_sub(label_overhead + 8).max(k * 2);
+    fn count(&self, text: &str) -> Result<usize> {
+        let encoding = self.tokenizer.encode(text, false);
+        Ok(encoding.map_err(|e| anyhow!(e))?.len())
+    }
 
-        // Target token budget per option
-        let target_per_option = (avail_budget / k).max(3);
-
-        let mut new_map = serde_json::Map::new();
-        let mut pruned_clauses = 0;
-
-        for (label, val) in map {
-            if let Some(desc) = val.as_str() {
-                // Split description into clauses by punctuation
-                let clauses: Vec<&str> = desc
-                    .split([',', ';', '.', '\n'])
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-
-                if clauses.is_empty() {
-                    new_map.insert(label.clone(), serde_json::Value::String(desc.to_string()));
-                    continue;
-                }
-
-                // Score clauses by information density (count of non-stopwords)
-                let mut scored_clauses: Vec<(&str, usize, usize)> = Vec::new();
-                for clause in &clauses {
-                    let words = extract_keywords(clause);
-                    let weight = estimate_tokens(clause) + 1;
-                    let score = words.len();
-                    scored_clauses.push((clause, weight, score));
-                }
-
-                // 0/1 Knapsack DP on clauses to maximize information within target_per_option tokens
-                let cap = target_per_option;
-                let n = scored_clauses.len();
-                let mut dp = vec![vec![0usize; cap + 1]; n + 1];
-
-                for i in 1..=n {
-                    let (_, w, v) = scored_clauses[i - 1];
-                    for j in 0..=cap {
-                        dp[i][j] = dp[i - 1][j];
-                        if j >= w && dp[i - 1][j - w] + v > dp[i][j] {
-                            dp[i][j] = dp[i - 1][j - w] + v;
-                        }
-                    }
-                }
-
-                // Backtrack to select chosen clauses
-                let mut chosen = Vec::new();
-                let mut curr_cap = cap;
-                for i in (1..=n).rev() {
-                    let (clause, w, v) = scored_clauses[i - 1];
-                    if curr_cap >= w && dp[i][curr_cap] == dp[i - 1][curr_cap - w] + v && v > 0 {
-                        chosen.push(clause);
-                        curr_cap -= w;
-                    }
-                }
-
-                chosen.reverse();
-
-                // If knapsack picked nothing, retain the single most informative clause
-                if chosen.is_empty() {
-                    let best = scored_clauses.iter().max_by_key(|(_, _, v)| *v);
-                    if let Some((clause, _, _)) = best {
-                        chosen.push(clause);
-                    }
-                }
-
-                let pruned = clauses.len().saturating_sub(chosen.len());
-                pruned_clauses += pruned;
-
-                let compact_desc = chosen.join(", ");
-                new_map.insert(label.clone(), serde_json::Value::String(compact_desc));
-            } else {
-                new_map.insert(label.clone(), val.clone());
-            }
-        }
-
-        let total_tokens: usize = new_map
+    /// The tokens of the instructions, and of each option with its marker.
+    fn tokens(&self, q: &Question) -> Result<(usize, Vec<usize>)> {
+        let kind = format!("{:?}", q.qtype).to_lowercase();
+        let head = self.count(&format!("{kind} question: {}", q.instructions))?;
+        let options = q.render_options();
+        let options = options
             .iter()
-            .map(|(k, v)| {
-                let d = v.as_str().unwrap_or("");
-                estimate_tokens(&format!("{k}: {d}")) + 1
-            })
-            .sum();
-
-        (
-            Some(serde_json::Value::Object(new_map)),
-            pruned_clauses,
-            total_tokens,
-        )
+            .map(|o| Ok(1 + self.count(&format!(" {o}"))?));
+        // The model keeps 16 tokens for the instructions, also when they are shorter.
+        Ok((head.max(16), options.collect::<Result<_>>()?))
     }
+
+    /// Drops clauses of the descriptions of `q`, and returns how many. Each option keeps one. If
+    /// that is too much for `budget`, the model reads the options in rounds, so every description
+    /// keeps what the model reads of an option.
+    fn shorten(&self, q: &mut Question, budget: usize) -> Result<usize> {
+        let original = q.clone();
+        let (head, tokens) = self.tokens(q)?;
+        let mut room = budget.checked_sub(head);
+        let mut options: Vec<(usize, Vec<Clause>)> = Vec::new();
+        for (description, tokens) in descriptions(q).into_iter().zip(tokens) {
+            let text = description.as_str().unwrap_or_default();
+            let name = tokens.saturating_sub(self.count(&format!(" {text}"))?);
+            let most = LONGEST_OPTION.saturating_sub(name);
+            let mut clauses = Vec::new();
+            for clause in split_clauses(text) {
+                let keywords = extract_keywords(clause).len().max(1);
+                let tokens = self.count(&format!(" {}", clause.trim()))?;
+                clauses.push((clause.to_string(), tokens, keywords));
+            }
+            let mut fixed = name;
+            if clauses.iter().all(|(_, tokens, _)| *tokens > most) {
+                clauses.clear();
+                fixed = tokens.min(LONGEST_OPTION);
+            }
+            room = room.and_then(|room| room.checked_sub(fixed));
+            options.push((most, clauses));
+        }
+        loop {
+            let shared = room.and_then(|room| share_room(&options, room));
+            let one_pass = shared.is_some();
+            let alone = |(most, clauses): &(usize, Vec<Clause>)| best_clauses(clauses, *most).pop();
+            let kept = shared.unwrap_or_else(|| {
+                let kept = options.iter().filter_map(alone);
+                kept.map(|(_, kept)| kept).collect()
+            });
+            *q = original.clone();
+            let mut dropped = 0;
+            for ((description, (_, clauses)), kept) in
+                descriptions(q).into_iter().zip(&options).zip(&kept)
+            {
+                if kept.len() < clauses.len() {
+                    dropped += clauses.len() - kept.len();
+                    let text: String = kept.iter().map(|&i| &*clauses[i].0).collect();
+                    let marks = [',', ';', '，', '；', '、'];
+                    *description = text.trim().trim_end_matches(marks).into();
+                }
+            }
+            // A text can have a token more than its clauses.
+            let (head, tokens) = self.tokens(q)?;
+            let over = tokens_read(head, &tokens).saturating_sub(budget);
+            if !one_pass || over == 0 {
+                return Ok(dropped);
+            }
+            room = room.and_then(|room| room.checked_sub(over));
+        }
+    }
+}
+
+/// What the model reads of a question with these tokens: it cuts a longer option.
+fn tokens_read(head: usize, options: &[usize]) -> usize {
+    head + options
+        .iter()
+        .map(|&o| o.min(LONGEST_OPTION))
+        .sum::<usize>()
+}
+
+/// The descriptions in a question, in the order of its options.
+fn descriptions(q: &mut Question) -> Vec<&mut serde_json::Value> {
+    match (q.qtype, &mut q.criteria) {
+        (QuestionType::Choice, Some(serde_json::Value::Object(map))) => map.values_mut().collect(),
+        (QuestionType::Score, Some(serde_json::Value::Array(levels))) => {
+            levels.iter_mut().collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The parts of a description, each with the mark that ends it and the spaces after that. A mark
+/// inside a word or a number ends none, as in `3.5`.
+fn split_clauses(text: &str) -> Vec<&str> {
+    let mut clauses = Vec::new();
+    let mut from = 0;
+    for (i, c) in text.char_indices() {
+        let end = i + c.len_utf8();
+        let next = text.len() - text[end..].trim_start().len();
+        if i >= from && ("\n，；。、".contains(c) || (",;.".contains(c) && next > end)) {
+            clauses.push(&text[from..next]);
+            from = next;
+        }
+    }
+    clauses.push(&text[from..]);
+    clauses.retain(|clause| !clause.trim().is_empty());
+    clauses
+}
+
+/// For each number of tokens up to `most`, the clauses with the most keywords that fit into it.
+fn best_clauses(clauses: &[Clause], most: usize) -> Vec<(usize, Vec<usize>)> {
+    let mut best = vec![(0, Vec::new()); most + 1];
+    for (i, (_, tokens, keywords)) in clauses.iter().enumerate() {
+        for room in (*tokens..=most).rev() {
+            let (before, kept) = &best[room - tokens];
+            if before + keywords > best[room].0 {
+                best[room] = (before + keywords, [kept, &[i][..]].concat());
+            }
+        }
+    }
+    best
+}
+
+/// The clauses that each option keeps, for the most keywords in `room` tokens together. `options`
+/// has the tokens that one description can take, and its clauses. `None` if there is no room for a
+/// clause of each option.
+fn share_room(options: &[(usize, Vec<Clause>)], room: usize) -> Option<Vec<Vec<usize>>> {
+    // For each number of tokens, the keywords of the options so far.
+    let mut keywords = vec![Some(0); room + 1];
+    let mut steps = Vec::new();
+    for (most, clauses) in options {
+        let own = best_clauses(clauses, room.min(*most));
+        let best: Vec<Option<(usize, Reverse<usize>)>> = (0..=room)
+            .map(|room| {
+                let shares = (0..own.len()).take(room + 1);
+                let shares = shares.filter(|&s| clauses.is_empty() || !own[s].1.is_empty());
+                let sum = |s: usize| Some((keywords[room - s]? + own[s].0, Reverse(s)));
+                shares.filter_map(sum).max()
+            })
+            .collect();
+        keywords = best.iter().map(|b| b.map(|(sum, _)| sum)).collect();
+        steps.push((own, best));
+    }
+    let mut room = room;
+    let mut kept = Vec::new();
+    for (own, best) in steps.iter().rev() {
+        let (_, Reverse(share)) = best[room]?;
+        kept.push(own[share].1.clone());
+        room -= share;
+    }
+    kept.reverse();
+    Some(kept)
 }

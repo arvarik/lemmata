@@ -11,6 +11,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use comfy_table::{Cell, Color, ContentArrangement, Table};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::datasource::DataItem;
 use crate::datasource::file::{
@@ -20,16 +21,22 @@ use crate::datasource::trajectory::{
     ItemTransform, PreprocessorRecord, held_rewrite, item_transform,
 };
 use crate::engine::attest::to_hex;
-use crate::engine::cache::compute_schema_hash;
+use crate::engine::cache::{compute_schema_hash, replace_file};
 use crate::engine::calibrate::DEFAULT_MIN_BUCKET_SAMPLES;
 use crate::engine::cascade::RISK_GRID;
+use crate::engine::conformal::min_calibration_items;
+use crate::engine::doctor::{
+    CONFLICTS_FILE, REPORT_FILE, SUSPECTS_FILE, drop_invisible, same_file,
+};
 use crate::engine::metrics::{
-    fnv1a64, format_utc_iso8601, parse_noul_ground_truth, resolve_ground_truth_for_question,
+    fnv1a64, format_utc_iso8601, parse_noul_ground_truth, parse_time_ms,
+    resolve_ground_truth_for_question,
 };
 use crate::engine::probe::choice_labels;
 use crate::model::{
     Checkpoint, ChunkStrategy, Question, QuestionType, clean_email_body, estimate_tokens,
 };
+use crate::ui::{clean, warn};
 
 /// Schema version recorded in `dataset_manifest.json`.
 pub const DATASET_MANIFEST_VERSION: &str = "lemmata-dataset-v1";
@@ -139,6 +146,11 @@ impl DeterministicRng {
 /// Compute lowercase hex SHA-256 digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     to_hex(&Sha256::digest(bytes))
+}
+
+/// The first `n` characters of a digest, for a message. A digest from a file can be any text.
+pub(crate) fn short_digest(digest: &str, n: usize) -> String {
+    digest.chars().take(n).collect()
 }
 
 /// Stream a file from disk and return its lowercase hex SHA-256 digest.
@@ -458,8 +470,8 @@ impl TrainedInputsFilter {
         {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, self.to_bytes())
-            .with_context(|| format!("Failed to write {}", path.display()))
+        // Half a filter would miss the rows of its other half.
+        replace_file(path, |out| Ok(out.write_all(&self.to_bytes())?))
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self> {
@@ -514,9 +526,8 @@ pub fn write_dataset_jsonl(path: &Path, items: &[DataItem]) -> Result<()> {
     Ok(())
 }
 
-/// Read canonical or raw `DataItem` records from `.jsonl`, `.json`, `.csv`, `.tsv`, or `.parquet`.
-/// Read a canonical dataset file. `questions` tells a label named like a missing value ("none")
-/// apart from a missing label.
+/// The items of a data file in any format that `dataset import` reads. `questions` tells the labels
+/// from the inputs.
 pub fn read_dataset_items(
     path: &Path,
     questions: &BTreeMap<String, Question>,
@@ -530,18 +541,11 @@ pub fn read_dataset_items_with(
     questions: &BTreeMap<String, Question>,
     transform: Option<ItemTransform>,
 ) -> Result<Vec<DataItem>> {
-    let cfg = ImportConfig {
-        schema: (!questions.is_empty()).then(|| questions.clone()),
-        ..ImportConfig::default()
-    };
+    let cfg = ImportConfig::reading(Some(questions));
     let source = ImportSource::File(path.to_path_buf());
-    let (items, report) = match &transform {
-        Some(t) => DatasetImporter::import_with(&cfg, &source, None, t)?,
-        None => DatasetImporter::import(&cfg, &source, None)?,
-    };
-    for warning in &report.warnings {
-        eprintln!("⚠️  {warning}");
-    }
+    let transform = transform.as_ref().unwrap_or_else(|| item_transform());
+    let (items, report) = DatasetImporter::import_with(&cfg, &source, None, transform)?;
+    report.warn();
     Ok(items)
 }
 
@@ -588,12 +592,28 @@ pub struct ImportConfig {
     pub multi_label_sep: Option<char>,
     /// Normalize line endings, strip BOM/NULs, and compose common decomposed accents.
     pub normalize_nfc: bool,
+    /// Compatibility composition too (NFKC), which writes full-width letters and ligatures plainly.
+    pub normalize_nfkc: bool,
+    /// Take out zero-width and control characters.
+    pub strip_invisible: bool,
+    /// Turn HTML into text.
+    pub strip_html: bool,
     /// Strip quoted email reply headers, `>` quote lines, signatures, and legal disclaimers.
     pub clean_email: bool,
     /// Drop records whose model-visible `state` is blank.
     pub drop_empty: bool,
     /// Fail immediately on malformed rows, duplicate IDs, or out-of-domain schema targets.
     pub strict: bool,
+}
+
+impl ImportConfig {
+    /// For a command that only reads data: the schema tells the labels from the inputs.
+    pub(crate) fn reading(questions: Option<&BTreeMap<String, Question>>) -> Self {
+        Self {
+            schema: questions.filter(|q| !q.is_empty()).cloned(),
+            ..Self::default()
+        }
+    }
 }
 
 /// Summary report emitted by `DatasetImporter::import`.
@@ -613,6 +633,15 @@ pub struct ImportReport {
     pub warnings: Vec<String>,
     /// `--trajectory-format` / `--preprocessor` applied to the items (`null` if neither).
     pub preprocessor: Option<PreprocessorRecord>,
+}
+
+impl ImportReport {
+    /// For a command that shows no report.
+    pub(crate) fn warn(&self) {
+        for warning in &self.warnings {
+            warn(warning);
+        }
+    }
 }
 
 /// Parse repeatable `KEY=VALUE` CLI flags (e.g., `--label-map department=category`).
@@ -680,11 +709,9 @@ impl DatasetImporter {
         let mut report = ImportReport::default();
         let mut hf_class_labels: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
-        let raw_files: Vec<(PathBuf, Option<String>)> = match source {
+        // A Hub file goes by the name of its split, and any other by its own.
+        let files: Vec<(PathBuf, Option<String>)> = match source {
             ImportSource::File(p) => {
-                if !p.exists() {
-                    bail!("Input file does not exist: {}", p.display());
-                }
                 report.source_description = p.display().to_string();
                 vec![(p.clone(), None)]
             }
@@ -697,26 +724,10 @@ impl DatasetImporter {
                     bail!("Input directory does not exist: {}", path.display());
                 }
                 report.source_description = path.display().to_string();
-                let allowed = extensions.clone().unwrap_or_else(|| {
-                    vec![
-                        "jsonl".into(),
-                        "json".into(),
-                        "csv".into(),
-                        "tsv".into(),
-                        "parquet".into(),
-                    ]
-                });
-                let files = collect_sorted_files(path, *recursive, &allowed);
-                files
-                    .into_iter()
-                    .map(|f| {
-                        let prefix = f
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .map(|s| s.to_string());
-                        (f, prefix)
-                    })
-                    .collect()
+                let rows = ROW_EXTENSIONS.map(String::from);
+                let allowed = extensions.as_deref().unwrap_or(&rows);
+                let files = collect_sorted_files(path, *recursive, allowed, &mut report.warnings)?;
+                files.into_iter().map(|f| (f, None)).collect()
             }
             ImportSource::HuggingFace {
                 repo_id,
@@ -745,100 +756,30 @@ impl DatasetImporter {
             }
         };
 
-        let mut items = Vec::new();
-        let mut seen_ids: HashMap<String, usize> = HashMap::new();
-        let multi_file = raw_files.len() > 1;
-
-        for (file_path, split_prefix) in &raw_files {
-            let (rows, file_class_labels) = read_raw_rows(file_path, config.strict)?;
-            for (k, v) in file_class_labels {
-                hf_class_labels.entry(k).or_insert(v);
-            }
-
-            let file_stem = split_prefix
-                .clone()
-                .or_else(|| {
-                    file_path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .map(|s| s.to_string())
-                })
-                .unwrap_or_else(|| "item".to_string());
-            let uri_str = if report.source_description.starts_with("hf://") {
-                format!("{}/{}", report.source_description, file_stem)
-            } else {
-                file_path.display().to_string()
-            };
-
-            let mut notes = LabelNotes::default();
-            let mut skipped: Vec<usize> = Vec::new();
-            let mut reasons: Vec<String> = Vec::new();
-            let mut record_idx = 0;
-            for (line, row) in rows {
-                report.total_rows_read += 1;
-                let result = row.map_err(anyhow::Error::msg).and_then(|raw_obj| {
-                    let default_id = format!("{file_stem}:{record_idx}");
-                    record_idx += 1;
-                    canonicalize_record(
-                        raw_obj,
-                        &default_id,
-                        multi_file.then_some(file_stem.as_str()),
-                        &uri_str,
-                        config,
-                        &hf_class_labels,
-                        &mut notes,
-                    )
-                });
-                match result {
-                    Ok(Some(mut item)) => {
-                        if let Some(count) = seen_ids.get_mut(&item.id) {
-                            if config.strict {
-                                bail!(
-                                    "Duplicate item id '{}' encountered in {}",
-                                    item.id,
-                                    file_path.display()
-                                );
-                            }
-                            *count += 1;
-                            report.deduplicated_ids += 1;
-                            item.id = format!("{}#{}", item.id, *count);
-                        } else {
-                            seen_ids.insert(item.id.clone(), 0);
-                        }
-
-                        if item.ground_truth.as_ref().is_some_and(|gt| !gt.is_empty()) {
-                            report.labeled_items += 1;
-                        }
-                        items.push(item);
-                    }
-                    Ok(None) => {
-                        report.dropped_empty += 1;
-                    }
-                    Err(e) => {
-                        let reason = format!("{}:{line}: {e:#}", file_path.display());
-                        if config.strict {
-                            bail!("{reason}");
-                        }
-                        if reasons.len() < 5 {
-                            reasons.push(reason);
-                        }
-                        skipped.push(line);
-                    }
-                }
-            }
-            report.skipped_malformed += skipped.len();
-            if !skipped.is_empty() {
-                report.warnings.push(format!(
-                    "{}: skipped {} row(s), at line {}",
-                    file_path.display(),
-                    skipped.len(),
-                    line_ranges(&skipped)
-                ));
-                report.warnings.append(&mut reasons);
-            }
-            let source = file_path.display().to_string();
-            report.warnings.extend(notes.warnings(&source));
+        if let Some(out) = output_path.filter(|out| out.is_file())
+            && files.iter().any(|(file, _)| same_file(file, out))
+        {
+            bail!(
+                "--output would replace {}, which this import reads. Choose another path.",
+                out.display()
+            );
         }
+
+        let mut loader = Loader::new(config, files.len() > 1);
+        loader.class_labels = hf_class_labels;
+        loader.report = report;
+        let mut items = Vec::new();
+        for (path, split) in &files {
+            items.extend(match split {
+                Some(split) => {
+                    let uri = format!("{}/{split}", loader.report.source_description);
+                    let file = read_raw_file(path, config.strict)?;
+                    loader.add(file, split, &uri, &path.display().to_string())?
+                }
+                None => loader.read_file(path)?,
+            });
+        }
+        let mut report = loader.report;
 
         // Every dataset read (`import`, `split`, `experiment`, `verify`) sees the served text.
         let items = match source {
@@ -904,39 +845,215 @@ impl DatasetImporter {
         if !report.warnings.is_empty() {
             out.push_str("\nWarnings:\n");
             for w in &report.warnings {
-                out.push_str(&format!("  ⚠️  {w}\n"));
+                out.push_str(&format!("  ⚠️  {}\n", clean(w)));
             }
         }
         out
     }
 }
 
-fn collect_sorted_files(dir: &Path, recursive: bool, allowed_exts: &[String]) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return out;
-    };
-    let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let name = entry.file_name();
-        let name_s = name.to_string_lossy();
-        if name_s.starts_with('.') || name_s == "target" || name_s == "dataset_manifest.json" {
-            continue;
-        }
-        let path = entry.path();
-        if path.is_dir() {
-            if recursive {
-                out.extend(collect_sorted_files(&path, true, allowed_exts));
-            }
-        } else if path.is_file()
-            && let Some(ext) = path.extension().and_then(|e| e.to_str())
-            && allowed_exts.iter().any(|a| a.eq_ignore_ascii_case(ext))
-        {
-            out.push(path);
+/// Turns the rows of files, or the lines of stdin, into items. Every command reads its data through
+/// this, so a file gives all of them the same ids, texts, and labels.
+pub(crate) struct Loader<'a> {
+    config: &'a ImportConfig,
+    /// Then a bare number names a row only together with its file.
+    several_files: bool,
+    /// Names for the classes of a file that does not name its own.
+    class_labels: ClassLabelMap,
+    seen_ids: HashMap<String, usize>,
+    pub(crate) report: ImportReport,
+}
+
+impl<'a> Loader<'a> {
+    pub(crate) fn new(config: &'a ImportConfig, several_files: bool) -> Self {
+        Self {
+            config,
+            several_files,
+            class_labels: BTreeMap::new(),
+            seen_ids: HashMap::new(),
+            report: ImportReport::default(),
         }
     }
-    out
+
+    /// The items of the file at `path`.
+    pub(crate) fn read_file(&mut self, path: &Path) -> Result<Vec<DataItem>> {
+        let file = read_raw_file(path, self.config.strict)?;
+        let (name, _) = unpacked(path);
+        let stem = name.file_stem().and_then(|s| s.to_str()).unwrap_or("item");
+        let place = path.display().to_string();
+        self.add(file, stem, &place, &place)
+    }
+
+    /// The items of `file`. `stem` names the rows that have no id, `uri` is where the items come
+    /// from, and `place` is what a message calls the file.
+    pub(crate) fn add(
+        &mut self,
+        file: RawFile,
+        stem: &str,
+        uri: &str,
+        place: &str,
+    ) -> Result<Vec<DataItem>> {
+        let (config, report) = (self.config, &mut self.report);
+        if file.rows.is_empty() {
+            report.warnings.push(format!("{place}: no rows"));
+        }
+        // Another file can number the same classes in another order.
+        let mut class_labels = self.class_labels.clone();
+        class_labels.extend(file.class_labels);
+        let prefix = self.several_files.then_some(stem);
+        let mut notes = LabelNotes::default();
+        let mut skipped: Vec<usize> = Vec::new();
+        let mut reasons: Vec<String> = Vec::new();
+        let mut renamed = 0;
+        let mut items = Vec::with_capacity(file.rows.len());
+        for (row, (line, record)) in file.rows.into_iter().enumerate() {
+            report.total_rows_read += 1;
+            let default_id = match file.unnamed {
+                RowName::Line => format!("{stem}:{}", line - 1),
+                RowName::Row => format!("{stem}:{row}"),
+                RowName::File => stem.to_string(),
+            };
+            let result = record.map_err(anyhow::Error::msg).and_then(|record| {
+                canonicalize_record(
+                    record,
+                    &default_id,
+                    prefix,
+                    uri,
+                    config,
+                    &class_labels,
+                    &mut notes,
+                )
+            });
+            match result {
+                Ok(Some(mut item)) => {
+                    let id = item.id.clone();
+                    while self.seen_ids.contains_key(&item.id) {
+                        if config.strict {
+                            bail!("Duplicate item id '{id}' encountered in {place}");
+                        }
+                        let count = self.seen_ids.entry(id.clone()).or_default();
+                        *count += 1;
+                        item.id = format!("{id}#{count}");
+                    }
+                    renamed += usize::from(item.id != id);
+                    self.seen_ids.insert(item.id.clone(), 0);
+                    if item.ground_truth.as_ref().is_some_and(|gt| !gt.is_empty()) {
+                        report.labeled_items += 1;
+                    }
+                    items.push(item);
+                }
+                Ok(None) => report.dropped_empty += 1,
+                Err(e) => {
+                    let reason = format!("{place}:{line}: {e:#}");
+                    if config.strict {
+                        bail!("{reason}");
+                    }
+                    if reasons.len() < 5 {
+                        reasons.push(reason);
+                    }
+                    skipped.push(line);
+                }
+            }
+        }
+        report.skipped_malformed += skipped.len();
+        if !skipped.is_empty() {
+            report.warnings.push(format!(
+                "{place}: skipped {} row(s), at line {}",
+                skipped.len(),
+                line_ranges(&skipped)
+            ));
+            report.warnings.append(&mut reasons);
+        }
+        report.warnings.extend(notes.warnings(place));
+        let of_file = file.warnings.iter().map(|w| format!("{place}: {w}"));
+        report.warnings.extend(of_file);
+        if renamed > 0 {
+            report.deduplicated_ids += renamed;
+            report.warnings.push(format!(
+                "{place}: {renamed} row(s) had the id of an earlier row, and got `#1`, `#2`, and so on after it"
+            ));
+        }
+        Ok(items)
+    }
+}
+
+/// Whether `value` holds a whole number that has no place in 64 bits, so JSON gave its nearest `f64`.
+fn is_rounded(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Number(n) => {
+            n.is_f64() && n.as_f64().is_some_and(|n| n.abs() >= i64::MAX as f64)
+        }
+        serde_json::Value::Array(list) => list.iter().any(is_rounded),
+        serde_json::Value::Object(map) => map.values().any(is_rounded),
+        _ => false,
+    }
+}
+
+/// The formats that hold rows. Each but Parquet can also end in `.gz` or `.zst`.
+pub(crate) const ROW_EXTENSIONS: [&str; 7] =
+    ["jsonl", "ndjson", "json", "csv", "tsv", "parquet", "pq"];
+
+/// The data files under `dir` with one of these extensions, sorted by name. What lemmata writes
+/// beside the rows of a data set is left out. So is a `target` folder, which holds the output of a
+/// build, and `warnings` gets its name.
+pub(crate) fn collect_sorted_files(
+    dir: &Path,
+    recursive: bool,
+    allowed_exts: &[String],
+    warnings: &mut Vec<String>,
+) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let mut builds = Vec::new();
+    // The last path is the next one to read.
+    let mut paths = vec![dir.to_path_buf()];
+    while let Some(path) = paths.pop() {
+        let unreadable = || format!("Cannot read {}", path.display());
+        let kind = match std::fs::metadata(&path) {
+            // A link to nothing.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            kind => kind.with_context(unreadable)?,
+        };
+        if kind.is_file() && has_extension(&path, allowed_exts) {
+            out.push(path);
+            continue;
+        }
+        if !kind.is_dir() || (!recursive && path != dir) {
+            continue;
+        }
+        let entries = std::fs::read_dir(&path).and_then(Iterator::collect);
+        let mut entries: Vec<std::fs::DirEntry> = entries.with_context(unreadable)?;
+        entries.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
+        for entry in entries {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let path = entry.path();
+            if name == "target" && path.is_dir() {
+                builds.extend(recursive.then(|| path.display().to_string()));
+            } else if !(name.starts_with('.')
+                || name == "dataset_manifest.json"
+                || name.ends_with(".rejected.jsonl")
+                || [REPORT_FILE, CONFLICTS_FILE, SUSPECTS_FILE].contains(&&*name))
+            {
+                paths.push(path);
+            }
+        }
+    }
+    if !builds.is_empty() {
+        warnings.push(format!(
+            "{} not read: a folder named `target` is taken for the output of a build. If it holds data, give it another name",
+            builds.join(", ")
+        ));
+    }
+    Ok(out)
+}
+
+/// Whether the name of `path` ends in one of `extensions`, with or without `.gz` or `.zst` after it.
+fn has_extension(path: &Path, extensions: &[String]) -> bool {
+    [path, &unpacked(path).0].iter().any(|path| {
+        let name = path.to_string_lossy().to_lowercase();
+        let mut extensions = extensions.iter();
+        extensions.any(|ext| name.ends_with(&format!(".{}", ext.to_lowercase())))
+    })
 }
 
 type ClassLabelMap = BTreeMap<String, Vec<String>>;
@@ -1025,14 +1142,12 @@ fn download_hf_dataset(
     }
 
     let class_labels = extract_hf_dataset_infos_labels(&target_dir);
-    let allowed = vec![
-        "parquet".into(),
-        "jsonl".into(),
-        "json".into(),
-        "csv".into(),
-        "tsv".into(),
-    ];
-    let all_files = collect_sorted_files(&target_dir, true, &allowed);
+    let all_files = collect_sorted_files(
+        &target_dir,
+        true,
+        &ROW_EXTENSIONS.map(String::from),
+        warnings,
+    )?;
     let filtered: Vec<(PathBuf, Option<String>)> = all_files
         .into_iter()
         .filter(|p| {
@@ -1121,35 +1236,265 @@ fn collect_class_label_names(val: &serde_json::Value, out: &mut BTreeMap<String,
     }
 }
 
-type RawRecord = serde_json::Map<String, serde_json::Value>;
+pub(crate) type RawRecord = serde_json::Map<String, serde_json::Value>;
 /// A row's line in its file (its number, in a Parquet file or a JSON array), and its record or the
-/// reason why it has none. No reader drops a row by itself: the importer counts and names them.
+/// reason why it has none. No reader drops a row by itself: the loader counts and names them.
 type RawRow = (usize, Result<RawRecord, String>);
-type ParsedRawFile = (Vec<RawRow>, ClassLabelMap);
 
-fn read_raw_rows(path: &Path, strict: bool) -> Result<ParsedRawFile> {
-    if let Ok(meta) = std::fs::metadata(path)
-        && meta.len() == 0
-    {
-        return Ok((Vec::new(), BTreeMap::new()));
+/// A file as it was read.
+#[derive(Default)]
+pub(crate) struct RawFile {
+    pub(crate) rows: Vec<RawRow>,
+    pub(crate) class_labels: ClassLabelMap,
+    unnamed: RowName,
+    /// The lines of the rows that have fewer values than the header.
+    pub(crate) short_rows: Vec<usize>,
+    /// What the reader left out or changed.
+    warnings: Vec<String>,
+}
+
+impl RawFile {
+    fn warn_of_rounded_numbers(mut self) -> Self {
+        let rows = self.rows.iter();
+        let rounded = rows.filter(|(_, r)| r.as_ref().is_ok_and(|r| r.values().any(is_rounded)));
+        let rounded: Vec<usize> = rounded.map(|(line, _)| *line).collect();
+        if !rounded.is_empty() {
+            self.warnings.push(format!(
+                "{} row(s), at line {}, have a whole number of 20 digits or more. Only its first 16 or so are kept, and two ids can become the same. Write such numbers as text, in quotes",
+                rounded.len(),
+                line_ranges(&rounded)
+            ));
+        }
+        self
     }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let rows = match ext.as_str() {
-        "csv" => read_delimited_rows(path, b',', strict)?,
-        "tsv" => read_delimited_rows(path, b'\t', strict)?,
-        "jsonl" | "ndjson" => read_jsonl_rows(path)?,
-        "json" => read_json_rows(path)?,
-        "parquet" | "pq" => return read_parquet_rows(path),
-        _ => match read_jsonl_rows(path) {
-            Ok(rows) if rows.iter().all(|(_, row)| row.is_ok()) => rows,
-            _ => read_json_rows(path)?,
+}
+
+/// What a row without an id is called, after the name of its file.
+#[derive(Default, Clone, Copy)]
+enum RowName {
+    /// By its line, or its place in a list.
+    #[default]
+    Line,
+    /// By its place among the rows. A quoted CSV value can hold line breaks.
+    Row,
+    /// By the file alone, which is one document.
+    File,
+}
+
+/// Reads a file by its extension, without `.gz` or `.zst`.
+fn read_raw_file(path: &Path, strict: bool) -> Result<RawFile> {
+    if !path.exists() {
+        bail!("Input file does not exist: {}", path.display());
+    }
+    let (name, packing) = unpacked(path);
+    let format = name.extension().unwrap_or_default();
+    let format = format.to_string_lossy().to_ascii_lowercase();
+    let read = || {
+        if packing.is_none() && std::fs::metadata(path)?.len() == 0 {
+            return Ok(RawFile::default());
+        }
+        if matches!(format.as_str(), "parquet" | "pq") {
+            if packing.is_some() {
+                bail!("a Parquet file is compressed inside. Expand this one first");
+            }
+            return read_parquet_rows(path);
+        }
+        let (text, odd_bytes) = decode(read_bytes(path, packing)?)?;
+        let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+        let mut file = read_text_rows(text, &name, strict, &|json| serde_json::from_str(json))?;
+        if odd_bytes > 0 {
+            file.warnings.push(format!(
+                "{odd_bytes} byte(s) are not UTF-8, and were read as Windows-1252. If the text looks wrong, convert the file first, for example with `iconv`"
+            ));
+        }
+        Ok(file)
+    };
+    read().with_context(|| format!("Failed to parse data file: {}", path.display()))
+}
+
+/// Reads one JSON value. `dataset doctor` has its own, which takes a bare `NaN`.
+type ParseJson<'a> = &'a dyn Fn(&str) -> serde_json::Result<serde_json::Value>;
+
+/// The rows of a text, by the extension of `name`, which has no `.gz` or `.zst`.
+pub(crate) fn read_text_rows(
+    text: &str,
+    name: &Path,
+    strict: bool,
+    parse: ParseJson,
+) -> Result<RawFile> {
+    let format = name.extension().unwrap_or_default();
+    let format = format.to_string_lossy().to_ascii_lowercase();
+    let has_rows = || {
+        let first = text.lines().find(|line| !line.trim().is_empty());
+        first.is_some_and(|line| parse(line).is_ok_and(|row| row.is_object()))
+    };
+    let file = match format.as_str() {
+        "csv" => {
+            // Excel writes `;` between the columns where the comma is the decimal sign.
+            let columns = |delimiter| {
+                let mut reader = csv::ReaderBuilder::new();
+                let mut reader = reader.delimiter(delimiter).from_reader(text.as_bytes());
+                reader.headers().map_or(0, |header| header.len())
+            };
+            let semicolon = columns(b',') == 1 && columns(b';') > 1;
+            let delimiter = if semicolon { b';' } else { b',' };
+            let mut file = read_delimited_rows(text, delimiter, strict)?;
+            if semicolon {
+                let note =
+                    "the header has `;` and no `,` between its columns, so `;` separates them";
+                file.warnings.push(note.to_string());
+            }
+            file
+        }
+        "tsv" => read_delimited_rows(text, b'\t', strict)?,
+        "jsonl" | "ndjson" => read_jsonl_rows(text, parse),
+        "txt" | "md" | "text" if !has_rows() => read_document(text, name),
+        // Many `.json` files hold one record per line, and a file of any other name can too.
+        _ => match read_json_rows(text, parse) {
+            Ok(file) => file,
+            Err(_) if has_rows() => read_jsonl_rows(text, parse),
+            Err(e) if format == "json" || text.trim_start().starts_with('{') => return Err(e),
+            Err(_) => read_document(text, name),
         },
     };
-    Ok((rows, BTreeMap::new()))
+    Ok(file.warn_of_rounded_numbers())
+}
+
+/// The rows of a data file, or of the data files in a directory, as they are written: without a
+/// schema, nothing says which columns are labels. A number that stands for a named class gets the
+/// name.
+pub(crate) fn read_raw_rows(path: &Path) -> Result<Vec<RawRecord>> {
+    let mut warnings = Vec::new();
+    let files = if path.is_dir() {
+        collect_sorted_files(path, true, &ROW_EXTENSIONS.map(String::from), &mut warnings)?
+    } else {
+        vec![path.to_path_buf()]
+    };
+    for warning in warnings {
+        warn(&warning);
+    }
+    let mut rows = Vec::new();
+    for path in files {
+        let file = read_raw_file(&path, false)?;
+        let mut warnings = file.warnings;
+        let (mut skipped, mut first) = (Vec::new(), None);
+        for (line, row) in file.rows {
+            let mut row = match row {
+                Ok(row) => row,
+                Err(why) => {
+                    skipped.push(line);
+                    first.get_or_insert(why);
+                    continue;
+                }
+            };
+            for (column, names) in &file.class_labels {
+                if let Some(value) = row.get_mut(column)
+                    && let Some(name) = value.as_u64().and_then(|i| names.get(i as usize))
+                {
+                    *value = name.clone().into();
+                }
+            }
+            rows.push(row);
+        }
+        if let Some(why) = first {
+            let (n, lines) = (skipped.len(), line_ranges(&skipped));
+            warnings.push(format!(
+                "skipped {n} row(s), at line {lines}. The first: {why}"
+            ));
+        }
+        for warning in warnings {
+            warn(&format!("{}: {warning}", path.display()));
+        }
+    }
+    Ok(rows)
+}
+
+/// `path` without `.gz` or `.zst`, and which of them it has.
+pub(crate) fn unpacked(path: &Path) -> (PathBuf, Option<&'static str>) {
+    let ext = path.extension().unwrap_or_default();
+    match ["gz", "zst"]
+        .into_iter()
+        .find(|p| ext.eq_ignore_ascii_case(p))
+    {
+        Some(packing) => (path.with_extension(""), Some(packing)),
+        None => (path.to_path_buf(), None),
+    }
+}
+
+/// A few kilobytes can expand to more than the memory holds.
+const MAX_EXPANDED_BYTES: u64 = 2 << 30;
+
+pub(crate) fn read_bytes(path: &Path, packing: Option<&str>) -> Result<Vec<u8>> {
+    match packing {
+        None => Ok(std::fs::read(path)?),
+        Some("gz") => expand(
+            flate2::read::MultiGzDecoder::new(File::open(path)?),
+            MAX_EXPANDED_BYTES,
+        ),
+        Some(_) => expand(zstd::Decoder::new(File::open(path)?)?, MAX_EXPANDED_BYTES),
+    }
+}
+
+/// All that an archive holds. One that ends too early is an error, not a short data set.
+fn expand(archive: impl Read, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    archive
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            anyhow!("the archive is cut off or damaged ({e}). Copy or download it again")
+        })?;
+    if bytes.len() as u64 > limit {
+        bail!(
+            "the archive holds more than {limit} bytes. If you trust it, expand it yourself first"
+        );
+    }
+    Ok(bytes)
+}
+
+/// What Windows-1252 has at 0x80 to 0x9F. The rest of it is Latin-1. The five free places keep their
+/// control characters, as in browsers.
+const CP1252: [char; 32] = [
+    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}', 'Ž', '\u{8F}',
+    '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9D}', 'ž', 'Ÿ',
+];
+
+/// `bytes` as text, and how many of them are not UTF-8. Those are read as Windows-1252, which
+/// spreadsheets still write.
+fn decode(bytes: Vec<u8>) -> Result<(String, usize)> {
+    if bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF") {
+        bail!("the text is UTF-16. Convert it first: `iconv -f UTF-16 -t UTF-8`");
+    }
+    let bytes = match String::from_utf8(bytes) {
+        Ok(text) => return Ok((text, 0)),
+        Err(e) => e.into_bytes(),
+    };
+    let mut text = String::with_capacity(bytes.len());
+    let (mut odd, mut run, mut in_runs) = (0, 0, 0);
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.valid().is_empty() {
+            run = 0;
+        }
+        for &byte in chunk.invalid() {
+            text.push(match byte {
+                0x80..=0x9F => CP1252[usize::from(byte - 0x80)],
+                _ => char::from(byte),
+            });
+            odd += 1;
+            run += 1;
+            // The third byte of a run counts for the two before it as well.
+            in_runs += [0, 0, 0, 3, 1][usize::min(run, 4)];
+        }
+    }
+    // Western text has such a letter here and there. In Cyrillic, Greek, or Asian text every letter
+    // is one, and Windows-1252 would make nonsense of them.
+    if in_runs * 2 > odd {
+        bail!(
+            "the text is not UTF-8, and it does not look like Windows-1252 either. Convert it first: `iconv -f <its encoding> -t UTF-8`"
+        );
+    }
+    Ok((text, odd))
 }
 
 /// `[3, 5, 6, 7]` as `3, 5-7`, cut short after 20 ranges.
@@ -1170,18 +1515,8 @@ fn line_ranges(lines: &[usize]) -> String {
     out.join(", ")
 }
 
-fn strip_utf8_bom(s: &str) -> &str {
-    s.strip_prefix('\u{FEFF}').unwrap_or(s)
-}
-
-fn read_delimited_rows(path: &Path, delimiter: u8, strict: bool) -> Result<Vec<RawRow>> {
-    let raw_bytes = std::fs::read(path)
-        .with_context(|| format!("Failed to read delimited file {}", path.display()))?;
-    let body = if raw_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        &raw_bytes[3..]
-    } else {
-        &raw_bytes[..]
-    };
+fn read_delimited_rows(text: &str, delimiter: u8, strict: bool) -> Result<RawFile> {
+    let body = text.as_bytes();
     let mut rdr = csv::ReaderBuilder::new()
         .delimiter(delimiter)
         .flexible(true)
@@ -1189,12 +1524,17 @@ fn read_delimited_rows(path: &Path, delimiter: u8, strict: bool) -> Result<Vec<R
 
     let headers: Vec<String> = rdr
         .headers()
-        .with_context(|| format!("Failed to parse headers in {}", path.display()))?
+        .context("the header cannot be read")?
         .iter()
-        .map(|h| strip_utf8_bom(h).trim().to_string())
+        .map(|h| h.trim().to_string())
         .collect();
 
-    let mut out = Vec::new();
+    // A row holds one value per name.
+    let unread = |i: usize| headers[i].is_empty() || headers[i + 1..].contains(&headers[i]);
+    let unread: Vec<bool> = (0..headers.len()).map(unread).collect();
+    let mut lost: BTreeSet<usize> = BTreeSet::new();
+    let mut short: Vec<usize> = Vec::new();
+    let mut rows = Vec::new();
     for rec_res in rdr.records() {
         let start = match &rec_res {
             Ok(rec) => rec.position(),
@@ -1219,88 +1559,135 @@ fn read_delimited_rows(path: &Path, delimiter: u8, strict: bool) -> Result<Vec<R
                     headers.len()
                 ))
             }
-            Ok(rec) => Ok(headers
-                .iter()
-                .zip(rec.iter())
-                .filter(|(h, _)| !h.is_empty())
-                .map(|(h, val)| (h.clone(), serde_json::Value::String(val.to_string())))
-                .collect()),
+            Ok(rec) => {
+                if rec.len() < headers.len() {
+                    short.push(line);
+                }
+                let mut record = RawRecord::new();
+                for (i, (name, value)) in headers.iter().zip(rec.iter()).enumerate() {
+                    if !unread[i] {
+                        record.insert(name.clone(), value.into());
+                    } else if !value.trim().is_empty() {
+                        lost.insert(i + 1);
+                    }
+                }
+                Ok(record)
+            }
             Err(e) => Err(format!("malformed row ({e})")),
         };
-        out.push((line, row));
+        rows.push((line, row));
     }
-    Ok(out)
+    let mut warnings = Vec::new();
+    if !lost.is_empty() {
+        let lost: Vec<usize> = lost.into_iter().collect();
+        warnings.push(format!(
+            "column(s) {} have no name, or the name of a later column, and are not read",
+            line_ranges(&lost)
+        ));
+    }
+    if let Some(first) = short.first() {
+        warnings.push(format!(
+            "{} row(s) have fewer values than the header, first at line {first}",
+            short.len()
+        ));
+    }
+    Ok(RawFile {
+        rows,
+        unnamed: RowName::Row,
+        short_rows: short,
+        warnings,
+        ..RawFile::default()
+    })
 }
 
-/// A JSON object, or a string as `{"text": ...}`.
-fn json_record(value: serde_json::Value) -> Result<RawRecord, String> {
-    match value {
-        serde_json::Value::Object(map) => Ok(map),
-        serde_json::Value::String(s) => Ok([("text".to_string(), serde_json::Value::String(s))]
-            .into_iter()
-            .collect()),
-        _ => Err("not a JSON object".to_string()),
-    }
+/// A JSON value as a row: an object with its fields, or a bare text or conversation.
+pub(crate) fn json_record(value: serde_json::Value) -> Result<RawRecord, String> {
+    let field = match value {
+        serde_json::Value::Object(record) => return Ok(record),
+        serde_json::Value::String(_) => "text",
+        serde_json::Value::Array(_) => "state",
+        _ => return Err("not a JSON object".to_string()),
+    };
+    Ok([(field.to_string(), value)].into_iter().collect())
 }
 
-fn read_jsonl_rows(path: &Path) -> Result<Vec<RawRow>> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-    let mut out = Vec::new();
-    for (idx, line_res) in reader.lines().enumerate() {
-        let line = line_res.with_context(|| format!("{}:{}", path.display(), idx + 1))?;
-        let cleaned = if idx == 0 {
-            strip_utf8_bom(&line).trim()
-        } else {
-            line.trim()
-        };
-        if cleaned.is_empty() {
-            continue;
-        }
-        let row = serde_json::from_str(cleaned)
+fn read_jsonl_rows(text: &str, parse: ParseJson) -> RawFile {
+    let lines = text.lines().enumerate();
+    let rows = lines.filter(|(_, line)| !line.trim().is_empty());
+    let rows = rows.map(|(idx, line)| {
+        let row = parse(line)
             .map_err(|e| format!("invalid JSON ({e})"))
             .and_then(json_record);
-        out.push((idx + 1, row));
+        (idx + 1, row)
+    });
+    RawFile {
+        rows: rows.collect(),
+        ..RawFile::default()
     }
-    Ok(out)
 }
 
-fn read_json_rows(path: &Path) -> Result<Vec<RawRow>> {
-    let raw = std::fs::read_to_string(path)?;
-    let val: serde_json::Value = serde_json::from_str(strip_utf8_bom(&raw))
-        .with_context(|| format!("Malformed JSON in {}", path.display()))?;
-    let elements = match val {
+/// A list of records, one record, or an object such as `{"rows": [...]}` that wraps the list.
+fn read_json_rows(text: &str, parse: ParseJson) -> Result<RawFile> {
+    let mut file = RawFile::default();
+    let elements = match parse(text).context("malformed JSON")? {
         serde_json::Value::Array(arr) => arr,
         serde_json::Value::Object(mut map) => {
+            // A ticket can have `items` too. An object with a field of an item is one.
+            let is_item = ["id", "item_id", "text", "state"]
+                .iter()
+                .any(|field| map.contains_key(*field));
             let wrapped = ["rows", "data", "items", "records"]
                 .into_iter()
+                .filter(|_| !is_item)
                 .find(|key| {
+                    // One `null` among the rows must not make one item of the whole file, with the
+                    // labels in its text.
                     map.get(*key)
                         .and_then(|v| v.as_array())
-                        .is_some_and(|arr| arr.iter().all(|v| v.is_object()))
+                        .is_some_and(|arr| arr.is_empty() || arr.iter().any(|v| v.is_object()))
                 });
-            match wrapped.and_then(|key| map.remove(key)) {
-                Some(serde_json::Value::Array(arr)) => arr,
-                _ => vec![serde_json::Value::Object(map)],
+            match wrapped.and_then(|key| Some((key, map.shift_remove(key)?))) {
+                Some((key, serde_json::Value::Array(arr))) => {
+                    if !map.is_empty() {
+                        let others: Vec<&String> = map.keys().collect();
+                        file.warnings.push(format!(
+                            "read the rows in `{key}`, and not the other fields {others:?}"
+                        ));
+                    }
+                    arr
+                }
+                _ => {
+                    file.unnamed = RowName::File;
+                    vec![serde_json::Value::Object(map)]
+                }
             }
         }
-        _ => bail!(
-            "JSON root in {} must be an object or array of objects",
-            path.display()
-        ),
+        _ => bail!("the JSON must be an object or a list of objects"),
     };
-    Ok(elements
-        .into_iter()
-        .enumerate()
-        .map(|(i, v)| (i + 1, json_record(v)))
-        .collect())
+    let elements = elements.into_iter().enumerate();
+    file.rows = elements.map(|(i, v)| (i + 1, json_record(v))).collect();
+    Ok(file)
+}
+
+/// A text file is one item. `name` is its name without `.gz` or `.zst`.
+fn read_document(text: &str, name: &Path) -> RawFile {
+    let filename = name.file_name().and_then(|s| s.to_str()).unwrap_or("item");
+    let record = [("text", text), ("filename", filename)];
+    let record = record.into_iter().map(|(k, v)| (k.to_string(), v.into()));
+    RawFile {
+        rows: vec![(1, Ok(record.collect()))],
+        unnamed: RowName::File,
+        ..RawFile::default()
+    }
 }
 
 /// Stream-convert a `.parquet` file to JSONL records via `python3` (`pyarrow`/`duckdb`),
 /// `duckdb` CLI, or `uv run --no-project --with pyarrow`, keeping `Cargo.toml` free of `arrow` bloat.
-fn read_parquet_rows(path: &Path) -> Result<ParsedRawFile> {
+pub(crate) fn read_parquet_rows(path: &Path) -> Result<RawFile> {
     const PY_SCRIPT: &str = r#"
-import json, math, numbers, sys
+import sys
+sys.path[:] = [p for p in sys.path if p]  # not the working folder
+import json, math, numbers
 path = sys.argv[1]
 meta_labels = {}
 
@@ -1312,6 +1699,8 @@ def clean(v):
         return {str(k): clean(x) for k, x in v.items()}
     if isinstance(v, (list, tuple)):
         return [clean(x) for x in v]
+    if isinstance(v, bytes):
+        return v.decode("utf-8", "replace")
     return v
 
 def emit(row):
@@ -1346,7 +1735,7 @@ for row in rel.fetchall():
     emit(dict(zip(cols, row)))
 "#;
 
-    let file = path.display().to_string();
+    let file = std::path::absolute(path)?.display().to_string();
     let sql = format!(
         "SELECT * FROM read_parquet('{}');",
         file.replace('\'', "''")
@@ -1377,9 +1766,12 @@ for row in rel.fetchall():
 
 /// Reads the rows that `bin` prints, one JSON object per line. `None` means that `bin` is not
 /// installed, or has no package that reads Parquet.
-fn run_parquet_bridge(bin: &str, args: &[&str]) -> Result<Option<ParsedRawFile>> {
+fn run_parquet_bridge(bin: &str, args: &[&str]) -> Result<Option<RawFile>> {
     let mut child = match Command::new(bin)
         .args(args)
+        // Not in the folder of the data: Python imports a `json.py` from its working folder, and
+        // `uv` takes a `.venv`, a `.python-version`, and the package index of a `uv.toml` from there.
+        .current_dir("/")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1433,7 +1825,12 @@ fn run_parquet_bridge(bin: &str, args: &[&str]) -> Result<Option<ParsedRawFile>>
         let last = lines[lines.len().saturating_sub(5)..].join(" ");
         bail!("{status}: {last}");
     }
-    Ok(Some((rows, class_labels)))
+    let file = RawFile {
+        rows,
+        class_labels,
+        ..RawFile::default()
+    };
+    Ok(Some(file.warn_of_rounded_numbers()))
 }
 
 /// DuckDB's CLI writes NaN and infinity as bare words (`NaN`, `-Infinity`, `1e999`), which are no
@@ -1472,95 +1869,208 @@ fn value_to_id_string(v: &serde_json::Value) -> Option<String> {
     }
 }
 
-fn sanitize_string(raw: &str, normalize_nfc: bool, clean_mail: bool) -> String {
-    let mut s = raw
+/// The HTML tags that are part of a line. A cell of a table is one too.
+const INLINE_TAGS: &str = "a abbr acronym b bdi bdo big cite code data del dfn em font i ins kbd \
+    label mark nobr q rp rt ruby s samp small span strike strong sub sup td th time tt u var wbr";
+/// The HTML tags that end a line, or a paragraph.
+const BLOCK_TAGS: &str = "address area article aside audio base blockquote body br button canvas \
+    caption center col colgroup dd details dialog div dl dt embed fieldset figcaption figure \
+    footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html iframe img input legend li \
+    link main map menu meta nav noscript object ol optgroup option p param picture pre script \
+    section select source style summary svg table tbody template textarea tfoot thead title tr \
+    ul video";
+
+/// The name of the HTML tag that `html` begins with, and its length. A comment has no name. `None`
+/// if the `<` begins nothing that HTML has. `html` is in lower case. `absent` has the marks that the
+/// rest of the text does not have: to look for one again at each tag would take minutes in a long
+/// text of tags that nothing closes.
+fn html_tag<'a>(html: &'a str, absent: &mut Vec<&'static str>) -> Option<(&'a str, usize)> {
+    const HIDDEN: [(&str, &str); 4] = [
+        ("head", "</head>"),
+        ("script", "</script>"),
+        ("style", "</style>"),
+        ("svg", "</svg>"),
+    ];
+    let mut after = |from: usize, mark: &'static str| {
+        if absent.contains(&mark) {
+            return None;
+        }
+        let at = html[from..].find(mark);
+        if at.is_none() {
+            absent.push(mark);
+        }
+        Some(from + at? + mark.len())
+    };
+    if html.starts_with("<!--") {
+        return Some(("", after(4, "-->")?));
+    }
+    if html.starts_with("<!") || html.starts_with("<?") {
+        return Some(("", after(2, ">")?));
+    }
+    let start = if html.starts_with("</") { 2 } else { 1 };
+    let name_len = html[start..].find(|c: char| !c.is_ascii_alphanumeric() && c != ':')?;
+    let (name, rest) = html[start..].split_at(name_len);
+    let known = match name.split_once(':') {
+        // Word writes `<o:p>`. An address such as `<https://example.com>` is text.
+        Some((prefix, name)) => !prefix.is_empty() && !name.is_empty(),
+        None => [INLINE_TAGS, BLOCK_TAGS]
+            .iter()
+            .any(|tags| tags.split(' ').any(|t| t == name)),
+    };
+    if !known || !rest.starts_with(|c: char| c.is_whitespace() || c == '/' || c == '>') {
+        return None;
+    }
+    let first = after(0, ">")?;
+    // A `>` in a quoted value does not end the tag, and a quote begins a value only after `=`.
+    let (mut quote, mut last) = (None, ' ');
+    let end = html.char_indices().find(|&(_, c)| {
+        match quote {
+            Some(q) if q == c => quote = None,
+            None if c == '>' => return true,
+            None if last == '=' && (c == '"' || c == '\'') => quote = Some(c),
+            _ => {}
+        }
+        if !c.is_whitespace() {
+            last = c;
+        }
+        false
+    });
+    // A quote that nothing closes is a mistake in the HTML.
+    let end = end.map_or(first, |(i, _)| i + 1);
+    // These hold no text. Without the end tag, nothing says where they stop.
+    let mut hidden = HIDDEN.iter().filter(|(tag, _)| start == 1 && *tag == name);
+    let end_tag = hidden.next().and_then(|(_, end_tag)| after(end, end_tag));
+    Some((name, end_tag.unwrap_or(end)))
+}
+
+/// The character of the HTML entity `&name;`.
+fn html_entity(name: &str) -> Option<char> {
+    /// U+00A0 to U+00FF.
+    const LATIN_1: &str = "nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not \
+        shy reg macr deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 \
+        frac12 frac34 iquest Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute \
+        Ecirc Euml Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times \
+        Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig agrave aacute acirc atilde auml aring \
+        aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml eth ntilde ograve oacute \
+        ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml";
+    /// Each character is before its name.
+    const OTHERS: &str = "&amp <lt >gt \"quot 'apos ŒOElig œoelig ŠScaron šscaron ŸYuml ˆcirc \
+        ˜tilde –ndash —mdash ‘lsquo ’rsquo ‚sbquo “ldquo ”rdquo „bdquo †dagger ‡Dagger •bull \
+        …hellip ‰permil ′prime ″Prime ‹lsaquo ›rsaquo €euro ™trade ←larr ↑uarr →rarr ↓darr \
+        −minus ≠ne ≤le ≥ge ∞infin ≈asymp \u{2002}ensp \u{2003}emsp \u{2009}thinsp \u{200C}zwnj \
+        \u{200D}zwj \u{200E}lrm \u{200F}rlm";
+    if let Some(number) = name.strip_prefix('#') {
+        let code = match number.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+            None => number.parse().ok()?,
+        };
+        // Old mail programs wrote the bytes of Windows-1252 here, and browsers read them so.
+        return match code {
+            0x80..=0x9F => Some(CP1252[code as usize - 0x80]),
+            _ => char::from_u32(code),
+        };
+    }
+    let latin_1 = LATIN_1.split(' ').zip('\u{A0}'..='\u{FF}');
+    let others = OTHERS.split(' ').filter_map(|entry| {
+        let c = entry.chars().next()?;
+        Some((&entry[c.len_utf8()..], c))
+    });
+    let mut all = others.chain(latin_1);
+    all.find(|(known, _)| *known == name).map(|(_, c)| c)
+}
+
+/// The text of an HTML page or mail, in its lines and paragraphs. A `<` or `&` that begins nothing
+/// that HTML has stays, as in `a < b`, `List<String>`, and `<jo@example.com>`.
+fn html_to_text(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut text = String::with_capacity(html.len());
+    let (mut from, mut found, mut absent) = (0, false, Vec::new());
+    while let Some(at) = html[from..].find('<').map(|i| from + i) {
+        text.push_str(&html[from..at]);
+        let Some((tag, len)) = html_tag(&lower[at..], &mut absent) else {
+            text.push('<');
+            from = at + 1;
+            continue;
+        };
+        (from, found) = (at + len, true);
+        if BLOCK_TAGS.split(' ').any(|t| t == tag) {
+            let words = text.trim_end().len();
+            let line_ends = text[words..].matches('\n').count();
+            let wanted = match tag {
+                "br" => line_ends + 1,
+                "blockquote" | "dl" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "hr" | "ol"
+                | "p" | "pre" | "table" | "ul" => 2,
+                _ => line_ends.max(1),
+            };
+            // Spaces mean nothing at the end and at the start of a line, and two empty lines are one.
+            text.truncate(words);
+            text.extend(std::iter::repeat_n('\n', wanted.min(2)));
+            from = html.len() - html[from..].trim_start().len();
+        } else if tag == "td" || tag == "th" {
+            text.push(' ');
+        }
+    }
+    text.push_str(&html[from..]);
+
+    let mut parts = text.split('&');
+    let mut decoded = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let entity = part.split_once(';');
+        if let Some((c, rest)) = entity.and_then(|(name, rest)| Some((html_entity(name)?, rest))) {
+            found = true;
+            decoded.push(c);
+            decoded.push_str(rest);
+        } else {
+            decoded.push('&');
+            decoded.push_str(part);
+        }
+    }
+    if !found {
+        return html.to_string();
+    }
+    let words = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut lines: Vec<String> = decoded.lines().map(words).collect();
+    lines.dedup_by(|a, b| a.is_empty() && b.is_empty());
+    lines.join("\n").trim().to_string()
+}
+
+/// `raw` as the flags of an import want it. HTML is the first, because it can hide the line ends and
+/// the characters that the others look for.
+fn sanitize_string(raw: &str, config: &ImportConfig) -> String {
+    let html = config.strip_html.then(|| html_to_text(raw));
+    let mut s = html
+        .as_deref()
+        .unwrap_or(raw)
         .replace("\u{FEFF}", "")
         .replace('\0', "")
         .replace("\r\n", "\n")
         .replace('\r', "\n");
-    if normalize_nfc {
-        s = compose_common_combining_marks(&s);
+    if config.strip_invisible {
+        s = drop_invisible(&s).unwrap_or(s);
     }
-    if clean_mail {
+    if config.normalize_nfkc {
+        s = s.nfkc().collect();
+    } else if config.normalize_nfc {
+        s = s.nfc().collect();
+    }
+    if config.clean_email {
         s = clean_email_body(&s, 32_768);
     }
     s
 }
 
-/// Lightweight pure-Rust NFC composition for common decomposed Latin accent sequences
-/// (`e` + `\u{0301}` -> `é`, etc.) without pulling external Unicode tables.
-fn compose_common_combining_marks(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(base) = chars.next() {
-        if let Some(&comb) = chars.peek()
-            && let Some(composed) = try_compose_pair(base, comb)
-        {
-            chars.next();
-            out.push(composed);
-            continue;
-        }
-        out.push(base);
-    }
-    out
-}
-
-fn try_compose_pair(base: char, combining: char) -> Option<char> {
-    match (base, combining) {
-        ('a', '\u{0300}') => Some('à'),
-        ('a', '\u{0301}') => Some('á'),
-        ('a', '\u{0302}') => Some('â'),
-        ('a', '\u{0303}') => Some('ã'),
-        ('a', '\u{0308}') => Some('ä'),
-        ('c', '\u{0327}') => Some('ç'),
-        ('e', '\u{0300}') => Some('è'),
-        ('e', '\u{0301}') => Some('é'),
-        ('e', '\u{0302}') => Some('ê'),
-        ('e', '\u{0308}') => Some('ë'),
-        ('i', '\u{0300}') => Some('ì'),
-        ('i', '\u{0301}') => Some('í'),
-        ('i', '\u{0302}') => Some('î'),
-        ('i', '\u{0308}') => Some('ï'),
-        ('n', '\u{0303}') => Some('ñ'),
-        ('o', '\u{0300}') => Some('ò'),
-        ('o', '\u{0301}') => Some('ó'),
-        ('o', '\u{0302}') => Some('ô'),
-        ('o', '\u{0303}') => Some('õ'),
-        ('o', '\u{0308}') => Some('ö'),
-        ('u', '\u{0300}') => Some('ù'),
-        ('u', '\u{0301}') => Some('ú'),
-        ('u', '\u{0302}') => Some('û'),
-        ('u', '\u{0308}') => Some('ü'),
-        ('A', '\u{0301}') => Some('Á'),
-        ('E', '\u{0301}') => Some('É'),
-        ('I', '\u{0301}') => Some('Í'),
-        ('N', '\u{0303}') => Some('Ñ'),
-        ('O', '\u{0301}') => Some('Ó'),
-        ('O', '\u{0308}') => Some('Ö'),
-        ('U', '\u{0301}') => Some('Ú'),
-        ('U', '\u{0308}') => Some('Ü'),
-        _ => None,
-    }
-}
-
-fn sanitize_json_value(
-    v: serde_json::Value,
-    normalize_nfc: bool,
-    clean_mail: bool,
-) -> serde_json::Value {
+fn sanitize_json_value(v: serde_json::Value, config: &ImportConfig) -> serde_json::Value {
     match v {
-        serde_json::Value::String(s) => {
-            serde_json::Value::String(sanitize_string(&s, normalize_nfc, clean_mail))
-        }
+        serde_json::Value::String(s) => serde_json::Value::String(sanitize_string(&s, config)),
         // In the order of the file: the model reads the keys in this order, and hashes depend on it.
         serde_json::Value::Object(map) => serde_json::Value::Object(
             map.into_iter()
-                .map(|(k, x)| (k, sanitize_json_value(x, normalize_nfc, clean_mail)))
+                .map(|(k, x)| (k, sanitize_json_value(x, config)))
                 .collect(),
         ),
         serde_json::Value::Array(arr) => serde_json::Value::Array(
             arr.into_iter()
-                .map(|x| sanitize_json_value(x, normalize_nfc, clean_mail))
+                .map(|x| sanitize_json_value(x, config))
                 .collect(),
         ),
         other => other,
@@ -1630,6 +2140,26 @@ fn is_nullish_str(s: &str) -> bool {
         || t.eq_ignore_ascii_case("n/a")
 }
 
+/// [`canonicalize_gt_value`]. A label that nobody can read stays as it is, and a warning names it: a
+/// command that needs no labels can still use the row, and the others check them.
+fn read_label(
+    qid: &str,
+    src_col: &str,
+    raw_val: serde_json::Value,
+    config: &ImportConfig,
+    hf_class_labels: &ClassLabelMap,
+    notes: &mut LabelNotes,
+) -> Result<Option<serde_json::Value>> {
+    let written = raw_val.clone();
+    match canonicalize_gt_value(qid, Some(src_col), raw_val, config, hf_class_labels, notes) {
+        Err(e) if !config.strict => {
+            notes.add_bad_label(format!("{e:#}"));
+            Ok(Some(written))
+        }
+        read => read,
+    }
+}
+
 fn canonicalize_gt_value(
     qid: &str,
     src_col_hint: Option<&str>,
@@ -1643,23 +2173,24 @@ fn canonicalize_gt_value(
     }
     let vmap = config.value_map.get(qid);
     let question = config.schema.as_ref().and_then(|s| s.get(qid));
-    // "none" or "n/a" marks a missing label, unless the question has an option by that name.
+    // "none" or "n/a" marks a missing label, unless the question has an option by that name. A label
+    // under `default` can be for each question.
     if let serde_json::Value::String(ref s) = raw_val
         && is_nullish_str(s)
-        && !question.is_some_and(|q| {
-            q.render_options().iter().any(|o| {
-                let key = o.split(':').next().unwrap_or(o);
+        && !(config.schema.iter().flatten())
+            .filter(|(id, _)| *id == qid || qid == "default")
+            .flat_map(|(_, q)| q.render_options())
+            .any(|o| {
+                let key = o.split(':').next().unwrap_or(&o);
                 key.trim().eq_ignore_ascii_case(s.trim())
             })
-        })
     {
         return Ok(None);
     }
 
     let hf_names = src_col_hint
         .and_then(|c| hf_class_labels.get(c))
-        .or_else(|| hf_class_labels.get(qid))
-        .or_else(|| hf_class_labels.get("label"));
+        .or_else(|| hf_class_labels.get(qid));
 
     let Some(q) = question else {
         // Schema-less canonicalization: still apply value_map, multi_label_sep, and HF ClassLabel names
@@ -1749,6 +2280,10 @@ fn canonicalize_gt_value(
                     .unwrap_or(raw_s);
                 if let Some(canon) = schema_keys.iter().find(|k| k.eq_ignore_ascii_case(&mapped)) {
                     return Ok(canon.clone());
+                }
+                // A question that only gives its name has no options, and takes every label.
+                if schema_keys.is_empty() {
+                    return Ok(mapped);
                 }
                 if config.strict {
                     bail!(
@@ -1844,16 +2379,10 @@ fn canonicalize_gt_value(
                 None if raw_val.is_number() => raw_val,
                 None => serde_json::Value::String(raw_s),
             };
-            if let Some(b) = parse_noul_ground_truth(&value) {
-                return Ok(Some(serde_json::Value::Bool(b)));
+            match parse_noul_ground_truth(&value) {
+                Some(b) => Ok(Some(serde_json::Value::Bool(b))),
+                None => bail!("Question '{qid}': unrecognized boolean target {value}"),
             }
-            if config.strict {
-                bail!("Invalid boolean target {value} for noul question '{qid}'");
-            }
-            notes.add_bad_label(format!(
-                "Question '{qid}': unrecognized boolean target {value}"
-            ));
-            Ok(Some(value))
         }
     }
 }
@@ -1869,23 +2398,30 @@ fn canonicalize_record(
 ) -> Result<Option<DataItem>> {
     let mut consumed_cols: HashSet<String> = HashSet::new();
 
-    // 1. Resolve ID
-    let mut resolved_id = None;
+    // 1. Resolve ID. The model never reads one: with it, a row and its copy would be two texts.
+    let state_or_meta = |col: &str| {
+        config.text_col.as_deref() == Some(col)
+            || config.state_cols.iter().any(|c| c == col)
+            || config.meta_cols.iter().any(|c| c == col)
+    };
+    let is_id = |col: &&String| {
+        let id = col.eq_ignore_ascii_case("id") || col.eq_ignore_ascii_case("item_id");
+        id && !state_or_meta(col)
+    };
+    let mut id_cols: Vec<String> = map.keys().filter(is_id).cloned().collect();
+    // `id` before `item_id`, and each before its other spellings.
+    id_cols.sort_by_key(|col| (col.len(), col != "id" && col != "item_id"));
     if let Some(id_col) = &config.id_col {
-        consumed_cols.insert(id_col.clone());
-        if let Some(v) = lookup_nested(&map, id_col) {
-            resolved_id = value_to_id_string(v);
-        }
-    } else {
-        for cand in ["id", "item_id"] {
-            if let Some(v) = map.get(cand) {
-                consumed_cols.insert(cand.to_string());
-                if let Some(s) = value_to_id_string(v) {
-                    resolved_id = Some(s);
-                    break;
-                }
-            }
-        }
+        id_cols.retain(|col| col != id_col);
+        id_cols.insert(0, id_col.clone());
+    }
+    let candidates = config.id_col.as_ref().map_or(id_cols.len(), |_| 1);
+    let id_in = |col: &String| value_to_id_string(lookup_nested(&map, col)?);
+    let named_by = (0..candidates).find(|i| id_in(&id_cols[*i]).is_some());
+    let resolved_id = named_by.and_then(|i| id_in(&id_cols[i]));
+    consumed_cols.extend(id_cols.iter().cloned());
+    if let Some(i) = named_by {
+        id_cols.remove(i);
     }
     let id = match (resolved_id, split_prefix) {
         (Some(raw_id), Some(pref))
@@ -1914,14 +2450,7 @@ fn canonicalize_record(
         consumed_cols.insert(src_col.clone());
         let qid = match_schema_qid(raw_qid, config.schema.as_ref());
         if let Some(val) = lookup_nested(&map, src_col).cloned()
-            && let Some(canon) = canonicalize_gt_value(
-                &qid,
-                Some(src_col.as_str()),
-                val,
-                config,
-                hf_class_labels,
-                notes,
-            )?
+            && let Some(canon) = read_label(&qid, src_col, val, config, hf_class_labels, notes)?
         {
             gt_map.insert(qid, canon);
         }
@@ -1932,11 +2461,6 @@ fn canonicalize_record(
     }
 
     // 2b. The fields and columns that are labels by their name, unless the user gave them another use
-    let state_or_meta = |col: &str| {
-        config.text_col.as_deref() == Some(col)
-            || config.state_cols.iter().any(|c| c == col)
-            || config.meta_cols.iter().any(|c| c == col)
-    };
     let schema = config.schema.as_ref();
     let beside_state =
         config.text_col.is_some() || !config.state_cols.is_empty() || map.contains_key("state");
@@ -1944,7 +2468,7 @@ fn canonicalize_record(
     let columns = label_columns(&map, schema, beside_state, taken, notes);
     consumed_cols.extend(columns.iter().map(|(col, _)| col.clone()));
     let mut convert = |qid: &str, col: &str, val: serde_json::Value| {
-        canonicalize_gt_value(qid, Some(col), val, config, hf_class_labels, notes)
+        read_label(qid, col, val, config, hf_class_labels, notes)
     };
     let mut against = merge_labels(&mut gt_map, &map, &columns, schema, &mut convert)?;
 
@@ -1952,7 +2476,7 @@ fn canonicalize_record(
     if config.label_map.is_empty() {
         let mut bare: Vec<(String, Option<String>)> = Vec::new();
         for col in map.keys() {
-            let reserved = ["state", "metadata", "evidence_units"].contains(&col.as_str());
+            let reserved = ["text", "state", "metadata", "evidence_units"].contains(&col.as_str());
             if let Some(qid) = find_question(col, schema)
                 && !reserved
                 && !state_or_meta(col)
@@ -1979,6 +2503,7 @@ fn canonicalize_record(
             );
         }
         notes.add_conflict(&id, &against);
+        notes.answers.extend(bare.into_iter().map(|(col, _)| col));
     } else if !beside_state {
         let shown = |c: &&String| !consumed_cols.contains(*c) && !state_or_meta(c);
         let called_like_a_question = |c: &&String| find_question(c, schema).is_some();
@@ -2004,7 +2529,26 @@ fn canonicalize_record(
         remove_nested(&mut map, meta_col);
     }
 
+    for other_id in id_cols {
+        if let Some(v) = map.get(&other_id)
+            && value_to_id_string(v).is_some()
+        {
+            metadata.entry(other_id).or_insert(v.clone());
+        }
+    }
+
     // 4. Resolve model-visible `state`
+    if config.text_col.is_some() || !config.state_cols.is_empty() {
+        let read = |col: &str| {
+            let mut named = config.text_col.iter().chain(&config.state_cols);
+            named.any(|c| c == col || c.starts_with(&format!("{col}.")))
+        };
+        for col in map.keys() {
+            if !consumed_cols.contains(col) && !notes.left_out.contains(col) && !read(col) {
+                notes.left_out.insert(col.clone());
+            }
+        }
+    }
     let mut evidence_units: Vec<crate::datasource::EvidenceUnit> = Vec::new();
     let raw_state = if let Some(text_col) = &config.text_col {
         let v = lookup_nested(&map, text_col).cloned().ok_or_else(|| {
@@ -2020,9 +2564,7 @@ fn canonicalize_record(
         }
     } else if !config.state_cols.is_empty() {
         let mut st_obj = serde_json::Map::new();
-        let mut sorted_cols = config.state_cols.clone();
-        sorted_cols.sort();
-        for col in &sorted_cols {
+        for col in &config.state_cols {
             let v = lookup_nested(&map, col).cloned().ok_or_else(|| {
                 anyhow!(
                     "Configured state column '{col}' not found in record keys {:?}",
@@ -2055,7 +2597,7 @@ fn canonicalize_record(
     };
 
     let unsanitized = (!evidence_units.is_empty()).then(|| raw_state.clone());
-    let clean_state = sanitize_json_value(raw_state, config.normalize_nfc, config.clean_email);
+    let clean_state = sanitize_json_value(raw_state, config);
     if unsanitized.is_some_and(|s| s != clean_state) {
         evidence_units.clear(); // their byte spans no longer point at the same text
     }
@@ -2214,9 +2756,13 @@ pub struct SplitConfig {
     pub ratios: SplitRatios,
     pub seed: u64,
     pub group_col: Option<String>,
+    /// Split by the time in this metadata or state column, and not by the labels.
+    pub time_col: Option<String>,
     /// MinHash Jaccard threshold in `(0.0, 1.0]` for near-duplicate clustering (default `0.85`).
     pub dedup_sim: f64,
     pub dedup_action: DedupAction,
+    /// Fail at a row or label that cannot be read, and at a split without rows.
+    pub strict: bool,
 }
 
 impl Default for SplitConfig {
@@ -2225,8 +2771,10 @@ impl Default for SplitConfig {
             ratios: SplitRatios::default(),
             seed: 42,
             group_col: None,
+            time_col: None,
             dedup_sim: 0.85,
             dedup_action: DedupAction::Group,
+            strict: false,
         }
     }
 }
@@ -2257,6 +2805,14 @@ pub struct DedupSummary {
     pub warnings: Vec<String>,
 }
 
+/// Where `--time-col` cut the data.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TimeCuts {
+    pub column: String,
+    /// The time at which `val`, `cal`, and `test` start, as a row of the data writes it.
+    pub starts: BTreeMap<String, serde_json::Value>,
+}
+
 /// Cryptographic provenance and support manifest written alongside `{train,val,cal,test}.jsonl`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DatasetManifest {
@@ -2271,6 +2827,8 @@ pub struct DatasetManifest {
     pub ratios: SplitRatios,
     pub dedup: DedupSummary,
     pub splits: BTreeMap<String, SplitFileMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_cuts: Option<TimeCuts>,
     /// `question_id -> label -> split_name -> support_count`
     pub per_question_support: BTreeMap<String, BTreeMap<String, BTreeMap<String, usize>>>,
     /// `--trajectory-format` / `--preprocessor` that produced the split files (`null` if neither).
@@ -2407,9 +2965,35 @@ impl DatasetSplitter {
         questions: &BTreeMap<String, Question>,
         out_dir: &Path,
     ) -> Result<DatasetManifest> {
-        let items = read_dataset_items(input_path, questions)?;
+        let replaced = |name| same_file(&out_dir.join(format!("{name}.jsonl")), input_path);
+        if ["train", "val", "cal", "test"].iter().any(replaced) {
+            bail!(
+                "--out-dir would replace {}, which --file reads. Choose another directory.",
+                input_path.display()
+            );
+        }
+        let reading = ImportConfig {
+            strict: config.strict,
+            ..ImportConfig::reading(Some(questions))
+        };
+        let source = ImportSource::File(input_path.to_path_buf());
+        let (items, report) = DatasetImporter::import(&reading, &source, None)?;
+        report.warn();
         let src_sha = file_sha256_hex(input_path).ok();
         let mut output = Self::split_items(config, &items, questions, src_sha)?;
+        // The `cal.jsonl` of an earlier split can hold rows of the new `train.jsonl`.
+        let old = ["train", "val", "cal", "test"].iter().find(|name| {
+            !output.splits.contains_key(**name) && out_dir.join(format!("{name}.jsonl")).exists()
+        });
+        if let Some(name) = old {
+            bail!(
+                "{} is already there, and this split has no `{name}`. Later commands would read it as a part of this split, and its rows can be in `train` or `test` too. Delete it, or choose another --out-dir.",
+                out_dir.join(format!("{name}.jsonl")).display()
+            );
+        }
+        for warning in &output.manifest.dedup.warnings {
+            warn(warning);
+        }
         // Split again without the flag, a split file still holds its preprocessor's output.
         let held = held_rewrite(input_path).ok().flatten();
         output.manifest.preprocessor = held.or_else(|| item_transform().record());
@@ -2667,6 +3251,16 @@ impl DatasetSplitter {
             let size = groups[gi].member_indices.len();
             (std::cmp::Reverse(size), total_per_stratum[l], l)
         });
+        let mut time_cuts = None;
+        if let Some(column) = &config.time_col {
+            let members: Vec<&[usize]> = groups.iter().map(|g| &g.member_indices[..]).collect();
+            let warnings = &mut dedup_warnings;
+            let (by_time, cuts) =
+                split_by_time(column, &items, &members, &active_splits, warnings)?;
+            assigned_split = by_time;
+            time_cuts = Some(cuts);
+            order.clear(); // The time decides, and not the labels.
+        }
         // The first pass places every group. The others take each one out and put it where it fits
         // best among all the rest, which evens out what the large clusters left behind.
         for _ in 0..3 {
@@ -2748,7 +3342,8 @@ impl DatasetSplitter {
         }
 
         // Guarantee non-empty train and test when n >= num_splits
-        if assigned_items[test_split_idx] == 0
+        if time_cuts.is_none()
+            && assigned_items[test_split_idx] == 0
             && let Some(donor_gi) = (0..groups.len())
                 .filter(|&gi| assigned_split[gi] == Some(train_split_idx))
                 .min_by_key(|&gi| (groups[gi].member_indices.len(), groups[gi].det_hash))
@@ -2786,6 +3381,27 @@ impl DatasetSplitter {
             }
         }
 
+        let empty: Vec<&str> = active_splits
+            .iter()
+            .map(|(name, _, _)| *name)
+            .filter(|name| split_items_map[*name].is_empty())
+            .collect();
+        if !empty.is_empty() {
+            let same_time = match time_cuts {
+                Some(_) => ". Rows of one time stay in one split too",
+                None => "",
+            };
+            let problem = format!(
+                "{}: no rows. Rows that repeat each other stay in one split, and these {n} rows are only {} group(s){same_time}. Add other rows, change `--ratios`, or raise `--dedup-sim`",
+                empty.join(", "),
+                groups.len()
+            );
+            if config.strict {
+                bail!("{problem}");
+            }
+            dedup_warnings.push(problem);
+        }
+
         let mut rng = DeterministicRng::new(config.seed ^ 0x5350_4C49_545F_5348);
         for vec in split_items_map.values_mut() {
             rng.shuffle(vec);
@@ -2812,8 +3428,12 @@ impl DatasetSplitter {
         let per_question_support = compute_per_question_support(&split_items_map, questions);
         let schema_digest = compute_schema_hash(questions);
         // `chi2` names the way groups are assigned: change it when the same seed gives other files.
+        let method = match &config.time_col {
+            Some(column) => format!("time:{column}"),
+            None => "chi2".to_string(),
+        };
         let split_id_seed = format!(
-            "{source_item_set_digest}|{schema_digest}|{}|{:?}|chi2",
+            "{source_item_set_digest}|{schema_digest}|{}|{:?}|{method}",
             config.seed, ratios
         );
         let split_id = format!("sp_{}", &sha256_hex(split_id_seed.as_bytes())[..12]);
@@ -2838,6 +3458,7 @@ impl DatasetSplitter {
                 warnings: dedup_warnings,
             },
             splits: splits_meta,
+            time_cuts,
             per_question_support,
             preprocessor: None,
         };
@@ -2871,14 +3492,164 @@ impl DatasetSplitter {
                 ]);
             }
         }
+        let cuts = manifest.time_cuts.as_ref().map_or(String::new(), |cuts| {
+            let start = |name: &str| Some(format!(", {name} from {}", cuts.starts.get(name)?));
+            let starts: String = ["val", "cal", "test"]
+                .into_iter()
+                .filter_map(start)
+                .collect();
+            format!("Split by `{}`: train first{starts}\n", cuts.column)
+        });
         format!(
-            "\n✂️  Dataset Split Manifest ({}, seed={})\nNear-duplicate clusters grouped: {} ({} items, max cluster={})\n{table}\n",
+            "\n✂️  Dataset Split Manifest ({}, seed={})\nNear-duplicate clusters grouped: {} ({} items, max cluster={})\n{cuts}{table}\n",
             manifest.split_id,
             manifest.seed,
             manifest.dedup.clusters_found,
             manifest.dedup.grouped_items,
             manifest.dedup.max_cluster_size
         )
+    }
+}
+
+fn time_value<'i>(item: &'i DataItem, column: &str) -> Option<&'i serde_json::Value> {
+    let value = item.metadata.get(column);
+    value.or_else(|| item.state.get(column))
+}
+
+/// Gives each group a split by the time of its latest row, so that no split holds a row from after
+/// the start of the next one. Rows of one time stay together, because nothing says which of them
+/// came first.
+fn split_by_time(
+    column: &str,
+    items: &[DataItem],
+    groups: &[&[usize]],
+    splits: &[(&'static str, f64, usize)],
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<Option<usize>>, TimeCuts)> {
+    let time = |item: &DataItem| time_value(item, column).and_then(parse_time_ms);
+    let times: Vec<Option<(i64, bool)>> = items.iter().map(time).collect();
+    let row = |i: usize| {
+        let value = time_value(&items[i], column);
+        let value = value.map_or("none".to_string(), ToString::to_string);
+        format!("row '{}' has {value}", items[i].id)
+    };
+    if let Some(first) = times.iter().position(Option::is_none) {
+        bail!(
+            "{} of {} rows have no readable time in --time-col '{column}': {}. Such a row could be from after a cut, so give it a time or take it out. A time is RFC 3339, `YYYY-MM-DD`, or Unix seconds or milliseconds",
+            times.iter().filter(|t| t.is_none()).count(),
+            items.len(),
+            row(first)
+        );
+    }
+    let first = |offset: bool| times.iter().position(|t| t.is_some_and(|t| t.1 == offset));
+    if let (Some(with), Some(without)) = (first(true), first(false)) {
+        bail!(
+            "--time-col '{column}' mixes times with and without an offset, so nothing says which is earlier: {}, and {}. Write all of them in one way",
+            row(with),
+            row(without)
+        );
+    }
+    let latest = |g: usize| groups[g].iter().copied().max_by_key(|&i| times[i]);
+    let latest: Vec<usize> = (0..groups.len()).filter_map(latest).collect();
+    let at = |g: usize| times[latest[g]];
+    let mut order: Vec<usize> = (0..groups.len()).collect();
+    order.sort_by_key(|&g| at(g));
+
+    let mut assigned = vec![None; groups.len()];
+    let mut starts = BTreeMap::new();
+    let mut crossing = vec![0; splits.len()];
+    let (mut before, mut last, mut start) = (0, 0, None);
+    for same_time in order.chunk_by(|&a, &b| at(a) == at(b)) {
+        let rows: usize = same_time.iter().map(|&g| groups[g].len()).sum();
+        // The split that the middle one of these rows falls into. The earliest rows are for train
+        // and the latest for test, however many they are.
+        let middle = (before as f64 + rows as f64 / 2.0) / items.len() as f64;
+        let mut share = 0.0;
+        let by_share = splits.iter().position(|(_, ratio, _)| {
+            share += ratio;
+            middle < share
+        });
+        let split = match before {
+            0 => 0,
+            _ if before + rows == items.len() => splits.len() - 1,
+            _ => by_share.unwrap_or(splits.len() - 1),
+        };
+        before += rows;
+        if split != last {
+            (last, start) = (split, at(same_time[0]));
+            let value = time_value(&items[latest[same_time[0]]], column).cloned();
+            starts.insert(splits[split].0.to_string(), value.unwrap_or_default());
+        }
+        for &g in same_time {
+            assigned[g] = Some(split);
+            crossing[split] += usize::from(groups[g].iter().any(|&i| times[i] < start));
+        }
+    }
+    if crossing.iter().any(|&groups| groups > 0) {
+        let went = splits
+            .iter()
+            .zip(&crossing)
+            .filter(|(_, groups)| **groups > 0);
+        let went: Vec<String> = went.map(|((name, ..), n)| format!("{name} {n}")).collect();
+        warnings.push(format!(
+            "{} group(s) have rows on both sides of a time cut. Each is whole in the split of its latest row, so that no split holds a row from after the start of the next one: {}",
+            crossing.iter().sum::<usize>(),
+            went.join(", ")
+        ));
+    }
+    let column = column.to_string();
+    Ok((assigned, TimeCuts { column, starts }))
+}
+
+/// The rows on the wrong side of a time cut. A row from before the start of its split is there only
+/// for a later row of its group.
+fn audit_time_cuts(
+    cuts: &TimeCuts,
+    splits: &BTreeMap<String, Vec<DataItem>>,
+    findings: &mut Vec<PreflightFinding>,
+) {
+    const NEVER: (i64, bool) = (i64::MIN, false);
+    // A start that cannot be read lets no row of the split before it pass.
+    let start = |name: &str| Some(parse_time_ms(cuts.starts.get(name)?).unwrap_or(NEVER));
+    let time = |row: &DataItem| time_value(row, &cuts.column).and_then(parse_time_ms);
+    let group = |row: &DataItem| Some(row.metadata.get("leakage_group_id")?.to_string());
+    let names = ["train", "val", "cal", "test"];
+    let mut wrong = Vec::new();
+    for (i, name) in names.into_iter().enumerate() {
+        let rows = splits.get(name).map_or(&[][..], Vec::as_slice);
+        let from = start(name).unwrap_or(NEVER);
+        let until = names[i + 1..].iter().find_map(|next| start(next));
+        let in_time = |row: &DataItem| {
+            time(row).is_some_and(|t| from <= t && until.is_none_or(|until| t < until))
+        };
+        let on_time = rows.iter().filter(|row| in_time(row));
+        let groups: HashSet<String> = on_time.filter_map(group).collect();
+        let is_wrong = |row: &&DataItem| {
+            let early = time(row).is_some_and(|t| t < from);
+            !in_time(row) && !(early && group(row).is_some_and(|g| groups.contains(&g)))
+        };
+        wrong.extend(
+            rows.iter()
+                .filter(is_wrong)
+                .map(|row| format!("{name}:{}", row.id)),
+        );
+    }
+    if !wrong.is_empty() {
+        findings.push(PreflightFinding {
+            stage: "cross_split_leakage".into(),
+            code: "TIME_CUT_CROSSED".into(),
+            severity: CheckSeverity::Fail,
+            message: format!(
+                "{} row(s) are on the wrong side of a time cut in dataset_manifest.json, or have no readable time in '{}'",
+                wrong.len(),
+                cuts.column
+            ),
+            remediation: Some(format!(
+                "Re-run `lemmata dataset split --time-col {}`",
+                cuts.column
+            )),
+            sample_ids: wrong.into_iter().take(5).collect(),
+        });
     }
 }
 
@@ -3680,8 +4451,7 @@ impl DatasetVerifier {
         // Calibration split exact downstream engine minimums (`calibrate`, `conformal`, `defer`)
         if let Some(cal_items) = splits.get("cal") {
             let n_cal = cal_items.len();
-            let min_conformal =
-                ((1.0 / config.alpha.clamp(1e-4, 0.5)).ceil() as usize).saturating_sub(1);
+            let min_conformal = min_calibration_items(config.alpha.clamp(1e-4, 0.5));
             if n_cal < min_conformal {
                 findings.push(PreflightFinding {
                     stage: "support_and_imbalance".into(),
@@ -3790,14 +4560,18 @@ impl DatasetVerifier {
                         message: format!(
                             "Split file '{}' SHA-256 differs from dataset_manifest.json (expected {}..., got {}...)",
                             meta.file,
-                            &meta.sha256[..12.min(meta.sha256.len())],
-                            &actual_sha[..12.min(actual_sha.len())]
+                            short_digest(&meta.sha256, 12),
+                            short_digest(&actual_sha, 12)
                         ),
                         remediation: Some("Re-run `lemmata dataset split` instead of editing split files in place".into()),
                         sample_ids: vec![],
                     });
                 }
             }
+        }
+
+        if let Some(cuts) = manifest.and_then(|m| m.time_cuts.as_ref()) {
+            audit_time_cuts(cuts, splits, &mut findings);
         }
 
         if splits.len() > 1 {
@@ -3906,9 +4680,10 @@ impl DatasetVerifier {
                     CheckSeverity::Warn => Cell::new("WARN").fg(Color::Yellow),
                     CheckSeverity::Pass => Cell::new("PASS").fg(Color::Green),
                 };
-                let mut detail = f.message.clone();
+                let mut detail = clean(&f.message);
                 if !f.sample_ids.is_empty() {
-                    detail.push_str(&format!(" [samples: {}]", f.sample_ids.join(", ")));
+                    let ids = clean(&f.sample_ids.join(", "));
+                    detail.push_str(&format!(" [samples: {ids}]"));
                 }
                 if let Some(rem) = &f.remediation {
                     detail.push_str(&format!("\n→ Fix: {rem}"));
@@ -4382,7 +5157,7 @@ fn audit_tokenizer_and_truncation(
     })
 }
 
-fn resolve_ckpt_token_limits(ckpt: Checkpoint, dir: &Path) -> (usize, usize) {
+pub(super) fn resolve_ckpt_token_limits(ckpt: Checkpoint, dir: &Path) -> (usize, usize) {
     let agent_cfg_path = dir.join("rl_agent_config.json");
     if let Ok(text) = std::fs::read_to_string(&agent_cfg_path)
         && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
@@ -4546,6 +5321,40 @@ fn audit_cross_split_leakage(
                 )),
                 sample_ids: near_leaks,
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small archive can expand to more than the memory holds.
+    #[test]
+    fn an_archive_expands_only_up_to_its_limit() {
+        let archive = |bytes| std::io::repeat(b' ').take(bytes);
+        assert_eq!(expand(archive(10), 10).unwrap().len(), 10);
+        let error = expand(archive(11), 10).unwrap_err().to_string();
+        assert!(error.contains("more than 10 bytes"), "{error}");
+    }
+
+    /// The names of the first Parquet file in a directory were used for the labels of all, and the
+    /// names of the column `label` for every column of numbers.
+    #[test]
+    fn class_names_are_for_one_column_of_one_file() {
+        let config = ImportConfig::default();
+        let mut loader = Loader::new(&config, true);
+        for names in [["neg", "pos"], ["pos", "neg"]] {
+            let row = json_record(serde_json::json!({"text": "x", "label": 1, "gt_stars": 1}));
+            let file = RawFile {
+                rows: vec![(1, row)],
+                class_labels: [("label".into(), names.map(String::from).to_vec())].into(),
+                ..RawFile::default()
+            };
+            let items = loader.add(file, "a", "a", "a").unwrap();
+            let labels = items[0].ground_truth.as_ref().unwrap();
+            assert_eq!(labels["default"], names[1]);
+            assert_eq!(labels["stars"], 1);
         }
     }
 }

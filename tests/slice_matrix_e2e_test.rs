@@ -2,12 +2,10 @@ use std::path::Path;
 use std::str::FromStr;
 
 use lemmata::datasource::{DataSource, FileSource};
-use lemmata::engine::LayaClassifier;
-use lemmata::engine::slicing::{
-    SliceBy, compute_arena_slice_matrix, evaluate_slices, extract_item_slice,
-};
+use lemmata::engine::slicing::{SliceBy, evaluate_slices, extract_item_slice};
+use lemmata::engine::{ExperimentRunner, LayaClassifier};
 use lemmata::load_questions_from_file;
-use lemmata::model::Checkpoint;
+use lemmata::model::{Checkpoint, ModelSpec};
 
 #[test]
 fn test_slice_by_parsing_and_item_extraction() {
@@ -102,10 +100,22 @@ fn test_evaluate_slices_and_arena_slice_matrix_on_golden_benchmark() {
         Checkpoint::English,
         Checkpoint::Multilingual,
         Checkpoint::TypedDecisions,
-    ];
-    let (slices, rows) =
-        compute_arena_slice_matrix(&items, &questions, &checkpoints, &SliceBy::AutoPrefix)
-            .expect("compute_arena_slice_matrix failed");
+    ]
+    .map(ModelSpec::from_checkpoint);
+    let matrix = |mode| {
+        let arena = ExperimentRunner::run_arena(
+            &items,
+            &questions,
+            &checkpoints,
+            0,
+            None,
+            None,
+            Some(&mode),
+        );
+        let matrix = arena.expect("run_arena failed").slice_matrix.unwrap();
+        (matrix.slices, matrix.rows)
+    };
+    let (slices, rows) = matrix(SliceBy::AutoPrefix);
     assert_eq!(slices, vec!["en", "long", "multi", "neg", "struct"]);
     assert_eq!(rows.len(), 4);
 
@@ -120,15 +130,11 @@ fn test_evaluate_slices_and_arena_slice_matrix_on_golden_benchmark() {
     );
 
     // Script & LengthBucket matrices should also compute cleanly
-    let (script_slices, script_rows) =
-        compute_arena_slice_matrix(&items, &questions, &checkpoints, &SliceBy::Script)
-            .expect("script matrix failed");
+    let (script_slices, script_rows) = matrix(SliceBy::Script);
     assert!(script_slices.len() >= 4);
     assert_eq!(script_rows.len(), 4);
 
-    let (len_slices, len_rows) =
-        compute_arena_slice_matrix(&items, &questions, &checkpoints, &SliceBy::LengthBucket)
-            .expect("length matrix failed");
+    let (len_slices, len_rows) = matrix(SliceBy::LengthBucket);
     assert_eq!(len_slices.len(), 2);
     assert_eq!(len_rows.len(), 4);
 }

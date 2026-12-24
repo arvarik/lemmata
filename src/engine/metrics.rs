@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::engine::eval::InvalidLabel;
 use crate::model::{DecisionAnswer, Question, QuestionType};
+use crate::ui::clean;
 
 /// The lowest probability that a log loss takes. Answers give probabilities with 4 decimals, so a 0
 /// means less than this. The loss charges 9.9 nats for it. A floor of 1e-12 would charge 27.6 nats,
@@ -239,13 +240,10 @@ pub(crate) fn cohens_kappa(pairs: &[(String, String)]) -> f64 {
 /// `None` without any.
 pub fn label_warning(invalid: &[InvalidLabel]) -> Option<String> {
     let first = invalid.first()?;
-    Some(format!(
-        "{} gold labels are not in the schema, and their answers are not judged. The first: item '{}', question '{}': {}.",
-        invalid.len(),
-        first.item_id,
-        first.question_id,
-        first.reason
-    ))
+    Some(clean(&format!(
+        "{} gold labels are not in the schema, and their answers are not judged. The first: {first}.",
+        invalid.len()
+    )))
 }
 
 /// Deterministic 64-bit FNV-1a hash function.
@@ -283,9 +281,82 @@ pub fn format_utc_secs(secs: u64) -> String {
     format!("{year:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
+/// Days from the Unix epoch to a date, the inverse of [`format_utc_secs`]. Month 13 is the January
+/// of the next year.
+pub(crate) fn unix_days(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    y.div_euclid(400) * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// A time in a data set, as milliseconds since the Unix epoch, and whether it names its offset. It is
+/// RFC 3339, `YYYY-MM-DD`, or Unix seconds or milliseconds. Without an offset it is taken as UTC, so
+/// it cannot be compared with a time that has one.
+pub(crate) fn parse_time_ms(value: &serde_json::Value) -> Option<(i64, bool)> {
+    let unix = |n: f64| {
+        // In seconds this is the year 5138, and in milliseconds 1973.
+        let ms = if n.abs() < 1e11 { n * 1000.0 } else { n };
+        (ms.abs() < 1e14).then_some((ms.round() as i64, true))
+    };
+    let text = match value {
+        serde_json::Value::Number(n) => return unix(n.as_f64()?),
+        serde_json::Value::String(s) => s.trim(),
+        _ => return None,
+    };
+    if let Ok(n) = text.parse() {
+        return unix(n);
+    }
+    let number = |from: usize, to: usize| -> Option<i64> {
+        let digits = text.get(from..to)?;
+        let is_number = digits.bytes().all(|b| b.is_ascii_digit());
+        is_number.then(|| digits.parse().ok())?
+    };
+    let is = |at: usize, marks: &str| text.get(at..=at).is_some_and(|c| marks.contains(c));
+
+    let (y, m, d) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let in_month = d >= 1 && unix_days(y, m, d) < unix_days(y, m + 1, 1);
+    if !(is(4, "-") && is(7, "-") && (1..=12).contains(&m) && in_month) {
+        return None;
+    }
+    let midnight = unix_days(y, m, d) * 86_400_000;
+    if text.len() == 10 {
+        return Some((midnight, false));
+    }
+    let (h, min, s) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
+    if !(is(10, "Tt ") && is(13, ":") && is(16, ":") && h < 24 && min < 60 && s <= 60) {
+        return None;
+    }
+    let rest = text.get(19..)?;
+    let (fraction, offset) = match rest.strip_prefix('.') {
+        Some(f) => f.split_at(f.find(|c: char| !c.is_ascii_digit()).unwrap_or(f.len())),
+        None => ("", rest),
+    };
+    let ms: i64 = format!("{fraction:0<3}")[..3].parse().ok()?;
+    let minutes = match offset.strip_prefix(['+', '-']) {
+        None if matches!(offset, "" | "Z" | "z") => 0,
+        None => return None,
+        Some(hhmm) => {
+            // Postgres writes `+00` for `+00:00`.
+            let hhmm = hhmm.replacen(':', "", 1);
+            let is_offset = matches!(hhmm.len(), 2 | 4) && hhmm.bytes().all(|b| b.is_ascii_digit());
+            let hhmm: i64 = is_offset.then(|| format!("{hhmm:0<4}").parse().ok())??;
+            let minutes = hhmm / 100 * 60 + hhmm % 100;
+            if offset.starts_with('-') {
+                -minutes
+            } else {
+                minutes
+            }
+        }
+    };
+    let seconds = (h * 60 + min - minutes) * 60 + s;
+    Some((midnight + seconds * 1000 + ms, !offset.is_empty()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn utc_timestamps_are_rfc3339() {
@@ -293,6 +364,40 @@ mod tests {
         assert_eq!(format_utc_secs(1_797_621_262), "2026-12-18T19:14:22Z");
         assert_eq!(format_utc_secs(1_709_251_199), "2024-02-29T23:59:59Z");
         assert_eq!(format_utc_secs(951_868_800), "2000-03-01T00:00:00Z");
+    }
+
+    #[test]
+    fn a_data_set_can_write_its_times_in_several_forms() {
+        let ms = 1_709_251_199_000;
+        for (value, at) in [
+            (json!("2024-02-29T23:59:59Z"), Some((ms, true))),
+            (json!(" 2024-02-29 23:59:59+00 "), Some((ms, true))),
+            (
+                json!("2024-03-01t01:29:59.0419+01:30"),
+                Some((ms + 41, true)),
+            ),
+            (json!("2024-02-29T15:59:59-0800"), Some((ms, true))),
+            (json!("1969-12-31T23:59:59.5Z"), Some((-500, true))),
+            (json!(1_709_251_199), Some((ms, true))),
+            (json!(1_709_251_199.5), Some((ms + 500, true))),
+            (json!("1709251199000"), Some((ms, true))),
+            (json!("2024-02-29 23:59:59"), Some((ms, false))),
+            (json!("2024-02-29"), Some((1_709_164_800_000, false))),
+            // Microseconds, which would be the year 56134.
+            (json!(1_709_251_199_000_000_i64), None),
+            (json!("2023-02-29"), None),
+            (json!("2024-13-01"), None),
+            (json!("2024-02-29T24:00:00Z"), None),
+            (json!("2024-02-29T23:59:59 PST"), None),
+            (json!("2024-02-29T23:59"), None),
+            (json!("29.02.2024"), None),
+            (json!("2024-02-2é"), None),
+            (json!("NaN"), None),
+            (json!(""), None),
+            (json!(true), None),
+        ] {
+            assert_eq!(parse_time_ms(&value), at, "{value}");
+        }
     }
 
     #[test]

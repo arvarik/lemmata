@@ -106,12 +106,13 @@ fn resolve_model_spec(checkpoint: &str, adapter: Option<&std::path::Path>) -> Re
     ModelSpec::resolve(checkpoint, adapter)
 }
 
-/// `--probe FILE`: a probe bundle, or a single probe read as a bundle of one.
-fn load_probe(
-    path: Option<&std::path::Path>,
-) -> Result<Option<std::sync::Arc<lemmata::engine::ProbeBundle>>> {
-    path.map(|p| lemmata::engine::ProbeBundle::load(p).map(std::sync::Arc::new))
-        .transpose()
+/// `--probe FILE`: a probe bundle, or a single probe read as a bundle of one. An explicit
+/// `--chunk-strategy` comes after it.
+fn use_probe(config: &mut ClassifierConfig, path: Option<&std::path::Path>) -> Result<()> {
+    if let Some(path) = path {
+        config.use_probes(lemmata::engine::ProbeBundle::load(path)?.into());
+    }
+    Ok(())
 }
 
 /// What a command scores with: the pooled ensemble of `--ensemble FILE`, else the one model of
@@ -166,7 +167,40 @@ fn guard_leakage(
         && let Some(why) =
             ensemble.fit_leakage(&lemmata::engine::file_sha256_hex(file)?, allow_leakage)?
     {
-        eprintln!("⚠️  LEAKAGE OVERRIDDEN: {why}");
+        lemmata::ui::warn(&format!("LEAKAGE OVERRIDDEN: {why}"));
+    }
+    Ok(())
+}
+
+/// Stop a fit on the `items` of `file` that a model was trained on, or warn with
+/// `--allow-leakage`. The model is surer of them than of new items, and `effect` says what that does
+/// to the fit.
+fn guard_fit(
+    members: &[ModelSpec],
+    file: &std::path::Path,
+    items: &[DataItem],
+    effect: &str,
+    allow_leakage: bool,
+) -> Result<()> {
+    for spec in members {
+        let trained = lemmata::finetune::trained_items(spec, items)?;
+        let Some(first) = trained.first() else {
+            continue;
+        };
+        let what = format!(
+            "{} of the {} items in {} are in the training data of {}, such as '{}'",
+            trained.len(),
+            items.len(),
+            file.display(),
+            spec.display_model_id(),
+            first.id
+        );
+        if !allow_leakage {
+            bail!(
+                "Refusing to fit on leaked data: {what}. A model is surer of the items that it was trained on than of new ones, so {effect}. Use labelled items that it has not seen, or its whole cal split: a part of that one cannot be told from the train split (pass `--allow-leakage` only for debugging)"
+            );
+        }
+        lemmata::ui::warn(&format!("LEAKAGE OVERRIDDEN: {what}"));
     }
     Ok(())
 }

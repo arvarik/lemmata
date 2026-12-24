@@ -125,6 +125,18 @@ impl BudgetLedger {
 
     /// Holds `r.reserved_usd`, or refuses when it takes the scope past `limit_usd`.
     pub fn reserve(&self, r: Reservation, limit_usd: Option<f64>) -> Result<()> {
+        self.reserve_jobs(r, limit_usd, None)
+    }
+
+    /// The same. With `ended`, it also refuses a job when another open launch has one of that name
+    /// that is not in `ended`, because that one may still run. This is one step with the reservation,
+    /// so two processes cannot both start a run.
+    pub(super) fn reserve_jobs(
+        &self,
+        r: Reservation,
+        limit_usd: Option<f64>,
+        ended: Option<&[String]>,
+    ) -> Result<()> {
         if !r.reserved_usd.is_finite() || r.reserved_usd <= 0.0 {
             bail!("The cost of this launch is not known, so it cannot be reserved.");
         }
@@ -134,6 +146,18 @@ impl BudgetLedger {
         self.locked(|all| {
             if all.iter().any(|o| o.id == r.id) {
                 bail!("Launch {} is already in the budget ledger.", r.id);
+            }
+            for open in all.iter().filter(|o| ended.is_some() && o.is_open()) {
+                let mut jobs = open.names.iter().zip(&open.job_ids);
+                let ended = ended.unwrap_or_default();
+                if let Some((name, job_id)) =
+                    jobs.find(|(name, id)| r.names.contains(name) && !ended.contains(id))
+                {
+                    bail!(
+                        "{name} is not launched, because its earlier job {job_id} may still run in {}. `lemmata provider aws ls` shows what runs in the account. To start over, stop that job with `lemmata provider aws kill {job_id}`.",
+                        open.region
+                    );
+                }
             }
             let held = committed(all, &r.scope);
             if let Some(limit) = limit_usd
@@ -409,6 +433,45 @@ mod tests {
             .filter(|out| out.contains("child won=true"))
             .count();
         assert_eq!(won, 3);
+        assert_eq!(ledger.committed_usd("default").unwrap(), 3.0);
+    }
+
+    /// Each process may have looked at the ledger before another one reserved.
+    #[test]
+    fn a_job_has_one_open_launch() {
+        let ledger = temp_ledger("names");
+        let launch = |id: &str, names: &[&str]| Reservation {
+            names: names.iter().map(|n| n.to_string()).collect(),
+            job_ids: names.iter().map(|n| format!("{n}-{id}")).collect(),
+            ..hour(id, 1.0)
+        };
+        let won = std::thread::scope(|s| {
+            let ids = ["l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7"];
+            let (ledger, launch) = (&ledger, &launch);
+            let runs = ids.map(|id| {
+                s.spawn(move || {
+                    ledger
+                        .reserve_jobs(launch(id, &["a"]), None, Some(&[]))
+                        .is_ok()
+                })
+            });
+            runs.into_iter()
+                .map(|r| r.join().unwrap())
+                .filter(|ok| *ok)
+                .count()
+        });
+        assert_eq!(won, 1);
+        let first = ledger.reservations().unwrap().remove(0);
+        let again = |id: &str, ended: &[String]| {
+            ledger.reserve_jobs(launch(id, &["b", "a"]), None, Some(ended))
+        };
+        let e = again("x", &[]).unwrap_err().to_string();
+        assert!(e.contains(&format!("kill {}`", first.job_ids[0])), "{e}");
+        // It ended, and its instance is kept for a while. The next launch still runs.
+        again("y", &first.job_ids).unwrap();
+        assert!(again("z", &first.job_ids).is_err());
+        ledger.settle("y", None).unwrap();
+        again("z", &first.job_ids).unwrap();
         assert_eq!(ledger.committed_usd("default").unwrap(), 3.0);
     }
 

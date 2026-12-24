@@ -578,9 +578,9 @@ fn is_signature_start(lines: &[&str], i: usize) -> bool {
     // A short mail can open with "Thanks". Its signature has a message before it, and a name after.
     let words_before = lines[..i].iter().flat_map(|l| l.split_whitespace());
     let next = lines[i + 1..].iter().find(|l| !l.trim().is_empty());
-    (line == "--" || is_closing_phrase(line))
-        && words_before.count() >= 3
-        && !next.is_some_and(|l| reads_like_a_sentence(l))
+    let closing = || is_closing_phrase(line) && !next.is_some_and(|l| reads_like_a_sentence(l));
+    // `--` is the mark that mail programs put above a signature, whatever it says.
+    words_before.count() >= 3 && (line == "--" || closing())
 }
 
 /// "Best regards", "Thanks for your help!", or "Cheers, Ana", but not "Best option is a refund".
@@ -615,15 +615,18 @@ fn reads_like_a_sentence(line: &str) -> bool {
 /// A legal notice about the mail itself. One word such as "confidential" does not make one: a
 /// paragraph that is taken for a notice is deleted.
 fn is_disclaimer(paragraph: &str) -> bool {
-    const NOUNS: &str = "email|e-mail|message|communication|transmission";
+    const ABOUT_THE_MAIL: &str = "this email|this e-mail|this message|this communication|\
+        this transmission|person or entity to wh|if you are not the intended recipient";
     const LEGAL_TERMS: &str = "confidential|privileged|intended solely|intended only|solely for|\
         intended recipient|intended for the recipient|addressee|if you have received|in error|\
         notify the sender|prohibited|unauthorized|unauthorised|disseminat|disclosure";
+    // Mail programs also write "e-mail" with the hyphen that does not break a line, and NFKC makes
+    // the other one of it.
     let lower = paragraph.to_lowercase();
+    let lower = lower.replace(['\u{2010}', '\u{2011}'], "-");
     let text = lower.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut nouns = NOUNS.split('|');
-    nouns.any(|noun| text.contains(&format!("this {noun}")))
-        && LEGAL_TERMS.split('|').filter(|t| text.contains(t)).count() >= 2
+    let found = |terms: &str| terms.split('|').filter(|t| text.contains(t)).count();
+    found(ABOUT_THE_MAIL) >= 1 && found(LEGAL_TERMS) >= 2
 }
 
 /// Clean raw email body by stripping quoted reply headers, `>` quote lines, signatures, and legal disclaimers.
