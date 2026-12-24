@@ -164,6 +164,13 @@ fn a_checkpoint_comes_from_the_first_home_that_has_it() {
         ],
     );
 
+    // `--models-dir` goes before the variable.
+    let flag = host.path("flag");
+    let args = ["info", "--json", "--models-dir", flag.to_str().unwrap()];
+    let info = host.json(&named, &args);
+    let first = &info["checkpoints"][0];
+    assert_eq!(first["local_dir"], flag.join(en).to_str().unwrap());
+
     // A path is not looked up.
     let path = local.join(multi);
     let info = host.json(&named, &["info", "--json", "-c", path.to_str().unwrap()]);
@@ -219,6 +226,34 @@ fn temperatures_come_from_the_directory_of_the_model() {
     assert_ne!(flattened, stock);
     save_checkpoint_calibration_at(&shared.join("laya"), &profile(2.0)).unwrap();
     assert_ne!(probabilities(), flattened);
+}
+
+// `calibrate` could not save it, or it changed the files of every project that uses the cache.
+#[test]
+fn a_model_in_the_hugging_face_cache_is_calibrated_in_the_users_store() {
+    let host = Host::new("store");
+    let model = host.path("home/.cache/huggingface/hub/models--acme--enc/snapshots/0");
+    laya(&model, "x");
+    let model = model.to_str().unwrap();
+    let on_model = |args: &[&str]| {
+        let args = [args, &["-c", model, "-s", SCHEMA]].concat();
+        host.lemmata(&[], &args).unwrap()
+    };
+    let classify = [
+        "classify",
+        "--text",
+        "Refund my invoice",
+        "--format",
+        "json",
+    ];
+    let before = on_model(&classify);
+    let data = concat!(env!("CARGO_MANIFEST_DIR"), "/data/customer_support.jsonl");
+    let calibrate = ["calibrate", "-v", data, "--min-bucket-samples", "2"];
+    on_model(&[&calibrate[..], &["--persist-to-model"]].concat());
+    assert!(!Path::new(model).join("lemmata_calibration.json").exists());
+    let store = host.path("home/.config/lemmata/calibrations");
+    assert_eq!(std::fs::read_dir(store).unwrap().count(), 1);
+    assert_ne!(on_model(&classify), before);
 }
 
 // A GPU host got the newest commit of a built-in checkpoint, and looked for a folder that the

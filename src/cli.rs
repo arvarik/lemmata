@@ -84,6 +84,12 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub allow_base_mismatch: bool,
 
+    /// Directory of downloaded checkpoints, for reading and for new downloads. Default:
+    /// $LEMMATA_MODELS_DIR, else ./models for a checkpoint that is already there, else
+    /// ~/.cache/lemmata/models ($XDG_CACHE_HOME/lemmata/models), where new downloads go
+    #[arg(long, global = true, value_name = "DIR")]
+    pub models_dir: Option<PathBuf>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -317,7 +323,7 @@ pub struct DownloadArgs {
     #[arg(long)]
     pub all: bool,
 
-    /// Destination directory for model weights
+    /// Destination directory for model weights. The default is the checkpoint's own directory (see --models-dir)
     #[arg(short, long, default_value = "models/laya")]
     pub target_dir: PathBuf,
 
@@ -725,7 +731,7 @@ pub struct InfoArgs {
     )]
     pub checkpoint: String,
 
-    /// Check local cache directory for downloaded checkpoints
+    /// Check this directory for downloaded checkpoints. The default is each checkpoint's own directory (see --models-dir)
     #[arg(long, default_value = "models/laya")]
     pub local_dir: PathBuf,
 
@@ -744,9 +750,9 @@ pub struct InfoArgs {
 
 #[derive(Args, Debug)]
 pub struct InspectArgs {
-    /// Path to model.safetensors file or model directory to inspect
-    #[arg(short, long, default_value = "models/laya/model.safetensors")]
-    pub file: PathBuf,
+    /// Path to model.safetensors file or model directory to inspect (default: the one of `english`)
+    #[arg(short, long)]
+    pub file: Option<PathBuf>,
 
     /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert)
     #[arg(short, long, short_alias = 'm', visible_alias = "model")]
@@ -1385,7 +1391,7 @@ pub struct CalibrateArgs {
     #[arg(short = 'e', long, alias = "output", visible_alias = "export")]
     pub export_config: Option<PathBuf>,
 
-    /// Persist calibrated profile directly into `<checkpoint_local_dir>/lemmata_calibration.json` for auto-loading
+    /// Persist the calibrated profile for auto-loading: in the model's directory, or in ~/.config/lemmata/calibrations when that one is read-only
     #[arg(long)]
     pub persist_to_model: bool,
 

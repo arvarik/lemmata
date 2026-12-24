@@ -70,7 +70,8 @@ pub use metrics::{calculate_ece, resolve_ground_truth_for_question};
 pub use model_calibration::{
     MODEL_CALIBRATION_FILENAME, apply_persisted_calibration, calibrate_and_persist_checkpoints,
     calibration_path_for, load_checkpoint_calibration, load_checkpoint_calibration_from,
-    save_checkpoint_calibration, save_checkpoint_calibration_at,
+    load_model_calibration, save_checkpoint_calibration, save_checkpoint_calibration_at,
+    save_model_calibration,
 };
 pub use ood::{OodDetector, OodEvaluation, OodProfile, compute_free_energy};
 pub use paired_eval::{

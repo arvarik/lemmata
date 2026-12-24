@@ -263,11 +263,11 @@ pub fn handle_info(args: InfoArgs) -> Result<()> {
 }
 
 pub fn handle_inspect(args: InspectArgs) -> Result<()> {
-    let target_path = if let Some(ckpt_str) = &args.checkpoint {
-        let ckpt = parse_checkpoint(ckpt_str)?;
-        ckpt.local_dir().join("model.safetensors")
-    } else {
-        args.file.clone()
+    let target_path = match (&args.checkpoint, &args.file) {
+        (None, Some(file)) => file.clone(),
+        (ckpt, _) => parse_checkpoint(ckpt.as_deref().unwrap_or("english"))?
+            .local_dir()
+            .join("model.safetensors"),
     };
     log_status(
         args.json,

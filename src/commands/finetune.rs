@@ -42,6 +42,9 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
                             report.env("LEMMATA_TRAJECTORY_FORMAT", f.get_name());
                         }
                         report.env("LEMMATA_MAX_TOOL_CHARS", t.max_tool_chars.to_string());
+                        if let Some(dir) = lemmata::model::home::models_dir() {
+                            report.env("LEMMATA_MODELS_DIR", dir);
+                        }
                         if let Some(cmd) = &t.preprocessor {
                             report.env("LEMMATA_PREPROCESSOR", cmd);
                         }

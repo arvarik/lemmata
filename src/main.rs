@@ -50,6 +50,7 @@ fn main() -> Result<()> {
     lemmata::model::adapter::set_allow_base_mismatch(cli.allow_base_mismatch);
     lemmata::model::native::set_backend(cli.backend);
     lemmata::model::native::set_device(cli.device);
+    lemmata::model::home::set_models_dir(cli.models_dir.clone());
     lemmata::model::native::set_batch_size(cli.gpu_batch as usize);
     lemmata::model::native::set_max_len(cli.max_len.map(|n| n as usize));
     let transform = lemmata::datasource::trajectory::ItemTransform {

@@ -2167,7 +2167,7 @@ pub enum RunOutcome {
 }
 
 /// Prepare the bundle, train it with `uv run train.py`, and verify the artifact. The base
-/// weights in `models/` are reused when present, so train.py does not download them again.
+/// weights are reused when they are downloaded already, so train.py does not fetch them again.
 pub fn run(opts: &RunOptions) -> Result<RunOutcome> {
     let s3 = opts.s3_backup.as_deref().map(|s| s.trim_end_matches('/'));
     if let Some(s3) = s3 {
@@ -2379,8 +2379,7 @@ mod signals {
     pub fn restore() {}
 }
 
-/// Where `lemmata download` keeps a run's base model: `models/hf/<org>--<repo>` for an `hf:`
-/// base, else the built-in checkpoint's directory.
+/// Where `lemmata download` keeps a run's base model.
 fn downloaded_base_dir(slug: &str, repo_id: &str) -> Option<PathBuf> {
     if let Ok(Some(hf)) = HfRepo::parse(slug) {
         return Some(hf.local_dir());

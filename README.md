@@ -35,7 +35,7 @@ lemmata runs every checkpoint's real weights natively with [candle](https://gith
 
 | `--backend` (or `LEMMATA_BACKEND`) | Behavior |
 |---|---|
-| `auto` | Each checkpoint runs natively when lemmata supports it and its weights are in `models/`. Every other checkpoint uses the mock, with one warning on stderr per checkpoint |
+| `auto` | Each checkpoint runs natively when lemmata supports it and its weights are installed. Every other checkpoint uses the mock, with one warning on stderr per checkpoint |
 | `native` (default) | Native inference only. Fails for a checkpoint without weights or native support, and names the `lemmata download` command to run |
 | `mock` | Keyword-rule simulator for tests and demos. It runs no model |
 
@@ -204,9 +204,17 @@ lemmata download --checkpoint multilingual --target-dir models/laya-multilingual
 # Verify integrity of downloaded checkpoint files
 lemmata download --verify-only --target-dir models/laya
 
-# Any ModernBERT, DeBERTa-v2/v3, EuroBERT, NeoBERT, or Laya-compatible encoder on the Hub, into models/hf/<org>--<repo>
+# Any ModernBERT, DeBERTa-v2/v3, EuroBERT, NeoBERT, or Laya-compatible encoder on the Hub
 lemmata download -c hf:answerdotai/ModernBERT-base
 ```
+
+lemmata looks for a checkpoint in these places and uses the first one that has it:
+
+1. `--models-dir <DIR>`, a global flag, else `$LEMMATA_MODELS_DIR`. When one of them is set, lemmata looks in no other place, and new downloads go there.
+2. `./models/`.
+3. `~/.cache/lemmata/models/` (`$XDG_CACHE_HOME/lemmata/models/`). New downloads go here.
+
+`-c <path>` uses the model in that directory. lemmata never writes into `~/.cache/huggingface/hub`.
 
 ### 2. Ingest & Classify Data (`lemmata classify`)
 Classify inputs from the gitignored `data/` folder, a specific file, standard input stream, or inline text:
@@ -266,7 +274,7 @@ lemmata explain \
 Zero-copy inspection of local Safetensors archives (<1 ms). Displays parameter counts, tensor dimensions, precision formats, and verifies the Laya decision head:
 
 ```bash
-lemmata inspect --file models/laya/model.safetensors
+lemmata inspect -c english
 ```
 
 ### 6. Schema Token Budget Linter (`lemmata schema validate`)
@@ -573,7 +581,7 @@ An adapter runs only on the base weights it was trained on: another base is refu
 
 `gpu doctor` reports the GPUs, the driver, whether this lemmata build can use CUDA, `uv`, the Hugging Face CLI and login, free disk space, a fast scratch disk (such as `/opt/dlami/nvme`), and the EC2 instance type and Spot status. It suggests a precision, CUDA wheels, and a batch size for training. `gpu setup` installs `uv` when missing, writes `.env.lemmata` with the Hugging Face, `uv`, and lemmata caches on the scratch disk, and downloads the PyTorch wheels once (`--no-warm-uv` skips that).
 
-`finetune run` takes the `finetune prepare` options and trains in one step: it prepares the bundle, picks the CUDA wheels from the GPU it finds (`--cuda` overrides), reuses the base weights in `models/`, streams `uv run train.py`, and runs the five-layer verification on the artifact. Ctrl-C, a `SIGTERM`, or a dropped SSH session makes `train.py` save a checkpoint; run long jobs in `tmux` anyway, so their output stays visible. After a Spot interruption it exits 75 and prints the command to resume (the same command with `--resume`). `--resume` continues only the run that saved the checkpoint, and refuses another model, data set, schema, or setting in the bundle. (It does not compare flags given to `train.py` by hand.) A run that is already complete is not trained again. With `--s3-backup s3://bucket/prefix` the checkpoints are copied there, and on a new instance the resume command restores them first.
+`finetune run` takes the `finetune prepare` options and trains in one step: it prepares the bundle, picks the CUDA wheels from the GPU it finds (`--cuda` overrides), reuses the base weights that are installed, streams `uv run train.py`, and runs the five-layer verification on the artifact. Ctrl-C, a `SIGTERM`, or a dropped SSH session makes `train.py` save a checkpoint; run long jobs in `tmux` anyway, so their output stays visible. After a Spot interruption it exits 75 and prints the command to resume (the same command with `--resume`). `--resume` continues only the run that saved the checkpoint, and refuses another model, data set, schema, or setting in the bundle. (It does not compare flags given to `train.py` by hand.) A run that is already complete is not trained again. With `--s3-backup s3://bucket/prefix` the checkpoints are copied there, and on a new instance the resume command restores them first.
 
 ```bash
 lemmata gpu doctor
