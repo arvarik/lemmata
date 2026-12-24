@@ -587,7 +587,10 @@ fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
         raw_slots.into_iter().flatten().collect();
 
     if let Some(c) = &cache {
-        c.save()?;
+        // The answers are paid for: print them even when they cannot be saved.
+        if let Err(e) = c.save() {
+            eprintln!("⚠️  The decision cache was not saved: {e:#}");
+        }
         if args.cache_stats {
             let stats = c.stats();
             eprintln!(
@@ -2183,8 +2186,9 @@ fn run_taxonomy_classification(
     let mut results = router.classify_items(&items)?;
     if let Some(cache) = &cache
         && let Ok(c) = cache.lock()
+        && let Err(e) = c.save()
     {
-        c.save()?;
+        eprintln!("⚠️  The decision cache was not saved: {e:#}");
     }
     if escalate_only {
         results.retain(|r| r.escalated);
@@ -3175,7 +3179,7 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
                 .val
                 .clone()
                 .or_else(|| prep.split_dir.as_ref().map(|d| d.join("val.jsonl")));
-            let mut val_report = None;
+            let (mut val_report, mut unreported) = (None, None);
             if run.auto_eval {
                 match &val {
                     Some(val) => {
@@ -3210,12 +3214,15 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
                             .arg("--output")
                             .arg(&json)
                             .status()?;
-                        if !status.success() {
-                            bail!("`lemmata report` on {} failed", val.display());
+                        if status.success() {
+                            val_report = std::fs::read_to_string(&json)
+                                .ok()
+                                .and_then(|t| serde_json::from_str::<SystemStatsReport>(&t).ok());
+                        } else {
+                            // After the run is recorded: its GPU time is spent.
+                            unreported =
+                                Some(format!("`lemmata report` on {} failed", val.display()));
                         }
-                        val_report = std::fs::read_to_string(&json)
-                            .ok()
-                            .and_then(|t| serde_json::from_str::<SystemStatsReport>(&t).ok());
                     }
                     None => eprintln!("⚠️  --auto-eval needs --split-dir or --val"),
                 }
@@ -3258,7 +3265,7 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
                     dir.display()
                 );
             }
-            Ok(())
+            unreported.map_or(Ok(()), |e| bail!(e))
         }
         lemmata::finetune::RunOutcome::Interrupted { checkpoints } => {
             exit_interrupted(&checkpoints, run.s3_backup.is_some())

@@ -227,6 +227,11 @@ fn an_impossible_fine_tune_is_refused_before_anything_runs() {
             "loraa",
         ),
         (json!({"checkpoint": "eurobret"}), "eurobret"),
+        (json!({"checkpoint": "eurobert", "epochs": 0}), "--epochs"),
+        (
+            json!({"checkpoint": "eurobert", "max_len": 9000}),
+            "--max-len",
+        ),
         (json!({"checkpoint": "route"}), "route"),
     ] {
         plan(&dir, stages(ft));

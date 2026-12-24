@@ -22,6 +22,7 @@ This release fixes silent wrong results, wasted GPU and API money, and integrity
 - **`--resume` refuses a checkpoint from 0.1.5 or older**, and says how to continue. A fine-tune that never beats its base exports a model equal to the base, with `best_step: 0`.
 - **Fingerprints cover `training_manifest.json`**, and the ids of fine-tunes look like `...@v2:2fe0baf9e`. Probes, profiles, ensembles, and policies that 0.1.5 wrote still match their model.
 - **An adapter calibrated by 0.1.5 now uses that calibration.** `calibrate --persist-to-model` had written it into a directory named `lemmata_calibration.json`, which nothing read. The next `calibrate` renames the old directory to `lemmata_calibration.json.v0.1.5`.
+- **`climb`** refuses `ensemble_top_k` and `defer_targets` without a `cal.jsonl`; it fitted them on val before. A cascade's `metrics.accuracy` is System 1's own, and the accuracy with System 2 is in `cascade.effective_accuracy` and in the board column `With S2`. `climb board --slice-by --format json` prints one object, `{"runs", "champion_slices"}`. An interrupted fine-tune adds a `climb_interrupted` record to the ledger.
 - **A split written with `--preprocessor` or `--trajectory-format`** is read as it is. Other flags than it was made with, or an edited split file, are refused.
 
 ### Fixed: wrong results without an error
@@ -52,7 +53,8 @@ This release fixes silent wrong results, wasted GPU and API money, and integrity
 - **`--budget-usd` did not count the GPU time of interrupted attempts.**
 - **One item that a teacher refuses for good stopped `teacher label`** at every rerun. It is recorded and skipped, and short provider outages are retried.
 - **`teacher round --tier 2` after `--tier 1` skipped every round.** It now trains on the rows that are already labelled.
-- **Two runs that shared the decision cache lost each other's answers**, and a damaged cache file stopped the run.
+- **Two runs that shared the decision cache lost each other's answers**, and a cache file that could not be read or written stopped the run before it printed anything.
+- **`finetune run --auto-eval` lost the record of a paid run** when its report failed.
 
 ### Fixed: smaller problems
 - **The decision cache served a model's old answers after it was retrained in place.** A model folder passed as `-c` is now fingerprinted with its heads and `training_manifest.json`, not only its weights' header.
