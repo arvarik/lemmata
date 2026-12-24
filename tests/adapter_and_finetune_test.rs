@@ -1608,7 +1608,8 @@ fn finetune_prepare_writes_direct_heads_hf_bases_and_long_context_options() {
     assert_eq!(bm["base_model"]["model_type"], "modernbert");
     assert_eq!(bm["base_model"]["checkpoint_slug"], "hf:acme/enc-base");
     assert_eq!(bm["base_model"]["repo_id"], "acme/enc-base");
-    assert_eq!(bm["base_model"]["local_subdir"], "hf/acme--enc-base");
+    // The folder in that repo, not the one where lemmata keeps its copy.
+    assert_eq!(bm["base_model"]["local_subdir"], "");
     // A GPU host downloads the commit that was checked here.
     assert_eq!(bm["base_model"]["hf_revision"], commit);
     assert_eq!(bm["base_model"]["max_len"], 1024);

@@ -221,6 +221,43 @@ fn temperatures_come_from_the_directory_of_the_model() {
     assert_ne!(probabilities(), flattened);
 }
 
+// A GPU host got the newest commit of a built-in checkpoint, and looked for a folder that the
+// repo of `multilingual` does not have.
+#[test]
+fn a_gpu_host_trains_on_the_commit_that_was_downloaded() {
+    let host = Host::new("pin");
+    let shared = host.path("shared");
+    laya(&shared.join("laya/multilingual"), "x");
+    let commit = "c".repeat(40);
+    let record = json!({"schema_version": 1, "repo_id": "convaiinnovations/laya-multilingual",
+        "subfolder": "", "revision": commit, "downloaded_at_utc": "", "files": {}});
+    let path = shared.join("laya/multilingual/lemmata_source.json");
+    write(&path, &record.to_string());
+    let row = |id: &str| json!({"id": id, "state": format!("text {id}"), "ground_truth": {"department": "billing"}});
+    write(&host.path("work/train.jsonl"), &row("a").to_string());
+    write(&host.path("work/val.jsonl"), &row("b").to_string());
+    let args = "finetune prepare -c multilingual --train train.jsonl --val val.jsonl --out run -s";
+    let args: Vec<&str> = args.split(' ').chain([SCHEMA, "--json"]).collect();
+    let prepare = || {
+        let warnings = host.json(&[("LEMMATA_MODELS_DIR", &shared)], &args)["warnings"].to_string();
+        let bundle = read(&host.path("work/run/bundle/bundle_manifest.json"));
+        let base = serde_json::from_str::<Value>(&bundle).unwrap()["base_model"].clone();
+        (
+            base["hf_revision"].clone(),
+            base["local_subdir"].clone(),
+            warnings,
+        )
+    };
+    let (revision, folder, warnings) = prepare();
+    assert_eq!((revision, folder), (json!(commit), json!("")));
+    assert!(!warnings.contains("newest"), "{warnings}");
+    // Without a record, `prepare` says that the host takes the newest commit.
+    std::fs::remove_file(&path).unwrap();
+    let (revision, _, warnings) = prepare();
+    assert_eq!(revision, Value::Null);
+    assert!(warnings.contains("newest"), "{warnings}");
+}
+
 /// A calibration with this temperature for the questions of `SCHEMA`.
 fn profile(temperature: f64) -> CalibratedAgentConfig {
     let metadata = json!({"dataset": "d", "samples_evaluated": 1, "raw_mean_ece": 0.1,
