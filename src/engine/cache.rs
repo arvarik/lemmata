@@ -203,9 +203,10 @@ pub fn cache_dir() -> PathBuf {
 const CACHE_FORMAT: u32 = 2;
 
 /// A SHA-256 over everything that changes a decision: the lemmata version and cache format, the
-/// backend, the device, the model settings (saved calibration included), the probe, the SHA-256 of
-/// the base weights (see below), any active PEFT adapter config + weights SHA-256, and any
-/// `--trajectory-format` / `--preprocessor` (the latter can change evidence units alone).
+/// backend, the device, the model settings (saved calibration included), the probe, the base
+/// weights ([`crate::model::home::weights_stamp`]), any active PEFT adapter config + weights
+/// SHA-256, and any `--trajectory-format` / `--preprocessor` (the latter can change evidence units
+/// alone).
 pub fn fingerprint(classifier: &LayaClassifier) -> Result<String> {
     use crate::model::{home, native, sha256_file};
     let cfg = classifier.config();
@@ -246,17 +247,8 @@ pub fn fingerprint(classifier: &LayaClassifier) -> Result<String> {
             Some(path) if ckpt == cfg.checkpoint => path.clone(),
             _ => ckpt.local_dir().join("model.safetensors"),
         };
-        // A retrained model keeps the header of its weights, so the header cannot tell them apart.
-        // Without the SHA-256 that a download recorded, each new file counts as other weights.
-        if let Some(sha) = file.parent().and_then(home::recorded_weights) {
-            h.update(format!("{}|sha256={sha}", file.display()));
-        } else if let Ok(meta) = std::fs::metadata(&file) {
-            h.update(format!(
-                "{}|{}|{:?}",
-                file.display(),
-                meta.len(),
-                meta.modified().ok()
-            ));
+        if let Some(stamp) = file.parent().and_then(home::weights_stamp) {
+            h.update(format!("{}|{stamp}", file.display()));
         }
         if let Some(parent) = file.parent() {
             hash_run_files(&mut h, parent);

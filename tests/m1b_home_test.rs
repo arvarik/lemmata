@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use candle_core::{DType, Device, Tensor};
 use lemmata::engine::{
@@ -531,16 +531,21 @@ fn new_weights_with_the_old_header_are_another_model() {
     install(&dir, 2.0, true);
     install_over(&dir, 1.0);
     assert!(still_valid(&old) && !still_valid(&new));
-    assert_ne!(ids()[2], new[2]);
+    // The answer cache does not wait for a record: each new file counts as other weights.
+    let by_hand = ids();
+    install_over(&dir, 3.0);
+    assert_eq!(ids()[0], by_hand[0]);
+    assert_ne!(ids()[2], by_hand[2]);
 }
 
-/// Replace the weights by hand, a minute after their download.
+/// Replace the weights by hand, a minute after the last ones were written.
 fn install_over(dir: &Path, value: f32) {
     let weights = dir.join("model.safetensors");
+    let written = weights.metadata().unwrap().modified().unwrap();
     let tensor = Tensor::new(&[value], &Device::Cpu).unwrap();
     candle_core::safetensors::save(&HashMap::from([("x", tensor)]), &weights).unwrap();
     let file = std::fs::File::options().append(true).open(&weights);
-    let later = SystemTime::now() + Duration::from_secs(60);
+    let later = written + Duration::from_secs(60);
     file.unwrap().set_modified(later).unwrap();
 }
 

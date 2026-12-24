@@ -131,6 +131,16 @@ pub fn recorded_weights(dir: &Path) -> Option<String> {
     SourceRecord::load(dir)?.files.remove(WEIGHTS[0])
 }
 
+/// What a cache of computed results keeps of the weights in `dir`: the SHA-256 that their download
+/// recorded, else their size and time, so that each new file counts as other weights. A retrained
+/// model has the header of the old one, so the header cannot tell them apart.
+pub fn weights_stamp(dir: &Path) -> Option<String> {
+    recorded_weights(dir).or_else(|| {
+        let file = dir.join(WEIGHTS[0]).metadata().ok()?;
+        Some(format!("{}|{:?}", file.len(), file.modified().ok()))
+    })
+}
+
 /// Refuse to write into `dir` when it is in a Hugging Face cache (see [`in_hf_cache`]).
 pub fn refuse_hf_cache(dir: &Path) -> Result<()> {
     if in_hf_cache(dir) {
