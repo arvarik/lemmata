@@ -13,12 +13,17 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::datasource::DataItem;
+use crate::datasource::file::{
+    Column, LabelNotes, classify_column, find_question, label_columns, merge_labels,
+};
 use crate::datasource::trajectory::{ItemTransform, PreprocessorRecord, item_transform};
 use crate::engine::attest::to_hex;
 use crate::engine::cache::compute_schema_hash;
 use crate::engine::calibrate::DEFAULT_MIN_BUCKET_SAMPLES;
 use crate::engine::cascade::RISK_GRID;
-use crate::engine::metrics::{fnv1a64, format_utc_iso8601, resolve_ground_truth_for_question};
+use crate::engine::metrics::{
+    fnv1a64, format_utc_iso8601, parse_noul_ground_truth, resolve_ground_truth_for_question,
+};
 use crate::engine::probe::choice_labels;
 use crate::model::{
     Checkpoint, ChunkStrategy, Question, QuestionType, clean_email_body, estimate_tokens,
@@ -494,10 +499,13 @@ pub fn read_dataset_items_with(
         ..ImportConfig::default()
     };
     let source = ImportSource::File(path.to_path_buf());
-    let (items, _) = match &transform {
+    let (items, report) = match &transform {
         Some(t) => DatasetImporter::import_with(&cfg, &source, None, t)?,
         None => DatasetImporter::import(&cfg, &source, None)?,
     };
+    for warning in &report.warnings {
+        eprintln!("⚠️  {warning}");
+    }
     Ok(items)
 }
 
@@ -706,8 +714,7 @@ impl DatasetImporter {
         let multi_file = raw_files.len() > 1;
 
         for (file_path, split_prefix) in &raw_files {
-            let (raw_records, file_class_labels) =
-                read_raw_records_from_file(file_path, config.strict, &mut report)?;
+            let (rows, file_class_labels) = read_raw_rows(file_path, config.strict)?;
             for (k, v) in file_class_labels {
                 hf_class_labels.entry(k).or_insert(v);
             }
@@ -727,18 +734,26 @@ impl DatasetImporter {
                 file_path.display().to_string()
             };
 
-            for (row_idx, raw_obj) in raw_records.into_iter().enumerate() {
+            let mut notes = LabelNotes::default();
+            let mut skipped: Vec<usize> = Vec::new();
+            let mut reasons: Vec<String> = Vec::new();
+            let mut record_idx = 0;
+            for (line, row) in rows {
                 report.total_rows_read += 1;
-                let default_id = format!("{file_stem}:{row_idx}");
-                match canonicalize_record(
-                    raw_obj,
-                    &default_id,
-                    multi_file.then_some(file_stem.as_str()),
-                    &uri_str,
-                    config,
-                    &hf_class_labels,
-                    &mut report.warnings,
-                ) {
+                let result = row.map_err(anyhow::Error::msg).and_then(|raw_obj| {
+                    let default_id = format!("{file_stem}:{record_idx}");
+                    record_idx += 1;
+                    canonicalize_record(
+                        raw_obj,
+                        &default_id,
+                        multi_file.then_some(file_stem.as_str()),
+                        &uri_str,
+                        config,
+                        &hf_class_labels,
+                        &mut notes,
+                    )
+                });
+                match result {
                     Ok(Some(mut item)) => {
                         if let Some(count) = seen_ids.get_mut(&item.id) {
                             if config.strict {
@@ -764,24 +779,29 @@ impl DatasetImporter {
                         report.dropped_empty += 1;
                     }
                     Err(e) => {
+                        let reason = format!("{}:{line}: {e:#}", file_path.display());
                         if config.strict {
-                            return Err(e.context(format!(
-                                "Strict import failed at {} row {}",
-                                file_path.display(),
-                                row_idx + 1
-                            )));
+                            bail!("{reason}");
                         }
-                        report.skipped_malformed += 1;
-                        if report.warnings.len() < 20 {
-                            report.warnings.push(format!(
-                                "{}:{}: skipped row ({e})",
-                                file_path.display(),
-                                row_idx + 1
-                            ));
+                        if reasons.len() < 5 {
+                            reasons.push(reason);
                         }
+                        skipped.push(line);
                     }
                 }
             }
+            report.skipped_malformed += skipped.len();
+            if !skipped.is_empty() {
+                report.warnings.push(format!(
+                    "{}: skipped {} row(s), at line {}",
+                    file_path.display(),
+                    skipped.len(),
+                    line_ranges(&skipped)
+                ));
+                report.warnings.append(&mut reasons);
+            }
+            let source = file_path.display().to_string();
+            report.warnings.extend(notes.warnings(&source));
         }
 
         // Every dataset read (`import`, `split`, `experiment`, `verify`) sees the served text.
@@ -844,7 +864,7 @@ impl DatasetImporter {
         let mut out = format!("\n📥 Lemmata Dataset Import Summary\n{table}\n");
         if !report.warnings.is_empty() {
             out.push_str("\nWarnings:\n");
-            for w in report.warnings.iter().take(10) {
+            for w in &report.warnings {
                 out.push_str(&format!("  ⚠️  {w}\n"));
             }
         }
@@ -1063,13 +1083,12 @@ fn collect_class_label_names(val: &serde_json::Value, out: &mut BTreeMap<String,
 }
 
 type RawRecord = serde_json::Map<String, serde_json::Value>;
-type ParsedRawFile = (Vec<RawRecord>, ClassLabelMap);
+/// A row's line in its file (its number, in a Parquet file or a JSON array), and its record or the
+/// reason why it has none. No reader drops a row by itself: the importer counts and names them.
+type RawRow = (usize, Result<RawRecord, String>);
+type ParsedRawFile = (Vec<RawRow>, ClassLabelMap);
 
-fn read_raw_records_from_file(
-    path: &Path,
-    strict: bool,
-    report: &mut ImportReport,
-) -> Result<ParsedRawFile> {
+fn read_raw_rows(path: &Path, strict: bool) -> Result<ParsedRawFile> {
     if let Ok(meta) = std::fs::metadata(path)
         && meta.len() == 0
     {
@@ -1080,38 +1099,43 @@ fn read_raw_records_from_file(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    match ext.as_str() {
-        "csv" => Ok((
-            read_delimited_records(path, b',', strict, report)?,
-            BTreeMap::new(),
-        )),
-        "tsv" => Ok((
-            read_delimited_records(path, b'\t', strict, report)?,
-            BTreeMap::new(),
-        )),
-        "jsonl" | "ndjson" => Ok((read_jsonl_records(path, strict, report)?, BTreeMap::new())),
-        "json" => Ok((read_json_records(path)?, BTreeMap::new())),
-        "parquet" | "pq" => read_parquet_records(path),
-        _ => {
-            if let Ok(recs) = read_jsonl_records(path, true, report) {
-                Ok((recs, BTreeMap::new()))
-            } else {
-                Ok((read_json_records(path)?, BTreeMap::new()))
-            }
-        }
+    let rows = match ext.as_str() {
+        "csv" => read_delimited_rows(path, b',', strict)?,
+        "tsv" => read_delimited_rows(path, b'\t', strict)?,
+        "jsonl" | "ndjson" => read_jsonl_rows(path)?,
+        "json" => read_json_rows(path)?,
+        "parquet" | "pq" => return read_parquet_rows(path),
+        _ => match read_jsonl_rows(path) {
+            Ok(rows) if rows.iter().all(|(_, row)| row.is_ok()) => rows,
+            _ => read_json_rows(path)?,
+        },
+    };
+    Ok((rows, BTreeMap::new()))
+}
+
+/// `[3, 5, 6, 7]` as `3, 5-7`, cut short after 20 ranges.
+fn line_ranges(lines: &[usize]) -> String {
+    let ranges: Vec<&[usize]> = lines.chunk_by(|a, b| a + 1 == *b).collect();
+    let shown = &ranges[..ranges.len().min(20)];
+    let mut out: Vec<String> = shown
+        .iter()
+        .map(|range| match range {
+            [first, .., last] => format!("{first}-{last}"),
+            one => format!("{}", one[0]),
+        })
+        .collect();
+    let rest = lines.len() - shown.iter().map(|r| r.len()).sum::<usize>();
+    if rest > 0 {
+        out.push(format!("and {rest} more"));
     }
+    out.join(", ")
 }
 
 fn strip_utf8_bom(s: &str) -> &str {
     s.strip_prefix('\u{FEFF}').unwrap_or(s)
 }
 
-fn read_delimited_records(
-    path: &Path,
-    delimiter: u8,
-    strict: bool,
-    report: &mut ImportReport,
-) -> Result<Vec<RawRecord>> {
+fn read_delimited_rows(path: &Path, delimiter: u8, strict: bool) -> Result<Vec<RawRow>> {
     let raw_bytes = std::fs::read(path)
         .with_context(|| format!("Failed to read delimited file {}", path.display()))?;
     let body = if raw_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
@@ -1121,7 +1145,7 @@ fn read_delimited_records(
     };
     let mut rdr = csv::ReaderBuilder::new()
         .delimiter(delimiter)
-        .flexible(!strict)
+        .flexible(true)
         .from_reader(body);
 
     let headers: Vec<String> = rdr
@@ -1132,49 +1156,60 @@ fn read_delimited_records(
         .collect();
 
     let mut out = Vec::new();
-    for (idx, rec_res) in rdr.records().enumerate() {
-        match rec_res {
-            Ok(rec) => {
-                let mut obj = serde_json::Map::new();
-                for (h, val) in headers.iter().zip(rec.iter()) {
-                    if !h.is_empty() {
-                        obj.insert(h.clone(), serde_json::Value::String(val.to_string()));
-                    }
-                }
-                out.push(obj);
+    for rec_res in rdr.records() {
+        let start = match &rec_res {
+            Ok(rec) => rec.position(),
+            Err(e) => e.position(),
+        };
+        // A record's position is that of the blank lines before it.
+        let line = start.map_or(0, |p| {
+            let before = body[p.byte() as usize..].iter();
+            let blank = before.take_while(|b| matches!(b, b'\r' | b'\n'));
+            p.line() as usize + blank.filter(|b| **b == b'\n').count()
+        });
+        let row = match rec_res {
+            // A row with more values than columns has an unquoted delimiter, and its values are
+            // under the wrong names. One with fewer values only lacks its last ones.
+            Ok(rec)
+                if rec.iter().skip(headers.len()).any(|v| !v.trim().is_empty())
+                    || (strict && rec.len() != headers.len()) =>
+            {
+                Err(format!(
+                    "{} values, but the header has {} columns",
+                    rec.len(),
+                    headers.len()
+                ))
             }
-            Err(e) => {
-                if strict {
-                    bail!(
-                        "Malformed delimited row {} in {}: {e}",
-                        idx + 1,
-                        path.display()
-                    );
-                }
-                report.skipped_malformed += 1;
-                if report.warnings.len() < 20 {
-                    report.warnings.push(format!(
-                        "{}:{}: malformed CSV row ({e})",
-                        path.display(),
-                        idx + 1
-                    ));
-                }
-            }
-        }
+            Ok(rec) => Ok(headers
+                .iter()
+                .zip(rec.iter())
+                .filter(|(h, _)| !h.is_empty())
+                .map(|(h, val)| (h.clone(), serde_json::Value::String(val.to_string())))
+                .collect()),
+            Err(e) => Err(format!("malformed row ({e})")),
+        };
+        out.push((line, row));
     }
     Ok(out)
 }
 
-fn read_jsonl_records(
-    path: &Path,
-    strict: bool,
-    report: &mut ImportReport,
-) -> Result<Vec<RawRecord>> {
+/// A JSON object, or a string as `{"text": ...}`.
+fn json_record(value: serde_json::Value) -> Result<RawRecord, String> {
+    match value {
+        serde_json::Value::Object(map) => Ok(map),
+        serde_json::Value::String(s) => Ok([("text".to_string(), serde_json::Value::String(s))]
+            .into_iter()
+            .collect()),
+        _ => Err("not a JSON object".to_string()),
+    }
+}
+
+fn read_jsonl_rows(path: &Path) -> Result<Vec<RawRow>> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let mut out = Vec::new();
     for (idx, line_res) in reader.lines().enumerate() {
-        let line = line_res?;
+        let line = line_res.with_context(|| format!("{}:{}", path.display(), idx + 1))?;
         let cleaned = if idx == 0 {
             strip_utf8_bom(&line).trim()
         } else {
@@ -1183,97 +1218,71 @@ fn read_jsonl_records(
         if cleaned.is_empty() {
             continue;
         }
-        match serde_json::from_str::<serde_json::Value>(cleaned) {
-            Ok(serde_json::Value::Object(map)) => out.push(map),
-            Ok(serde_json::Value::String(s)) => {
-                let mut m = serde_json::Map::new();
-                m.insert("text".to_string(), serde_json::Value::String(s));
-                out.push(m);
-            }
-            Ok(_) => {
-                if strict {
-                    bail!(
-                        "JSONL line {} in {} is not a JSON object",
-                        idx + 1,
-                        path.display()
-                    );
-                }
-                report.skipped_malformed += 1;
-            }
-            Err(e) => {
-                if strict {
-                    bail!("Malformed JSONL at {}:{} ({e})", path.display(), idx + 1);
-                }
-                report.skipped_malformed += 1;
-                if report.warnings.len() < 20 {
-                    report.warnings.push(format!(
-                        "{}:{}: skipped invalid JSON ({e})",
-                        path.display(),
-                        idx + 1
-                    ));
-                }
-            }
-        }
+        let row = serde_json::from_str(cleaned)
+            .map_err(|e| format!("invalid JSON ({e})"))
+            .and_then(json_record);
+        out.push((idx + 1, row));
     }
     Ok(out)
 }
 
-fn read_json_records(path: &Path) -> Result<Vec<RawRecord>> {
+fn read_json_rows(path: &Path) -> Result<Vec<RawRow>> {
     let raw = std::fs::read_to_string(path)?;
     let val: serde_json::Value = serde_json::from_str(strip_utf8_bom(&raw))
         .with_context(|| format!("Malformed JSON in {}", path.display()))?;
-    match val {
-        serde_json::Value::Array(arr) => arr
-            .into_iter()
-            .enumerate()
-            .map(|(i, v)| match v {
-                serde_json::Value::Object(m) => Ok(m),
-                serde_json::Value::String(s) => {
-                    let mut m = serde_json::Map::new();
-                    m.insert("text".to_string(), serde_json::Value::String(s));
-                    Ok(m)
-                }
-                _ => bail!(
-                    "JSON array element {i} in {} must be an object",
-                    path.display()
-                ),
-            })
-            .collect(),
+    let elements = match val {
+        serde_json::Value::Array(arr) => arr,
         serde_json::Value::Object(mut map) => {
-            for wrapper_key in ["rows", "data", "items", "records"] {
-                if let Some(serde_json::Value::Array(arr)) = map.get(wrapper_key)
-                    && arr.iter().all(|v| v.is_object())
-                {
-                    let Some(serde_json::Value::Array(owned)) = map.remove(wrapper_key) else {
-                        unreachable!()
-                    };
-                    return Ok(owned
-                        .into_iter()
-                        .filter_map(|v| match v {
-                            serde_json::Value::Object(m) => Some(m),
-                            _ => None,
-                        })
-                        .collect());
-                }
+            let wrapped = ["rows", "data", "items", "records"]
+                .into_iter()
+                .find(|key| {
+                    map.get(*key)
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|arr| arr.iter().all(|v| v.is_object()))
+                });
+            match wrapped.and_then(|key| map.remove(key)) {
+                Some(serde_json::Value::Array(arr)) => arr,
+                _ => vec![serde_json::Value::Object(map)],
             }
-            Ok(vec![map])
         }
         _ => bail!(
             "JSON root in {} must be an object or array of objects",
             path.display()
         ),
-    }
+    };
+    Ok(elements
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (i + 1, json_record(v)))
+        .collect())
 }
 
-/// Stream-convert a `.parquet` file to JSONL records via `python3` (`pyarrow`/`polars`/`duckdb`),
+/// Stream-convert a `.parquet` file to JSONL records via `python3` (`pyarrow`/`duckdb`),
 /// `duckdb` CLI, or `uv run --no-project --with pyarrow`, keeping `Cargo.toml` free of `arrow` bloat.
-fn read_parquet_records(path: &Path) -> Result<ParsedRawFile> {
+fn read_parquet_rows(path: &Path) -> Result<ParsedRawFile> {
     const PY_SCRIPT: &str = r#"
-import json, sys
+import json, math, numbers, sys
 path = sys.argv[1]
 meta_labels = {}
+
+def clean(v):
+    # JSON has no NaN and no infinity. A half float may be numpy's, which `json` cannot write.
+    if isinstance(v, numbers.Real) and not isinstance(v, numbers.Integral):
+        return float(v) if math.isfinite(v) else None
+    if isinstance(v, dict):
+        return {str(k): clean(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [clean(x) for x in v]
+    return v
+
+def emit(row):
+    print(json.dumps(clean(row), default=str, allow_nan=False))
+
 try:
     import pyarrow.parquet as pq
+except ImportError:
+    pq = None
+if pq:
     pf = pq.ParquetFile(path)
     md = pf.schema_arrow.metadata or {}
     if b"huggingface" in md:
@@ -1285,90 +1294,77 @@ try:
     print("__LEMMATA_HF_META__" + json.dumps(meta_labels), flush=True)
     for batch in pf.iter_batches(batch_size=2048):
         for row in batch.to_pylist():
-            print(json.dumps(row, default=str))
+            emit(row)
     sys.exit(0)
-except ImportError:
-    pass
 try:
     import duckdb
-    print("__LEMMATA_HF_META__{}", flush=True)
-    rel = duckdb.read_parquet(path)
-    cols = rel.columns
-    for row in rel.fetchall():
-        print(json.dumps(dict(zip(cols, row)), default=str))
-    sys.exit(0)
 except ImportError:
     sys.exit(42)
+print("__LEMMATA_HF_META__{}", flush=True)
+rel = duckdb.read_parquet(path)
+cols = rel.columns
+for row in rel.fetchall():
+    emit(dict(zip(cols, row)))
 "#;
 
-    let path_str = path.display().to_string();
-
-    // 1. Try local python3 first (zero network access if pyarrow or duckdb is already present)
-    if let Ok(res) = run_parquet_stream_cmd("python3", &["-c", PY_SCRIPT, &path_str]) {
-        return Ok(res);
+    let file = path.display().to_string();
+    let sql = format!(
+        "SELECT * FROM read_parquet('{}');",
+        file.replace('\'', "''")
+    );
+    let uv = ["run", "--no-project", "--with", "pyarrow", "python3"];
+    let python = ["-c", PY_SCRIPT, &file];
+    // What is installed comes first: only `uv` may need the network, and it never touches conda base.
+    let bridges = [
+        ("python3", python.to_vec()),
+        ("duckdb", vec!["-jsonlines", "-c", &sql]),
+        ("uv", [&uv[..], &python[..]].concat()),
+    ];
+    let mut errors = Vec::new();
+    for (bin, args) in &bridges {
+        match run_parquet_bridge(bin, args) {
+            Ok(Some(parsed)) => return Ok(parsed),
+            Ok(None) => {}
+            Err(e) => errors.push(format!("`{bin}`: {e:#}")),
+        }
     }
-
-    // 2. Try standalone duckdb CLI if installed
-    if let Ok(out) = Command::new("duckdb")
-        .args([
-            "-json",
-            "-c",
-            &format!(
-                "SELECT * FROM read_parquet('{}');",
-                path_str.replace('\'', "''")
-            ),
-        ])
-        .output()
-        && out.status.success()
-        && let Ok(serde_json::Value::Array(arr)) = serde_json::from_slice(&out.stdout)
-    {
-        let recs = arr
-            .into_iter()
-            .filter_map(|v| match v {
-                serde_json::Value::Object(m) => Some(m),
-                _ => None,
-            })
-            .collect();
-        return Ok((recs, BTreeMap::new()));
+    if errors.is_empty() {
+        bail!(
+            "Cannot read Parquet file '{file}': no Parquet bridge (`uv`, `duckdb`, or `python3` with `pyarrow`) was available. Install `uv` (`https://astral.sh/uv`) or `duckdb`, or export the dataset as `.jsonl`/`.csv`."
+        );
     }
-
-    // 3. Try ephemeral `uv run --no-project --with pyarrow` (never touches conda base!)
-    if let Ok(res) = run_parquet_stream_cmd(
-        "uv",
-        &[
-            "run",
-            "--no-project",
-            "--with",
-            "pyarrow",
-            "python3",
-            "-c",
-            PY_SCRIPT,
-            &path_str,
-        ],
-    ) {
-        return Ok(res);
-    }
-
-    bail!(
-        "Cannot read Parquet file '{}': no Parquet bridge (`uv`, `duckdb`, or `python3` with `pyarrow`) was available. Install `uv` (`https://astral.sh/uv`) or `duckdb`, or export the dataset as `.jsonl`/`.csv`.",
-        path.display()
-    )
+    bail!("Cannot read Parquet file '{file}'. {}", errors.join(". "))
 }
 
-fn run_parquet_stream_cmd(bin: &str, args: &[&str]) -> Result<ParsedRawFile> {
-    let mut child = Command::new(bin)
+/// Reads the rows that `bin` prints, one JSON object per line. `None` means that `bin` is not
+/// installed, or has no package that reads Parquet.
+fn run_parquet_bridge(bin: &str, args: &[&str]) -> Result<Option<ParsedRawFile>> {
+    let mut child = match Command::new(bin)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        spawned => spawned?,
+    };
     let stdout = child
         .stdout
         .take()
         .ok_or_else(|| anyhow!("missing stdout pipe"))?;
-    let reader = BufReader::new(stdout);
-    let mut records = Vec::new();
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("missing stderr pipe"))?;
+    // On its own thread: a child that fills a pipe nobody reads never ends.
+    let messages = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        bytes
+    });
+    let mut rows = Vec::new();
     let mut class_labels = BTreeMap::new();
-    for line_res in reader.lines() {
+    for line_res in BufReader::new(stdout).lines() {
         let line = line_res?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1380,15 +1376,52 @@ fn run_parquet_stream_cmd(bin: &str, args: &[&str]) -> Result<ParsedRawFile> {
             }
             continue;
         }
-        if let Ok(serde_json::Value::Object(m)) = serde_json::from_str(trimmed) {
-            records.push(m);
-        }
+        let row = serde_json::from_str(trimmed)
+            .or_else(|e| serde_json::from_str(&null_non_finite(trimmed)).map_err(|_| e))
+            .map_err(|e| format!("invalid JSON from `{bin}` ({e})"))
+            .and_then(json_record);
+        rows.push((rows.len() + 1, row));
     }
     let status = child.wait()?;
-    if !status.success() {
-        bail!("{bin} exited with {status}");
+    let messages = messages.join().unwrap_or_default();
+    if status.code() == Some(42) {
+        return Ok(None);
     }
-    Ok((records, class_labels))
+    if !status.success() {
+        // The reason comes last, as in a Python traceback.
+        let text = String::from_utf8_lossy(&messages);
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let last = lines[lines.len().saturating_sub(3)..].join(" ");
+        bail!("{status}: {last}");
+    }
+    Ok(Some((rows, class_labels)))
+}
+
+/// DuckDB's CLI writes NaN and infinity as bare words (`NaN`, `-Infinity`, `1e999`), which are no
+/// JSON. This turns them into `null`, and leaves the text inside strings alone.
+fn null_non_finite(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    let mut word = String::new();
+    let (mut in_string, mut escaped) = (false, false);
+    for c in json.chars() {
+        if !in_string && (c.is_ascii_alphanumeric() || "+-.".contains(c)) {
+            word.push(c);
+            continue;
+        }
+        if !word.is_empty() {
+            let finite = word.parse::<f64>().map_or(true, f64::is_finite);
+            out.push_str(if finite { &word } else { "null" });
+            word.clear();
+        }
+        out.push(c);
+        if in_string {
+            in_string = escaped || c != '"';
+            escaped = !escaped && c == '\\';
+        } else {
+            in_string = c == '"';
+        }
+    }
+    out + &word
 }
 
 fn value_to_id_string(v: &serde_json::Value) -> Option<String> {
@@ -1480,17 +1513,12 @@ fn sanitize_json_value(
         serde_json::Value::String(s) => {
             serde_json::Value::String(sanitize_string(&s, normalize_nfc, clean_mail))
         }
-        serde_json::Value::Object(map) => {
-            let mut sorted = BTreeMap::new();
-            for (k, val) in map {
-                sorted.insert(k, sanitize_json_value(val, normalize_nfc, clean_mail));
-            }
-            let mut out = serde_json::Map::new();
-            for (k, val) in sorted {
-                out.insert(k, val);
-            }
-            serde_json::Value::Object(out)
-        }
+        // In the order of the file: the model reads the keys in this order, and hashes depend on it.
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.into_iter()
+                .map(|(k, x)| (k, sanitize_json_value(x, normalize_nfc, clean_mail)))
+                .collect(),
+        ),
         serde_json::Value::Array(arr) => serde_json::Value::Array(
             arr.into_iter()
                 .map(|x| sanitize_json_value(x, normalize_nfc, clean_mail))
@@ -1534,15 +1562,6 @@ fn match_schema_qid(raw_qid: &str, schema: Option<&BTreeMap<String, Question>>) 
     raw_qid.to_string()
 }
 
-fn strip_gt_prefix_preserve_case(key: &str) -> Option<&str> {
-    for prefix in ["gt_", "gt:", "label_", "label:", "target_", "target:"] {
-        if key.len() > prefix.len() && key[..prefix.len()].eq_ignore_ascii_case(prefix) {
-            return Some(&key[prefix.len()..]);
-        }
-    }
-    None
-}
-
 fn is_nullish_str(s: &str) -> bool {
     let t = s.trim();
     t.is_empty()
@@ -1558,7 +1577,7 @@ fn canonicalize_gt_value(
     raw_val: serde_json::Value,
     config: &ImportConfig,
     hf_class_labels: &BTreeMap<String, Vec<String>>,
-    warnings: &mut Vec<String>,
+    notes: &mut LabelNotes,
 ) -> Result<Option<serde_json::Value>> {
     if raw_val.is_null() {
         return Ok(None);
@@ -1680,12 +1699,10 @@ fn canonicalize_gt_value(
                         schema_keys
                     );
                 }
-                if warnings.len() < 20 {
-                    warnings.push(format!(
-                        "Question '{qid}': ground-truth label '{mapped}' not in schema options {:?}",
-                        schema_keys
-                    ));
-                }
+                notes.add_bad_label(format!(
+                    "Question '{qid}': ground-truth label '{mapped}' not in schema options {:?}",
+                    schema_keys
+                ));
                 Ok(mapped)
             };
 
@@ -1750,39 +1767,34 @@ fn canonicalize_gt_value(
         }
         QuestionType::Noul => {
             let raw_s = match &raw_val {
-                serde_json::Value::Bool(b) => return Ok(Some(serde_json::Value::Bool(*b))),
-                serde_json::Value::Number(n) => {
-                    if let Some(i) = n.as_i64() {
-                        match i {
-                            1 => return Ok(Some(serde_json::Value::Bool(true))),
-                            0 => return Ok(Some(serde_json::Value::Bool(false))),
-                            _ => bail!(
-                                "Invalid numeric noul target {i} for '{qid}' (expected 0 or 1)"
-                            ),
-                        }
-                    }
-                    n.to_string()
-                }
+                serde_json::Value::Bool(_) => return Ok(Some(raw_val)),
                 serde_json::Value::String(s) => s.trim().to_lowercase(),
+                serde_json::Value::Number(n) => n.to_string(),
                 other => bail!("Invalid noul target '{other}' for '{qid}'"),
             };
-            let mapped = vmap
-                .and_then(|m| m.get(&raw_s))
-                .map(|s| s.to_lowercase())
-                .unwrap_or(raw_s);
-            match mapped.as_str() {
-                "true" | "yes" | "1" | "t" | "y" => Ok(Some(serde_json::Value::Bool(true))),
-                "false" | "no" | "0" | "f" | "n" => Ok(Some(serde_json::Value::Bool(false))),
-                other => {
-                    if config.strict {
-                        bail!("Invalid boolean target '{other}' for noul question '{qid}'");
-                    }
-                    warnings.push(format!(
-                        "Question '{qid}': unrecognized boolean target '{other}'"
-                    ));
-                    Ok(Some(serde_json::Value::String(other.to_string())))
-                }
+            let mapped = vmap.and_then(|m| m.get(&raw_s));
+            if mapped.is_none()
+                && let Some(n) = raw_val.as_f64()
+                && n != 0.0
+                && n != 1.0
+            {
+                bail!("Invalid numeric noul target {n} for '{qid}' (expected 0 or 1)");
             }
+            let value = match mapped {
+                Some(m) => serde_json::Value::String(m.to_lowercase()),
+                None if raw_val.is_number() => raw_val,
+                None => serde_json::Value::String(raw_s),
+            };
+            if let Some(b) = parse_noul_ground_truth(&value) {
+                return Ok(Some(serde_json::Value::Bool(b)));
+            }
+            if config.strict {
+                bail!("Invalid boolean target {value} for noul question '{qid}'");
+            }
+            notes.add_bad_label(format!(
+                "Question '{qid}': unrecognized boolean target {value}"
+            ));
+            Ok(Some(value))
         }
     }
 }
@@ -1794,7 +1806,7 @@ fn canonicalize_record(
     source_uri: &str,
     config: &ImportConfig,
     hf_class_labels: &BTreeMap<String, Vec<String>>,
-    warnings: &mut Vec<String>,
+    notes: &mut LabelNotes,
 ) -> Result<Option<DataItem>> {
     let mut consumed_cols: HashSet<String> = HashSet::new();
 
@@ -1849,122 +1861,70 @@ fn canonicalize_record(
                 val,
                 config,
                 hf_class_labels,
-                warnings,
+                notes,
             )?
         {
             gt_map.insert(qid, canon);
         }
     }
 
-    // 2b. Existing `ground_truth` / `target` / `label` fields (if not already mapped as state/meta)
+    // 2b. The fields and columns that are labels by their name, unless the user gave them another use
     let state_or_meta = |col: &str| {
         config.text_col.as_deref() == Some(col)
             || config.state_cols.iter().any(|c| c == col)
             || config.meta_cols.iter().any(|c| c == col)
     };
-    let single_schema_qid = config
-        .schema
-        .as_ref()
-        .filter(|s| s.len() == 1)
-        .and_then(|s| s.keys().next().cloned());
+    let schema = config.schema.as_ref();
+    let beside_state =
+        config.text_col.is_some() || !config.state_cols.is_empty() || map.contains_key("state");
+    let taken = |col: &str| state_or_meta(col) || consumed_cols.contains(col);
+    let columns = label_columns(&map, schema, beside_state, taken, notes);
+    consumed_cols.extend(columns.iter().map(|(col, _)| col.clone()));
+    let mut convert = |qid: &str, col: &str, val: serde_json::Value| {
+        canonicalize_gt_value(qid, Some(col), val, config, hf_class_labels, notes)
+    };
+    let mut against = merge_labels(&mut gt_map, &map, &columns, schema, &mut convert)?;
 
-    for std_gt_col in ["ground_truth", "target", "label"] {
-        if state_or_meta(std_gt_col) || consumed_cols.contains(std_gt_col) {
-            continue;
-        }
-        let Some(val) = map.get(std_gt_col).cloned() else {
-            continue;
-        };
-        consumed_cols.insert(std_gt_col.to_string());
-        match val {
-            serde_json::Value::Object(obj) => {
-                for (k, v) in obj {
-                    let qid = match_schema_qid(&k, config.schema.as_ref());
-                    if gt_map.contains_key(&qid) {
-                        continue;
-                    }
-                    if let Some(canon) =
-                        canonicalize_gt_value(&qid, Some(&k), v, config, hf_class_labels, warnings)?
-                    {
-                        gt_map.insert(qid, canon);
-                    }
-                }
-            }
-            scalar_or_arr => {
-                let target_qid = single_schema_qid
-                    .clone()
-                    .unwrap_or_else(|| "default".to_string());
-                if !gt_map.contains_key(&target_qid)
-                    && let Some(canon) = canonicalize_gt_value(
-                        &target_qid,
-                        Some(std_gt_col),
-                        scalar_or_arr,
-                        config,
-                        hf_class_labels,
-                        warnings,
-                    )?
-                {
-                    gt_map.insert(target_qid, canon);
-                }
-            }
-        }
-    }
-
-    // 2c. Prefixed target columns (`gt_<qid>`, `label_<qid>`, `target_<qid>`) preserving `qid` case!
-    let all_keys: Vec<String> = map.keys().cloned().collect();
-    for key in all_keys {
-        if state_or_meta(&key) || consumed_cols.contains(&key) {
-            continue;
-        }
-        if let Some(raw_qid) = strip_gt_prefix_preserve_case(&key) {
-            consumed_cols.insert(key.clone());
-            let qid = match_schema_qid(raw_qid, config.schema.as_ref());
-            if !gt_map.contains_key(&qid)
-                && let Some(val) = map.get(&key).cloned()
-                && let Some(canon) =
-                    canonicalize_gt_value(&qid, Some(&key), val, config, hf_class_labels, warnings)?
+    // 2c. Columns that are called like a question, unless `--label-map` says which ones are labels
+    if config.label_map.is_empty() {
+        let mut bare: Vec<(String, Option<String>)> = Vec::new();
+        for col in map.keys() {
+            let reserved = ["state", "metadata", "evidence_units"].contains(&col.as_str());
+            if let Some(qid) = find_question(col, schema)
+                && !reserved
+                && !state_or_meta(col)
+                && !consumed_cols.contains(col)
+                // Beside `state` it cannot leak. If its question has an answer, it goes to `metadata`.
+                && !(beside_state && gt_map.contains_key(qid))
             {
-                gt_map.insert(qid, canon);
+                bare.push((col.clone(), Some(qid.to_string())));
             }
         }
-    }
+        consumed_cols.extend(bare.iter().map(|(col, _)| col.clone()));
+        against.extend(merge_labels(
+            &mut gt_map,
+            &map,
+            &bare,
+            schema,
+            &mut convert,
+        )?);
 
-    // 2d. Direct schema `qid` column fallback when `label_map` wasn't manually provided
-    if config.label_map.is_empty()
-        && let Some(questions) = &config.schema
-    {
-        for qid in questions.keys() {
-            if gt_map.contains_key(qid) || state_or_meta(qid) || consumed_cols.contains(qid) {
-                continue;
-            }
-            if let Some(matched_col) = map
-                .keys()
-                .find(|k| k.eq_ignore_ascii_case(qid) && !state_or_meta(k))
-                .cloned()
-            {
-                consumed_cols.insert(matched_col.clone());
-                if let Some(val) = map.get(&matched_col).cloned()
-                    && let Some(canon) = canonicalize_gt_value(
-                        qid,
-                        Some(&matched_col),
-                        val,
-                        config,
-                        hf_class_labels,
-                        warnings,
-                    )?
-                {
-                    gt_map.insert(qid.clone(), canon);
-                }
-            }
+        if config.strict && !against.is_empty() {
+            bail!(
+                "Item '{id}' has labels that disagree: {}",
+                against.join(", ")
+            );
         }
+        notes.add_conflict(&id, &against);
     }
 
     // 3. Resolve `metadata` (strictly kept out of model-visible `state`)
     let mut metadata: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-    if let Some(serde_json::Value::Object(existing_meta)) = map.remove("metadata") {
-        for (k, v) in existing_meta {
-            metadata.insert(k, v);
-        }
+    // `shift_remove` keeps the order of the other fields, which is the order the model reads.
+    if map.get("metadata").is_some_and(|m| m.is_object())
+        && let Some(serde_json::Value::Object(existing_meta)) = map.shift_remove("metadata")
+    {
+        metadata.extend(existing_meta);
     }
     for meta_col in &config.meta_cols {
         consumed_cols.insert(meta_col.clone());
@@ -2016,22 +1976,12 @@ fn canonicalize_record(
         }
         explicit_state
     } else {
-        let mut remaining: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-        for (k, v) in map {
-            if !consumed_cols.contains(&k) {
-                remaining.insert(k, v);
+        map.retain(|k, _| !consumed_cols.contains(k));
+        match map.get("text") {
+            Some(serde_json::Value::String(s)) if map.len() == 1 => {
+                serde_json::Value::String(s.clone())
             }
-        }
-        if remaining.len() == 1
-            && let Some(serde_json::Value::String(s)) = remaining.remove("text")
-        {
-            serde_json::Value::String(s)
-        } else {
-            let mut st_obj = serde_json::Map::new();
-            for (k, v) in remaining {
-                st_obj.insert(k, v);
-            }
-            serde_json::Value::Object(st_obj)
+            _ => serde_json::Value::Object(map),
         }
     };
 
@@ -2623,59 +2573,35 @@ impl DatasetSplitter {
             }
         }
 
-        let mut desired_stratum: Vec<Vec<f64>> = active_splits
-            .iter()
-            .map(|(_, r, _)| {
-                total_per_stratum
-                    .iter()
-                    .map(|&tot| *r * tot as f64)
-                    .collect()
-            })
-            .collect();
-
         let mut assigned_split: Vec<Option<usize>> = vec![None; groups.len()];
         let mut assigned_items = vec![0usize; num_splits];
         let mut assigned_stratum = vec![vec![0usize; num_strata]; num_splits];
 
-        // Iterative Rarest-Stratum-First Group Assignment
-        loop {
-            let mut rem_per_stratum = vec![0usize; num_strata];
-            for (g_idx, g) in groups.iter().enumerate() {
-                if assigned_split[g_idx].is_none() {
-                    for (&l, &c) in &g.counts {
-                        rem_per_stratum[l] += c;
-                    }
-                }
+        // Every labelled group with its rarest label. The largest clusters come first, while each
+        // split has room to make up for them, then the rarest labels, then the seeded hash order.
+        let mut order: Vec<(usize, usize)> = Vec::new();
+        for (gi, g) in groups.iter().enumerate() {
+            let labels = g.counts.keys().copied();
+            if let Some(rarest_l) = labels.min_by_key(|&l| (total_per_stratum[l], l)) {
+                order.push((gi, rarest_l));
             }
-            let Some((rarest_l, _)) = rem_per_stratum
-                .iter()
-                .copied()
-                .enumerate()
-                .filter(|&(_, rem)| rem > 0)
-                .min_by_key(|&(l, rem)| (rem, total_per_stratum[l], l))
-            else {
-                break;
-            };
-
-            let mut cand_groups: Vec<usize> = (0..groups.len())
-                .filter(|&gi| {
-                    assigned_split[gi].is_none() && groups[gi].counts.contains_key(&rarest_l)
-                })
-                .collect();
-            // Pack larger duplicate clusters first; tie-break by seeded hash
-            cand_groups.sort_by_key(|&gi| {
-                (
-                    std::cmp::Reverse(groups[gi].member_indices.len()),
-                    groups[gi].det_hash,
-                )
-            });
-
-            for gi in cand_groups {
-                if assigned_split[gi].is_some() {
-                    continue;
-                }
+        }
+        order.sort_by_key(|&(gi, l)| {
+            let size = groups[gi].member_indices.len();
+            (std::cmp::Reverse(size), total_per_stratum[l], l)
+        });
+        // The first pass places every group. The others take each one out and put it where it fits
+        // best among all the rest, which evens out what the large clusters left behind.
+        for _ in 0..3 {
+            for &(gi, rarest_l) in &order {
                 let g = &groups[gi];
                 let w = g.member_indices.len();
+                if let Some(s) = assigned_split[gi].take() {
+                    assigned_items[s] -= w;
+                    for (&l, &c) in &g.counts {
+                        assigned_stratum[s][l] -= c;
+                    }
+                }
 
                 // Rare-class train-first floor: never allow a class to land in eval with 0 in train!
                 let chosen_s = if assigned_stratum[train_split_idx][rarest_l] == 0 {
@@ -2685,27 +2611,26 @@ impl DatasetSplitter {
                 {
                     test_split_idx
                 } else {
+                    // The split where the group adds the least to the chi-square error,
+                    // `sum((got - want)^2 / want)` over its labels and its items. A plain sum of what a
+                    // split still wants lets train win on the other questions' labels long after it has
+                    // its share of this one. The square keeps a large cluster out of a small split.
+                    let growth = |s: usize| -> f64 {
+                        let grow = |add: usize, missing: f64, want: f64| {
+                            add as f64 * (add as f64 - 2.0 * missing) / want
+                        };
+                        let labels = g.counts.iter().map(|(&l, &c)| {
+                            let want = active_splits[s].1 * total_per_stratum[l] as f64;
+                            grow(c, want - assigned_stratum[s][l] as f64, want)
+                        });
+                        let missing = desired_items[s] - assigned_items[s] as f64;
+                        labels.sum::<f64>() + grow(w, missing, desired_items[s])
+                    };
                     (0..num_splits)
-                        .max_by(|&sa, &sb| {
-                            let score_split = |s: usize| -> f64 {
-                                let stratum_gain: f64 = g
-                                    .counts
-                                    .iter()
-                                    .map(|(&l, &c)| {
-                                        let denom = total_per_stratum[l].max(1) as f64;
-                                        (desired_stratum[s][l] / denom) * (c as f64)
-                                    })
-                                    .sum();
-                                let cap = desired_items[s].max(1.0);
-                                let overflow = ((assigned_items[s] + w) as f64 - desired_items[s])
-                                    .max(0.0)
-                                    / cap;
-                                let size_pull = (desired_items[s] - assigned_items[s] as f64) / cap;
-                                stratum_gain - 0.80 * overflow + 1e-3 * size_pull
-                            };
-                            score_split(sa)
-                                .total_cmp(&score_split(sb))
-                                .then_with(|| active_splits[sb].2.cmp(&active_splits[sa].2))
+                        .min_by(|&sa, &sb| {
+                            growth(sa)
+                                .total_cmp(&growth(sb))
+                                .then_with(|| active_splits[sa].2.cmp(&active_splits[sb].2))
                         })
                         .unwrap_or(train_split_idx)
                 };
@@ -2713,7 +2638,6 @@ impl DatasetSplitter {
                 assigned_split[gi] = Some(chosen_s);
                 assigned_items[chosen_s] += w;
                 for (&l, &c) in &g.counts {
-                    desired_stratum[chosen_s][l] -= c as f64;
                     assigned_stratum[chosen_s][l] += c;
                 }
             }
@@ -2810,8 +2734,9 @@ impl DatasetSplitter {
 
         let per_question_support = compute_per_question_support(&split_items_map, questions);
         let schema_digest = compute_schema_hash(questions);
+        // `chi2` names the way groups are assigned: change it when the same seed gives other files.
         let split_id_seed = format!(
-            "{source_item_set_digest}|{schema_digest}|{}|{:?}",
+            "{source_item_set_digest}|{schema_digest}|{}|{:?}|chi2",
             config.seed, ratios
         );
         let split_id = format!("sp_{}", &sha256_hex(split_id_seed.as_bytes())[..12]);
@@ -2959,17 +2884,7 @@ fn extract_canonical_labels_from_value(
             .map(|n| vec![format!("{}", n.round() as i64)])
             .unwrap_or_default(),
         Some(QuestionType::Noul) => {
-            let b = val
-                .as_bool()
-                .or_else(|| {
-                    val.as_str()
-                        .and_then(|s| match s.trim().to_lowercase().as_str() {
-                            "true" | "1" | "yes" => Some(true),
-                            "false" | "0" | "no" => Some(false),
-                            _ => None,
-                        })
-                })
-                .or_else(|| val.as_i64().map(|i| i != 0));
+            let b = parse_noul_ground_truth(val);
             b.map(|v| vec![v.to_string()]).unwrap_or_default()
         }
         None => match val {
@@ -3391,15 +3306,7 @@ impl DatasetVerifier {
                             }
                         }
                         QuestionType::Noul => {
-                            let b = tv.as_bool().or_else(|| {
-                                tv.as_str()
-                                    .and_then(|s| match s.trim().to_lowercase().as_str() {
-                                        "true" | "1" => Some(true),
-                                        "false" | "0" => Some(false),
-                                        _ => None,
-                                    })
-                            });
-                            if let Some(bv) = b {
+                            if let Some(bv) = parse_noul_ground_truth(tv) {
                                 Some(bv.to_string())
                             } else {
                                 if malformed_samples.len() < 5 {
@@ -3974,6 +3881,7 @@ fn audit_structured_state_leakage(
 ) {
     let all_items: Vec<&DataItem> = splits.values().flat_map(|v| v.iter()).collect();
     let mut suspect_key_hits: BTreeSet<String> = BTreeSet::new();
+    let mut label_like_keys: BTreeSet<String> = BTreeSet::new();
     let mut field_values: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
 
     for (idx, item) in all_items.iter().enumerate() {
@@ -3981,14 +3889,14 @@ fn audit_structured_state_leakage(
             continue;
         };
         for (k, v) in obj {
-            let k_low = k.to_ascii_lowercase();
-            if k_low == "label"
-                || k_low == "target"
-                || k_low == "ground_truth"
-                || strip_gt_prefix_preserve_case(k).is_some()
-                || questions.keys().any(|qid| qid.eq_ignore_ascii_case(k))
-            {
-                suspect_key_hits.insert(k.clone());
+            match classify_column(k, Some(questions)) {
+                Column::Input if find_question(k, Some(questions)).is_none() => {}
+                Column::Input | Column::LabelField | Column::LabelOf(_) => {
+                    suspect_key_hits.insert(k.clone());
+                }
+                Column::MaybeLabelOf(_) => {
+                    label_like_keys.insert(k.clone());
+                }
             }
             if let Some(s) = value_to_id_string(v) {
                 field_values.entry(k.clone()).or_default().push((idx, s));
@@ -4007,6 +3915,21 @@ fn audit_structured_state_leakage(
             ),
             remediation: Some(
                 "Re-import with explicit `--text-col` / `--state-cols` or `--label-map` so labels do not leak into `state`".into(),
+            ),
+            sample_ids: vec![],
+        });
+    }
+
+    if !label_like_keys.is_empty() {
+        findings.push(PreflightFinding {
+            stage: "feature_leakage".into(),
+            code: "LABEL_LIKE_KEY_IN_STATE".into(),
+            severity: CheckSeverity::Warn,
+            message: format!(
+                "Model-visible `state` contains keys that may be labels of an unknown question: {label_like_keys:?}"
+            ),
+            remediation: Some(
+                "Nothing to do if they are inputs. If one is a label, re-import with `--label-map <question>=<column>`".into(),
             ),
             sample_ids: vec![],
         });

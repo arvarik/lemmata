@@ -1,8 +1,10 @@
 use anyhow::{Result, bail};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::file::FileSource;
 use super::traits::{DataItem, DataSource};
+use crate::model::Question;
 
 /// Ingests data from an entire directory (e.g. the gitignored `data/` folder).
 pub struct DirectorySource {
@@ -58,14 +60,8 @@ impl DirectorySource {
             }
         }
     }
-}
 
-impl DataSource for DirectorySource {
-    fn name(&self) -> &str {
-        "DirectorySource"
-    }
-
-    fn read_items(&self) -> Result<Vec<DataItem>> {
+    fn read(&self, questions: Option<&BTreeMap<String, Question>>) -> Result<Vec<DataItem>> {
         let dir = &self.dir_path;
         if !dir.exists() {
             bail!("Directory does not exist: {}", dir.display());
@@ -92,7 +88,7 @@ impl DataSource for DirectorySource {
                 .unwrap_or(false);
 
             if matches_ext {
-                match FileSource::parse_file(&path) {
+                match FileSource::parse_file_for(&path, questions) {
                     Ok(items) => {
                         file_count += 1;
                         all_items.extend(items);
@@ -113,5 +109,19 @@ impl DataSource for DirectorySource {
         }
 
         Ok(all_items)
+    }
+}
+
+impl DataSource for DirectorySource {
+    fn name(&self) -> &str {
+        "DirectorySource"
+    }
+
+    fn read_items(&self) -> Result<Vec<DataItem>> {
+        self.read(None)
+    }
+
+    fn read_items_for(&self, questions: &BTreeMap<String, Question>) -> Result<Vec<DataItem>> {
+        self.read(Some(questions))
     }
 }

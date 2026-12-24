@@ -1,7 +1,10 @@
 use anyhow::Result;
+use std::collections::BTreeMap;
 use std::io::{self, BufRead};
 
+use super::file::{FileSource, LabelNotes};
 use super::traits::{DataItem, DataSource};
+use crate::model::Question;
 
 /// Ingests data streamed from standard input.
 pub struct StdinSource;
@@ -18,37 +21,42 @@ impl Default for StdinSource {
     }
 }
 
+/// One item per line: a JSON record, or else plain text.
+fn read_lines(
+    lines: impl BufRead,
+    questions: Option<&BTreeMap<String, Question>>,
+) -> Result<Vec<DataItem>> {
+    let mut items = Vec::new();
+    let mut notes = LabelNotes::default();
+    for (idx, line) in lines.lines().enumerate() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let value = serde_json::from_str(trimmed)
+            .unwrap_or_else(|_| serde_json::json!({ "text": trimmed }));
+        let id = format!("stdin:{idx}");
+        items.push(FileSource::json_value_to_item(
+            id, value, "stdin", questions, &mut notes,
+        ));
+    }
+    for warning in notes.warnings("stdin") {
+        eprintln!("⚠️  {warning}");
+    }
+    Ok(items)
+}
+
 impl DataSource for StdinSource {
     fn name(&self) -> &str {
         "StdinSource"
     }
 
     fn read_items(&self) -> Result<Vec<DataItem>> {
-        let stdin = io::stdin();
-        let handle = stdin.lock();
-        let mut items = Vec::new();
+        read_lines(io::stdin().lock(), None)
+    }
 
-        for (idx, line) in handle.lines().enumerate() {
-            let line = line?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            let item = if let Ok(parsed_item) = serde_json::from_str::<DataItem>(trimmed) {
-                parsed_item
-            } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                super::file::FileSource::json_value_to_item(format!("stdin:{idx}"), val, "stdin")
-            } else {
-                DataItem::new(
-                    format!("stdin:{idx}"),
-                    serde_json::json!({ "text": trimmed }),
-                    "stdin",
-                )
-            };
-            items.push(item);
-        }
-
-        Ok(items)
+    fn read_items_for(&self, questions: &BTreeMap<String, Question>) -> Result<Vec<DataItem>> {
+        read_lines(io::stdin().lock(), Some(questions))
     }
 }

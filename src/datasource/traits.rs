@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use crate::model::Question;
+
 /// Convert a `DataItem` state payload into model-visible text, unwrapping single-key `{"text": s}`
 /// objects cleanly while serializing multi-field structured JSON payloads deterministically.
 pub fn state_to_text(state: &serde_json::Value) -> Cow<'_, str> {
@@ -114,6 +116,13 @@ pub trait DataSource: Send + Sync {
 
     /// Ingest and return all data items.
     fn read_items(&self) -> Result<Vec<DataItem>>;
+
+    /// [`Self::read_items`] for items that will answer `questions`. Use it whenever the schema is
+    /// known: only the question ids tell a label (`target_dept`) from an input (`target_audience`).
+    /// A source that wraps another one must pass `questions` on.
+    fn read_items_for(&self, _questions: &BTreeMap<String, Question>) -> Result<Vec<DataItem>> {
+        self.read_items()
+    }
 }
 
 /// In-memory data source for unit tests, synthetic benchmarks, or embedded calls.
