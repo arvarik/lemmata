@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Mutex, OnceLock};
@@ -927,7 +927,13 @@ impl LayaClassifier {
             static SAME_MODEL: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
             let key = format!("{expected_fp}|{spec:?}");
             if !SAME_MODEL.lock().is_ok_and(|seen| seen.contains(&key)) {
-                if spec.is_recorded_as(expected_fp).is_ok_and(|same| !same) {
+                let same = spec.is_recorded_as(expected_fp).with_context(|| {
+                    format!(
+                        "Cannot tell whether the probe for '{}' was fitted on {ckpt}",
+                        probe.question_id
+                    )
+                })?;
+                if !same {
                     bail!(
                         "The probe for '{}' was fitted on weights/adapter fingerprint {}, which differs from the active model ({}). Refit the probe with `lemmata probe fit`.",
                         probe.question_id,
@@ -2283,5 +2289,36 @@ mod tests {
             crate::model::ChunkStrategy::SlidingWindow
         );
         assert!(cfg.multi_label);
+    }
+
+    // It answered when nothing could tell whether the probe was fitted on this model.
+    #[test]
+    fn a_probe_is_refused_for_a_model_without_a_fingerprint() {
+        let dir = std::env::temp_dir().join(format!("lemmata-no-hash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.safetensors"), "not safetensors").unwrap();
+        let probe = serde_json::from_value(serde_json::json!({
+            "kind": "test", "checkpoint": Checkpoint::English, "question_id": "q",
+            "qtype": QuestionType::Noul, "labels": ["false", "true"], "mean": [], "std": [],
+            "weights": [], "bias": [], "l2": 1.0, "train_samples": 1, "validation_accuracy": 1.0,
+            "model_fingerprint": "v2:00",
+        }))
+        .unwrap();
+        let q = Question::new_noul("Is it urgent?");
+        let clf = LayaClassifier::new(ClassifierConfig::with_model_spec(
+            &crate::model::ModelSpec {
+                family: Checkpoint::English,
+                model_dir: Some(dir.clone()),
+                adapter_dir: None,
+            },
+        ));
+        let ctx = ("text", Checkpoint::English, true, dir.as_path());
+        let answer = clf.probe_scores(&probe, &q, ctx, None, &mut None);
+        std::fs::remove_dir_all(&dir).ok();
+        let err = format!("{:#}", answer.map(|_| ()).unwrap_err());
+        assert!(
+            err.contains("Cannot tell whether the probe for 'q'"),
+            "{err}"
+        );
     }
 }
