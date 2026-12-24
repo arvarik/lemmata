@@ -163,38 +163,44 @@ pub fn winning_probability(answer: &DecisionAnswer) -> f64 {
     }
 }
 
-/// Parse boolean / numeric / string ground-truth values for `Noul` questions consistently.
+/// Parse a `Noul` label: a boolean, `true`/`false`, `yes`/`no`, `t`/`f`, or `y`/`n` in any case, or
+/// the number 1 or 0. The number can be a float or text, since a CSV column holds `1.0`. Any other
+/// value, such as a soft label of 0.2, says neither yes nor no.
 pub fn parse_noul_ground_truth(val: &serde_json::Value) -> Option<bool> {
     if let Some(b) = val.as_bool() {
         return Some(b);
     }
-    if let Some(s) = val.as_str() {
-        let trimmed = s.trim();
-        if trimmed.eq_ignore_ascii_case("true")
-            || trimmed.eq_ignore_ascii_case("yes")
-            || trimmed.eq_ignore_ascii_case("t")
-            || trimmed == "1"
-        {
-            return Some(true);
+    let word = val.as_str().map(|s| s.trim().to_ascii_lowercase());
+    match word.as_deref() {
+        Some("true" | "yes" | "t" | "y") => return Some(true),
+        Some("false" | "no" | "f" | "n") => return Some(false),
+        _ => {}
+    }
+    match parse_score_ground_truth(val)? {
+        1.0 => Some(true),
+        0.0 => Some(false),
+        _ => None,
+    }
+}
+
+/// Parse a `Score` label: a finite number, or text that holds one.
+pub fn parse_score_ground_truth(val: &serde_json::Value) -> Option<f64> {
+    val.as_f64()
+        .or_else(|| val.as_str()?.trim().parse().ok())
+        .filter(|n: &f64| n.is_finite())
+}
+
+/// Whether `val` is a label for a question of this type. A null, an empty CSV cell, or a soft yes/no
+/// label is not: the question is unlabelled, and scoring must leave it out rather than read it as
+/// `false`, 0, or a wrong answer.
+pub fn is_ground_truth_for(qtype: QuestionType, val: &serde_json::Value) -> bool {
+    match qtype {
+        QuestionType::Choice => {
+            val.is_array() || val.as_str().is_some_and(|s| !s.trim().is_empty())
         }
-        if trimmed.eq_ignore_ascii_case("false")
-            || trimmed.eq_ignore_ascii_case("no")
-            || trimmed.eq_ignore_ascii_case("f")
-            || trimmed == "0"
-        {
-            return Some(false);
-        }
+        QuestionType::Score => parse_score_ground_truth(val).is_some(),
+        QuestionType::Noul => parse_noul_ground_truth(val).is_some(),
     }
-    if let Some(n) = val.as_i64() {
-        return Some(n != 0);
-    }
-    if let Some(n) = val.as_u64() {
-        return Some(n != 0);
-    }
-    if let Some(n) = val.as_f64() {
-        return Some(n != 0.0);
-    }
-    None
 }
 
 /// Extract normalized, sorted, deduplicated lowercase label strings when `val` is a JSON array.
@@ -212,6 +218,18 @@ pub fn extract_multi_label_targets(val: &serde_json::Value) -> Option<Vec<String
     out.sort();
     out.dedup();
     Some(out)
+}
+
+/// The labels that a `Choice` answer selects, in the form of [`extract_multi_label_targets`], so an
+/// exact match is `==`.
+pub fn predicted_label_set(ans: &DecisionAnswer) -> Vec<String> {
+    let mut out: Vec<String> = match (&ans.selected_labels, &ans.choice) {
+        (Some(selected), _) => selected.iter().map(|s| s.trim().to_lowercase()).collect(),
+        (None, choice) => choice.iter().map(|c| c.trim().to_lowercase()).collect(),
+    };
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Resolves the ground-truth value for a specific question from the item's ground-truth map.
@@ -254,19 +272,7 @@ pub fn resolve_ground_truth_for_question<'a>(
                 _ => None,
             }
         }
-        QuestionType::Score => {
-            if default_val.is_number() {
-                Some(default_val)
-            } else if let Some(s) = default_val.as_str() {
-                if s.parse::<f64>().is_ok() {
-                    Some(default_val)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
+        QuestionType::Score => parse_score_ground_truth(default_val).map(|_| default_val),
         QuestionType::Noul => parse_noul_ground_truth(default_val).map(|_| default_val),
     }
 }

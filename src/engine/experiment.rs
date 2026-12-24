@@ -206,27 +206,14 @@ impl ExperimentRunner {
                                 if let Some(target_set) =
                                     super::metrics::extract_multi_label_targets(tv)
                                 {
-                                    let mut pred_set: Vec<String> =
-                                        if let Some(sel) = &ans.selected_labels {
-                                            sel.iter().map(|s| s.trim().to_lowercase()).collect()
-                                        } else if let Some(c) = &ans.choice {
-                                            vec![c.trim().to_lowercase()]
-                                        } else {
-                                            Vec::new()
-                                        };
-                                    pred_set.sort();
-                                    pred_set.dedup();
-                                    pred_set == target_set
+                                    super::metrics::predicted_label_set(ans) == target_set
                                 } else {
                                     tv.as_str()
-                                        .is_some_and(|s| pred_str.eq_ignore_ascii_case(s))
+                                        .is_some_and(|s| pred_str.eq_ignore_ascii_case(s.trim()))
                                 }
                             }
                             crate::model::QuestionType::Score => {
-                                let target_num = tv
-                                    .as_f64()
-                                    .or_else(|| tv.as_str().and_then(|s| s.parse::<f64>().ok()));
-                                target_num
+                                super::metrics::parse_score_ground_truth(tv)
                                     .zip(ans.score)
                                     .is_some_and(|(t, s)| (s - t).abs() < 0.5)
                             }

@@ -1,11 +1,14 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use comfy_table::{Cell, Color, Table};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use super::classifier::LayaClassifier;
+use super::metrics::{
+    parse_noul_ground_truth, parse_score_ground_truth, resolve_ground_truth_for_question,
+};
 use crate::datasource::DataItem;
-use crate::model::Question;
+use crate::model::{Question, QuestionType};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConformalReport {
@@ -59,7 +62,10 @@ impl ConformalEngine {
         let mut predictions_cache = Vec::with_capacity(items.len());
 
         for (item, (_, res)) in items.iter().zip(batch_results.iter()) {
-            let ans = &res.answers[qid];
+            let ans = res
+                .answers
+                .get(qid)
+                .with_context(|| format!("The model returned no answer to question '{qid}'"))?;
 
             let prob_sum: f64 = ans.probabilities.values().copied().sum();
             let norm_denom = if prob_sum > 1e-12 { prob_sum } else { 1.0 };
@@ -70,18 +76,21 @@ impl ConformalEngine {
                 .collect();
             sorted_probs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-            let gt_label = super::metrics::resolve_ground_truth_for_question(
-                item.ground_truth.as_ref(),
-                qid,
-                question,
-                1,
-            )
-            .and_then(|v| match v {
-                serde_json::Value::String(s) => Some(s.clone()),
-                serde_json::Value::Bool(b) => Some(b.to_string()),
-                serde_json::Value::Number(n) => Some(n.to_string()),
-                _ => None,
-            });
+            let gt_label =
+                resolve_ground_truth_for_question(item.ground_truth.as_ref(), qid, question, 1)
+                    .and_then(|v| match (question.qtype, v) {
+                        // The options of these are named `true`, `false`, and `0`, `1`, ...
+                        (QuestionType::Noul, _) => {
+                            parse_noul_ground_truth(v).map(|b| b.to_string())
+                        }
+                        (QuestionType::Score, _) => {
+                            parse_score_ground_truth(v).map(|n| (n.round() as i64).to_string())
+                        }
+                        (_, serde_json::Value::String(s)) => Some(s.trim().to_string()),
+                        (_, serde_json::Value::Bool(b)) => Some(b.to_string()),
+                        (_, serde_json::Value::Number(n)) => Some(n.to_string()),
+                        _ => None,
+                    });
 
             let label_matches = |lbl: &str, target: &str| -> bool {
                 lbl.eq_ignore_ascii_case(target)

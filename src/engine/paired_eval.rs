@@ -24,7 +24,9 @@ use crate::engine::dataset::{
     DatasetManifest, DeterministicRng, TrainedInputsFilter, compute_item_set_digest,
     compute_state_merkle_sha256, file_sha256_hex,
 };
-use crate::engine::metrics::resolve_ground_truth_for_question;
+use crate::engine::metrics::{
+    parse_noul_ground_truth, parse_score_ground_truth, resolve_ground_truth_for_question,
+};
 use crate::engine::probe::choice_labels;
 use crate::engine::slicing::{SliceBy, extract_item_slice};
 use crate::model::{DecisionAnswer, DecisionResult, ModelSpec, Question, QuestionType};
@@ -99,6 +101,9 @@ impl ExperimentParticipant {
     }
 }
 
+/// Default of `PairedExperimentConfig::min_promote_units`.
+pub const MIN_PROMOTE_UNITS: usize = 20;
+
 /// Configuration for `PairedExperimentRunner`.
 #[derive(Debug, Clone)]
 pub struct PairedExperimentConfig {
@@ -119,6 +124,12 @@ pub struct PairedExperimentConfig {
     /// Override hard failure when train/val/cal leakage is detected in `test_items`.
     pub allow_leakage: bool,
     pub top_regressions: usize,
+    /// Fewest labelled units a promotion can rest on (default `20`). A unit is a leakage group when
+    /// the test split has them, else an item. With fewer, the verdict is `INCONCLUSIVE`, or
+    /// `REGRESSED` when an exact test shows a regression.
+    pub min_promote_units: usize,
+    /// Let a lower NLL promote a candidate whose answers are no better (default `false`).
+    pub allow_calibration_only_promote: bool,
 }
 
 impl Default for PairedExperimentConfig {
@@ -137,6 +148,8 @@ impl Default for PairedExperimentConfig {
             timing_iterations: 1,
             allow_leakage: false,
             top_regressions: 5,
+            min_promote_units: MIN_PROMOTE_UNITS,
+            allow_calibration_only_promote: false,
         }
     }
 }
@@ -1118,6 +1131,9 @@ pub struct PairedComparisonSummary {
     pub regime: String,
     pub total_items: usize,
     pub total_groups: usize,
+    /// Units (leakage groups, else items) with a labelled decision: the sample size of the verdict.
+    #[serde(default)]
+    pub evaluated_units: usize,
     pub total_decisions: usize,
     pub accuracy: MetricDeltaCi,
     pub nll: MetricDeltaCi,
@@ -1149,6 +1165,30 @@ pub struct PairedComparisonSummary {
     pub base_fitted_temperatures: BTreeMap<String, f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub candidate_fitted_temperatures: BTreeMap<String, f64>,
+}
+
+impl PairedComparisonSummary {
+    fn unit_name(&self) -> &'static str {
+        if self.total_groups < self.total_items {
+            "leakage groups"
+        } else {
+            "items"
+        }
+    }
+
+    /// Why the flip matrix's p-values are not the verdict's, when units hold several decisions.
+    fn flip_matrix_note(&self) -> Option<String> {
+        (1..self.total_decisions)
+            .contains(&self.evaluated_units)
+            .then(|| {
+                format!(
+                    "These p-values count all {} decisions as independent. The verdict tests the {} {} they come from.",
+                    self.total_decisions,
+                    self.evaluated_units,
+                    self.unit_name()
+                )
+            })
+    }
 }
 
 /// Paired ABBA timing and throughput summary.
@@ -1622,6 +1662,9 @@ impl PairedExperimentRunner {
             mc.p_exact,
             mc.haldane_anscombe_or
         ));
+        if let Some(note) = p.flip_matrix_note() {
+            out.push_str(&format!("   {note}\n"));
+        }
 
         for (qid, qr) in &p.questions {
             out.push_str(&format!(
@@ -1768,6 +1811,9 @@ impl PairedExperimentRunner {
         if let Some(mf1) = &p.macro_f1 {
             add_md_row(&mut md, "Macro-F1", mf1, false);
         }
+        if let Some(mlf1) = &p.multi_label_f1 {
+            add_md_row(&mut md, "Multi-Label Micro-F1", mlf1, false);
+        }
         add_md_row(&mut md, "NLL (Log-Softmax)", &p.nll, false);
         add_md_row(&mut md, "Top-Label ECE", &p.ece, false);
         add_md_row(&mut md, "Adaptive ECE (ACE)", &p.ace, false);
@@ -1789,6 +1835,9 @@ impl PairedExperimentRunner {
             mc.p_exact,
             mc.haldane_anscombe_or
         ));
+        if let Some(note) = p.flip_matrix_note() {
+            md.push_str(&format!("- {note}\n"));
+        }
 
         for (qid, qr) in &p.questions {
             md.push_str(&format!(
@@ -2040,7 +2089,10 @@ fn fit_posthoc_on_cal(
             let Some(ans) = dec.answers.get(qid) else {
                 continue;
             };
-            if orig_cfg.multi_label && q.qtype == QuestionType::Choice {
+            // A probed question is served at its probe's temperature, never at its bucket's.
+            if (orig_cfg.multi_label && q.qtype == QuestionType::Choice)
+                || probe_temperature(orig_cfg, qid).is_some()
+            {
                 continue;
             }
             let raw_logits = extract_raw_logits_from_answer(ans, q);
@@ -2300,36 +2352,25 @@ fn resolve_discrete_target_index(
 ) -> Option<usize> {
     match q.qtype {
         QuestionType::Choice => {
-            let s = tv.as_str()?;
+            let s = tv.as_str()?.trim();
             let keys = choice_labels(q);
             keys.iter().position(|k| k.eq_ignore_ascii_case(s))
         }
         QuestionType::Score => {
-            let v = tv
-                .as_f64()
-                .or_else(|| tv.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
-            let idx = v.round() as isize;
+            let idx = parse_score_ground_truth(tv)?.round() as isize;
             if idx < 0 || idx as usize >= num_opts {
                 None
             } else {
                 Some(idx as usize)
             }
         }
-        QuestionType::Noul => {
-            let b = tv
-                .as_bool()
-                .or_else(|| {
-                    tv.as_str()
-                        .and_then(|s| match s.trim().to_lowercase().as_str() {
-                            "true" | "1" => Some(true),
-                            "false" | "0" => Some(false),
-                            _ => None,
-                        })
-                })
-                .or_else(|| tv.as_i64().map(|n| n != 0))?;
-            Some(usize::from(b))
-        }
+        QuestionType::Noul => parse_noul_ground_truth(tv).map(usize::from),
     }
+}
+
+/// The temperature of the probe that answers `qid`, if one does.
+fn probe_temperature(cfg: &ClassifierConfig, qid: &str) -> Option<f64> {
+    Some(cfg.probe.as_ref()?.probes.get(qid)?.temperature)
 }
 
 fn resolve_effective_temperature(
@@ -2337,9 +2378,6 @@ fn resolve_effective_temperature(
     bucket_key: &str,
     qtype: QuestionType,
 ) -> f64 {
-    if cfg.probe.is_some() {
-        return 1.0;
-    }
     let has_explicit = (cfg.temperature - 1.0).abs() > 1e-6;
     if let Some(&bt) = cfg.temperature_by_options.get(bucket_key) {
         let is_default = cfg
@@ -2386,7 +2424,8 @@ fn score_single_decision(
     let raw_logits = extract_raw_logits_from_answer(ans, q);
     let k = raw_logits.len().max(2);
     let bkey = cls_helper.get_temperature_bucket(q.qtype, k);
-    let temp = resolve_effective_temperature(cfg, &bkey, q.qtype);
+    let temp = probe_temperature(cfg, qid)
+        .unwrap_or_else(|| resolve_effective_temperature(cfg, &bkey, q.qtype));
 
     match q.qtype {
         QuestionType::Choice => {
@@ -2401,14 +2440,14 @@ fn score_single_decision(
                         for elem in arr {
                             if let Some(s) = elem.as_str()
                                 && let Some(pos) =
-                                    keys.iter().position(|k| k.eq_ignore_ascii_case(s))
+                                    keys.iter().position(|k| k.eq_ignore_ascii_case(s.trim()))
                             {
                                 truth_set.insert(pos, true);
                             }
                         }
                     }
                     serde_json::Value::String(s) => {
-                        let pos = keys.iter().position(|k| k.eq_ignore_ascii_case(s))?;
+                        let pos = keys.iter().position(|k| k.eq_ignore_ascii_case(s.trim()))?;
                         truth_set.insert(pos, true);
                     }
                     _ => return None,
@@ -2532,9 +2571,7 @@ fn score_single_decision(
             }
         }
         QuestionType::Score => {
-            let target_num = tv
-                .as_f64()
-                .or_else(|| tv.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
+            let target_num = parse_score_ground_truth(tv)?;
             let num_levels = raw_logits.len();
             let target_idx =
                 (target_num.round() as isize).clamp(0, num_levels as isize - 1) as usize;
@@ -2592,17 +2629,7 @@ fn score_single_decision(
             })
         }
         QuestionType::Noul => {
-            let target_bool = tv
-                .as_bool()
-                .or_else(|| {
-                    tv.as_str()
-                        .and_then(|s| match s.trim().to_lowercase().as_str() {
-                            "true" | "1" => Some(true),
-                            "false" | "0" => Some(false),
-                            _ => None,
-                        })
-                })
-                .or_else(|| tv.as_i64().map(|n| n != 0))?;
+            let target_bool = parse_noul_ground_truth(tv)?;
 
             let (probs, log_probs) = softmax_and_log_softmax(&raw_logits, temp);
             let raw_p_true = probs.get(1).copied().unwrap_or(0.5);
@@ -3778,6 +3805,7 @@ fn evaluate_paired_decisions(
         regime: regime.to_string(),
         total_items: test_items.len(),
         total_groups: num_units,
+        evaluated_units: unit_records.iter().filter(|r| !r.is_empty()).count(),
         total_decisions: records.len(),
         accuracy,
         nll,
@@ -4042,133 +4070,190 @@ fn resolve_slice_with_metadata(item: &DataItem, mode: &SliceBy) -> String {
     extract_item_slice(item, mode)
 }
 
+/// A metric that the verdict tests. Its p-value comes from a test over whole units, and is
+/// Holm-adjusted over all the metrics tested.
+struct TestedMetric<'a> {
+    name: &'static str,
+    m: &'a MetricDeltaCi,
+    p: f64,
+}
+
+impl TestedMetric<'_> {
+    /// The change and its confidence interval `(delta, low, high)`, positive when the candidate is
+    /// better.
+    fn gain(&self) -> (f64, f64, f64) {
+        let m = self.m;
+        if m.higher_is_better {
+            (m.delta, m.ci_low, m.ci_high)
+        } else {
+            (-m.delta, -m.ci_high, -m.ci_low)
+        }
+    }
+
+    fn describe(&self) -> String {
+        let m = self.m;
+        format!(
+            "{} {:.4} -> {:.4} ({:+.4}, CI [{:+.4}, {:+.4}], Holm-adjusted p = {:.4})",
+            self.name, m.base, m.candidate, m.delta, m.ci_low, m.ci_high, self.p
+        )
+    }
+}
+
+/// The metrics that decide the verdict: NLL first, then those that say whether the answers got
+/// better. The decisions of one item are correlated, and so are the items of one leakage group. A
+/// test that counts them as independent finds significance in noise, so each test here moves whole
+/// units.
+fn tested_metrics(s: &PairedComparisonSummary) -> Vec<TestedMetric<'_>> {
+    // With one decision per unit, McNemar's test is a test over units, and an exact one.
+    let accuracy_p = if s.total_decisions == s.evaluated_units {
+        s.overall_mcnemar.p_mid
+    } else {
+        s.accuracy.p_perm
+    };
+    let mut tested = vec![
+        ("NLL", &s.nll, s.nll.p_perm),
+        ("Accuracy", &s.accuracy, accuracy_p),
+    ];
+    let optional = [
+        ("Macro-F1", &s.macro_f1),
+        ("Multi-Label Micro-F1", &s.multi_label_f1),
+        ("Score MAE", &s.score_mae),
+    ];
+    tested.extend(
+        optional
+            .into_iter()
+            .filter_map(|(name, m)| m.as_ref().map(|m| (name, m, m.p_perm))),
+    );
+    let raw: Vec<f64> = tested.iter().map(|t| t.2).collect();
+    tested
+        .into_iter()
+        .zip(holm_bonferroni(&raw))
+        .map(|((name, m, _), p)| TestedMetric { name, m, p })
+        .collect()
+}
+
 fn determine_verdict(
     config: &PairedExperimentConfig,
     raw: Option<&PairedComparisonSummary>,
     cal: Option<&PairedComparisonSummary>,
     primary: &PairedComparisonSummary,
 ) -> (ExperimentVerdict, Vec<String>) {
-    let sig = config.alpha;
-    let mut reasons = Vec::new();
+    let alpha = config.alpha;
+    let tested = tested_metrics(primary);
+    let (nll, quality) = (&tested[0], &tested[1..]);
+    let (units, unit_name) = (primary.evaluated_units, primary.unit_name());
+    let powered = units >= config.min_promote_units;
+    let acc_delta = primary.accuracy.delta;
+    let ece = &primary.ece;
 
-    // Check severe regressions first on primary regime
-    let acc_sig_drop = primary.accuracy.delta < -1e-6 && primary.overall_mcnemar.p_mid < sig;
-    let f1_ci_drop = primary.macro_f1.as_ref().is_some_and(|m| m.ci_high < -1e-6);
-    let nll_ci_worse = primary.nll.ci_low > 0.02 && primary.accuracy.delta <= 0.0;
-    let ece_severe_worse = primary.ece.delta > 0.05;
-
-    if acc_sig_drop || f1_ci_drop || nll_ci_worse || ece_severe_worse {
-        if acc_sig_drop {
-            reasons.push(format!(
-                "Accuracy dropped significantly by {:.2}% (McNemar mid-p = {:.4} < {:.2})",
-                primary.accuracy.delta * 100.0,
-                primary.overall_mcnemar.p_mid,
-                sig
-            ));
-        }
-        if let Some(mf1) = &primary.macro_f1
-            && mf1.ci_high < -1e-6
-        {
-            reasons.push(format!(
-                "Macro-F1 95% CI [{:+.4}, {:+.4}] lies strictly below zero",
-                mf1.ci_low, mf1.ci_high
-            ));
-        }
-        if nll_ci_worse {
-            reasons.push(format!(
-                "Log-softmax NLL degraded by {:+.4} (95% CI [{:+.4}, {:+.4}])",
-                primary.nll.delta, primary.nll.ci_low, primary.nll.ci_high
-            ));
-        }
-        if ece_severe_worse {
-            reasons.push(format!(
-                "Top-label ECE degraded by {:+.4} ({:.4} -> {:.4})",
-                primary.ece.delta, primary.ece.base, primary.ece.candidate
-            ));
-        }
+    // Regressions first. A test over units is valid at every N: with 5 units its p-value cannot go
+    // below 0.03, so a small one is proof however few there are, and hiding it would pass a worse
+    // model. A bootstrap interval is not (two units that agree give one of width zero), nor is a
+    // point estimate. Those count only from the floor up, where they keep the check as sensitive
+    // as one unadjusted test per metric.
+    let worse = |t: &TestedMetric| {
+        let (gain, _, high) = t.gain();
+        (gain < 0.0 && t.p < alpha) || (powered && high < 0.0 && t.m.ci_method != "point")
+    };
+    let mut reasons: Vec<String> = quality
+        .iter()
+        .filter(|t| worse(t))
+        .map(|t| format!("{} got worse", t.describe()))
+        .collect();
+    // A model that answers better may be less calibrated: that is for calibration to fix.
+    if worse(nll) && nll.m.ci_low > 0.02 && acc_delta <= 0.0 {
+        reasons.push(format!("{} got worse", nll.describe()));
+    }
+    if powered && ece.delta > 0.05 {
+        reasons.push(format!(
+            "Top-label ECE degraded by {:+.4} ({:.4} -> {:.4})",
+            ece.delta, ece.base, ece.candidate
+        ));
+    }
+    if !reasons.is_empty() {
         return (ExperimentVerdict::Regressed, reasons);
     }
 
-    // Check `PROMOTE_WITH_CALIBRATION` when raw had fine-tuning overconfidence that `cal` cured!
-    if let (Some(r), Some(c)) = (raw, cal) {
-        let raw_ece_inflated = r.ece.delta > 0.02
-            || r.nll.delta > 0.02
-            || (r.ece.candidate > 0.08 && (r.ece.candidate - c.ece.candidate) >= 0.025)
-            || (r.nll.candidate - c.nll.candidate) >= 0.10;
-        let cal_cured = c.ece.delta <= 0.02 && c.nll.delta <= 0.01;
-        let quality_gain = (c.accuracy.delta > 0.0 && c.overall_mcnemar.p_mid < sig)
-            || c.macro_f1.as_ref().is_some_and(|m| m.ci_low > 0.0)
-            || (c.nll.ci_high < 0.0 && c.accuracy.delta >= 0.0);
+    if !powered {
+        reasons.push(format!(
+            "insufficient statistical power (N={units} {unit_name}, and a promotion needs at least {}): ΔAcc={:+.2}%, ΔNLL={:+.4}. Score more labelled test data",
+            config.min_promote_units,
+            acc_delta * 100.0,
+            primary.nll.delta
+        ));
+        return (ExperimentVerdict::Inconclusive, reasons);
+    }
 
-        if raw_ece_inflated && cal_cured && quality_gain {
+    // A promotion needs both: an adjusted p-value below alpha, and an interval clear of zero.
+    let better = |t: &TestedMetric| {
+        let (gain, low, _) = t.gain();
+        gain > 0.0 && low > 0.0 && t.p < alpha
+    };
+    reasons.extend(quality.iter().filter(|t| better(t)).map(|t| t.describe()));
+    let quality_gain = !reasons.is_empty();
+    let calibration_gain = better(nll) && acc_delta >= 0.0;
+    if calibration_gain {
+        reasons.push(nll.describe());
+    }
+
+    if quality_gain || (calibration_gain && config.allow_calibration_only_promote) {
+        if units < MIN_PROMOTE_UNITS {
             reasons.push(format!(
-                "Candidate improves task quality (ΔAcc={:+.2}%, mid-p={:.4}), while raw fine-tuning overconfidence (raw Cand ECE={:.4} -> cal Cand ECE={:.4}, raw Cand NLL={:.4} -> cal Cand NLL={:.4}) is resolved by post-hoc calibration",
-                c.accuracy.delta * 100.0,
-                c.overall_mcnemar.p_mid,
-                r.ece.candidate,
-                c.ece.candidate,
-                r.nll.candidate,
-                c.nll.candidate
+                "WARNING: this rests on {units} {unit_name}. The floor was lowered from {MIN_PROMOTE_UNITS} to {}, and so few can mislead",
+                config.min_promote_units
+            ));
+        }
+        // Raw fine-tuning overconfidence that the calibration split cured
+        if let (Some(r), Some(c)) = (raw, cal) {
+            let raw_inflated = r.ece.delta > 0.02
+                || r.nll.delta > 0.02
+                || (r.ece.candidate > 0.08 && (r.ece.candidate - c.ece.candidate) >= 0.025)
+                || (r.nll.candidate - c.nll.candidate) >= 0.10;
+            if raw_inflated && c.ece.delta <= 0.02 && c.nll.delta <= 0.01 {
+                reasons.push(format!(
+                    "Serve it calibrated: post-hoc calibration resolves the raw candidate's overconfidence (ECE {:.4} -> {:.4}, NLL {:.4} -> {:.4})",
+                    r.ece.candidate, c.ece.candidate, r.nll.candidate, c.nll.candidate
+                ));
+                return (ExperimentVerdict::PromoteWithCalibration, reasons);
+            }
+        }
+        if ece.delta <= 0.02 {
+            return (ExperimentVerdict::Promote, reasons);
+        }
+        if quality_gain {
+            reasons.push(format!(
+                "Top-label ECE degraded by {:+.4}; supply `--cal-data` (`lemmata calibrate`) before promotion",
+                ece.delta
             ));
             return (ExperimentVerdict::PromoteWithCalibration, reasons);
         }
     }
 
-    let sig_acc_gain = primary.accuracy.delta > 0.0 && primary.overall_mcnemar.p_mid < sig;
-    let sig_f1_gain = primary.macro_f1.as_ref().is_some_and(|m| m.ci_low > 0.0);
-    let sig_nll_gain = primary.nll.ci_high < 0.0 && primary.accuracy.delta >= -1e-6;
-    let sig_mae_gain = primary.score_mae.as_ref().is_some_and(|m| m.ci_high < 0.0);
-    let ece_ok = primary.ece.delta <= 0.02;
-
-    if (sig_acc_gain || sig_f1_gain || sig_nll_gain || sig_mae_gain) && ece_ok {
-        if sig_acc_gain {
-            reasons.push(format!(
-                "Statistically significant accuracy gain {:+.2}% (McNemar mid-p = {:.4} < {:.2})",
-                primary.accuracy.delta * 100.0,
-                primary.overall_mcnemar.p_mid,
-                sig
-            ));
-        }
-        if let Some(mf1) = &primary.macro_f1
-            && mf1.ci_low > 0.0
-        {
-            reasons.push(format!(
-                "Macro-F1 improved by {:+.4} with positive 95% CI [{:+.4}, {:+.4}]",
-                mf1.delta, mf1.ci_low, mf1.ci_high
-            ));
-        }
-        if sig_nll_gain {
-            reasons.push(format!(
-                "Proper scoring NLL improved by {:+.4} (95% CI [{:+.4}, {:+.4}])",
-                primary.nll.delta, primary.nll.ci_low, primary.nll.ci_high
-            ));
-        }
-        if sig_mae_gain && let Some(mae) = &primary.score_mae {
-            reasons.push(format!(
-                "Score MAE reduced by {:+.4} (95% CI [{:+.4}, {:+.4}])",
-                mae.delta, mae.ci_low, mae.ci_high
-            ));
-        }
-        return (ExperimentVerdict::Promote, reasons);
-    }
-
-    if (sig_acc_gain || sig_f1_gain) && !ece_ok {
-        reasons.push(format!(
-            "Accuracy/F1 improved (ΔAcc={:+.2}%), but uncalibrated top-label ECE degraded by {:+.4}; supply `--cal-data` (`lemmata calibrate`) before promotion",
-            primary.accuracy.delta * 100.0,
-            primary.ece.delta
-        ));
-        return (ExperimentVerdict::PromoteWithCalibration, reasons);
+    if calibration_gain {
+        reasons.push(
+            "only the calibration improved: no significant gain in accuracy, F1, or score error (`--allow-calibration-only-promote` accepts this when ECE is no worse)"
+                .to_string(),
+        );
+        return (ExperimentVerdict::Inconclusive, reasons);
     }
 
     reasons.push(format!(
-        "Observed differences are within statistical noise (ΔAcc={:+.2}%, McNemar mid-p={:.4}, ΔNLL={:+.4} [{:+.4}, {:+.4}])",
-        primary.accuracy.delta * 100.0,
-        primary.overall_mcnemar.p_mid,
-        primary.nll.delta,
-        primary.nll.ci_low,
-        primary.nll.ci_high
+        "Observed differences are within statistical noise over {units} {unit_name}: {}",
+        tested
+            .iter()
+            .map(TestedMetric::describe)
+            .collect::<Vec<_>>()
+            .join("; ")
     ));
+    // The smallest p-value that this many random sign flips can give, after Holm.
+    let metrics = tested.len() as f64;
+    if metrics / (config.permutations as f64 + 1.0) >= alpha {
+        reasons.push(format!(
+            "{} permutations are too few to show a gain at alpha = {alpha}: pass --permutations {} or more",
+            config.permutations,
+            (metrics / alpha).ceil()
+        ));
+    }
     (ExperimentVerdict::Inconclusive, reasons)
 }
 

@@ -162,8 +162,9 @@ impl ConsensusEngine {
             );
         }
         let sum: f64 = weights.iter().sum();
-        if sum <= 0.0 || weights.iter().any(|w| *w < 0.0) {
-            bail!("Weights must be non-negative, with a positive sum");
+        // NaN passes both comparisons, and makes the sum NaN.
+        if !sum.is_finite() || sum <= 0.0 || weights.iter().any(|w| *w < 0.0) {
+            bail!("Weights must be finite and non-negative, with a positive sum");
         }
         self.weights = weights.iter().map(|w| w / sum).collect();
         Ok(self)
@@ -510,24 +511,28 @@ impl ConsensusEngine {
                     q,
                     questions.len(),
                 )
-                .and_then(|v| v.as_str().map(str::to_lowercase)) else {
+                .and_then(|v| v.as_str().map(|s| s.trim().to_lowercase())) else {
                     continue;
                 };
-                let row: Vec<f64> = (0..m)
+                let row: Vec<Option<f64>> = (0..m)
                     .map(|c| {
-                        members[c][i].1.answers.get(qid).map_or(0.0, |a| {
-                            normalized(&a.probabilities)
-                                .iter()
-                                .find(|(k, _)| k.to_lowercase() == truth)
-                                .map_or(0.0, |(_, &p)| p)
-                        })
+                        normalized(&members[c][i].1.answers.get(qid)?.probabilities)
+                            .iter()
+                            .find(|(k, _)| k.to_lowercase() == truth)
+                            .map(|(_, &p)| p)
                     })
                     .collect();
-                true_label_probs.push(row);
+                // A label that no member has as an option costs every weighting the same: it says
+                // nothing about the members, and only inflates the loss.
+                if row.iter().any(Option::is_some) {
+                    true_label_probs.push(row.into_iter().map(|p| p.unwrap_or(0.0)).collect());
+                }
             }
         }
         if true_label_probs.is_empty() {
-            bail!("--fit-weights found no labelled choice questions in the data");
+            bail!(
+                "--fit-weights found no choice question in the data with a label that is one of its options"
+            );
         }
 
         let log_loss = |w: &[f64]| {
@@ -541,17 +546,21 @@ impl ConsensusEngine {
                 / true_label_probs.len() as f64
         };
         const STEPS: usize = 20;
-        let mut best = (vec![1.0 / m as f64; m], f64::INFINITY);
+        // Equal weights win a tie, and the fit is never worse than they are (for 3 members they are
+        // not on the grid). A loss that is lower by rounding noise is a tie.
+        let equal = vec![1.0 / m as f64; m];
+        let equal_loss = log_loss(&equal);
+        let mut best = (equal, equal_loss);
         for counts in simplex_points(m, STEPS) {
             let w: Vec<f64> = counts.iter().map(|&c| c as f64 / STEPS as f64).collect();
             let loss = log_loss(&w);
-            if loss < best.1 {
+            if loss < best.1 - 1e-12 {
                 best = (w, loss);
             }
         }
         Ok(WeightFit {
             checkpoints: self.names.clone(),
-            equal_weights_log_loss: log_loss(&vec![1.0 / m as f64; m]),
+            equal_weights_log_loss: equal_loss,
             weights: best.0,
             log_loss: best.1,
             labelled_decisions: true_label_probs.len(),
