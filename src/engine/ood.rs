@@ -48,7 +48,7 @@ impl OodProfile {
                 self.name,
                 spec.display_model_id()
             );
-        } else if self.fingerprint != spec.portable_fingerprint()? {
+        } else if !spec.is_recorded_as(&self.fingerprint)? {
             bail!(
                 "OOD profile '{}' was fitted with {}, not {}: another model's energies are not comparable. Fit a profile for it with `lemmata ood fit`.",
                 self.name,
@@ -497,7 +497,9 @@ mod tests {
         let classifier = LayaClassifier::with_checkpoint(Checkpoint::English);
         let profile = OodDetector::fit("p", &items, &classifier, &questions, "dept", 0.05).unwrap();
         assert_eq!(profile.model, Checkpoint::English.repo_id());
-        assert_eq!(profile.fingerprint.len(), 64);
+        // A SHA-256, after the version prefix if it has one.
+        let sha256 = profile.fingerprint.rsplit(':').next().unwrap();
+        assert_eq!(sha256.len(), 64);
         assert_eq!(
             profile.question.as_ref().map(|q| q.render_options()),
             Some(questions["dept"].render_options())

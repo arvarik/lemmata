@@ -1,6 +1,7 @@
 //! The run ledger, `runs/ledger.jsonl`: one JSON line per completed run, appended under a file
 //! lock, and the cost model behind its `$/1k correct` column.
 
+use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -25,8 +26,8 @@ pub struct LedgerRecord {
     pub timestamp_utc: String,
     #[serde(default)]
     pub parent_run_id: Option<String>,
-    /// `finetune`, `probe`, `ensemble`, `defer`, `climb`, `climb_final`, `teacher_label`,
-    /// `teacher_refresh`, or `teacher_round`.
+    /// `finetune`, `probe`, `ensemble`, `defer`, `climb`, `climb_final`, `climb_failed`,
+    /// `climb_interrupted`, `teacher_label`, `teacher_refresh`, or `teacher_round`.
     pub kind: String,
     /// What `-c` takes to load the model again.
     pub model_spec: String,
@@ -78,6 +79,11 @@ pub struct LedgerCascade {
     pub target_accuracy: f64,
     pub coverage_s1: f64,
     pub deferral_rate: f64,
+    /// Accuracy of the two systems together: kept items as measured, deferred ones at the assumed
+    /// [`Rates::system2_accuracy`]. None when System 1 keeps every item. Records before v0.1.6
+    /// have it in `metrics.accuracy` instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_accuracy: Option<f64>,
     pub system1_cost_per_1k_usd: f64,
     pub system2_cost_per_1k_usd: f64,
     pub total_cost_per_1k_usd: f64,
@@ -253,6 +259,43 @@ impl LedgerRecord {
     pub fn cost_per_1k_correct(&self) -> Option<f64> {
         self.cascade.as_ref().map(|c| c.cost_per_1k_correct_usd)
     }
+
+    /// The run this record's training cost is for: a failed or interrupted attempt's fine-tune,
+    /// else this run.
+    pub(crate) fn trained_run(&self) -> &str {
+        match (self.kind.as_str(), &self.parent_run_id) {
+            ("climb_failed" | "climb_interrupted", Some(run)) => run,
+            _ => &self.run_id,
+        }
+    }
+
+    /// An ensemble that `climb` before v0.1.6 fit on val for want of a cal split, then scored on
+    /// the same rows. It never ranks and is never the champion.
+    pub(crate) fn is_in_sample(&self) -> bool {
+        self.config["weights_fit_on"] == "val"
+    }
+}
+
+/// The records whose training cost counts, so that every GPU second is billed exactly once:
+///
+/// - An attempt that fails is billed when it ends, as `climb_failed`.
+/// - An attempt that is interrupted is billed when it stops, as `climb_interrupted`: only its own
+///   seconds, not those already in the checkpoint it resumed from.
+/// - A fine-tune that completes is billed for its last attempt plus every interrupted one before
+///   it, all on its own record. That record replaces the `climb_interrupted` ones, which stay in
+///   the ledger and are left out here.
+///
+/// Each attempt keeps the price per hour it ran at.
+pub(crate) fn billed(records: &[LedgerRecord]) -> impl Iterator<Item = &LedgerRecord> {
+    records
+        .iter()
+        .filter(|r| r.training.is_some() && !is_replaced(r, records))
+}
+
+/// Whether the record of the fine-tune that completed after it holds `r`'s seconds (see
+/// [`billed`]).
+fn is_replaced(r: &LedgerRecord, records: &[LedgerRecord]) -> bool {
+    r.kind == "climb_interrupted" && records.iter().any(|done| done.run_id == r.trained_run())
 }
 
 impl LedgerRecord {
@@ -375,8 +418,9 @@ impl LedgerRecord {
         Ok(rec)
     }
 
-    /// The `defer fit` operating point, or `None` when no threshold was certified. Its accuracy
-    /// is the cascade's: kept items as measured, deferred ones at `r.system2_accuracy`.
+    /// The `defer fit` operating point, or `None` when no threshold was certified. `metrics` are
+    /// System 1's alone, on every labelled item (right when each of its questions is). What the
+    /// two systems reach together is the cascade's `effective_accuracy`.
     pub fn from_defer(fit: &DeferFit, model_spec: &str, r: &Rates) -> Option<Self> {
         let p = fit.policy.as_ref()?;
         let mut lat = fit.latencies_ms.clone();
@@ -396,8 +440,8 @@ impl LedgerRecord {
             content_id("defer", &(model_spec, &config)),
             model_spec,
         );
-        rec.metrics.accuracy =
-            Some(p.coverage * p.kept_accuracy + (1.0 - p.coverage) * r.system2_accuracy);
+        // No item's risk is above the last threshold tested, so that point keeps them all.
+        rec.metrics.accuracy = fit.points.last().map(|all| all.kept_accuracy);
         rec.metrics.p50_ms = Some(interpolated_percentile(&lat, 0.50));
         rec.metrics.p95_ms = Some(interpolated_percentile(&lat, 0.95));
         rec.config = config;
@@ -405,6 +449,9 @@ impl LedgerRecord {
             target_accuracy: p.target_accuracy,
             coverage_s1: p.coverage,
             deferral_rate: p.deferral_rate,
+            effective_accuracy: Some(
+                p.coverage * p.kept_accuracy + (1.0 - p.coverage) * r.system2_accuracy,
+            ),
             system1_cost_per_1k_usd: s1,
             system2_cost_per_1k_usd: s2,
             total_cost_per_1k_usd: s1 + s2,
@@ -455,6 +502,7 @@ impl LedgerCascade {
             target_accuracy: 0.0,
             coverage_s1: 1.0,
             deferral_rate: 0.0,
+            effective_accuracy: None,
             system1_cost_per_1k_usd: s1,
             system2_cost_per_1k_usd: 0.0,
             total_cost_per_1k_usd: s1,
@@ -464,12 +512,15 @@ impl LedgerCascade {
 }
 
 /// Records that no other record beats on accuracy (higher), `$/1k correct` (lower), and p95
-/// latency (lower) together. A missing value counts as the worst.
+/// latency (lower) together. A missing value counts as the worst. A cascade's cost pays for
+/// System 2, so its accuracy here is the one it reaches with System 2.
 pub fn pareto(records: &[LedgerRecord]) -> Vec<LedgerRecord> {
     // (accuracy, -cost, -p95): higher is better on each.
     let point = |r: &LedgerRecord| {
         [
-            r.metrics.accuracy.unwrap_or(f64::NEG_INFINITY),
+            effective_accuracy(r)
+                .or(r.metrics.accuracy)
+                .unwrap_or(f64::NEG_INFINITY),
             -r.cost_per_1k_correct().unwrap_or(f64::INFINITY),
             -r.metrics.p95_ms.unwrap_or(f64::INFINITY),
         ]
@@ -482,6 +533,10 @@ pub fn pareto(records: &[LedgerRecord]) -> Vec<LedgerRecord> {
         .filter(|r| !records.iter().any(|o| dominates(point(o), point(r))))
         .cloned()
         .collect()
+}
+
+fn effective_accuracy(r: &LedgerRecord) -> Option<f64> {
+    r.cascade.as_ref().and_then(|c| c.effective_accuracy)
 }
 
 /// What `climb board --sort` orders by: best first, missing values last.
@@ -510,14 +565,21 @@ pub fn sort_records(records: &mut [LedgerRecord], by: BoardSort) {
 }
 
 /// The board's rows: val and cal runs (only the Pareto front with `pareto`) sorted by `by`,
-/// then the test-split finals oldest first: never ranked, against those or each other.
+/// then in-sample ones, then the test-split finals oldest first: those two are never ranked,
+/// against the rest or each other. An interrupted attempt is left out once the row of its
+/// completed fine-tune holds its cost.
 pub fn board_rows(records: Vec<LedgerRecord>, by: BoardSort, pareto: bool) -> Vec<LedgerRecord> {
-    let (mut finals, mut rows): (Vec<_>, Vec<_>) =
-        records.into_iter().partition(|r| r.split_eval == "test");
+    let rows = records.iter().filter(|r| !is_replaced(r, &records));
+    let (mut finals, rows): (Vec<_>, Vec<_>) = rows.cloned().partition(|r| r.split_eval == "test");
+    let (in_sample, mut rows): (Vec<_>, Vec<_>) =
+        rows.into_iter().partition(LedgerRecord::is_in_sample);
     if pareto {
         rows = self::pareto(&rows);
     }
     sort_records(&mut rows, by);
+    if !pareto {
+        rows.extend(in_sample);
+    }
     finals.sort_by(|a, b| a.timestamp_utc.cmp(&b.timestamp_utc));
     rows.extend(finals);
     rows
@@ -525,16 +587,14 @@ pub fn board_rows(records: Vec<LedgerRecord>, by: BoardSort, pareto: bool) -> Ve
 
 /// What the ledger's fine-tunes have cost, for the board.
 pub fn training_spend(records: &[LedgerRecord]) -> String {
-    let costs: Vec<f64> = records
-        .iter()
+    let runs: BTreeSet<&str> = billed(records).map(LedgerRecord::trained_run).collect();
+    let spent = billed(records)
         .filter_map(|r| r.training.as_ref())
-        .map(|t| t.estimated_train_cost_usd)
-        .collect();
+        .fold(0.0, |total, t| total + t.estimated_train_cost_usd);
     format!(
-        "Training spend: ${:.2} on {} fine-tune{}",
-        costs.iter().fold(0.0, |total, c| total + c),
-        costs.len(),
-        if costs.len() == 1 { "" } else { "s" }
+        "Training spend: ${spent:.2} on {} fine-tune{}",
+        runs.len(),
+        if runs.len() == 1 { "" } else { "s" }
     )
 }
 
@@ -559,7 +619,7 @@ pub fn board_table(records: &[LedgerRecord]) -> String {
     table.to_string()
 }
 
-const BOARD_HEADER: [&str; 11] = [
+const BOARD_HEADER: [&str; 12] = [
     "Run",
     "Kind",
     "Split",
@@ -570,6 +630,7 @@ const BOARD_HEADER: [&str; 11] = [
     "p95 ms",
     "$/1k correct",
     "Coverage",
+    "With S2",
     "Train $",
 ];
 
@@ -580,7 +641,10 @@ fn board_cells(r: &LedgerRecord) -> Vec<String> {
     vec![
         r.run_id.clone(),
         r.kind.clone(),
-        r.split_eval.clone(),
+        match r.is_in_sample() {
+            true => format!("{} (in-sample)", r.split_eval),
+            false => r.split_eval.clone(),
+        },
         f(r.metrics.accuracy, &pct),
         f(r.metrics.macro_f1, &pct),
         f(r.metrics.nll, &num),
@@ -588,6 +652,7 @@ fn board_cells(r: &LedgerRecord) -> Vec<String> {
         f(r.metrics.p95_ms, &|v| format!("{v:.1}")),
         f(r.cost_per_1k_correct(), &|v| format!("${v:.4}")),
         f(r.cascade.as_ref().map(|c| c.coverage_s1), &pct),
+        f(effective_accuracy(r), &pct),
         f(
             r.training.as_ref().map(|t| t.estimated_train_cost_usd),
             &|v| format!("${v:.3}"),

@@ -4,14 +4,78 @@ All notable changes to lemmata are listed here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
-### Fixed
+## [0.1.6] - 2026-12-24
+
+This release fixes silent wrong results, wasted GPU and API money, and integrity gaps. No command, flag, or file format is removed.
+
+### Added
+- **`--min-eval-units`** (default 20) and **`--allow-calibration-only-promote`** on `experiment`, for the new promotion gate below.
+- **`--allow-base-mismatch`** loads an adapter on a base it was not trained on. Without it, that is now an error.
+- **`teacher label --retry-errors`** asks again for the items whose answer in the journal is an error.
+- **`climb finalize --baseline <run_id>`** names the run that the champion is compared with.
+- **`dataset import --strict`** also refuses rows whose label columns disagree, when no `--label-map` picks one.
+- `train.py --self-test-resume` and `--self-test-stale-cleanup`. CI runs every Python self-test on Linux and macOS, audits the packages that `train.py` and `teacher.py` install, and refuses a commit that names a cloud account, key, profile, or bucket.
+
+### Changed: what differs from 0.1.5
+- **A split made again with the same seed gives other files**, because `dataset split` now balances every class of every question. Split files on disk stay valid, and the leakage checks still match their rows, whose keys 0.1.5 had sorted, with raw copies.
+- **Labels that no metric can read are left out**: null, empty, and a yes/no label such as 0.2. `sample_count` can go down. `finetune prepare` leaves them out of the bundle too, and says how many.
+- **A column with the bare name of a question** stays in the input of every command but `dataset import` and `dataset split`, as before. A warning now names it, because it may hold the answer.
+- **`--resume` refuses a checkpoint from 0.1.5 or older**, and says how to continue. A fine-tune that never beats its base exports a model equal to the base, with `best_step: 0`.
+- **Fingerprints cover `training_manifest.json`**, and the ids of fine-tunes look like `...@v2:2fe0baf9e`. Probes, profiles, ensembles, and policies that 0.1.5 wrote still match their model.
+- **An adapter calibrated by 0.1.5 now uses that calibration.** `calibrate --persist-to-model` had written it into a directory named `lemmata_calibration.json`, which nothing read. The next `calibrate` renames the old directory to `lemmata_calibration.json.v0.1.5`.
+- **`climb`** refuses `ensemble_top_k` and `defer_targets` without a `cal.jsonl`; it fitted them on val before. A cascade's `metrics.accuracy` is System 1's own, and the accuracy with System 2 is in `cascade.effective_accuracy` and in the board column `With S2`. `climb board --slice-by --format json` prints one object, `{"runs", "champion_slices"}`. An interrupted fine-tune adds a `climb_interrupted` record to the ledger.
+- **A split written with `--preprocessor` or `--trajectory-format`** is read as it is, as a file or as a directory. Other flags than it was made with, or an edited split file, are refused.
+
+### Fixed: wrong results without an error
+- **A full fine-tune into a used directory served the older adapter.** `train.py` now removes the model files of an earlier run before it exports, and refuses a directory with a model that no fine-tune wrote. lemmata refuses a directory whose weights are not the ones its `training_manifest.json` describes.
+- **Input columns such as `target_audience` vanished from the text the model reads.** `label_<x>` and `target_<x>` are labels only when the schema has a question `x`. A `gt_<x>` column is always a label. A row with both `ground_truth` and `label` no longer shows the second one to the model.
+- **`experiment` could say PROMOTE on two items with no accuracy gain.** A promotion now needs at least 20 labelled units, a test over whole items or leakage groups, and a Holm correction over the metrics tested. A lower NLL alone gives INCONCLUSIVE. A worse score error or multi-label F1 now counts as a regression, and a worse ECE only when its interval is clear of zero. Each metric needs the 20 units for itself. A model with better answers but a worse ECE gets PROMOTE_WITH_CALIBRATION.
+- **`--resume` took a checkpoint from another run**, and forgot the best result and the early-stopping state. A resumed run now equals one that never stopped.
+- **A fine-tune could export a model with a higher validation loss than its base.** Early stopping now starts from the validation loss of the base. The untrained heads of a direct classifier are never exported.
+- **`dataset split` gave `train` too much of a class** when the schema has more than one question: in a balanced set, a class could have 1 item in val and 1 in cal instead of 10.
+- **An adapter loaded on another base with the same shapes** and answered garbage. A damaged `training_manifest.json` turned the integrity checks off, and is now an error.
+- **Parquet rows with NaN or infinity disappeared.** They are read, with `null` in place of the number. Every row that cannot be used is counted and named by its line.
+- **`defer fit` read a yes/no label written as `1.0` or `yes` as wrong**, and left out choice labels written as numbers. Every command now shares one label parser, and `finetune prepare` writes its result for `train.py`, which read some labels in another way. An empty or unreadable label counts as no label, not as `false` or 0.
+- **`ensemble --weights` skipped entries it could not read** and took `nan` and negative numbers. Float flags refuse `nan` and `inf` everywhere, and a cost weight must be positive in a file too.
+- **`finetune merge`** works for direct classifiers, copies their heads and calibration, and keeps the whole training manifest.
+- **`finetune verify --allow-leakage`** skipped the integrity checks too. It now excuses only the overlap with the test data. On `experiment`, `test`, and `report` it no longer excuses input that was preprocessed in another way than the training data.
+- **A `finetune prepare --dry-validate` in a directory with a model of your own** marked that model as the output of a fine-tune, and the next training deleted it.
+- **`--label-map dept=annotations.dept` left the label in the text** that the model reads.
+- **A `--group-col` that no row has** was ignored, and rows of one group landed in more than one split. It is an error.
+- **`dataset import` and `dataset split` sorted the keys of a JSON row**, so the text differed from what other commands read. The order in the file is kept.
+- **`finetune prepare` copied a JSONL split as it was**, and `train.py` dropped rows in another layout. It now always writes the canonical layout, and stops at a malformed line.
+- **A preprocessor ran twice** on files that `dataset split` had written with it.
+- **`--clean-email` deleted real text**: any paragraph with the word "confidential", short messages that look like a signature, and a mail that is one paragraph about legal terms.
+- **Options longer than a tournament round all scored infinity**, and a question that filled the window made the model score an empty text. The options are cut evenly, and the second case is an error.
+- **`train.py` silently cut or dropped Laya questions with many options**, and ignored `hypothesis_template` for masked-LM models.
+- **`train.py` logged wrong validation numbers**: macro-F1 mixed questions, multi-label metrics were 0, and `train_loss` was not reset after each validation. `val_true_nll` is new.
+- **A teacher's answer with nested JSON, or with a `<think>` block, was thrown away.** A label could also be read from inside an unclosed `<think>` block.
+- **A probe's temperature was fitted on as few as one answer** by `probe refresh`. It needs 30.
+
+### Fixed: wasted money
+- **`train.py` crashed with exit 139 on a host whose newest Python is 3.15.** PyTorch 2.13 fails there while it loads weights. `uv` now picks Python 3.11 to 3.14.
+- **`climb` found an impossible fine-tune only after it had trained.** Every fine-tune is checked before the first one starts, and `--method full` can be scored.
+- **`--budget-usd` did not count the GPU time of interrupted attempts.**
+- **A crash after the training made `--resume` train, and bill, the finished run again.**
+- **A budget or a price that is negative or not a number** switched the check off. It is refused.
+- **One item that a teacher refuses for good stopped `teacher label`** at every rerun. It is recorded and skipped, and short provider outages are retried.
+- **`teacher round --tier 2` after `--tier 1` skipped every round.** It now trains on the rows that are already labelled.
+- **Two runs that shared the decision cache lost each other's answers**, and a cache file that could not be read or written stopped the run before it printed anything.
+- **`finetune run --auto-eval` lost the record of a paid run** when its report failed or could not start.
+
+### Fixed: smaller problems
 - **The decision cache served a model's old answers after it was retrained in place.** A model folder passed as `-c` is now fingerprinted with its heads and `training_manifest.json`, not only its weights' header.
+- **A probe on an adapter hashed the adapter file for every item.** It is hashed once.
 - **A teacher could state more confidence than its own probabilities gave.** The gate now takes the smaller of the two, for `--min-teacher-confidence` and for the confidence that weighs the row in training.
 - **`train.py` ran precompiled kernels from the Hub.** transformers 5 fetches them on its own; `train.py` now sets `USE_HUB_KERNELS=NO` unless you set it, and refuses an `hf:` base whose `config.json` asks for a Hub kernel, `flash_attention_*`, or a quantization method.
+- **ModernBERT NLI models with `classifier_pooling: cls` failed on CUDA.**
+- **`calibrate --persist-to-model` made every probe fitted on the model unusable**, and kept the ids of the policies fitted on the old calibration.
 - **Distillation gave a NaN loss** at `--distill-temp` below about 0.01.
 - **`climb run` failed late on a bad stage.** An `ensemble_top_k` outside 2 to 5, or a `defer_targets` value not strictly between 0 and 1, is now refused when the plan loads, before any stage runs.
+- **`climb finalize` could compare the champion with itself.** It takes the best zero-shot run, or the one that `--baseline` names.
 - **A smoke-test fine-tune could become the climb champion** or join a top-k ensemble. `finetune run --smoke-test` now marks its ledger record, as `climb run --smoke-test` did.
 - **`finetune run` printed "train.py failed (exit None)"** when train.py was killed. It now names the signal, as in `signal: 9 (SIGKILL)`.
+- **`lemmata download` accepted a folder that held only another checkpoint**, and `lemmata info --inventory` left out `hf:` downloads. The login works with the older `huggingface-cli` too.
 - **The CUDA release build's glibc check passed** when `readelf` found no GLIBC_ versions at all.
 
 ## [0.1.5] - 2026-12-17
@@ -153,6 +217,7 @@ The first release.
 - `learn` runs every lesson without model downloads, and `guide --samples` writes the sample data and schemas that the recipes use.
 - Prebuilt binaries for Linux (x86_64 glibc and musl, ARM64) and macOS (Intel and Apple Silicon) with build provenance attestations, and a container image on GHCR.
 
+[0.1.6]: https://github.com/arvarik/lemmata/releases/tag/v0.1.6
 [0.1.5]: https://github.com/arvarik/lemmata/releases/tag/v0.1.5
 [0.1.4]: https://github.com/arvarik/lemmata/releases/tag/v0.1.4
 [0.1.3]: https://github.com/arvarik/lemmata/releases/tag/v0.1.3

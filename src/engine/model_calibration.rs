@@ -28,11 +28,57 @@ pub fn save_checkpoint_calibration_at(dir: &Path, cfg: &CalibratedAgentConfig) -
     std::fs::create_dir_all(dir)
         .with_context(|| format!("Failed to create calibration directory: {}", dir.display()))?;
     let path = dir.join(MODEL_CALIBRATION_FILENAME);
+    if path.is_dir() {
+        // v0.1.5 made this path a directory with the profile inside.
+        let aside = dir.join(format!("{MODEL_CALIBRATION_FILENAME}.v0.1.5"));
+        std::fs::rename(&path, &aside).with_context(|| {
+            format!(
+                "{} is a directory, and it cannot be moved to {}. Move it, then calibrate again",
+                path.display(),
+                aside.display()
+            )
+        })?;
+        eprintln!(
+            "⚠️  {} was a directory, a v0.1.5 bug. Moved it to {}",
+            path.display(),
+            aside.display()
+        );
+    }
     let payload = serde_json::to_string_pretty(cfg)
         .context("Failed to serialize CalibratedAgentConfig to JSON")?;
     std::fs::write(&path, payload)
         .with_context(|| format!("Failed to write calibration file: {}", path.display()))?;
+    record_calibration_sha256(dir, &path)?;
     Ok(path)
+}
+
+/// When training calibrated the model, `training_manifest.json` holds the profile's SHA-256, and
+/// every command that scores with the model checks it. Record the profile that replaced it.
+fn record_calibration_sha256(dir: &Path, profile: &Path) -> Result<()> {
+    let path = dir.join("training_manifest.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let manifest: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("Malformed training manifest in {}", path.display()))?;
+    let Some(recorded) = manifest
+        .pointer("/artifacts/calibration_sha256")
+        .and_then(serde_json::Value::as_str)
+        .filter(|sha| !sha.is_empty())
+    else {
+        return Ok(());
+    };
+    // Every other byte stays: the fingerprint that probes record covers them.
+    let text = text.replace(recorded, &crate::engine::file_sha256_hex(profile)?);
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text)
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .with_context(|| format!("Failed to write {}", path.display()))?;
+    eprintln!(
+        "⚠️  Replaced the profile that training fitted, and its SHA-256 in {}",
+        path.display()
+    );
+    Ok(())
 }
 
 /// Load a persisted calibration configuration from the checkpoint's default local directory, if present.
@@ -42,13 +88,24 @@ pub fn load_checkpoint_calibration(ckpt: Checkpoint) -> Option<CalibratedAgentCo
 
 /// Load a persisted calibration configuration from `<dir>/lemmata_calibration.json` (or directly if `dir` is a JSON file).
 pub fn load_checkpoint_calibration_from(dir: &Path) -> Option<CalibratedAgentConfig> {
-    let path = if dir.is_file() {
+    let mut path = if dir.is_file() {
         dir.to_path_buf()
     } else {
         dir.join(MODEL_CALIBRATION_FILENAME)
     };
-    let content = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&content).ok()
+    if path.is_dir() {
+        // v0.1.5 saved an adapter's profile one directory too deep.
+        path.push(MODEL_CALIBRATION_FILENAME);
+    }
+    let content = std::fs::read_to_string(&path).ok()?;
+    serde_json::from_str(&content)
+        .inspect_err(|e| {
+            eprintln!(
+                "⚠️  {} is not a calibration profile ({e}), so the model runs without it. Fit it again with `lemmata calibrate --persist-to-model`.",
+                path.display()
+            )
+        })
+        .ok()
 }
 
 /// Apply a persisted `CalibratedAgentConfig` onto a `ClassifierConfig`.

@@ -572,7 +572,8 @@ pub fn state_windows_capped<T: Clone>(
 pub type Windows = (Vec<Vec<u32>>, Vec<[usize; 2]>);
 
 /// `text`'s tokens cut into windows by [`state_windows_capped`] and, when there are several, each
-/// window's byte span `[start, end)` in `text`, from the offsets of the same encoding.
+/// window's byte span `[start, end)` in `text`, from the offsets of the same encoding. No room for
+/// a text that has tokens is an error: the model would answer about an empty one.
 pub fn text_windows(
     tokenizer: &Tokenizer,
     text: &str,
@@ -581,6 +582,11 @@ pub fn text_windows(
     max_windows: usize,
 ) -> Result<Windows> {
     let enc = tokenizer.encode(text, false).map_err(|e| anyhow!(e))?;
+    if room == 0 && !enc.is_empty() {
+        bail!(
+            "The question, its options, and its hypothesis or prompt fill the model's whole window, so there is no room for the text. Shorten them, or raise --max-len if the model reads more tokens."
+        );
+    }
     let windows = state_windows_capped(enc.get_ids(), room, strategy, max_windows);
     let spans = if windows.len() > 1 {
         // Only sliding windows come several at a time, each one run of consecutive tokens.
@@ -1016,6 +1022,11 @@ impl LayaModel {
     /// leaders together. Eliminated options keep their first-round order, below every finalist.
     fn score_tournament(&self, req: &ScoreRequest, lens: &[usize]) -> Result<Scored> {
         let budget = self.head_max_len.saturating_sub(16);
+        // An option longer than a round would play every round alone, and none could be a
+        // finalist. Cut all of them evenly instead, as upstream and train.py do.
+        if lens.iter().any(|&l| l > budget) {
+            return Ok(self.score_fitting(&[req])?.remove(0));
+        }
         let fits = |idx: &[usize]| idx.iter().map(|&i| lens[i]).sum::<usize>() <= budget;
         let mut groups: Vec<Vec<usize>> = vec![Vec::new()];
         for i in 0..lens.len() {
@@ -1442,7 +1453,7 @@ impl NliModel {
                     let m = mask.unsqueeze(2)?;
                     h.broadcast_mul(&m)?.sum(1)?.broadcast_div(&m.sum(1)?)?
                 } else {
-                    h.get_on_dim(1, 0)?
+                    h.get_on_dim(1, 0)?.contiguous()?
                 };
                 pooled
                     .apply(dense)?

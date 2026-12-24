@@ -542,69 +542,97 @@ impl HierarchicalSchema {
     }
 }
 
-fn is_quote_header(line: &str) -> bool {
+/// Whether the quoted mail starts at this line. `next` are the lines after it.
+fn is_quote_header(line: &str, next: &[&str]) -> bool {
     let t = line.trim();
     let lower = t.to_lowercase();
+    // `From: Berlin` can be part of the message. A mail's own header has more fields below it.
+    let has_mail_fields = || {
+        next.iter().take(6).any(|l| {
+            let l = l.trim_start().to_lowercase();
+            l.starts_with("sent:")
+                || l.starts_with("subject:")
+                || (l.starts_with("date:") && lower.contains('@'))
+        })
+    };
     (lower.starts_with("on ") && lower.ends_with("wrote:") && t.len() <= 310)
         || (t.starts_with("--")
             && (lower.contains("original message") || lower.contains("forwarded message")))
         || (t.len() >= 8 && t.chars().all(|c| c == '_'))
-        || lower.starts_with("from: ")
+        || (lower.starts_with("from: ") && has_mail_fields())
 }
 
-fn is_signature_marker(line: &str) -> bool {
-    let t = line.trim();
-    if t == "--" {
-        return true;
+/// Whether `lines[i]` starts the signature.
+fn is_signature_start(lines: &[&str], i: usize) -> bool {
+    let line = lines[i].trim();
+    if line.len() > 40 {
+        return false;
     }
-    let lower = t.to_lowercase();
-    if lower.starts_with("sent from my iphone")
-        || lower.starts_with("sent from my android")
-        || lower.starts_with("sent from my mobile")
-        || lower.starts_with("sent from my ipad")
+    let lower = line.to_lowercase();
+    if ["iphone", "ipad", "android", "mobile"]
+        .iter()
+        .any(|device| lower.starts_with(&format!("sent from my {device}")))
     {
         return true;
     }
-    for prefix in [
-        "best regards",
-        "kind regards",
-        "warm regards",
-        "many thanks",
-        "thank you",
-        "thanks",
-        "regards",
-        "cheers",
-        "sincerely",
-        "best",
-    ] {
-        if let Some(rest) = lower.strip_prefix(prefix)
-            && rest
-                .chars()
-                .all(|c| c.is_alphanumeric() || " ,!.-".contains(c))
-        {
-            return true;
-        }
-    }
-    false
+    // A short mail can open with "Thanks". Its signature has a message before it, and a name after.
+    let words_before = lines[..i].iter().flat_map(|l| l.split_whitespace());
+    let next = lines[i + 1..].iter().find(|l| !l.trim().is_empty());
+    (line == "--" || is_closing_phrase(line))
+        && words_before.count() >= 3
+        && !next.is_some_and(|l| reads_like_a_sentence(l))
 }
 
+/// "Best regards", "Thanks for your help!", or "Cheers, Ana", but not "Best option is a refund".
+fn is_closing_phrase(line: &str) -> bool {
+    const PHRASES: &str =
+        "best|kind regards|warm regards|many thanks|thank you|thanks|regards|cheers|sincerely";
+    const MORE: &str = "a|advance|again|all|and|assistance|attention|best|for|help|in|kind|lot|much|regards|so|support|the|time|very|wishes|your";
+    let rest = PHRASES.split('|').find_map(|phrase| {
+        let (head, rest) = line.split_at_checked(phrase.len())?;
+        let ends = !rest.starts_with(char::is_alphanumeric);
+        (head.eq_ignore_ascii_case(phrase) && ends).then_some(rest)
+    });
+    rest.is_some_and(|rest| {
+        let names: Vec<&str> = rest
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty() && !MORE.split('|').any(|m| m.eq_ignore_ascii_case(w)))
+            .collect();
+        names.len() <= 3 && names.iter().all(|w| w.starts_with(char::is_uppercase))
+    })
+}
+
+/// Most of its words are in lower case, unlike a name, a job title, or an address.
+fn reads_like_a_sentence(line: &str) -> bool {
+    let words: Vec<&str> = line
+        .split_whitespace()
+        .filter(|w| w.starts_with(char::is_alphabetic))
+        .collect();
+    let lower = words.iter().filter(|w| w.starts_with(char::is_lowercase));
+    words.len() >= 3 && lower.count() * 2 > words.len()
+}
+
+/// A legal notice about the mail itself. One word such as "confidential" does not make one: a
+/// paragraph that is taken for a notice is deleted.
 fn is_disclaimer(paragraph: &str) -> bool {
+    const NOUNS: &str = "email|e-mail|message|communication|transmission";
+    const LEGAL_TERMS: &str = "confidential|privileged|intended solely|intended only|solely for|\
+        intended recipient|intended for the recipient|addressee|if you have received|in error|\
+        notify the sender|prohibited|unauthorized|unauthorised|disseminat|disclosure";
     let lower = paragraph.to_lowercase();
-    lower.contains("confidential")
-        || (lower.contains("intended")
-            && (lower.contains("addressee") || lower.contains("recipient")))
-        || (lower.contains("received this") && lower.contains("in error"))
+    let text = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut nouns = NOUNS.split('|');
+    nouns.any(|noun| text.contains(&format!("this {noun}")))
+        && LEGAL_TERMS.split('|').filter(|t| text.contains(t)).count() >= 2
 }
 
 /// Clean raw email body by stripping quoted reply headers, `>` quote lines, signatures, and legal disclaimers.
 pub fn clean_email_body(body: &str, max_chars: usize) -> String {
-    let norm = body
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace("\\n", "\n");
+    let norm = body.replace("\r\n", "\n").replace('\r', "\n");
+    let raw: Vec<&str> = norm.split('\n').collect();
     let mut lines = Vec::new();
-    for line in norm.split('\n') {
-        if is_quote_header(line) && !lines.is_empty() {
+    for (i, line) in raw.iter().enumerate() {
+        if is_quote_header(line, &raw[i + 1..]) && !lines.is_empty() {
             break;
         }
         if line.trim_start().starts_with('>') {
@@ -613,22 +641,15 @@ pub fn clean_email_body(body: &str, max_chars: usize) -> String {
         lines.push(line.trim_end());
     }
     let start_idx = ((lines.len() * 3 / 5).min(lines.len().saturating_sub(8))).max(1);
-    let mut cut = lines.len();
-    for (i, line) in lines.iter().enumerate().skip(start_idx) {
-        if line.trim().len() <= 40 && is_signature_marker(line) {
-            cut = i;
-            break;
-        }
-    }
+    let cut = (start_idx..lines.len())
+        .find(|&i| is_signature_start(&lines, i))
+        .unwrap_or(lines.len());
     let mut paragraphs = Vec::new();
     let mut cur_para = Vec::new();
     for line in &lines[..cut] {
         if line.trim().is_empty() {
             if !cur_para.is_empty() {
-                let p = cur_para.join("\n");
-                if !is_disclaimer(&p) {
-                    paragraphs.push(p);
-                }
+                paragraphs.push(cur_para.join("\n"));
                 cur_para.clear();
             }
         } else {
@@ -641,10 +662,11 @@ pub fn clean_email_body(body: &str, max_chars: usize) -> String {
         }
     }
     if !cur_para.is_empty() {
-        let p = cur_para.join("\n");
-        if !is_disclaimer(&p) {
-            paragraphs.push(p);
-        }
+        paragraphs.push(cur_para.join("\n"));
+    }
+    // A mail that is one legal paragraph is what its sender wrote, not a notice below it.
+    if !paragraphs.iter().all(|p| is_disclaimer(p)) {
+        paragraphs.retain(|p| !is_disclaimer(p));
     }
     let joined = paragraphs.join("\n\n");
     joined

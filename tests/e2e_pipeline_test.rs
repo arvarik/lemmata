@@ -609,7 +609,7 @@ fn end_to_end_dataset_finetune_adapter_merge_and_paired_experiment_cli() {
         assert!(stderr.contains("s3://"), "{stderr}");
     }
 
-    // 5. Execute `python3 bundle/train.py --dry-validate` to emit real `trained_inputs.sha256.bin`,
+    // 5. Execute `python3 bundle/train.py --dry-validate` for a real `trained_inputs.sha256.bin`,
     // then materialize a valid DoRA adapter + calibration + `training_manifest.json` in `artifacts/`.
     let artifacts_dir = run_dir.join("artifacts");
     let py_dry = Command::new("python3")
@@ -629,7 +629,11 @@ fn end_to_end_dataset_finetune_adapter_merge_and_paired_experiment_cli() {
         "train.py --dry-validate failed: {}",
         String::from_utf8_lossy(&py_dry.stderr)
     );
-    assert!(artifacts_dir.join("trained_inputs.sha256.bin").exists());
+    std::fs::rename(
+        artifacts_dir.join("dry_run_inputs.sha256.bin"),
+        artifacts_dir.join("trained_inputs.sha256.bin"),
+    )
+    .unwrap();
 
     let dev = Device::Cpu;
     let d = 64usize;

@@ -7,6 +7,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::datasource::DataItem;
@@ -57,21 +59,10 @@ impl DecisionCache {
     /// Open the saved cache for `classifier`. A missing file gives an empty cache.
     pub fn open(classifier: &LayaClassifier) -> Result<Self> {
         let path = cache_dir().join(format!("{}.json", fingerprint(classifier)?));
-        let entries = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| {
-                format!(
-                    "Corrupt cache file {}. Run `lemmata cache clear`.",
-                    path.display()
-                )
-            })?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
-            Err(e) => return Err(e).with_context(|| format!("Failed to read {}", path.display())),
-        };
         Ok(Self {
+            entries: read_entries(&path)?,
             path: Some(path),
-            entries,
-            dirty: false,
-            stats: CacheStats::default(),
+            ..Self::in_memory()
         })
     }
 
@@ -115,8 +106,9 @@ impl DecisionCache {
         self.dirty = true;
     }
 
-    /// Write new decisions to disk. A temporary file and a rename keep the old file intact if
-    /// the write fails.
+    /// Add this run's decisions to the ones on disk. Runs that share a model save to one file, so
+    /// each takes the lock, reads what the others saved since it opened the cache, and writes both.
+    /// A temporary file and a rename keep the old file intact if the write fails.
     pub fn save(&self) -> Result<()> {
         let Some(path) = self.path.as_ref().filter(|_| self.dirty) else {
             return Ok(());
@@ -124,10 +116,22 @@ impl DecisionCache {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&self.entries)?)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        // A file of its own: the rename replaces the cache file, and any lock on it.
+        let lock = File::create(path.with_extension("json.lock"))?;
+        lock.lock()?;
+        let saved = read_entries(path)?;
+        let all: HashMap<&String, &DecisionResult> = saved.iter().chain(&self.entries).collect();
+        let nonce = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos());
+        let tmp = path.with_extension(format!("json.{}-{nonce}.tmp", std::process::id()));
+        let write = || -> Result<()> {
+            let mut f = File::create_new(&tmp)?;
+            f.write_all(&serde_json::to_vec(&all)?)?;
+            f.sync_all()?;
+            Ok(std::fs::rename(&tmp, path)?)
+        };
+        write().inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
     }
 
     pub fn stats(&self) -> &CacheStats {
@@ -140,6 +144,22 @@ impl DecisionCache {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+/// The decisions saved in `path`, none without the file. A cache only saves time, so one that does
+/// not parse warns instead of failing the run, and the next save replaces it.
+fn read_entries(path: &Path) -> Result<HashMap<String, DecisionResult>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            eprintln!(
+                "⚠️  Ignoring the corrupt cache file {} ({e}): its decisions run again",
+                path.display()
+            );
+            HashMap::new()
+        })),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(e) => Err(e).with_context(|| format!("Failed to read {}", path.display())),
     }
 }
 
@@ -293,7 +313,8 @@ pub fn clear_cache(dir: &Path) -> Result<usize> {
     Ok(files.len())
 }
 
-/// Files named `<64 hex digits>.json`: the only files that lemmata writes in the cache folder.
+/// Files named `<64 hex digits>.json`: the files that hold decisions. Each one's empty `.lock`
+/// stays, since a run may be holding it.
 fn cache_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let read = match std::fs::read_dir(dir) {
         Ok(read) => read,
@@ -386,6 +407,38 @@ mod tests {
         item.evidence_units = vec![turn(4)];
         // Other units name other turns in the evidence, so the same text misses.
         assert_ne!(DecisionCache::item_text(&item), whole);
+    }
+
+    #[test]
+    fn runs_that_save_the_same_cache_lose_nothing() {
+        let dir = std::env::temp_dir().join(format!("lemmata_cache_race_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(format!("{}.json", "b".repeat(64)));
+        // Each run opened the cache while it was empty, and adds its own decisions.
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for run in 0..8 {
+                let (path, start) = (&path, &start);
+                s.spawn(move || {
+                    let mut cache = DecisionCache {
+                        path: Some(path.clone()),
+                        ..DecisionCache::in_memory()
+                    };
+                    for i in 0..5 {
+                        start.wait();
+                        cache.insert(&format!("run {run} text {i}"), "s1", &decision("billing"));
+                        cache.save().unwrap();
+                    }
+                });
+            }
+        });
+        let saved = read_entries(&path).unwrap();
+        for (run, i) in (0..8).flat_map(|run| (0..5).map(move |i| (run, i))) {
+            let key = DecisionCache::key(&format!("run {run} text {i}"), "s1");
+            assert!(saved.contains_key(&key), "run {run} lost its text {i}");
+        }
+        assert_eq!(saved.len(), 40);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

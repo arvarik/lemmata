@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use super::file::FileSource;
 use super::traits::{DataItem, DataSource, EvidenceUnit, state_to_text};
+use crate::model::Question;
 
 /// Default `--max-tool-chars`.
 pub const DEFAULT_MAX_TOOL_CHARS: usize = 2000;
@@ -63,7 +65,6 @@ impl ItemTransform {
         self.format.is_some() || self.preprocessor.is_some()
     }
 
-    /// What manifests and fingerprints record: `None` when the transform is off.
     /// This rewrite for files that already hold its output: the trajectory format leaves
     /// rendered text as it is, and the preprocessor must not run twice.
     pub fn without_preprocessor(&self) -> ItemTransform {
@@ -73,6 +74,29 @@ impl ItemTransform {
         }
     }
 
+    /// This rewrite for the rows of `path`. Rows that already hold a preprocessor's output
+    /// ([`held_rewrite`]) are read as they are when this run has the flags they were split with,
+    /// and refused otherwise: a preprocessor must not run twice.
+    pub fn for_file(&self, path: &Path) -> Result<ItemTransform> {
+        if self.preprocessor.is_none() {
+            return Ok(self.clone());
+        }
+        let Some(held) = held_rewrite(path)? else {
+            return Ok(self.clone());
+        };
+        let active = self.record();
+        if active.as_ref() != Some(&held) {
+            bail!(
+                "{} was split with {}, so its rows already hold its output, and this run has {}. Pass the flags of the split to read them as they are, or split the raw data again with the new ones",
+                path.display(),
+                describe(Some(&held)),
+                describe(active.as_ref())
+            );
+        }
+        Ok(ItemTransform::default())
+    }
+
+    /// What manifests and fingerprints record: `None` when the transform is off.
     pub fn record(&self) -> Option<PreprocessorRecord> {
         self.is_active().then(|| PreprocessorRecord {
             command: self.preprocessor.clone(),
@@ -124,9 +148,49 @@ pub fn raw_input_transform() -> &'static ItemTransform {
 
 /// The rewrite a split's files hold, from its `dataset_manifest.json`.
 pub fn split_record(split_dir: &Path) -> Option<PreprocessorRecord> {
+    manifest_record(&split_manifest(split_dir)?)
+}
+
+fn split_manifest(split_dir: &Path) -> Option<Value> {
     let text = std::fs::read_to_string(split_dir.join("dataset_manifest.json")).ok()?;
-    let manifest: Value = serde_json::from_str(&text).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn manifest_record(manifest: &Value) -> Option<PreprocessorRecord> {
     serde_json::from_value(manifest.get("preprocessor")?.clone()).ok()
+}
+
+/// The rewrite that the rows of `path` already hold: `dataset split` wrote the file with a
+/// preprocessor, and the `dataset_manifest.json` beside it (or beside the file it links to) names
+/// both. An error when the file changed since then.
+pub fn held_rewrite(path: &Path) -> Result<Option<PreprocessorRecord>> {
+    let real = path.canonicalize();
+    for file in [Some(path), real.as_deref().ok()].into_iter().flatten() {
+        let Some(manifest) = file.parent().and_then(split_manifest) else {
+            continue;
+        };
+        let Some(held) = manifest_record(&manifest).filter(|r| r.command.is_some()) else {
+            continue;
+        };
+        let lists = |key: &str, value: &str| {
+            let files = manifest["splits"].as_object();
+            files.is_some_and(|f| f.values().any(|f| f[key] == value))
+        };
+        if lists("sha256", &crate::engine::file_sha256_hex(file)?) {
+            return Ok(Some(held));
+        }
+        if lists(
+            "file",
+            &file.file_name().unwrap_or_default().to_string_lossy(),
+        ) {
+            bail!(
+                "{} changed since `dataset split` wrote it with {}, so nothing tells which of its rows hold that output. Split the raw data again, or drop --preprocessor to read the file as it is",
+                path.display(),
+                describe(Some(&held))
+            );
+        }
+    }
+    Ok(None)
 }
 
 /// Refuses a split whose files hold another rewrite than the one raw rows get in this run: a raw
@@ -149,7 +213,8 @@ pub fn ensure_split_rewrite(split_dir: &Path) -> Result<()> {
     }
 }
 
-fn describe(record: Option<&PreprocessorRecord>) -> String {
+/// `record` as the flags that ask for it.
+pub(crate) fn describe(record: Option<&PreprocessorRecord>) -> String {
     let Some(r) = record else {
         return "neither --trajectory-format nor --preprocessor".to_string();
     };
@@ -178,10 +243,17 @@ pub fn item_transform() -> &'static ItemTransform {
     TRANSFORM.get_or_init(ItemTransform::default)
 }
 
-/// Apply the process-wide transform. Every path that loads items for a model, a cache, a split,
-/// or a fine-tuning bundle goes through here.
+/// Apply the process-wide transform to items that no file holds (stdin, inline text, a web page)
+/// or that come from a whole directory. [`prepare_file_items`] is for the rows of one file.
 pub fn prepare_items(items: Vec<DataItem>) -> Result<Vec<DataItem>> {
     item_transform().apply(items)
+}
+
+/// Apply the process-wide transform to the rows of `path`, unless its split already did
+/// ([`ItemTransform::for_file`]). Every path that loads a file for a model, a cache, a split, or a
+/// fine-tuning bundle goes through here.
+pub fn prepare_file_items(path: &Path, items: Vec<DataItem>) -> Result<Vec<DataItem>> {
+    item_transform().for_file(path)?.apply(items)
 }
 
 /// A source whose items go through [`prepare_items`].
@@ -195,10 +267,48 @@ impl DataSource for Prepared {
     fn read_items(&self) -> Result<Vec<DataItem>> {
         prepare_items(self.0.read_items()?)
     }
+
+    fn read_items_for(&self, questions: &BTreeMap<String, Question>) -> Result<Vec<DataItem>> {
+        prepare_items(self.0.read_items_for(questions)?)
+    }
+}
+
+/// A [`FileSource`] whose items go through [`prepare_file_items`].
+pub struct PreparedFile(pub PathBuf);
+
+impl DataSource for PreparedFile {
+    fn name(&self) -> &str {
+        "FileSource"
+    }
+
+    fn read_items(&self) -> Result<Vec<DataItem>> {
+        prepare_file_items(&self.0, FileSource::new(&self.0).read_items()?)
+    }
+
+    fn read_items_for(&self, questions: &BTreeMap<String, Question>) -> Result<Vec<DataItem>> {
+        prepare_file_items(&self.0, FileSource::new(&self.0).read_items_for(questions)?)
+    }
+}
+
+/// The script that `command` hands to an interpreter, as in `python3 prep.py`:
+/// [`preprocessor_sha256`] does not cover its bytes.
+pub fn unhashed_script(command: &str) -> Option<&str> {
+    const INTERPRETERS: [&str; 12] = [
+        "sh", "bash", "zsh", "env", "python", "uv", "node", "deno", "bun", "ruby", "perl",
+        "Rscript",
+    ];
+    let mut words = command.split_whitespace();
+    let program = Path::new(words.next()?).file_name()?.to_str()?;
+    // `python3.12` is `python`.
+    let program = program.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    INTERPRETERS
+        .contains(&program)
+        .then(|| words.find(|w| Path::new(w).is_file()))?
 }
 
 /// SHA-256 over `command`, then `\0` and the file's bytes when its first word names a file: editing
-/// `./prep.py` changes the hash, while `python3 prep.py` hashes the command only.
+/// `./prep.py` changes the hash, while `python3 prep.py` hashes the command only
+/// ([`unhashed_script`]).
 pub fn preprocessor_sha256(command: &str) -> String {
     let mut h = Sha256::new();
     h.update(command.as_bytes());
@@ -273,8 +383,8 @@ impl Turn {
 /// `steps` / `trajectory` array is all turn objects (role, content, tool calls, tool output,
 /// errors). The object's other fields come first, as `key: value` paragraphs.
 ///
-/// The text depends only on the content, not on key order: `dataset import` sorts object keys
-/// and a plain file read does not, and both must give the text a model was trained on.
+/// The text depends only on the content, not on key order: `dataset import` sorted object keys
+/// before v0.1.6, and a file from then must still give the text a model was trained on.
 pub fn serialize_state(
     state: &Value,
     format: TrajectoryFormat,
@@ -764,7 +874,7 @@ mod tests {
         );
     }
 
-    // `dataset import` sorts object keys and a plain file read does not: both must give one text.
+    // `dataset import` sorted object keys before v0.1.6: such a file must still give the same text.
     #[test]
     fn text_ignores_key_order_and_json_string_wrapping() {
         let state = openai();

@@ -627,10 +627,18 @@ fn retraining_a_model_folder_in_place_changes_the_cache_fingerprint() {
         let spec = ModelSpec::resolve(dir.to_str().unwrap(), None).unwrap();
         fingerprint(&LayaClassifier::with_model_spec(&spec)).unwrap()
     };
+    let write_manifest = |run_id: &str| {
+        let manifest = json!({
+            "manifest_version": TRAINING_MANIFEST_VERSION, "run_id": run_id, "status": "completed",
+            "base_model": {"checkpoint_slug": "english", "repo_id": "convaiinnovations/laya"},
+            "method": {"mode": "full"}, "artifacts": {},
+        });
+        std::fs::write(dir.join("training_manifest.json"), manifest.to_string()).unwrap();
+    };
     let first = fp();
-    std::fs::write(dir.join("training_manifest.json"), r#"{"run_id":"a"}"#).unwrap();
+    write_manifest("a");
     let trained = fp();
-    std::fs::write(dir.join("training_manifest.json"), r#"{"run_id":"b"}"#).unwrap();
+    write_manifest("b");
     let retrained = fp();
     assert_ne!(first, trained);
     assert_ne!(trained, retrained);
@@ -1026,6 +1034,12 @@ fn finetune_prepare_train_py_validation_and_five_layer_verify_leakage_guards() {
         String::from_utf8_lossy(&dry_val.stderr)
     );
 
+    std::fs::rename(
+        artifacts_dir.join("dry_run_inputs.sha256.bin"),
+        artifacts_dir.join("trained_inputs.sha256.bin"),
+    )
+    .unwrap();
+
     // Verify byte-for-byte parity between Python-emitted `trained_inputs.sha256.bin` and Rust `TrainedInputsFilter`!
     let py_filter =
         TrainedInputsFilter::read(&artifacts_dir.join("trained_inputs.sha256.bin")).unwrap();
@@ -1357,7 +1371,7 @@ fn regression_preserve_order_state_parity_merge_force_and_nli_max_len() {
         "{\"z_key\":\"refund\",\"a_key\":\"invoice\"}"
     );
     let ds_filter = lemmata::engine::TrainedInputsFilter::load_from_file(
-        &art_dir.join("trained_inputs.sha256.bin"),
+        &art_dir.join("dry_run_inputs.sha256.bin"),
     )
     .unwrap();
     let ov = ds_filter.check_overlap(&leaked_items);

@@ -20,11 +20,8 @@ fn test_scan_all_seven_local_models_and_verify_paradigms() {
         return;
     }
     let specs = scan_registered_models();
-    assert!(
-        (7..=8).contains(&specs.len()),
-        "Expected 7 or 8 local checkpoints to be discovered, got {}",
-        specs.len()
-    );
+    // The seven below. `models/hf/` can hold any number of others.
+    assert!(specs.len() >= 7, "found only {}", specs.len());
 
     print_models_inventory(&specs);
 

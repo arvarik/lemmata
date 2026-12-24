@@ -22,6 +22,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Check that no file names a cloud account
+        run: sh .github/hygiene.sh
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -70,6 +73,28 @@ jobs:
         run: |
           target/debug/lemmata --version
           target/debug/lemmata completions bash > /dev/null
+
+      # In this job and not in one of its own: a macOS runner can take 15 minutes to get.
+      - name: Install uv
+        if: runner.os == 'macOS'
+        uses: astral-sh/setup-uv@v10.4.2
+
+      - name: Run every self-test of train.py and teacher.py
+        if: runner.os == 'macOS'
+        run: sh .github/python-self-tests.sh
+
+  python:
+    name: Python self-tests (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+
+      - name: Run every self-test of train.py and teacher.py
+        run: sh .github/python-self-tests.sh
 
   # Builds and packages the static musl binary exactly as release.yml does, then installs it through
   # install.sh from a local mirror, so a broken installer or a dynamic binary fails before a tag.

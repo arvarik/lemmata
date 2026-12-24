@@ -1,6 +1,6 @@
 #!/usr/bin/env -S uv run --script
 # /// script
-# requires-python = ">=3.11"
+# requires-python = ">=3.11,<3.15"  # torch 2.13 crashes on 3.15 while it loads weights
 # dependencies = [
 #   "torch>=2.13.0,<3",
 #   "transformers>=5.27.1,<6",
@@ -49,11 +49,13 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 # transformers fetches precompiled kernels from the Hub and runs them, and lemmata runs no code
 # from the Hub (an hf: base whose config asks for some is refused: `refuse_hub_code`).
@@ -69,6 +71,9 @@ MIN_TEMPERATURE = 0.5
 MAX_TEMPERATURE = 5.0
 MIN_BUCKET_SAMPLES = 30
 EXIT_SPOT_INTERRUPTED = 75
+# A multi-label option is selected from this probability on (`multi_label_threshold`'s default in
+# src/engine/classifier.rs).
+MULTI_LABEL_THRESHOLD = 0.40
 
 QTYPE_INDEX = {"choice": 0, "score": 1, "noul": 2}
 
@@ -140,6 +145,16 @@ def sha256_u64_le(text: str) -> int:
     return struct.unpack("<Q", digest[:8])[0]
 
 
+def leakage_texts(row: dict[str, Any]) -> set[str]:
+    """The texts by which a leakage check knows a row, as `leakage_texts` in lemmata's
+    `src/engine/dataset.rs`: the row's own, and with sorted keys, as lemmata 0.1.5 split files."""
+    texts = {extract_state_text(row)}
+    if "state" in row:
+        ordered = json.loads(json.dumps(row["state"], sort_keys=True))
+        texts.add(extract_state_text({"state": ordered}))
+    return texts
+
+
 def compute_split_merkle_and_hashes(
     path: Path,
 ) -> tuple[int, str, str, set[int], set[int], list[dict[str, Any]]]:
@@ -157,12 +172,11 @@ def compute_split_merkle_and_hashes(
             obj = json.loads(stripped)
             if not isinstance(obj, dict):
                 raise ValueError(f"{path}:{line_no}: expected JSON object")
-            st_text = extract_state_text(obj)
-            norm_text = normalize_state_text(st_text)
-            exact_u64.add(sha256_u64_le(st_text))
-            if norm_text:
-                norm_u64.add(sha256_u64_le(norm_text))
-            row_state_digests.append(sha256_bytes(st_text.encode("utf-8")))
+            for text in leakage_texts(obj):
+                exact_u64.add(sha256_u64_le(text))
+                if norm_text := normalize_state_text(text):
+                    norm_u64.add(sha256_u64_le(norm_text))
+            row_state_digests.append(sha256_bytes(extract_state_text(obj).encode("utf-8")))
             rows.append(obj)
 
     row_state_digests.sort()
@@ -303,6 +317,23 @@ def build_nli_hypothesis(
     if desc == raw or desc == str(q.get("instructions") or "").strip():
         return f"This text is about {label}."
     return f"This text is about {label} ({desc})."
+
+
+def mlm_prompt(q: dict[str, Any]) -> tuple[str, str]:
+    """The text between the state and an MLM's [MASK] tokens, and the text after them. A question's
+    own `hypothesis_template` wins, as in `MlmModel::score` and `split_mlm_template` in native.rs."""
+    ins = str(q.get("instructions") or "").strip()
+    template = str(q.get("hypothesis_template") or "")
+    if template.strip():
+        text = template.replace("{description}", ins)
+        for slot in ("{label}", "[MASK]", "<mask>", "{}"):
+            if slot in text:
+                before, after = text.split(slot, 1)
+                return f"\n{before.rstrip()}", after or "."
+        return f"\n{text.rstrip()}", "."
+    if q["type"].lower() == "noul" and not ins.endswith("?"):
+        return f"\nStatement: {ins}\nIs the statement true? Answer:", "."
+    return f"\nQuestion: {ins}\nAnswer:", "."
 
 
 def resolve_ground_truth(
@@ -878,6 +909,77 @@ def fit_temperature_buckets(
 
 
 # ---------------------------------------------------------------------------
+# Validation Metrics (as `evaluator.rs`, `stats.rs`, and the run ledger count them)
+# ---------------------------------------------------------------------------
+
+
+def predicted_options(logits: list[float], ex: dict[str, Any]) -> set[int]:
+    """The options inference selects: the best one, or in a multi-label choice every option at the
+    threshold or above, and the best one when there is none."""
+    best = max(range(len(logits)), key=logits.__getitem__)
+    if ex["target_kind"] != "multi_label":
+        return {best}
+    # sigmoid(z) >= p is z >= ln(p / (1 - p)).
+    floor = math.log(MULTI_LABEL_THRESHOLD / (1.0 - MULTI_LABEL_THRESHOLD))
+    return {i for i, z in enumerate(logits) if z >= floor} or {best}
+
+
+def calibration_samples(logits: list[float], ex: dict[str, Any]) -> list[tuple[list[float], int]]:
+    """An example as the (logits, true index) pairs `compute_bucket_metrics` reads. A multi-label
+    example is one pair per label: softmax([0, z] / T)[1] is the sigmoid(z / T) of inference."""
+    if ex["target_kind"] == "multi_label":
+        return [([0.0, z], int(y)) for z, y in zip(logits, ex["target"])]
+    return [(logits, int(ex["target"]))]
+
+
+def validation_metrics(
+    scored: list[tuple[list[float], dict[str, Any]]],
+) -> tuple[dict[str, float], dict[str, list[tuple[list[float], int]]]]:
+    """Metrics of (raw option logits, example) pairs, and their calibration samples per
+    temperature bucket. `true_nll` is plain cross-entropy (multi-label: the mean over the labels),
+    without the smoothing and extra terms of the training loss. Macro-F1 averages the labels that
+    occur in a question, then the questions. A multi-label answer is right when its set is."""
+
+    def mean(values: list[float]) -> float:
+        return sum(values) / max(len(values), 1)
+
+    def f1(tp: int, fp: int, fn: int) -> float:
+        return 2.0 * tp / (2 * tp + fp + fn)
+
+    buckets: dict[str, list[tuple[list[float], int]]] = {}
+    counts: dict[str, list[list[int]]] = {}  # question -> [tp, fp, fn] per option
+    nlls: list[float] = []
+    right: list[bool] = []
+    multi_right: list[bool] = []
+    multi_counts = [0, 0, 0]
+    for logits, ex in scored:
+        samples = calibration_samples(logits, ex)
+        buckets.setdefault(ex["bucket"], []).extend(samples)
+        nlls.append(compute_bucket_metrics(samples, 1.0)[1])
+        multi_label = ex["target_kind"] == "multi_label"
+        truth = {i for i, y in enumerate(ex["target"]) if y} if multi_label else {int(ex["target"])}
+        picked = predicted_options(logits, ex)
+        right.append(picked == truth)
+        if multi_label:
+            multi_right.append(picked == truth)
+        options = counts.setdefault(ex["qid"], [[0, 0, 0] for _ in logits])
+        for i in picked | truth:
+            kind = 1 if i not in truth else 2 if i not in picked else 0
+            options[i][kind] += 1
+            multi_counts[kind] += multi_label
+    per_question = [[f1(*c) for c in options if c[0] + c[2]] for options in counts.values()]
+    metrics = {
+        "true_nll": mean(nlls),
+        "accuracy": mean(right),
+        "macro_f1": mean([mean(f1s) for f1s in per_question if f1s]),
+        "ece": compute_bucket_metrics([s for v in buckets.values() for s in v], 1.0)[0],
+    }
+    if multi_right:
+        metrics |= {"micro_f1": f1(*multi_counts), "exact_match": mean(multi_right)}
+    return {k: round(v, 6) for k, v in metrics.items()}, buckets
+
+
+# ---------------------------------------------------------------------------
 # Dry-Validate Preflight (Pure Stdlib)
 # ---------------------------------------------------------------------------
 
@@ -1015,10 +1117,9 @@ def run_dry_validate(bundle_dir: Path, artifacts_dir: Path | None, args: argpars
                     raise RuntimeError(f"Question '{qid}' rendered <2 options")
 
     if artifacts_dir is not None:
-        artifacts_dir.mkdir(parents=True, exist_ok=True)
-        write_trained_inputs_filter(
-            artifacts_dir / "trained_inputs.sha256.bin", all_exact, all_norm
-        )
+        # Under another name: TRAINED_INPUTS tells `refuse_foreign_model` that a fine-tune, and not
+        # the user, wrote the model beside it.
+        write_trained_inputs_filter(artifacts_dir / DRY_RUN_INPUTS, all_exact, all_norm)
 
     print(
         json.dumps(
@@ -1034,6 +1135,99 @@ def run_dry_validate(bundle_dir: Path, artifacts_dir: Path | None, args: argpars
         )
     )
     return 0
+
+
+# ---------------------------------------------------------------------------
+# Artifacts and Checkpoints of One Run
+# ---------------------------------------------------------------------------
+
+TRAINED_INPUTS = "trained_inputs.sha256.bin"
+DRY_RUN_INPUTS = "dry_run_inputs.sha256.bin"
+# Every model file an export can write. Beside another run's weights, an earlier adapter, head,
+# config, or calibration changes what inference loads, and nothing says so.
+EXPORTED_FILES = (
+    "adapter_config.json",
+    "adapter_model.safetensors",
+    "model.safetensors",
+    "direct_head.safetensors",
+    "lemmata_head_config.json",
+    "lemmata_calibration.json",
+    "rl_agent_config.json",
+    "config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "encoder",
+    "tokenizer",
+)
+
+
+def refuse_foreign_model(artifacts_dir: Path, base_dir: str | None) -> None:
+    """The export deletes `EXPORTED_FILES`, so they must come from a fine-tune, which always left
+    its `trained_inputs.sha256.bin` beside them, and must not be the base model."""
+    found = [name for name in EXPORTED_FILES if (artifacts_dir / name).exists()]
+    is_base = base_dir is not None and Path(base_dir).resolve() == artifacts_dir
+    if found and (is_base or not (artifacts_dir / TRAINED_INPUTS).exists()):
+        owner = "the base model" if is_base else "a model that no fine-tune wrote"
+        raise SystemExit(
+            f"{artifacts_dir} holds {owner} ({', '.join(found)}), and the export would replace it. "
+            "Choose another --artifacts-dir."
+        )
+
+
+def clear_exported_model(artifacts_dir: Path) -> None:
+    """Without a manifest, an export that stops half-way does not pass for the earlier run."""
+    for name in (*EXPORTED_FILES, "training_manifest.json"):
+        path = artifacts_dir / name
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink(missing_ok=True)
+
+
+def finished_run(artifacts_dir: Path) -> dict[str, Any] | None:
+    """The identity of the completed run whose export `artifacts_dir` holds. The manifest is the
+    export's last file, so a run that stopped half-way has none."""
+    try:
+        manifest = json.loads((artifacts_dir / "training_manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return manifest.get("trained_as") if manifest.get("status") == "completed" else None
+
+
+def tensors_to_save(state: dict[str, Any]) -> dict[str, Any]:
+    """Contiguous CPU copies. safetensors refuses tensors that share memory, as tied weights do."""
+    return {k: v.detach().to("cpu", copy=True).contiguous() for k, v in state.items()}
+
+
+def bundle_sha256(bundle: dict[str, Any]) -> str:
+    """SHA-256 of what a bundle trains: its manifest without the two fields that describe the host
+    that wrote it. A Spot replacement may have a newer lemmata, or no local copy of the base."""
+    base = {k: v for k, v in bundle["base_model"].items() if k != "local_base_header_sha256"}
+    manifest = {**bundle, "base_model": base, "created_by_lemmata_version": None}
+    return sha256_bytes(json.dumps(manifest, sort_keys=True).encode("utf-8"))
+
+
+def refuse_foreign_checkpoint(state: dict[str, Any], run: dict[str, Any], ckpt_dir: Path) -> None:
+    """A checkpoint continues only the run that saved it: `run` holds what must be equal."""
+    otherwise = f"or delete {ckpt_dir} to train from the start."
+    if "run_id" not in state:
+        raise SystemExit(
+            f"Refusing to resume {ckpt_dir}: it does not name its run, as in lemmata 0.1.5 and older, "
+            "so it may belong to another model or dataset. Finish it with the lemmata version that "
+            f"saved it, {otherwise}"
+        )
+    for key, other in (
+        ("run_id", "another base model, training split, or setting, such as the --cuda of its host"),
+        ("bundle_manifest_sha256", "another schema, base revision, or val, cal, or test split"),
+        ("base_header_sha256", "other base weights"),
+        ("total_steps", "another number of steps, as --smoke-test sets"),
+    ):
+        if state.get(key) != run[key]:
+            raise SystemExit(
+                f"Refusing to resume {ckpt_dir}: it belongs to a run with {other} ({key} is "
+                f"{state.get(key)} there and {run[key]} here). Repeat that run's command to finish "
+                f"it, {otherwise}"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1158,7 +1352,7 @@ def recompute_rope_tables(model: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
-def run_training(args: argparse.Namespace) -> int:
+def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
@@ -1174,11 +1368,12 @@ def run_training(args: argparse.Namespace) -> int:
     )
 
     t0 = time.monotonic()
-    monitor = InterruptionMonitor()
+    monitor = monitor or InterruptionMonitor()
 
     bundle_dir = Path(args.bundle_dir).resolve()
     artifacts_dir = Path(args.artifacts_dir).resolve()
     checkpoints_dir = Path(args.checkpoints_dir).resolve()
+    refuse_foreign_model(artifacts_dir, args.local_base_dir)
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     checkpoints_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1197,7 +1392,7 @@ def run_training(args: argparse.Namespace) -> int:
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
-    # 1. Verify bundle split SHA-256 digests and build `trained_inputs.sha256.bin`
+    # 1. Verify bundle split SHA-256 digests and hash the inputs for `trained_inputs.sha256.bin`
     all_exact: set[int] = set()
     all_norm: set[int] = set()
     split_rows: dict[str, list[dict[str, Any]]] = {}
@@ -1223,10 +1418,6 @@ def run_training(args: argparse.Namespace) -> int:
             "file_sha256": f_sha,
             "state_merkle_sha256": merkle,
         }
-
-    n_exact_u, n_norm_u = write_trained_inputs_filter(
-        artifacts_dir / "trained_inputs.sha256.bin", all_exact, all_norm
-    )
 
     # 2. Resolve base checkpoint directory (local override or HF Hub snapshot)
     bm = bundle["base_model"]
@@ -1657,24 +1848,45 @@ def run_training(args: argparse.Namespace) -> int:
     def encode_bare(text: str) -> list[int]:
         return list(tokenizer.encode(text, add_special_tokens=False))
 
+    def state_room(qid: str, used: int) -> int:
+        """Tokens left for the state beside `used` prompt tokens. Without any, every row would
+        look the same to the model."""
+        if used >= max_seq_len:
+            raise SystemExit(
+                f"Question '{qid}' fills all {max_seq_len} tokens with its prompt and options, and "
+                "leaves none for the text. Raise --max-len, or shorten or drop options."
+            )
+        return max_seq_len - used
+
+    def laya_options(q: dict[str, Any]) -> list[list[int]]:
+        """Each option's [MASK] marker and text tokens."""
+        return [
+            [mask_id] + encode_bare(" " + o.replace(mask_token_str, " "))[:MAX_OPTION_TOKENS]
+            for o in render_options(q)
+        ]
+
+    if paradigm == "laya_joint_decision":
+        # Inference never shortens options to fit `head_max_len`: it scores them in rounds, which
+        # one training sequence cannot mirror. It also reads `head_max_len` from this run's
+        # manifest, so a budget that holds every option makes both read the same prompt.
+        needed = {qid: sum(map(len, laya_options(q))) + 16 for qid, q in schema.items()}
+        widest = max(needed, key=needed.__getitem__)
+        if needed[widest] > head_max_len:
+            print(
+                f"[warn] The options of question '{widest}' need a head_max_len of {needed[widest]}, "
+                f"not {head_max_len}. Training with it, and recording it for inference.",
+                file=sys.stderr,
+            )
+            head_max_len = needed[widest]
+
     def build_laya_example(
-        state_text: str, q: dict[str, Any], options: list[str]
+        state_text: str, qid: str, q: dict[str, Any]
     ) -> tuple[list[list[int]], list[int], int]:
         qtype = q["type"].lower()
         ins = str(q.get("instructions") or "").replace(mask_token_str, " ")
         head_ids = encode_bare(f"{qtype} question: {ins}")
-        opt_ids: list[list[int]] = []
-        for o in options:
-            toks = encode_bare(" " + o.replace(mask_token_str, " "))[:MAX_OPTION_TOKENS]
-            opt_ids.append([mask_id] + toks)
-
-        used = sum(len(o) for o in opt_ids)
-        opt_budget = head_max_len - used
-        if opt_budget < 16:
-            per = max((head_max_len - 16) // max(len(opt_ids), 1), 4)
-            opt_ids = [o[:per] for o in opt_ids]
-            opt_budget = head_max_len - sum(len(o) for o in opt_ids)
-        head_len = min(len(head_ids), max(opt_budget, 8))
+        opt_ids = laya_options(q)
+        head_len = min(len(head_ids), head_max_len - sum(len(o) for o in opt_ids))
 
         prefix = [cls_id] + head_ids[:head_len] + [sep_id]
         markers: list[int] = []
@@ -1683,13 +1895,11 @@ def run_training(args: argparse.Namespace) -> int:
             prefix.extend(o)
         prefix.append(sep_id)
 
-        room = max(max_seq_len - len(prefix) - 1, 0)
+        room = state_room(qid, len(prefix) + 1)
         st_ids = encode_bare(state_text.replace(mask_token_str, " "))
         seqs = [
-            (prefix + w + [sep_id])[:max_seq_len]
-            for w in state_windows(st_ids, room, chunk_strategy, max_windows)
+            prefix + w + [sep_id] for w in state_windows(st_ids, room, chunk_strategy, max_windows)
         ]
-        markers = [m for m in markers if m < max_seq_len]
         return seqs, markers, QTYPE_INDEX[qtype]
 
     def build_examples(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1720,9 +1930,7 @@ def run_training(args: argparse.Namespace) -> int:
                 }
 
                 if paradigm == "laya_joint_decision":
-                    seqs, markers, qt_idx = build_laya_example(st_text, q, options)
-                    if len(markers) != len(options):
-                        continue
+                    seqs, markers, qt_idx = build_laya_example(st_text, qid, q)
                     compiled.append(
                         {
                             "paradigm": paradigm,
@@ -1756,7 +1964,7 @@ def run_training(args: argparse.Namespace) -> int:
                         bare_noul = False
                     hyp_ids = [encode_bare(h) for h in hyps]
                     longest = max((len(h) for h in hyp_ids), default=0)
-                    room = max(max_seq_len - longest - 3, 0)
+                    room = state_room(qid, longest + 3)
                     windows = state_windows(encode_bare(st_text), room, chunk_strategy, max_windows)
                     pairs = [
                         [cls_id] + w + [sep_id] + h + [sep_id] for w in windows for h in hyp_ids
@@ -1786,20 +1994,14 @@ def run_training(args: argparse.Namespace) -> int:
                             or render_nli_hypothesis(q, o, "{label}").replace("_", " ")
                             for o in options
                         ]
-                    ins = str(q.get("instructions") or "").strip()
-                    if qtype == "noul" and ins.endswith("?"):
-                        q_prompt = f"\nQuestion: {ins}\nAnswer:"
-                    elif qtype == "noul":
-                        q_prompt = f"\nStatement: {ins}\nIs the statement true? Answer:"
-                    else:
-                        q_prompt = f"\nQuestion: {ins}\nAnswer:"
-                    q_ids = encode_bare(q_prompt)
-                    end_ids = encode_bare(".")
+                    q_ids, end_ids = map(encode_bare, mlm_prompt(q))
                     label_toks = [
                         encode_bare(f" {w}")[:MAX_LABEL_TOKENS] for w in words
                     ]
-                    if any(len(lt) == 0 for lt in label_toks):
-                        continue
+                    if not all(label_toks):
+                        raise SystemExit(
+                            f"Question '{qid}': option label '{words[label_toks.index([])]}' has no tokens"
+                        )
                     longest = max(len(lt) for lt in label_toks)
                     overhead = (
                         len(mlm_prefix_ids)
@@ -1808,7 +2010,7 @@ def run_training(args: argparse.Namespace) -> int:
                         + len(end_ids)
                         + len(mlm_suffix_ids)
                     )
-                    room = max(max_seq_len - overhead, 0)
+                    room = state_room(qid, overhead)
                     windows = state_windows(encode_bare(st_text), room, chunk_strategy, max_windows)
                     na_ids = encode_bare("N/A")
                     compiled.append(
@@ -1875,6 +2077,8 @@ def run_training(args: argparse.Namespace) -> int:
 
     if not train_examples:
         raise RuntimeError("Zero valid labeled training examples matched schema")
+    if not val_examples:
+        raise RuntimeError("Zero valid labeled validation examples matched schema")
     n_windows = [ex["n_windows"] for ex in train_examples]
     print(
         f"[info] {chunk_strategy} at max_len {max_seq_len}: {len(n_windows)} training examples, "
@@ -2103,7 +2307,8 @@ def run_training(args: argparse.Namespace) -> int:
     grad_accum = 1 if args.smoke_test else max(int(hp.get("grad_accum", 2)), 1)
     epochs = 1 if args.smoke_test else max(int(hp.get("epochs", 5)), 1)
     steps_per_epoch = max(math.ceil(len(train_examples) / (batch_size * grad_accum)), 1)
-    total_steps = 3 if args.smoke_test else epochs * steps_per_epoch
+    # The last step always runs an eval, so training never ends without a best state to export.
+    total_steps = min(3, steps_per_epoch) if args.smoke_test else epochs * steps_per_epoch
     warmup_steps = max(int(total_steps * float(hp.get("warmup_ratio", 0.08))), 1)
 
     def lr_lambda(step: int) -> float:
@@ -2120,15 +2325,12 @@ def run_training(args: argparse.Namespace) -> int:
     def evaluate_examples(
         examples: list[dict[str, Any]],
     ) -> tuple[dict[str, float], dict[str, list[tuple[list[float], int]]]]:
+        """Validation metrics and calibration samples. `nll`, which early stopping reads, is the
+        unweighted training loss of the task."""
         model.eval()
         na_cache.clear()  # eval-mode priors; the training step after this recomputes its own
         losses: list[float] = []
-        correct = 0
-        counted = 0
-        bucket_collect: dict[str, list[tuple[list[float], int]]] = {}
-        per_class_tp: dict[str, int] = {}
-        per_class_fp: dict[str, int] = {}
-        per_class_fn: dict[str, int] = {}
+        scored: list[tuple[list[float], dict[str, Any]]] = []
 
         for start_i in range(0, len(examples), batch_size):
             batch = examples[start_i : start_i + batch_size]
@@ -2140,41 +2342,11 @@ def run_training(args: argparse.Namespace) -> int:
                 logits_list = forward_batch_logits(batch)
             for logits, ex in zip(logits_list, batch):
                 losses.append(float(compute_example_loss(logits, ex).item()))
-                raw_vec = [float(x) for x in logits.detach().float().cpu().tolist()]
-                if ex["target_kind"] != "multi_label":
-                    tgt_i = int(ex["target"])
-                    bucket_collect.setdefault(ex["bucket"], []).append((raw_vec, tgt_i))
-                    pred_i = max(range(len(raw_vec)), key=raw_vec.__getitem__)
-                    hit = pred_i == tgt_i
-                    correct += int(hit)
-                    counted += 1
-                    t_key = f"{ex['bucket']}:{tgt_i}"
-                    p_key = f"{ex['bucket']}:{pred_i}"
-                    if hit:
-                        per_class_tp[t_key] = per_class_tp.get(t_key, 0) + 1
-                    else:
-                        per_class_fn[t_key] = per_class_fn.get(t_key, 0) + 1
-                        per_class_fp[p_key] = per_class_fp.get(p_key, 0) + 1
+                scored.append((logits.detach().float().cpu().tolist(), ex))
 
-        all_keys = sorted(set(per_class_tp) | set(per_class_fn))
-        f1s: list[float] = []
-        for ck in all_keys:
-            tp = per_class_tp.get(ck, 0)
-            fp = per_class_fp.get(ck, 0)
-            fn = per_class_fn.get(ck, 0)
-            denom = 2 * tp + fp + fn
-            f1s.append((2.0 * tp / denom) if denom > 0 else 0.0)
-
-        flat_samples = [s for v in bucket_collect.values() for s in v]
-        ece_val, _, _ = compute_bucket_metrics(flat_samples, 1.0)
-        metrics = {
-            "nll": round(sum(losses) / max(len(losses), 1), 6),
-            "accuracy": round(correct / max(counted, 1), 6),
-            "macro_f1": round(sum(f1s) / max(len(f1s), 1), 6),
-            "ece": round(ece_val, 6),
-        }
         na_cache.clear()
-        return metrics, bucket_collect
+        metrics, buckets = validation_metrics(scored)
+        return {"nll": round(sum(losses) / max(len(losses), 1), 6), **metrics}, buckets
 
     def length_grouped_batches(
         examples: list[dict[str, Any]], ep_seed: int
@@ -2201,9 +2373,41 @@ def run_training(args: argparse.Namespace) -> int:
             for k, v in model.heads.state_dict().items()
         }
 
-    def save_resumable_checkpoint(
-        ckpt_dir: Path, epoch_i: int, batch_i: int, step_i: int, best_nll: float
-    ) -> None:
+    def environment() -> dict[str, Any]:
+        """The training host, and the seconds trained so far, interrupted attempts included."""
+        return {
+            "gpu_name": gpu_name,
+            "vram_gb": vram_gb,
+            "driver_version": driver_ver,
+            "torch_version": torch.__version__,
+            "wall_time_secs": round(time.monotonic() - t0, 2),
+        }
+
+    # What a checkpoint must share with the run that resumes it.
+    identity = {
+        "run_id": bundle["run_id"],
+        "bundle_manifest_sha256": bundle_sha256(bundle),
+        "base_header_sha256": remote_hdr_sha,
+        "total_steps": total_steps,
+    }
+    # Where training is, and what early stopping and the reports remember. A checkpoint holds all
+    # of it, so a resumed run goes on as if it had never stopped.
+    progress = SimpleNamespace(
+        epoch=0,
+        batch_idx=0,
+        global_step=0,
+        best_val_nll=math.inf,
+        best_val_metrics=None,
+        best_step=0,
+        bad_evals=0,
+        val_pre_train=None,
+        window_loss=0.0,  # `train_loss` since the last eval: a sum, and its batches
+        window_batches=0,
+        history=[],
+    )
+    best_state_cpu: dict[str, torch.Tensor] | None = None
+
+    def save_resumable_checkpoint(ckpt_dir: Path, elapsed_wall_secs: float) -> None:
         tmp = ckpt_dir.with_name(ckpt_dir.name + ".tmp")
         if tmp.exists():
             shutil.rmtree(tmp)
@@ -2213,21 +2417,20 @@ def run_training(args: argparse.Namespace) -> int:
             if paradigm == "direct_classifier":
                 save_file(head_tensors(), str(tmp / "direct_head.safetensors"))
         else:
-            save_file(
-                {k: v.detach().cpu().contiguous() for k, v in model.state_dict().items()},
-                str(tmp / "model.safetensors"),
-            )
+            save_file(tensors_to_save(model.state_dict()), str(tmp / "model.safetensors"))
+        if best_state_cpu is not None:
+            save_file(best_state_cpu, str(tmp / "best_state.safetensors"))
         torch.save(
             {
-                "epoch": epoch_i,
-                "batch_idx": batch_i,
-                "global_step": step_i,
-                "best_val_nll": best_nll,
+                **identity,
+                **vars(progress),
+                "elapsed_wall_secs": elapsed_wall_secs,
                 "optimizer": optimizer.state_dict(),
                 "scheduler": scheduler.state_dict(),
                 "scaler": scaler.state_dict(),
                 "py_rng": random.getstate(),
                 "torch_rng": torch.get_rng_state(),
+                "cuda_rng_all": torch.cuda.get_rng_state_all() if device.type == "cuda" else [],
             },
             str(tmp / "trainer_state.pt"),
         )
@@ -2237,14 +2440,16 @@ def run_training(args: argparse.Namespace) -> int:
         if args.on_checkpoint_cmd:
             subprocess.run(args.on_checkpoint_cmd, shell=True, check=False)
 
-    # Optional `--resume` from `checkpoints/last`
-    start_epoch = 0
-    resume_batch_idx = 0
-    global_step = 0
-    best_val_nll = float("inf")
-    last_ckpt = checkpoints_dir / "last"
+    # A crash after training, such as while lemmata scored the model, resumes behind it.
+    if args.resume and finished_run(artifacts_dir) == identity:
+        print(f"Run {bundle['run_id']} is trained already: {artifacts_dir}", flush=True)
+        return 0
 
-    if args.resume and (last_ckpt / "trainer_state.pt").exists():
+    # Optional `--resume` from `checkpoints/last`
+    last_ckpt = checkpoints_dir / "last"
+    resumed = args.resume and (last_ckpt / "trainer_state.pt").exists()
+
+    if resumed:
         # Tensors and plain values only: unpickling anything else could run code planted there.
         state_path = last_ckpt / "trainer_state.pt"
         try:
@@ -2254,6 +2459,7 @@ def run_training(args: argparse.Namespace) -> int:
                 f"Refusing {state_path}: it does not load as tensors and plain values ({e}). "
                 f"Delete {last_ckpt} to train from the start."
             ) from None
+        refuse_foreign_checkpoint(st, identity, last_ckpt)
         if mode in ("lora", "dora"):
             from peft import set_peft_model_state_dict
 
@@ -2264,16 +2470,20 @@ def run_training(args: argparse.Namespace) -> int:
                 model.heads.load_state_dict({k.removeprefix("heads."): v for k, v in heads.items()})
         else:
             model.load_state_dict(load_file(str(last_ckpt / "model.safetensors")))
+        progress = SimpleNamespace(**{k: st[k] for k in vars(progress)})
+        if progress.best_val_nll < math.inf:
+            best_state_cpu = load_file(str(last_ckpt / "best_state.safetensors"))
         optimizer.load_state_dict(st["optimizer"])
         scheduler.load_state_dict(st["scheduler"])
         scaler.load_state_dict(st["scaler"])
         random.setstate(st["py_rng"])
         torch.set_rng_state(st["torch_rng"])
-        start_epoch = int(st["epoch"])
-        resume_batch_idx = int(st["batch_idx"])
-        global_step = int(st["global_step"])
-        best_val_nll = float(st["best_val_nll"])
-        print(f"Resuming from {last_ckpt}: epoch {start_epoch}, step {global_step}", flush=True)
+        if device.type == "cuda" and st["cuda_rng_all"]:
+            torch.cuda.set_rng_state(st["cuda_rng_all"][0], device)
+        t0 -= st["elapsed_wall_secs"]
+        print(
+            f"Resuming from {last_ckpt}: epoch {progress.epoch}, step {progress.global_step}", flush=True
+        )
     elif args.resume:
         print(
             f"WARNING: --resume found no checkpoint in {last_ckpt}; training starts from scratch.",
@@ -2281,34 +2491,69 @@ def run_training(args: argparse.Namespace) -> int:
             flush=True,
         )
 
-    val_pre_metrics, _ = evaluate_examples(val_examples)
-    best_val_metrics = dict(val_pre_metrics)
-    best_step = 0
-    best_state_cpu: dict[str, torch.Tensor] | None = None
     eval_every = max(args.eval_steps or max(steps_per_epoch // 2, 1), 1)
     patience = max(args.patience, 1)
-    bad_evals = 0
+    batches_per_epoch = math.ceil(len(train_examples) / batch_size)
+    # Only this run's evals: a new run drops what an earlier one left, and a resumed run may be on
+    # a new host.
     history_path = artifacts_dir / "metrics_history.jsonl"
+    history_path.write_text("".join(json.dumps(r) + "\n" for r in progress.history), encoding="utf-8")
 
     # `state_dict()` tensors are detached (never `requires_grad`): select by parameter name.
     trainable_names = {n for n, p in model.named_parameters() if p.requires_grad}
 
     def snapshot_trainable_cpu() -> dict[str, torch.Tensor]:
-        return {
-            k: v.detach().cpu().clone()
-            for k, v in model.state_dict().items()
-            if k in trainable_names or mode == "full"
-        }
+        return tensors_to_save(
+            {k: v for k, v in model.state_dict().items() if k in trainable_names or mode == "full"}
+        )
 
-    best_state_cpu = snapshot_trainable_cpu()
-    stop_early = False
+    if not resumed:
+        progress.val_pre_train, _ = evaluate_examples(val_examples)
+        # The base model is the one to beat. A direct classifier's heads start random, so its
+        # first eval always sets the best state instead, and untrained heads are never exported.
+        if paradigm != "direct_classifier":
+            progress.best_val_nll = progress.val_pre_train["nll"]
+            progress.best_val_metrics = progress.val_pre_train
+            best_state_cpu = snapshot_trainable_cpu()
+
+    def eval_if_due() -> bool:
+        """At an eval step, log the metrics and keep the best weights. True ends training."""
+        nonlocal best_state_cpu
+        last_step = progress.global_step >= total_steps
+        if progress.global_step % eval_every != 0 and not last_step:
+            return False
+        val_m, _ = evaluate_examples(val_examples)
+        rec = {
+            "step": progress.global_step,
+            "epoch": round(progress.epoch + progress.batch_idx / batches_per_epoch, 4),
+            "train_loss": round(progress.window_loss / max(progress.window_batches, 1), 6),
+            "lr": round(float(scheduler.get_last_lr()[0]), 8),
+            **{f"val_{k}": v for k, v in val_m.items()},
+        }
+        progress.window_loss, progress.window_batches = 0.0, 0
+        progress.history.append(rec)
+        with history_path.open("a", encoding="utf-8") as hf:
+            hf.write(json.dumps(rec) + "\n")
+        if val_m["nll"] < progress.best_val_nll - 1e-5:
+            progress.best_val_nll = val_m["nll"]
+            progress.best_val_metrics = val_m
+            progress.best_step = progress.global_step
+            progress.bad_evals = 0
+            best_state_cpu = snapshot_trainable_cpu()
+        else:
+            progress.bad_evals += 1
+        return last_step or (progress.bad_evals >= patience and not args.smoke_test)
+
+    # The checkpoint was saved before its step's eval, so that a Spot notice never waits for one.
+    stop_early = resumed and eval_if_due()
+    start_epoch, resume_batch_idx = progress.epoch, progress.batch_idx
 
     for epoch in range(start_epoch, epochs):
+        if stop_early:
+            break
         batches = length_grouped_batches(train_examples, seed + epoch)
         model.train()
         optimizer.zero_grad(set_to_none=True)
-        accum_loss = 0.0
-        micro_count = 0
 
         for b_idx, batch in enumerate(batches):
             if epoch == start_epoch and b_idx < resume_batch_idx:
@@ -2338,18 +2583,19 @@ def run_training(args: argparse.Namespace) -> int:
                     loss = 0.5 * (loss_1 + loss_2) + rdrop_alpha * torch.stack(kl_terms).mean()
                 else:
                     loss = loss_1
-                scaled_loss = loss / grad_accum
+                # An epoch's last group can hold fewer batches than `grad_accum`.
+                in_group = min(grad_accum, len(batches) - b_idx + b_idx % grad_accum)
+                scaled_loss = loss / in_group
 
             if use_scaler:
                 scaler.scale(scaled_loss).backward()
             else:
                 scaled_loss.backward()
 
-            accum_loss += float(loss.detach().item())
-            micro_count += 1
+            progress.window_loss += float(loss.detach().item())
+            progress.window_batches += 1
 
-            is_step_boundary = (micro_count % grad_accum == 0) or (b_idx + 1 == len(batches))
-            if not is_step_boundary:
+            if (b_idx + 1) % grad_accum != 0 and b_idx + 1 != len(batches):
                 continue
 
             if use_scaler:
@@ -2363,13 +2609,13 @@ def run_training(args: argparse.Namespace) -> int:
             scheduler.step()
             optimizer.zero_grad(set_to_none=True)
             na_cache.clear()  # the weights changed: MLM recomputes its "N/A" scores once
-            global_step += 1
+            progress.epoch, progress.batch_idx = epoch, b_idx + 1
+            progress.global_step += 1
 
             # Safe step-boundary Spot / SIGTERM interruption save
             if monitor.stop_event.is_set():
-                save_resumable_checkpoint(
-                    last_ckpt, epoch, b_idx + 1, global_step, best_val_nll
-                )
+                env = environment()
+                save_resumable_checkpoint(last_ckpt, env["wall_time_secs"])
                 interrupted_manifest = {
                     "manifest_version": MANIFEST_VERSION,
                     "run_id": bundle["run_id"],
@@ -2384,51 +2630,30 @@ def run_training(args: argparse.Namespace) -> int:
                         "split_id": bundle.get("split_id"),
                         **split_prov,
                     },
+                    "environment": env,
                 }
                 (artifacts_dir / "training_manifest.json").write_text(
                     json.dumps(interrupted_manifest, indent=2), encoding="utf-8"
                 )
                 return EXIT_SPOT_INTERRUPTED
 
-            if global_step % eval_every == 0 or global_step >= total_steps:
-                val_m, _ = evaluate_examples(val_examples)
-                rec = {
-                    "step": global_step,
-                    "epoch": round(epoch + (b_idx + 1) / len(batches), 4),
-                    "train_loss": round(accum_loss / max(micro_count, 1), 6),
-                    "lr": round(float(scheduler.get_last_lr()[0]), 8),
-                    **{f"val_{k}": v for k, v in val_m.items()},
-                }
-                with history_path.open("a", encoding="utf-8") as hf:
-                    hf.write(json.dumps(rec) + "\n")
-                if val_m["nll"] < best_val_nll - 1e-5:
-                    best_val_nll = val_m["nll"]
-                    best_val_metrics = dict(val_m)
-                    best_step = global_step
-                    best_state_cpu = snapshot_trainable_cpu()
-                    bad_evals = 0
-                else:
-                    bad_evals += 1
-                    if bad_evals >= patience and not args.smoke_test:
-                        stop_early = True
-                        break
-                model.train()
-
-            if global_step >= total_steps:
-                stop_early = True
+            stop_early = eval_if_due()
+            if stop_early:
                 break
-
-        resume_batch_idx = 0
-        if stop_early:
-            break
+            model.train()
 
     # 10. Restore best validation checkpoint & fit post-training temperature scaling on `cal`
-    if best_state_cpu is not None:
-        model.load_state_dict(best_state_cpu, strict=False)
+    model.load_state_dict(best_state_cpu, strict=False)
 
     _, cal_buckets = evaluate_examples(cal_examples)
     cal_cfg, cal_summary = fit_temperature_buckets(
         cal_buckets, repo_id, "cal_split" if "cal" in split_rows else "val_split"
+    )
+
+    # From here on, this run's files replace what an earlier run left in the directory.
+    clear_exported_model(artifacts_dir)
+    n_exact_u, n_norm_u = write_trained_inputs_filter(
+        artifacts_dir / TRAINED_INPUTS, all_exact, all_norm
     )
     cal_out_path = artifacts_dir / "lemmata_calibration.json"
     cal_out_path.write_text(json.dumps(cal_cfg, indent=2), encoding="utf-8")
@@ -2465,18 +2690,12 @@ def run_training(args: argparse.Namespace) -> int:
         if args.merge_full:
             merged_model = export_model.merge_and_unload()
             merged_st = artifacts_dir / "model.safetensors"
-            save_file(
-                {k: v.detach().cpu().contiguous() for k, v in merged_model.state_dict().items()},
-                str(merged_st),
-            )
+            save_file(tensors_to_save(merged_model.state_dict()), str(merged_st))
             merged_hdr_sha = safetensors_header_sha256(merged_st)
             copy_sanitized_model_configs(base_dir, artifacts_dir)
     else:
         merged_st = artifacts_dir / "model.safetensors"
-        save_file(
-            {k: v.detach().cpu().contiguous() for k, v in export_model.state_dict().items()},
-            str(merged_st),
-        )
+        save_file(tensors_to_save(export_model.state_dict()), str(merged_st))
         merged_hdr_sha = safetensors_header_sha256(merged_st)
         copy_sanitized_model_configs(base_dir, artifacts_dir)
 
@@ -2501,12 +2720,13 @@ def run_training(args: argparse.Namespace) -> int:
             json.dumps(head_cfg, indent=2), encoding="utf-8"
         )
 
-    wall_secs = round(time.monotonic() - t0, 2)
+    env = environment()
     teacher_rows = [r for r in split_rows["train"] if is_teacher_row(r)]
     final_manifest = {
         "manifest_version": MANIFEST_VERSION,
         "run_id": bundle["run_id"],
         "status": "completed",
+        "trained_as": identity,
         "created_by_lemmata_version": bundle.get("created_by_lemmata_version", "0.1.0"),
         "git_commit": bundle.get("git_commit"),
         "base_model": {
@@ -2525,7 +2745,7 @@ def run_training(args: argparse.Namespace) -> int:
             **split_prov,
             "locked_test_guard": {
                 "expected_test_file_sha256": bundle.get("expected_test_file_sha256"),
-                "trained_inputs_filter_file": "trained_inputs.sha256.bin",
+                "trained_inputs_filter_file": TRAINED_INPUTS,
                 "trained_unique_exact_hashes": n_exact_u,
                 "trained_unique_norm_hashes": n_norm_u,
             },
@@ -2565,18 +2785,12 @@ def run_training(args: argparse.Namespace) -> int:
         "grad_checkpointing": grad_checkpointing,
         "preprocessor": bundle.get("preprocessor"),
         "results": {
-            "best_step": best_step,
-            "val_pre_train": val_pre_metrics,
-            "val_best_raw": best_val_metrics,
+            "best_step": progress.best_step,
+            "val_pre_train": progress.val_pre_train,
+            "val_best_raw": progress.best_val_metrics,
             "cal_post_temp": cal_summary,
         },
-        "environment": {
-            "gpu_name": gpu_name,
-            "vram_gb": vram_gb,
-            "driver_version": driver_ver,
-            "torch_version": torch.__version__,
-            "wall_time_secs": wall_secs,
-        },
+        "environment": env,
         "artifacts": {
             "adapter_safetensors_sha256": adapter_sha,
             "merged_safetensors_header_sha256": merged_hdr_sha,
@@ -2588,7 +2802,285 @@ def run_training(args: argparse.Namespace) -> int:
     (artifacts_dir / "training_manifest.json").write_text(
         json.dumps(final_manifest, indent=2), encoding="utf-8"
     )
-    print(f"Completed fine-tuning run {bundle['run_id']} in {wall_secs:.1f}s -> {artifacts_dir}")
+    print(
+        f"Completed fine-tuning run {bundle['run_id']} in {env['wall_time_secs']:.1f}s -> {artifacts_dir}"
+    )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Self-Tests of Whole Training Runs (random two-layer models on the CPU, no network)
+# ---------------------------------------------------------------------------
+
+
+class StopAtStep:
+    """Stands in for `InterruptionMonitor`: an interruption at one optimizer step (0: never)."""
+
+    reason = "self-test"
+
+    def __init__(self, step: int) -> None:
+        self.steps_left = step
+        self.stop_event = self
+
+    def is_set(self) -> bool:
+        self.steps_left -= 1
+        return self.steps_left == 0
+
+
+def write_tiny_base(base: Path, paradigm: str) -> None:
+    """A random checkpoint `paradigm` can train: a two-layer ModernBERT with an NLI, MLM, or Laya
+    decision head, and a word-level tokenizer."""
+    # PEFT asks the Hub about the base model when it saves an adapter.
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    import torch
+    from safetensors.torch import save_file
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from transformers import (
+        AutoModel,
+        ModernBertConfig,
+        ModernBertForMaskedLM,
+        ModernBertForSequenceClassification,
+        PreTrainedTokenizerFast,
+    )
+
+    torch.set_num_threads(1)
+    torch.manual_seed(0)
+    vocab = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", "billing", "money", "support", "bugs"]
+    vocab += [f"w{i}" for i in range(40)]
+    words = Tokenizer(models.WordLevel({w: i for i, w in enumerate(vocab)}, unk_token="[UNK]"))
+    words.pre_tokenizer = pre_tokenizers.Whitespace()
+    words.post_processor = processors.TemplateProcessing(
+        single="[CLS] $A [SEP]", special_tokens=[("[CLS]", 2), ("[SEP]", 3)]
+    )
+    d = 32
+    cfg = ModernBertConfig(
+        vocab_size=len(vocab), hidden_size=d, intermediate_size=64, num_hidden_layers=2,
+        num_attention_heads=2, max_position_embeddings=128, initializer_range=0.2, pad_token_id=0,
+        bos_token_id=2, cls_token_id=2, eos_token_id=3, sep_token_id=3,
+        id2label={0: "entailment", 1: "not_entailment"},
+        label2id={"entailment": 0, "not_entailment": 1},
+    )
+    laya = paradigm == "laya_joint_decision"
+    if laya:
+        nn = torch.nn
+        parts = {
+            "encoder": AutoModel.from_config(cfg),
+            "type_emb": nn.Embedding(3, d),
+            "head.layers.0": nn.TransformerEncoderLayer(d, 1, 4 * d, batch_first=True, norm_first=True),
+            "scorer": nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1)),
+        }
+        cfg.save_pretrained(base / "encoder")
+        save_file(
+            {f"{part}.{k}": v for part, m in parts.items() for k, v in m.state_dict().items()},
+            str(base / "model.safetensors"),
+        )
+        agent = {"head_layers": 1, "max_len": 128, "head_max_len": 64, "temperature": 3.0}
+        (base / "rl_agent_config.json").write_text(json.dumps(agent), encoding="utf-8")
+        (base / "config.json").write_text('{"model_type": "laya"}', encoding="utf-8")
+    else:
+        head = ModernBertForMaskedLM if paradigm == "mlm_cloze" else ModernBertForSequenceClassification
+        head(cfg).save_pretrained(base)
+    PreTrainedTokenizerFast(
+        tokenizer_object=words, pad_token="[PAD]", unk_token="[UNK]", cls_token="[CLS]",
+        sep_token="[SEP]", mask_token="[MASK]",
+    ).save_pretrained(base / "tokenizer" if laya else base)
+
+
+def write_tiny_bundle(
+    bundle: Path, paradigm: str, mode: str = "lora", schema: dict[str, Any] | None = None, **hyper: Any
+) -> None:
+    """A bundle as `finetune prepare` writes it. With the default two-option question, the val and
+    cal labels contradict the train labels, so the longer it trains, the worse val gets."""
+    team = {"type": "choice", "instructions": "Team", "criteria": {"billing": "money", "support": "bugs"}}
+    schema = schema or {"team": team}
+    (bundle / "data").mkdir(parents=True)
+    splits = {}
+    for name, n, shift in (("train", 22, 0), ("val", 8, 1), ("cal", 8, 1)):
+        rows = [
+            {
+                "state": f"w{i % 2} w{2 + i} w{9 + i}",
+                "ground_truth": {
+                    qid: option_labels(q)[(i + shift) % len(option_labels(q))] for qid, q in schema.items()
+                },
+            }
+            for i in range(n)
+        ]
+        path = bundle / "data" / f"{name}.jsonl"
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        splits[name] = {"rel_path": f"data/{name}.jsonl", "file_sha256": sha256_file(path)}
+    manifest = {
+        "created_by_lemmata_version": "self-test",
+        "base_model": {"checkpoint_slug": "tiny", "repo_id": "self-test/tiny", "paradigm": paradigm},
+        "schema": {"schema_sha256": sha256_bytes(json.dumps(schema).encode("utf-8"))},
+        "splits": splits,
+        "method": {
+            "mode": mode, "r": 4, "lora_alpha": 8, "lora_dropout": 0.1,
+            "target_modules": DIRECT_LORA_TARGETS["modernbert"],
+        },
+        "hyperparameters": {
+            "epochs": 4, "batch_size": 4, "grad_accum": 4, "lr_lora": 0.01, "lr_head": 0.01,
+            "neftune_alpha": 0.2, **hyper,
+        },
+    }
+    manifest["run_id"] = "ft_" + sha256_bytes(json.dumps(manifest).encode("utf-8"))[:8]
+    (bundle / "bundle_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (bundle / "schema.json").write_text(json.dumps(schema), encoding="utf-8")
+
+
+def train_tiny(base: Path, bundle: Path, out: Path, *flags: str, stop_at: int = 0) -> int:
+    """`run_training` on the CPU, interrupted at optimizer step `stop_at`."""
+    argv = ["--cpu", "--local-base-dir", str(base), "--bundle-dir", str(bundle)]
+    argv += ["--artifacts-dir", str(out / "artifacts"), "--checkpoints-dir", str(out / "checkpoints")]
+    return run_training(build_arg_parser().parse_args([*argv, *flags]), StopAtStep(stop_at))
+
+
+def read_manifest(out: Path) -> dict[str, Any]:
+    return json.loads((out / "artifacts" / "training_manifest.json").read_text(encoding="utf-8"))
+
+
+def self_test_resume() -> int:
+    """An interrupted and resumed run equals one that never stopped, and a checkpoint resumes only
+    the run that saved it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        base, bundle = root / "base", root / "bundle"
+        write_tiny_base(base, "nli_cross_encoder")
+        write_tiny_bundle(bundle, "nli_cross_encoder")
+        flags = ("--eval-steps", "2", "--patience", "3")
+
+        def outcome(out: Path) -> dict[str, Any]:
+            art = out / "artifacts"
+            return {
+                "history": (art / "metrics_history.jsonl").read_text(encoding="utf-8").splitlines(),
+                "results": read_manifest(out)["results"],
+                "adapter": sha256_file(art / "adapter_model.safetensors"),
+            }
+
+        assert train_tiny(base, bundle, root / "whole", *flags) == 0
+        whole = outcome(root / "whole")
+        # Every eval is worse than the base model, so the export is the base model, and the third
+        # bad eval ends the run at step 6 of 8.
+        assert whole["results"]["best_step"] == 0, whole
+        assert [json.loads(r)["step"] for r in whole["history"]] == [2, 4, 6], whole
+
+        # The end of an epoch with its eval due, the middle of one, and the last eval due.
+        for stop_at in (4, 5, 6):
+            out = root / f"stop{stop_at}"
+            assert train_tiny(base, bundle, out, *flags, stop_at=stop_at) == EXIT_SPOT_INTERRUPTED
+            assert read_manifest(out)["status"] == "interrupted_resumable"
+            stopped_after = read_manifest(out)["environment"]["wall_time_secs"]
+            if stop_at == 5:
+                shutil.copytree(out, root / "saved")
+            assert train_tiny(base, bundle, out, "--resume", *flags) == 0
+            assert outcome(out) == whole, f"stopped at {stop_at}: {outcome(out)} is not {whole}"
+            assert read_manifest(out)["environment"]["wall_time_secs"] > stopped_after > 0
+            # Once more, as after a crash behind the training: nothing is trained again.
+            done = read_manifest(out)
+            assert train_tiny(base, bundle, out, "--resume", *flags) == 0
+            assert (read_manifest(out), outcome(out)) == (done, whole)
+
+        saved = root / "saved"
+        state_path = saved / "checkpoints" / "last" / "trainer_state.pt"
+
+        def refused(other: Path, *reasons: str) -> None:
+            try:
+                train_tiny(base, other, saved, "--resume", *flags)
+            except SystemExit as e:
+                assert all(r in str(e) for r in (*reasons, "delete")), e
+                return
+            raise AssertionError(f"resumed a checkpoint that must be refused for {reasons}")
+
+        import torch
+
+        manifest = json.loads((bundle / "bundle_manifest.json").read_text(encoding="utf-8"))
+        write_tiny_bundle(root / "other_run", "nli_cross_encoder", epochs=5)
+        other_id = json.loads((root / "other_run" / "bundle_manifest.json").read_text("utf-8"))["run_id"]
+        refused(root / "other_run", manifest["run_id"], other_id)
+
+        # The run id does not cover the schema or the val and cal splits. The bundle's hash does.
+        shutil.copytree(bundle, root / "other_schema")
+        other = {**manifest, "schema": {"schema_sha256": "0" * 64}}
+        (root / "other_schema" / "bundle_manifest.json").write_text(json.dumps(other), encoding="utf-8")
+        refused(root / "other_schema", "bundle_manifest_sha256")
+
+        # A new host may prepare the bundle with a newer lemmata and with no local base model.
+        shutil.copytree(bundle, root / "new_host")
+        other = {
+            **manifest,
+            "created_by_lemmata_version": "newer",
+            "base_model": {**manifest["base_model"], "local_base_header_sha256": "0" * 64},
+        }
+        (root / "new_host" / "bundle_manifest.json").write_text(json.dumps(other), encoding="utf-8")
+        state = torch.load(state_path, weights_only=True)
+        torch.save({**state, "elapsed_wall_secs": 1000.0}, state_path)
+        assert train_tiny(base, root / "new_host", saved, "--resume", *flags) == 0
+        assert outcome(saved) == whole
+        assert read_manifest(saved)["environment"]["wall_time_secs"] > 1000.0
+
+        # A checkpoint of lemmata 0.1.5 does not name its run. The run behind it is not finished.
+        (saved / "artifacts" / "training_manifest.json").unlink()
+        old_keys = ("epoch", "batch_idx", "global_step", "best_val_nll", "optimizer", "scheduler")
+        old_keys += ("scaler", "py_rng", "torch_rng")
+        torch.save({k: state[k] for k in old_keys}, state_path)
+        refused(bundle, "0.1.5")
+
+        # A direct classifier's heads start random, so they are never the baseline to beat.
+        write_tiny_bundle(root / "direct_bundle", "direct_classifier")
+        assert train_tiny(base, root / "direct_bundle", root / "direct", *flags) == 0
+        assert read_manifest(root / "direct")["results"]["best_step"] > 0
+    print("Resume self-test OK: resumed runs equal the whole run, and other checkpoints are refused")
+    return 0
+
+
+def self_test_stale_cleanup() -> int:
+    """Whatever ran in a directory before, it holds the last run's files, as a new one does."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        runs = [
+            ("nli_cross_encoder", "lora", ("--merge-full",)),
+            ("direct_classifier", "full", ()),
+            ("laya_joint_decision", "lora", ("--merge-full",)),
+            ("direct_classifier", "lora", ()),
+            ("mlm_cloze", "full", ()),  # its decoder is tied to the embeddings
+            ("nli_cross_encoder", "lora", ()),
+        ]
+
+        def model_files(out: Path) -> dict[str, str]:
+            """Every exported file and its hash. PEFT's README.md, which a user may edit, stays."""
+            art = out / "artifacts"
+            return {
+                str(p.relative_to(art)): sha256_file(p)
+                for p in sorted(art.rglob("*"))
+                if p.is_file() and p.name not in ("README.md", "training_manifest.json", "lemmata_calibration.json")
+            }
+
+        for i, (paradigm, mode, flags) in enumerate(runs):
+            # A direct classifier trains the encoder of the NLI checkpoint.
+            family = "nli_cross_encoder" if paradigm == "direct_classifier" else paradigm
+            base, bundle = root / family, root / f"bundle{i}"
+            if not base.exists():
+                write_tiny_base(base, family)
+            write_tiny_bundle(bundle, paradigm, mode, epochs=1)
+            for out in (root / f"new{i}", root / "reused"):
+                assert train_tiny(base, bundle, out, *flags) == 0
+            new, reused = model_files(root / f"new{i}"), model_files(root / "reused")
+            assert new == reused, (
+                f"after {paradigm} {mode}: stale {sorted(set(reused) - set(new))}, "
+                f"different {sorted(k for k in new if reused.get(k) != new[k])}"
+            )
+
+        # The export replaces model files, so a directory that holds another model is refused.
+        foreign = root / "foreign"
+        shutil.copytree(base, foreign / "artifacts")
+        try:
+            train_tiny(base, bundle, foreign)
+        except SystemExit as e:
+            assert "--artifacts-dir" in str(e), e
+        else:
+            raise AssertionError("replaced a model that no fine-tune wrote")
+        weights = "model.safetensors"
+        assert sha256_file(foreign / "artifacts" / weights) == sha256_file(base / weights)
+    print(f"Stale-artifact self-test OK: {len(runs)} runs in one directory each left only their own files")
     return 0
 
 
@@ -2709,6 +3201,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Check the teacher-row weights and the distillation loss, then exit",
     )
+    p.add_argument(
+        "--self-test-resume",
+        action="store_true",
+        help="Check on tiny CPU runs that --resume continues only its own run, as if it never stopped, then exit",
+    )
+    p.add_argument(
+        "--self-test-stale-cleanup",
+        action="store_true",
+        help="Check on tiny CPU runs that a reused directory keeps no earlier run's files, then exit",
+    )
     return p
 
 
@@ -2745,10 +3247,17 @@ def check_cuda() -> int:
 def main() -> int:
     parser = build_arg_parser()
     args = parser.parse_args()
+    self_tests: list[Any] = []
     if args.self_test_chunking is not None:
-        return self_test_chunking(args.self_test_chunking)
+        self_tests.append(lambda: self_test_chunking(args.self_test_chunking))
     if args.self_test_distill:
-        return self_test_distill()
+        self_tests.append(self_test_distill)
+    if args.self_test_resume:
+        self_tests.append(self_test_resume)
+    if args.self_test_stale_cleanup:
+        self_tests.append(self_test_stale_cleanup)
+    if self_tests:
+        return max([check() for check in self_tests])
     if args.check_cuda:
         return check_cuda()
     if args.dry_validate:

@@ -15,9 +15,16 @@ item on stdout, in the contract `lemmata teacher label` checks:
      "teacher_confidence"?: {question: c}, "rationale"?, "cost_usd", "input_tokens",
      "output_tokens", "latency_ms"}
 
-An item the teacher cannot answer in valid JSON after --retries more tries gets {"id", "error"},
-which the gate rejects. A provider error (no credentials, no network) stops the run, and lemmata
-keeps the answers that arrived.
+An item the teacher cannot answer in valid JSON after --retries more tries gets {"id", "error"}.
+An item that no try can answer (too long, against the content policy, malformed) gets {"id",
+"terminal_error"}. The gate rejects both, and a rerun asks for them again only with --retry-errors.
+
+A transient provider error (HTTP 408, 409, 424, 425, 429, or 5xx, a timeout, a lost connection) is
+tried again after a growing wait, or after its Retry-After. An item that still fails gets no line,
+and the run ends with an error, so a rerun asks for it again. When the provider refuses an item for
+another reason, one small request tells whose fault it is: if that is refused too (a bad key, bill,
+or model name), the run stops at once. lemmata keeps the answers that arrived. A line with a null id
+only reports a cost: what was paid for an item before it failed.
 
 Providers. Credentials come from the environment, and are never printed or written:
   bedrock:<model-id>                 Amazon Bedrock Converse, with the default AWS credential chain
@@ -34,6 +41,7 @@ The System 1 priors in the queue are not shown to the model, so they cannot anch
 """
 
 import argparse
+import email.utils
 import json
 import math
 import os
@@ -94,13 +102,97 @@ SYSTEM = (
 )
 LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
+# A request is tried TRIES times in all, with waits that double from 2 s: together they outlast a
+# per-minute rate limit. A Retry-After can make them longer, up to MAX_WAIT seconds for one request.
+TRIES, MAX_WAIT = 6, 600
+# Seconds until a request with no reply counts as lost.
+TIMEOUT = 600
+# The run stops after this many items in a row that failed all their tries: the provider is down.
+IN_A_ROW = 5
+# When a provider refuses an item, this small one tells whether the item is at fault or the setup.
+# ponytail: one more request per refused item. A list of the providers' error texts would save it,
+# but such a list is never complete, and a wrong match would blame every item for a bad setup.
+CONTROL = {"state": "Thank you!", "schema": {"thanks": {"type": "noul", "instructions": "Does the writer say thanks?"}}}
+
 
 class Unanswerable(Exception):
     """This item gets an error line; the run goes on."""
 
+    field = "error"
+
+
+class Terminal(Unanswerable):
+    """The item itself is at fault, so asking again cannot help."""
+
+    field = "terminal_error"
+
+
+class NoLine(Exception):
+    """(fault, text) of a provider error that is not known to be this item's fault: no line for it."""
+
 
 def warn(message):
     print(f"teacher: {message}", file=sys.stderr, flush=True)
+
+
+def http(e):
+    """(status, headers) of the HTTP reply behind an SDK's exception; (None, {}) without one."""
+    response = getattr(e, "response", None)
+    if isinstance(response, dict):  # botocore
+        meta = response.get("ResponseMetadata", {})
+        return meta.get("HTTPStatusCode"), meta.get("HTTPHeaders", {})
+    # anthropic and openai set status_code, google-genai sets code.
+    said = (getattr(e, "status_code", None), getattr(e, "code", None))
+    return next((s for s in said if isinstance(s, int)), None), getattr(response, "headers", None) or {}
+
+
+def fault(e, text):
+    """Why a request failed: "busy" (another try can work), "setup" (the key, the bill, or the model's
+    name: no item can be answered), or "refused" (the item or the setup: CONTROL tells which)."""
+    status, _ = http(e)
+    if status is None:  # a lost connection, or an error of the SDK itself
+        lost = {"APIConnectionError", "TransportError", "HTTPClientError", "ConnectionError", "TimeoutError"}
+        return "busy" if lost & {c.__name__ for c in type(e).__mro__} else "refused"
+    if status in (401, 402, 404) or getattr(e, "code", None) == "insufficient_quota":
+        return "setup"
+    # A 429 with this text is over the per-minute limit all by itself, so no wait can help it.
+    if status == 429 and "request too large" in text.lower():
+        return "refused"
+    return "busy" if status in (408, 409, 424, 425, 429) or status >= 500 else "refused"
+
+
+def retry_after(e):
+    """The seconds a provider's Retry-After header asks for, as a number or an HTTP date, or 0."""
+    said = http(e)[1].get("retry-after") or ""
+    try:
+        return max(0.0, float(said))
+    except ValueError:
+        pass
+    try:
+        return max(0.0, email.utils.parsedate_to_datetime(said).timestamp() - time.time())
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def patient(ask):
+    """`ask`, with one policy for every provider's errors. The SDKs' own retries are off: they
+    would multiply these, and one of them sleeps for as long as any Retry-After says."""
+
+    def asking(*prompt):
+        waited = 0
+        for n in range(1, TRIES + 1):
+            try:
+                return ask(*prompt)
+            except Exception as e:
+                text = " ".join(f"{type(e).__name__}: {e}".split())
+                kind, wait = fault(e, text), max(2**n, retry_after(e))
+                text, waited = text[:300], waited + wait
+                if kind != "busy" or n == TRIES or waited > MAX_WAIT:
+                    raise NoLine(kind, text) from None
+                warn(f"trying again in {wait:.0f} s after {text}")
+                time.sleep(wait)
+
+    return asking
 
 
 def price_key(model):
@@ -200,16 +292,48 @@ def user_prompt(item, questions):
     return "\n".join(lines)
 
 
+def objects(text):
+    """The JSON objects in `text`, whatever prose is around them. A <think> block is skipped, to the
+    end when it is not closed. A closing tag alone ends a thought that began before the text."""
+    found, at = [], 0
+    marks = re.compile(r"\{|<(/?)think(?:ing)?>", re.I)
+    while mark := marks.search(text, at):
+        at = mark.end()
+        if mark[1] is None:
+            try:
+                value, at = json.JSONDecoder().raw_decode(text, mark.start())
+                found.append(value)
+            except (ValueError, RecursionError):
+                pass  # a brace in the prose
+        elif mark[1]:
+            found.clear()
+        else:
+            at = next((m.end() for m in marks.finditer(text, at) if m[1]), len(text))
+    return found
+
+
 def parse(text, questions):
-    """The labels, confidences, and rationale of a JSON reply. ValueError when it is not one."""
-    found = re.search(r"\{.*\}", text or "", re.S)
-    if not found:
-        raise ValueError("no JSON object in the reply")
-    reply = json.loads(found.group(0))
+    """The labels, confidences, and rationale of a reply. ValueError when it answers no question
+    set. Of several JSON objects that do, the last counts: a model corrects itself by repeating it."""
+    problem, answer = "no JSON object in the reply", None
+    for reply in objects(text):
+        try:
+            answer = read_answer(reply, questions)
+        except (ValueError, AttributeError, TypeError, RecursionError) as e:
+            problem = e
+    if answer is None:
+        raise ValueError(problem)
+    return answer
+
+
+def read_answer(reply, questions):
+    """`parse`, for one JSON object."""
     said = reply.get("labels") or reply.get("ground_truth") or {}
     labels = {}
     for qid, q in questions.items():
         answer = str(said.get(qid, "")).strip().lower()
+        if q["type"] == "noul":
+            answer = {"yes": "true", "1": "true", "no": "false", "0": "false"}.get(answer, answer)
         key = next((k for k, _ in options(q) if k.lower() == answer), None)
         if key is None:
             raise ValueError(f"{qid}: {said.get(qid)!r} is not an option")
@@ -220,7 +344,7 @@ def parse(text, questions):
         if qid in questions and isinstance(c, (int, float)) and 0 <= c <= 1
     }
     rationale = reply.get("rationale")
-    return {"labels": labels, "confidence": confidence, "rationale": rationale}
+    return {"labels": labels, "confidence": confidence, "rationale": rationale if isinstance(rationale, str) else None}
 
 
 def letter_probs(top, n):
@@ -250,7 +374,7 @@ def json_provider(provider, model):
     if provider == "anthropic":
         import anthropic
 
-        client = anthropic.Anthropic()
+        client = anthropic.Anthropic(max_retries=0)
 
         def ask(system, user):
             r = client.messages.create(
@@ -262,8 +386,11 @@ def json_provider(provider, model):
         return ask
     if provider == "bedrock":
         import boto3
+        from botocore.config import Config
 
-        client = boto3.client("bedrock-runtime")
+        client = boto3.client(
+            "bedrock-runtime", config=Config(retries={"total_max_attempts": 1}, read_timeout=TIMEOUT)
+        )
 
         def ask(system, user):
             r = client.converse(
@@ -272,14 +399,15 @@ def json_provider(provider, model):
                 messages=[{"role": "user", "content": [{"text": user}]}],
                 inferenceConfig={"maxTokens": 4096},
             )
-            text = "".join(c.get("text", "") for c in r["output"]["message"]["content"])
+            declined = r["stopReason"] in ("content_filtered", "guardrail_intervened")
+            text = None if declined else "".join(c.get("text", "") for c in r["output"]["message"]["content"])
             return text, r["usage"]["inputTokens"], r["usage"]["outputTokens"]
 
         return ask
     if provider == "openai":
         from openai import OpenAI
 
-        client = OpenAI()
+        client = OpenAI(max_retries=0)
 
         def ask(system, user):
             r = client.chat.completions.create(
@@ -294,7 +422,8 @@ def json_provider(provider, model):
         from google import genai
         from google.genai import types
 
-        client = genai.Client()
+        # Without a timeout (in ms) it would wait for a lost reply forever.
+        client = genai.Client(http_options=types.HttpOptions(timeout=TIMEOUT * 1000))
 
         def ask(system, user):
             r = client.models.generate_content(
@@ -314,7 +443,7 @@ def logprob_provider(base_url, model):
     """ask(prompt) -> ((token, logprob) pairs of the first answer token, input tokens, output tokens)."""
     from openai import OpenAI
 
-    client = OpenAI(base_url=base_url, api_key=os.environ.get("TEACHER_API_KEY", "EMPTY"))
+    client = OpenAI(base_url=base_url, api_key=os.environ.get("TEACHER_API_KEY", "EMPTY"), max_retries=0)
 
     def ask(prompt):
         r = client.chat.completions.create(
@@ -332,6 +461,26 @@ def logprob_provider(base_url, model):
     return ask
 
 
+def read_item(line, out):
+    """The item and the questions of a queue line. Its id goes into `out` first."""
+    try:
+        item = json.loads(line)
+        out["id"] = item.get("id")
+        if item["state"] is not None and all(options(q) for q in item["schema"].values()):
+            return item, item["schema"]
+    except (ValueError, AttributeError, KeyError, TypeError):
+        pass
+    raise Terminal("malformed item: a queue line needs an id, a state, and a schema with options")
+
+
+def say(out, spend, started):
+    """Print an answer line, with what it cost."""
+    latency_ms = round((time.monotonic() - started) * 1000)
+    out = {**out, **spend, "cost_usd": round(spend["cost_usd"], 8), "latency_ms": latency_ms}
+    # A model can write half of a surrogate pair, which has no UTF-8 form.
+    print(json.dumps(out, ensure_ascii=False).encode("utf-8", "replace").decode(), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--teacher", help="<provider>:<model>, as listed above")
@@ -344,7 +493,7 @@ def main():
         action="store_true",
         help="refuse a model with no list price unless both prices are given (lemmata passes it with --max-teacher-usd)",
     )
-    parser.add_argument("--self-test", action="store_true", help="check the parsers offline, then exit")
+    parser.add_argument("--self-test", action="store_true", help="check the parsing and the error handling offline, then exit")
     args = parser.parse_args()
     if args.self_test:
         return self_test()
@@ -394,7 +543,7 @@ def main():
         if samples > 1:
             warn("logprob providers give teacher_probs already: --samples is ignored")
             samples = 1
-        ask = logprob_provider(base_url, model)
+        ask = patient(logprob_provider(base_url, model))
 
         def call(item, questions, spend):
             labels, probs, confidence = {}, {}, {}
@@ -419,7 +568,7 @@ def main():
             return {"labels": labels, "probs": probs, "confidence": confidence}
 
     else:
-        ask = json_provider(provider, model)
+        ask = patient(json_provider(provider, model))
 
         def call(item, questions, spend):
             problem = None
@@ -427,33 +576,66 @@ def main():
                 text, tokens_in, tokens_out = ask(SYSTEM, user_prompt(item, questions))
                 charge(spend, tokens_in, tokens_out)
                 if text is None:
-                    raise Unanswerable("the model declined to answer")
+                    raise Terminal("the model declined to answer")
                 try:
                     return parse(text, questions)
-                except (ValueError, AttributeError, TypeError) as e:
+                except ValueError as e:
                     problem = e
             raise Unanswerable(f"no valid answer in {args.retries + 1} tries ({problem})")
 
+    def label(item, questions, spend):
+        """`call`, for an item that can be at fault: a provider that refuses it must answer CONTROL."""
+        try:
+            return call(item, questions, spend)
+        except NoLine as e:
+            kind, text = e.args
+            if kind != "refused":
+                raise
+        try:
+            call(CONTROL, CONTROL["schema"], spend)
+        except Unanswerable:
+            pass  # a bad answer is an answer
+        raise Terminal(text)
+
+    missing = in_a_row = 0
     for line in sys.stdin:
         if not line.strip():
             continue
-        item = json.loads(line)
         started = time.monotonic()
         spend = {"cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0}
-        out = {"id": item.get("id")}
+        out = {"id": None}
         try:
-            questions = item["schema"]
-            results = [call(item, questions, spend) for _ in range(samples)]
+            item, questions = read_item(line, out)
+            results = [label(item, questions, spend) for _ in range(samples)]
             answer = vote(results, questions) if samples > 1 else results[0]
             out["ground_truth"] = answer["labels"]
             for field, key in (("probs", "teacher_probs"), ("confidence", "teacher_confidence"), ("rationale", "rationale")):
                 if answer.get(field):
                     out[key] = answer[field]
         except Unanswerable as e:
-            out["error"] = str(e)
-            warn(f"{item.get('id')}: {e}")
-        out.update(spend, cost_usd=round(spend["cost_usd"], 8), latency_ms=round((time.monotonic() - started) * 1000))
-        print(json.dumps(out, ensure_ascii=False), flush=True)
+            out[e.field] = str(e)
+            warn(f"{out['id']}: {e}")
+        except NoLine as e:
+            kind, text = e.args
+            if any(spend.values()):
+                say({"id": None}, spend, started)
+            if kind != "busy":
+                sys.exit(
+                    "teacher: stopped, because the provider refuses every request. Run the same command again "
+                    f"once this is fixed: {text}"
+                )
+            missing, in_a_row = missing + 1, in_a_row + 1
+            if in_a_row == IN_A_ROW:
+                sys.exit(
+                    f"teacher: stopped, because {in_a_row} items in a row got no answer. Run the same command "
+                    f"again once the provider works: {text}"
+                )
+            warn(f"{out['id']}: no answer: {text}")
+            continue
+        in_a_row = 0
+        say(out, spend, started)
+    if missing:
+        sys.exit(f"teacher: {missing} items got no answer. Run the same command again to ask for them, or take them out of the queue")
 
 
 def self_test():
@@ -468,7 +650,31 @@ def self_test():
     got = parse(reply, questions)
     assert got["labels"] == {"dept": "billing", "level": "2", "escalate": "true"}, got
     assert got["confidence"] == {"dept": 0.9}, got
-    for bad in ("no json here", '{"labels": {"dept": "sales", "level": 0, "escalate": false}}'):
+    # The answer among prose, other objects, and thoughts. A thought is never the answer.
+    said, unsaid = ('{"labels": {"dept": "%s", "level": 1, "escalate": "yes"}}' % d for d in ("technical", "billing"))
+    right = {"dept": "technical", "level": "1", "escalate": "true"}
+    for reply in (
+        f"By {{the rules}} it is {said}. I hope {{this}} helps.",
+        f"{unsaid} No, wait: {said}",
+        f'{said} {{"note": {{"dept": "billing"}}}}',
+        f"<think>{unsaid}</think>{said}",
+        f"<THINKING>{unsaid}</THINKING>{said}<think>{unsaid}",
+        f"{unsaid}</think>{said}",  # the prompt template wrote the opening tag
+        said[:-1] + ', "rationale": "<think> is a tag, } is a brace"}',
+    ):
+        assert parse(reply, questions)["labels"] == right, reply
+    for word, key in (("Yes", "true"), ("no", "false"), (1, "true"), ("0", "false"), (False, "false")):
+        assert parse(json.dumps({"labels": {"q": word}}), {"q": {"type": "noul"}})["labels"] == {"q": key}, word
+    for bad in (
+        "no json here",
+        '{"labels": {"dept": "sales", "level": 0, "escalate": false}}',
+        '{"labels": {"dept": "billing", "level": "yes", "escalate": false}}',
+        "<think>" + said,
+        said + "</think>",
+        said[:-1],
+        '{"labels": ["billing"]}',
+        '{"labels": {"dept": ' + "[" * 5000 + "]" * 5000 + "}}",
+    ):
         try:
             parse(bad, questions)
             raise AssertionError(f"parsed {bad!r}")
@@ -516,20 +722,96 @@ def self_test():
     assert math.isclose(cost(haiku, 100_000, 10_000), 0.015)
     assert math.isclose(cost(haiku, 100_001, 10_000), (100_001 * 0.50 + 10_000 * 2.50) / 1e6)
     assert math.isclose(cost(price_for("claude-haiku-5-5", 1, 2), 200_000, 0), 0.2)
-    # A provider's reply goes through main's loop, and its tokens are charged at the model's price.
-    reply = '{"labels": {"dept": "billing", "level": "2", "escalate": "true"}}'
-    saved = json_provider, sys.argv, sys.stdin, sys.stdout
-    globals()["json_provider"] = lambda provider, model: lambda system, user: (reply, 1000, 100)
-    sys.argv = ["teacher.py", "--teacher", "anthropic:claude-haiku-4-5", "--require-price"]
-    sys.stdin = io.StringIO(json.dumps({"id": "t1", "state": "refund", "schema": questions}) + "\n")
-    sys.stdout = io.StringIO()
-    try:
-        main()
-        out = json.loads(sys.stdout.getvalue())
-    finally:
-        globals()["json_provider"], sys.argv, sys.stdin, sys.stdout = saved
-    assert out.get("ground_truth", {}).get("dept") == "billing", out
-    assert math.isclose(out["cost_usd"], (1000 * 1 + 100 * 5) / 1e6), out
+    # lemmata reuses the answers that v0.1.5 journaled, since it asked with this very prompt. Change
+    # the prompt, and that rule in label.rs (`same_teacher`) must go.
+    import hashlib
+
+    prompt = SYSTEM + user_prompt({"state": {"text": "refund"}}, questions)
+    assert hashlib.sha256(prompt.encode()).hexdigest()[:16] == "763899b09d03e1d8", "the prompt changed"
+
+    # main(), with a provider that plays a script (each request gets a reply or an error) and a clock
+    # that does not wait. Every reply is 1000 tokens in and 100 out, at $1 and $5 per million.
+    from types import SimpleNamespace
+
+    class Refusal(Exception):
+        def __init__(self, status, message="", after=None, code=None):
+            super().__init__(message)
+            self.status_code, self.code = status, code
+            self.response = SimpleNamespace(headers={"retry-after": after} if after else {})
+
+    class Boto(Exception):
+        response = {"ResponseMetadata": {"HTTPStatusCode": 429, "HTTPHeaders": {"retry-after": "9"}}}
+
+    class Genai(Exception):
+        code = 503
+
+    def play(script, queue):
+        now, waits, asked, exit_message = [1.8e9], [], [], None
+
+        def ask(system, user):
+            asked.append(user)
+            step = script[len(asked) - 1] if len(asked) <= len(script) else Refusal(401, "not in the script")
+            if isinstance(step, Exception):
+                raise step
+            return step, 1000, 100
+
+        def sleep(seconds):
+            waits.append(round(seconds))
+            now[0] += seconds
+
+        saved = json_provider, time.sleep, time.time, sys.argv, sys.stdin, sys.stdout
+        globals()["json_provider"], time.sleep, time.time = lambda provider, model: ask, sleep, lambda: now[0]
+        sys.argv = ["teacher.py", "--teacher", "anthropic:claude-haiku-4-5", "--require-price"]
+        sys.stdin, sys.stdout = io.StringIO("\n".join(queue)), io.StringIO()
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                main()
+        except SystemExit as e:
+            exit_message = str(e)
+        finally:
+            printed = sys.stdout.getvalue()
+            globals()["json_provider"], time.sleep, time.time, sys.argv, sys.stdin, sys.stdout = saved
+        printed.encode()  # as stdout does it: half a surrogate pair would stop here
+        lines = []
+        for line in map(json.loads, printed.splitlines()):
+            kind = next((k for k in ("ground_truth", "error", "terminal_error") if k in line), None)
+            assert line.get("ground_truth", right) == right, line
+            lines.append((line["id"], kind, round(line["cost_usd"] / 0.0015, 6)))
+        return len(asked), waits, lines, exit_message
+
+    items = [json.dumps({"id": f"t{i}", "state": "refund", "schema": questions}) for i in range(1, 10)]
+    malformed = [json.dumps({"id": "t0", "state": None, "schema": questions}), '{"id": "t0"}']
+    later, date = "3600", email.utils.formatdate(1.8e9 + 30, usegmt=True)
+    half = said[:-1] + ', "rationale": "\\ud83d"}'
+    good = lambda i: (f"t{i}", "ground_truth", 1)
+    # The script, how many of the items, the waits, the lines as (id, kind, paid replies), the exit message.
+    for script, n, waits, lines, message in (
+        ([said, half], 2, [], [good(1), good(2)], None),
+        ([None, said], 2, [], [("t1", "terminal_error", 1), good(2)], None),
+        (["no", "{", "?", said], 2, [], [("t1", "error", 3), good(2)], None),
+        # Another try can work: the waits double, or follow a longer Retry-After.
+        ([Refusal(429, after="7"), Refusal(529), Refusal(500, after="1"), said], 1, [7, 4, 8], [good(1)], None),
+        ([Refusal(503, after=date), Boto(), Genai(), said], 1, [30, 9, 8], [good(1)], None),
+        ([TimeoutError(), ConnectionResetError(), said], 1, [2, 4], [good(1)], None),
+        # The tries or the patience run out: no line, so a rerun asks again. The other items go on.
+        ([Refusal(500)] * TRIES + [said], 2, [2, 4, 8, 16, 32], [good(2)], "1 items got no answer"),
+        ([Refusal(429, after=later)] * 4 + [said, Refusal(429, after=later), said], 7, [], [good(5), good(7)], "5 items got no answer"),
+        ([Refusal(429, after=later)] * IN_A_ROW, 9, [], [], "5 items in a row"),
+        # A refused item is at fault if CONTROL is answered, and otherwise the setup is.
+        ([Refusal(400, "prompt is too long"), said, said, said, said], 2, [], [("t1", "terminal_error", 3), good(2)], None),
+        ([Refusal(429, "Request too large for gpt"), None, said], 2, [], [("t1", "terminal_error", 1), good(2)], None),
+        ([KeyError("choices"), None, said], 2, [], [("t1", "terminal_error", 1), good(2)], None),
+        ([Refusal(400, "too long"), Refusal(400, "credit balance is too low")], 2, [], [], "credit balance is too low"),
+        ([Refusal(403), Refusal(403, "no access")], 2, [], [], "no access"),
+        # These stop the run at once. What an item cost before that is told without its id.
+        ([Refusal(401, "bad key")], 2, [], [], "bad key"),
+        ([Refusal(429, "no quota", code="insufficient_quota")], 2, [], [], "no quota"),
+        ([said, "no", Refusal(404, "no such model")], 2, [], [good(1), (None, None, 1)], "no such model"),
+    ):
+        got = play(script, items[:n])
+        assert got[:3] == (len(script), waits, lines) and (message or "None") in str(got[3]), (script, got)
+    got = play([said], [*malformed, "not json", *items[:1]])
+    assert got[2:] == ([("t0", "terminal_error", 0)] * 2 + [(None, "terminal_error", 0), good(1)], None), got
     print("teacher.py self-test passed")
 
 

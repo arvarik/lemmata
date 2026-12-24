@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use super::classifier::LayaClassifier;
 use super::metrics::{
     EvaluationMetrics, calculate_brier_score, calculate_ece, extract_multi_label_targets,
-    parse_noul_ground_truth, resolve_ground_truth_for_question, winning_probability,
+    is_ground_truth_for, parse_noul_ground_truth, parse_score_ground_truth, predicted_label_set,
+    resolve_ground_truth_for_question, winning_probability,
 };
 use crate::datasource::DataItem;
 use crate::model::{DecisionResult, Question, QuestionType};
@@ -70,6 +71,7 @@ impl Evaluator {
                 };
                 let Some(target_val) =
                     resolve_ground_truth_for_question(Some(gt_map), qid, question, questions.len())
+                        .filter(|v| is_ground_truth_for(question.qtype, v))
                 else {
                     continue;
                 };
@@ -86,18 +88,7 @@ impl Evaluator {
                 match answer.qtype {
                     QuestionType::Choice => {
                         if let Some(target_set) = extract_multi_label_targets(target_val) {
-                            let mut pred_set: Vec<String> =
-                                if let Some(sel) = &answer.selected_labels {
-                                    sel.iter().map(|s| s.trim().to_lowercase()).collect()
-                                } else if let Some(c) = &answer.choice {
-                                    vec![c.trim().to_lowercase()]
-                                } else {
-                                    Vec::new()
-                                };
-                            pred_set.sort();
-                            pred_set.dedup();
-
-                            let is_correct = pred_set == target_set;
+                            let is_correct = predicted_label_set(answer) == target_set;
                             if is_correct {
                                 correct_count += 1;
                             }
@@ -120,7 +111,7 @@ impl Evaluator {
                             soft_acc_sum += soft;
                         } else {
                             let pred_choice = answer.choice.as_deref().unwrap_or("");
-                            let target_str = target_val.as_str().unwrap_or("");
+                            let target_str = target_val.as_str().unwrap_or("").trim();
                             let is_correct = pred_choice.eq_ignore_ascii_case(target_str);
 
                             if is_correct {
@@ -152,12 +143,7 @@ impl Evaluator {
                     }
                     QuestionType::Score => {
                         let pred_score = answer.score.unwrap_or(0.0);
-                        let target_num = target_val.as_f64().unwrap_or_else(|| {
-                            target_val
-                                .as_str()
-                                .and_then(|s| s.parse::<f64>().ok())
-                                .unwrap_or(0.0)
-                        });
+                        let target_num = parse_score_ground_truth(target_val).unwrap_or(0.0);
 
                         let err = (pred_score - target_num).abs();
                         score_err_sum += err;

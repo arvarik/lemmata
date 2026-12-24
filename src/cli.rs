@@ -7,7 +7,8 @@ use std::path::PathBuf;
     about = "High-performance System 1 decision platform for bidirectional encoders (Laya, ModernBERT, DeBERTa-v3, EuroBERT, NeoBERT)",
     version,
     author,
-    after_help = "Get started: `lemmata guide quickstart`. Sample data and schemas: `lemmata guide --samples .`"
+    after_help = "Get started: `lemmata guide quickstart`. Sample data and schemas: `lemmata guide --samples .`",
+    mut_subcommands(finite_floats)
 )]
 pub struct Cli {
     /// Inference backend. `native` runs real weights and fails when a checkpoint has none
@@ -69,15 +70,38 @@ pub struct Cli {
 
     /// Shell command that rewrites items wherever they load, after --trajectory-format: DataItem
     /// JSONL on stdin, the same items in the same order on stdout (only `state` and
-    /// `evidence_units` may change). Its SHA-256 goes into manifests and the cache fingerprint
+    /// `evidence_units` may change). Its SHA-256 goes into manifests and the cache fingerprint. The
+    /// files of a split made with it hold its output, so they are read as they are
     #[arg(long, global = true, env = "LEMMATA_PREPROCESSOR")]
     pub preprocessor: Option<String>,
+
+    /// Load an adapter on a base it was not trained on, with a warning instead of an error
+    #[arg(long, global = true)]
+    pub allow_base_mismatch: bool,
 
     #[command(subcommand)]
     pub command: Commands,
 }
 
 pub use crate::model::native::{Backend, DeviceChoice};
+
+/// Refuses `nan` and `inf` on a float flag. Rust parses both, and a NaN limit such as
+/// `--min-accuracy nan` or `--budget-usd nan` passes every check that it should fail.
+pub(crate) fn finite_float(arg: clap::Arg) -> clap::Arg {
+    if arg.get_value_parser().type_id() != std::any::TypeId::of::<f64>() {
+        return arg;
+    }
+    arg.value_parser(|s: &str| match s.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => Err("expected a finite number"),
+    })
+}
+
+fn finite_floats(command: clap::Command) -> clap::Command {
+    command
+        .mut_args(finite_float)
+        .mut_subcommands(finite_floats)
+}
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
@@ -2074,7 +2098,7 @@ pub struct FinetuneRunArgs {
     #[arg(long)]
     pub merge_full: bool,
 
-    /// Validate every N steps (default: train.py's, once per epoch)
+    /// Validate every N steps (default: train.py's, twice per epoch)
     #[arg(long)]
     pub eval_steps: Option<usize>,
 
@@ -2437,6 +2461,9 @@ pub enum ClimbCommands {
         /// Score the run with the best val accuracy (the default)
         #[arg(long)]
         champion: bool,
+        /// Run id to compare with instead of the best zero-shot run on val
+        #[arg(long)]
+        baseline: Option<String>,
         /// Plan whose splits and ledger to use
         #[arg(long, default_value = "climb.json")]
         plan: PathBuf,
@@ -2561,6 +2588,14 @@ pub struct ExperimentArgs {
     /// Override hard failure when train/val/cal leakage is detected in `test`
     #[arg(long)]
     pub allow_leakage: bool,
+
+    /// Fewest labelled test items (or leakage groups, when the split has them) a promotion can rest on
+    #[arg(long, default_value_t = crate::engine::paired_eval::MIN_PROMOTE_UNITS)]
+    pub min_eval_units: usize,
+
+    /// Promote a candidate whose NLL is lower but whose answers are no better
+    #[arg(long)]
+    pub allow_calibration_only_promote: bool,
 
     /// Exit with non-zero status if any candidate receives a `REGRESSED` verdict
     #[arg(long)]
@@ -2846,6 +2881,10 @@ pub struct TeacherLabelArgs {
     /// Stop sending items once the teacher's reported cost passes this many US dollars
     #[arg(long, value_name = "USD")]
     pub max_teacher_usd: Option<f64>,
+
+    /// Ask again for the items that the teacher refused for good, or that no try could answer
+    #[arg(long)]
+    pub retry_errors: bool,
 
     /// Reject answers below this confidence (`teacher_confidence`, or the top of `teacher_probs`)
     #[arg(long, default_value_t = 0.0)]

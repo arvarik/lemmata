@@ -9,7 +9,8 @@
 //!
 //! Every answer is appended to a journal next to the output the moment it arrives, with the
 //! SHA-256 of the line it answered, so a rerun after a failure or a crash counts what was paid for
-//! against the budget, and reuses each answer for an item whose line is unchanged.
+//! against the budget, and reuses each answer for an item whose line is unchanged. That includes
+//! an error: an item the teacher cannot answer is asked again only with `retry_errors`.
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -77,7 +78,12 @@ impl Teacher {
 
     /// The first line of an answer journal: who answers, under which prompt.
     fn journal_header(&self, schema: &Value) -> Value {
-        json!({"teacher": self.label_source(), "prompt_sha256": self.prompt_hash(schema)})
+        let mut header =
+            json!({"teacher": self.label_source(), "prompt_sha256": self.prompt_hash(schema)});
+        if let Self::Provider { samples, .. } = self {
+            header["samples"] = json!(samples);
+        }
+        header
     }
 
     /// What decides the answers besides the items: the schema, plus teacher.py and its sample
@@ -188,6 +194,9 @@ pub struct LabelOptions {
     /// Where audit results are kept, keyed by teacher, prompt hash, and sample (the CLI uses
     /// `runs/teacher/audit`).
     pub audit_cache_dir: PathBuf,
+    /// Ask again for the items whose answer in the journal is an error. What the errors cost still
+    /// counts.
+    pub retry_errors: bool,
 }
 
 /// What [`run`] did; also written to `<output stem>.summary.json`.
@@ -243,7 +252,16 @@ pub fn run(opts: &LabelOptions) -> Result<LabelSummary> {
     {
         bail!("--min-teacher-confidence and --min-teacher-val-acc must be between 0 and 1");
     }
-    if let Teacher::Provider { spec, .. } = &opts.teacher {
+    let mut amounts = vec![("--max-teacher-usd", opts.max_teacher_usd)];
+    if let Teacher::Provider {
+        spec,
+        price_in_per_mtok,
+        price_out_per_mtok,
+        ..
+    } = &opts.teacher
+    {
+        amounts.push(("--price-in-per-mtok", *price_in_per_mtok));
+        amounts.push(("--price-out-per-mtok", *price_out_per_mtok));
         // Errors never echo the spec: a base URL in it could carry a secret.
         if !spec
             .split_once(':')
@@ -256,6 +274,12 @@ pub fn run(opts: &LabelOptions) -> Result<LabelSummary> {
             if model.is_empty() {
                 bail!("--teacher takes {provider}:<base-url>|<model>");
             }
+        }
+    }
+    // No cost ever passes a NaN budget, and a negative price would buy budget back.
+    for (flag, usd) in amounts {
+        if usd.is_some_and(|usd| !usd.is_finite() || usd < 0.0) {
+            bail!("{flag} must be an amount in US dollars, 0 or more");
         }
     }
     let questions = crate::load_questions_from_file(&opts.schema)?;
@@ -309,8 +333,8 @@ pub fn run(opts: &LabelOptions) -> Result<LabelSummary> {
         .map(|q| (q.id.as_str(), q.line.as_str()))
         .collect();
     let journal = opts.output.with_extension("answers.jsonl");
-    let header = opts.teacher.journal_header(&schema).to_string();
-    let asked = ask(&opts.teacher, &items, budget, &journal, &header)?;
+    let header = opts.teacher.journal_header(&schema);
+    let asked = ask(opts, &items, budget, &journal, &header)?;
     add_spend(&mut summary, &asked);
     summary.items_sent = asked.sent;
     let ids: Vec<&str> = queue.iter().map(|q| q.id.as_str()).collect();
@@ -462,13 +486,7 @@ fn audit(
     // The audit's answers stand for this sample alone: answers to another are another audit.
     let mut header = opts.teacher.journal_header(schema);
     header["sample_sha256"] = json!(digest);
-    let asked = ask(
-        &opts.teacher,
-        &items,
-        opts.max_teacher_usd,
-        &journal,
-        &header.to_string(),
-    )?;
+    let asked = ask(opts, &items, opts.max_teacher_usd, &journal, &header)?;
     add_spend(summary, &asked);
     if let Some(failure) = asked.failure {
         bail!("The val audit failed: {failure}");
@@ -600,14 +618,12 @@ struct Asked {
 
 impl Asked {
     /// Count the cost and tokens `answer` reports.
-    fn pay(&mut self, answer: &str) {
-        if let Ok(answer) = serde_json::from_str::<Value>(answer) {
-            let number = |k: &str| answer.get(k).and_then(Value::as_f64).unwrap_or(0.0);
-            // A negative cost must not buy budget back.
-            self.cost_usd += number("cost_usd").max(0.0);
-            self.input_tokens += number("input_tokens").max(0.0) as u64;
-            self.output_tokens += number("output_tokens").max(0.0) as u64;
-        }
+    fn pay(&mut self, answer: &Answer) {
+        let number = |k: &str| answer.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+        // A negative cost must not buy budget back.
+        self.cost_usd += number("cost_usd").max(0.0);
+        self.input_tokens += number("input_tokens").max(0.0) as u64;
+        self.output_tokens += number("output_tokens").max(0.0) as u64;
     }
 }
 
@@ -617,12 +633,48 @@ impl Asked {
 struct Journaled {
     sent_sha256: Option<String>,
     answer: String,
+    /// `terminal_error` for an item that no try can answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+}
+
+/// The fields of an answer line: none when it is not a JSON object.
+type Answer = Map<String, Value>;
+
+fn read_answer(line: &str) -> Answer {
+    serde_json::from_str(line).unwrap_or_default()
 }
 
 /// The id an answer names.
-fn answer_id(answer: &str) -> Option<String> {
-    let answer: Value = serde_json::from_str(answer).ok()?;
+fn answer_id(answer: &Answer) -> Option<String> {
     Some(answer.get("id")?.as_str()?.to_string())
+}
+
+/// The gate's reason for an answer that reports an error: `terminal_error` when no try can answer
+/// the item (too long, refused, malformed), and `teacher_error` otherwise.
+fn error_reason(answer: &Answer) -> Option<&'static str> {
+    let reports = |field: &str| answer.get(field).is_some_and(|e| !e.is_null());
+    if reports("terminal_error") {
+        Some("terminal_error")
+    } else if reports("error") {
+        Some("teacher_error")
+    } else {
+        None
+    }
+}
+
+/// Whether a journal that starts with the line `found` holds answers under `header`. v0.1.5 noted
+/// no sample count, and hashed the whole of a teacher.py that has changed since. Its prompt has
+/// not (`teacher.py --self-test` checks that), so its answers still stand.
+fn same_teacher(found: &str, header: &Value) -> bool {
+    let mut found = read_answer(found);
+    if let Some(samples) = header.get("samples")
+        && !found.contains_key("samples")
+    {
+        found.insert("samples".into(), samples.clone());
+        found.insert("prompt_sha256".into(), header["prompt_sha256"].clone());
+    }
+    Value::Object(found) == *header
 }
 
 fn add_spend(summary: &mut LabelSummary, asked: &Asked) {
@@ -635,21 +687,23 @@ fn add_spend(summary: &mut LabelSummary, asked: &Asked) {
 /// each answer to `journal` the moment it arrives, with the SHA-256 of the line it answered, so
 /// whatever stops this run, an answer is paid for once and its cost is never lost. An earlier
 /// answer is reused only for the very line it answered: an item whose line changed is asked again,
-/// though the earlier answer still counts as spent. A new journal starts with `header`; one with
-/// another header holds answers under another teacher, prompt, or audit sample, and is refused.
-/// Returns the reused answers and the new ones.
+/// though the earlier answer still counts as spent, and with `retry_errors` so is an item whose
+/// earlier answer is an error. A new journal starts with `header`; one with another header holds
+/// answers under another teacher, prompt, or audit sample, and is refused. Returns the reused
+/// answers and the new ones.
 ///
 /// The lines stream from a writer thread. Once the answers' reported cost passes `budget`, stop
 /// feeding, kill the teacher (its whole process group), and keep what arrived. Items the teacher
 /// was already working on can still be paid for, so the budget can be overshot by the items in
 /// flight.
 fn ask(
-    teacher: &Teacher,
+    opts: &LabelOptions,
     items: &[(&str, &str)],
     budget: Option<f64>,
     journal: &Path,
-    header: &str,
+    header: &Value,
 ) -> Result<Asked> {
+    let teacher = &opts.teacher;
     let sha: HashMap<&str, String> = items
         .iter()
         .map(|(id, line)| (*id, sha256_hex(line.as_bytes())))
@@ -662,7 +716,7 @@ fn ask(
         Ok(text) => {
             torn = !text.ends_with('\n');
             let mut lines = text.lines();
-            if lines.next() != Some(header) {
+            if !same_teacher(lines.next().unwrap_or_default(), header) {
                 bail!(
                     "{} holds answers already paid for under another teacher, teacher script, schema, or audit sample. Move it away to ask again",
                     journal.display()
@@ -670,14 +724,17 @@ fn ask(
             }
             // A line torn by a crash holds no answer.
             for earlier in lines.filter_map(|l| serde_json::from_str::<Journaled>(l).ok()) {
+                let answer = read_answer(&earlier.answer);
                 asked.sent += 1;
-                asked.pay(&earlier.answer);
-                if let Some(id) = answer_id(&earlier.answer)
+                asked.pay(&answer);
+                if let Some(id) = answer_id(&answer)
                     && sha
                         .get(id.as_str())
                         .is_some_and(|s| earlier.sent_sha256.as_ref() == Some(s))
                 {
-                    answered.insert(id);
+                    if !opts.retry_errors || error_reason(&answer).is_none() {
+                        answered.insert(id);
+                    }
                     asked.answers.push(earlier.answer);
                 }
             }
@@ -747,9 +804,13 @@ fn ask(
         if line.is_empty() {
             continue;
         }
+        let answer = read_answer(&line);
         let entry = Journaled {
-            sent_sha256: answer_id(&line).and_then(|id| sha.get(id.as_str()).cloned()),
+            sent_sha256: answer_id(&answer).and_then(|id| sha.get(id.as_str()).cloned()),
             answer: line,
+            status: error_reason(&answer)
+                .filter(|r| *r == "terminal_error")
+                .map(str::to_string),
         };
         if let Err(e) = record.write_all(format!("{}\n", json!(entry)).as_bytes()) {
             kill(&mut child);
@@ -757,7 +818,7 @@ fn ask(
             return Err(e)
                 .with_context(|| format!("Cannot record an answer in {}", journal.display()));
         }
-        asked.pay(&entry.answer);
+        asked.pay(&answer);
         asked.answers.push(entry.answer);
         if budget.is_some_and(|b| asked.cost_usd > b) {
             asked.stopped = true;
@@ -818,8 +879,9 @@ struct Gated {
 
 /// The audit gate. An answer is accepted when its id is a queue item answered once, and every
 /// question has a valid label, valid probabilities and confidence (when given), and enough
-/// confidence. A queue item without an answer is rejected as `over_budget` when lemmata stopped
-/// the teacher, and as `no_response` otherwise.
+/// confidence. An error counts until a later answer to the item (`retry_errors`) replaces it. A
+/// queue item without an answer is rejected as `over_budget` when lemmata stopped the teacher, and
+/// as `no_response` otherwise.
 fn gate(
     asked: &Asked,
     queue_ids: &[&str],
@@ -827,15 +889,20 @@ fn gate(
     min_confidence: f64,
 ) -> Gated {
     let known: HashSet<&str> = queue_ids.iter().copied().collect();
+    let last: HashMap<String, usize> = (asked.answers.iter().enumerate())
+        .filter_map(|(n, line)| Some((answer_id(&read_answer(line))?, n)))
+        .collect();
     let mut answered = HashSet::new();
     let mut gated = Gated::default();
-    for line in &asked.answers {
-        let parsed: Option<Map<String, Value>> = serde_json::from_str(line).ok();
-        let id = parsed
-            .as_ref()
-            .and_then(|a| a.get("id"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
+    for (n, line) in asked.answers.iter().enumerate() {
+        let parsed: Option<Answer> = serde_json::from_str(line).ok();
+        let id = parsed.as_ref().and_then(answer_id);
+        if let (Some(answer), Some(id)) = (&parsed, &id)
+            && error_reason(answer).is_some()
+            && last[id] > n
+        {
+            continue;
+        }
         let verdict = match (&parsed, &id) {
             (None, _) => Err(vec!["malformed_json".to_string()]),
             (Some(_), None) => Err(vec!["unknown_id".to_string()]),
@@ -873,12 +940,12 @@ fn gate(
 
 /// The per-question checks of the gate. Reasons read `<kind>:<question>`.
 fn check_answer(
-    answer: &Map<String, Value>,
+    answer: &Answer,
     questions: &BTreeMap<String, Question>,
     min_confidence: f64,
 ) -> Result<Accepted, Vec<String>> {
-    if answer.get("error").is_some_and(|e| !e.is_null()) {
-        return Err(vec!["teacher_error".to_string()]);
+    if let Some(reason) = error_reason(answer) {
+        return Err(vec![reason.to_string()]);
     }
     let field = |name: &str| answer.get(name).and_then(Value::as_object);
     let (labels, probs, confidence) = (
@@ -1116,6 +1183,30 @@ mod tests {
             .unwrap_err(),
             ["missing_confidence:escalate", "missing_confidence:urgency"]
         );
+    }
+
+    #[test]
+    fn a_v015_journal_header_stands_for_its_own_teacher_and_audit_sample() {
+        let teacher = Teacher::Provider {
+            spec: "mock:first".into(),
+            samples: 3,
+            price_in_per_mtok: None,
+            price_out_per_mtok: None,
+        };
+        let mut header = teacher.journal_header(&json!({}));
+        header["sample_sha256"] = json!("a");
+        let same = |found: &Value| same_teacher(&found.to_string(), &header);
+        let v015 = |teacher: &str, sample: &str| json!({"teacher": teacher, "prompt_sha256": "old", "sample_sha256": sample});
+        assert!(same(&header) && same(&v015("teacher:mock:first", "a")));
+        assert!(!same(&v015("teacher:mock:first", "b")));
+        assert!(!same(&v015("teacher:mock:last", "a")));
+        // A header that notes its sample count must match in full.
+        for (field, other) in [("samples", json!(1)), ("prompt_sha256", json!("old"))] {
+            let mut found = header.clone();
+            found[field] = other;
+            assert!(!same(&found), "{field}");
+        }
+        assert!(!same_teacher("", &header) && !same_teacher("[1]", &header));
     }
 
     #[test]

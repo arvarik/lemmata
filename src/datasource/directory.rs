@@ -1,14 +1,18 @@
 use anyhow::{Result, bail};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::file::FileSource;
 use super::traits::{DataItem, DataSource};
+use super::trajectory::prepare_file_items;
+use crate::model::Question;
 
 /// Ingests data from an entire directory (e.g. the gitignored `data/` folder).
 pub struct DirectorySource {
     dir_path: PathBuf,
     recursive: bool,
     extensions: Vec<String>,
+    prepared: bool,
 }
 
 impl DirectorySource {
@@ -23,7 +27,15 @@ impl DirectorySource {
                 "txt".into(),
                 "md".into(),
             ],
+            prepared: false,
         }
+    }
+
+    /// The rows of each file go through [`prepare_file_items`]: a split's files may hold the
+    /// rewrite already.
+    pub fn prepared(mut self) -> Self {
+        self.prepared = true;
+        self
     }
 
     pub fn with_recursive(mut self, recursive: bool) -> Self {
@@ -45,7 +57,11 @@ impl DirectorySource {
         for entry in entries {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if name_str.starts_with('.') || name_str == "target" {
+            // `dataset split` writes its record beside the rows.
+            if name_str.starts_with('.')
+                || name_str == "target"
+                || name_str == "dataset_manifest.json"
+            {
                 continue;
             }
             let path = entry.path();
@@ -58,14 +74,8 @@ impl DirectorySource {
             }
         }
     }
-}
 
-impl DataSource for DirectorySource {
-    fn name(&self) -> &str {
-        "DirectorySource"
-    }
-
-    fn read_items(&self) -> Result<Vec<DataItem>> {
+    fn read(&self, questions: Option<&BTreeMap<String, Question>>) -> Result<Vec<DataItem>> {
         let dir = &self.dir_path;
         if !dir.exists() {
             bail!("Directory does not exist: {}", dir.display());
@@ -92,9 +102,12 @@ impl DataSource for DirectorySource {
                 .unwrap_or(false);
 
             if matches_ext {
-                match FileSource::parse_file(&path) {
-                    Ok(items) => {
+                match FileSource::parse_file_for(&path, questions) {
+                    Ok(mut items) => {
                         file_count += 1;
+                        if self.prepared {
+                            items = prepare_file_items(&path, items)?;
+                        }
                         all_items.extend(items);
                     }
                     Err(err) => {
@@ -113,5 +126,19 @@ impl DataSource for DirectorySource {
         }
 
         Ok(all_items)
+    }
+}
+
+impl DataSource for DirectorySource {
+    fn name(&self) -> &str {
+        "DirectorySource"
+    }
+
+    fn read_items(&self) -> Result<Vec<DataItem>> {
+        self.read(None)
+    }
+
+    fn read_items_for(&self, questions: &BTreeMap<String, Question>) -> Result<Vec<DataItem>> {
+        self.read(Some(questions))
     }
 }
