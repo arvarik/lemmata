@@ -42,7 +42,10 @@ fn write_weights(path: &Path) {
     fs::write(path, bytes).unwrap();
 }
 
-/// A minimal LoRA adapter of `english` that verifies clean. `edit` changes its training manifest.
+/// A change to an adapter's training manifest.
+type Edit = dyn Fn(&mut Value);
+
+/// A minimal LoRA adapter of `english` that verifies clean, with `edit` made to its manifest.
 fn write_adapter(dir: &Path, edit: impl FnOnce(&mut Value)) {
     fs::create_dir_all(dir).unwrap();
     let weights = dir.join("adapter_model.safetensors");
@@ -219,7 +222,7 @@ fn allow_leakage_never_excuses_a_damaged_artifact() {
     let base = dir.join("base");
     fs::create_dir_all(&base).unwrap();
     write_weights(&base.join("model.safetensors"));
-    let verify = |name: &str, edit: &dyn Fn(&mut Value), flags: &[&str]| {
+    let verify = |name: &str, edit: &Edit, flags: &[&str]| {
         let adapter = dir.join(name);
         write_adapter(&adapter, |m| {
             // Trained on the very file it is checked against.
@@ -245,7 +248,7 @@ fn allow_leakage_never_excuses_a_damaged_artifact() {
     let (code, _, e) = verify("leaky", &|_| {}, &["--allow-leakage"]);
     assert_eq!(code, Some(0), "{e}");
 
-    let damage: [(&str, &dyn Fn(&mut Value), &str); 4] = [
+    let damage: [(&str, &Edit, &str); 4] = [
         (
             "tampered",
             &|m| m["artifacts"]["adapter_safetensors_sha256"] = json!("00"),
