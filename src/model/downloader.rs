@@ -68,7 +68,7 @@ impl HfRepo {
     pub fn verify_download(&self, dir: &Path) -> Result<()> {
         if !dir.join("config.json").exists() {
             bail!(
-                "{self} is not in {} (no config.json). Run `lemmata download -c {self}`.",
+                "{self} is not in {} (no config.json). Run `lemmata models download {self}`.",
                 dir.display()
             );
         }
@@ -649,7 +649,7 @@ mod hf_repo_tests {
         assert!(
             check()
                 .unwrap_err()
-                .contains("Run `lemmata download -c hf:acme/enc`")
+                .contains("Run `lemmata models download hf:acme/enc`")
         );
         for f in ["config.json", "tokenizer.json"] {
             std::fs::write(dir.join(f), "{}").unwrap();

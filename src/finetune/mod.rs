@@ -919,7 +919,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
     let (hf_revision, local_subdir) = pinned_source(&base_dir, &repo_id).unzip();
     if hf_revision.is_none() {
         warnings.push(format!(
-            "No download record in {} names the commit of {repo_id}, so a GPU host trains on its newest one. Pin it with `lemmata download -c {slug}`.",
+            "No download record in {} names the commit of {repo_id}, so a GPU host trains on its newest one. Pin it with `lemmata models download {slug}`.",
             base_dir.display()
         ));
     }
@@ -2379,7 +2379,7 @@ mod signals {
     pub fn restore() {}
 }
 
-/// Where `lemmata download` keeps a run's base model.
+/// Where `lemmata models download` keeps a run's base model.
 fn downloaded_base_dir(slug: &str, repo_id: &str) -> Option<PathBuf> {
     if let Ok(Some(hf)) = HfRepo::parse(slug) {
         return Some(hf.local_dir());

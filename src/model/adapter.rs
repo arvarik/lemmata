@@ -1721,7 +1721,7 @@ pub fn merge_adapter_to_dir(
     let base_st_path = base_dir.join("model.safetensors");
     if !base_st_path.exists() {
         bail!(
-            "Base checkpoint weights not found at {}. Run `lemmata download` first.",
+            "Base checkpoint weights not found at {}. Run `lemmata models download` first.",
             base_st_path.display()
         );
     }
@@ -1945,7 +1945,7 @@ mod tests {
         ] {
             let err = err.unwrap_err().to_string();
             assert!(
-                err.contains("Run `lemmata download -c hf:acme/never-downloaded`"),
+                err.contains("Run `lemmata models download hf:acme/never-downloaded`"),
                 "{err}"
             );
         }
@@ -2064,7 +2064,7 @@ mod tests {
         ] {
             let err = spec.unwrap_err().to_string();
             assert!(
-                err.contains("lemmata download -c hf:acme/never-downloaded"),
+                err.contains("lemmata models download hf:acme/never-downloaded"),
                 "{err}"
             );
         }

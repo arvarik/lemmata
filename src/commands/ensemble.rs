@@ -35,7 +35,7 @@ pub fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
                 .collect();
             if installed.len() < 2 {
                 bail!(
-                    "An ensemble needs 2 or more checkpoints, and {} of english, deberta-v3, and modernbert-zeroshot are installed. Download one with `lemmata download --checkpoint deberta-v3`, or pass --checkpoints.",
+                    "An ensemble needs 2 or more checkpoints, and {} of english, deberta-v3, and modernbert-zeroshot are installed. Download one with `lemmata models download deberta-v3`, or pass --checkpoints.",
                     installed.len()
                 );
             }

@@ -139,7 +139,7 @@ pub fn handle_experiment(args: ExperimentArgs) -> Result<()> {
             p
         }
         (None, None) => bail!(
-            "Specify `--file <TEST_FILE>` or `--split-dir <SPLITS_DIR>` for `lemmata experiment`"
+            "Specify `--file <TEST_FILE>` or `--split-dir <SPLITS_DIR>` for `lemmata compare --paired`"
         ),
     };
     let cal_path = args.cal_file.clone().or_else(|| {

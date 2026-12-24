@@ -270,7 +270,7 @@ pub fn handle_info(args: InfoArgs) -> Result<()> {
         }
     } else {
         println!(
-            "   Status: Directory does not exist yet. Run `lemmata download` to fetch weights."
+            "   Status: Directory does not exist yet. Run `lemmata models download` to fetch weights."
         );
     }
     println!();

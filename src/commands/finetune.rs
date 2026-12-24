@@ -28,7 +28,7 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
                         // Training picked its best step on val, so its rows are in the
                         // trained-inputs filter that `eval` refuses by default.
                         println!(
-                            "\n==> Report on {} (training chose its best step on these rows, so the numbers flatter the model; `lemmata experiment` on the test split is the real check)",
+                            "\n==> Report on {} (training chose its best step on these rows, so the numbers flatter the model; `lemmata compare --paired` on the test split is the real check)",
                             val.display()
                         );
                         // The report scores the text the model trained on.
@@ -113,7 +113,7 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
                 && ModelSpec::resolve(ckpt, None).is_ok()
             {
                 println!(
-                    "  lemmata experiment --base {ckpt} --candidate {art} --split-dir {} --schema {schema}",
+                    "  lemmata compare --paired --base {ckpt} --candidate {art} --split-dir {} --schema {schema}",
                     dir.display()
                 );
             }

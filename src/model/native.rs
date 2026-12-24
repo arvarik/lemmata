@@ -389,7 +389,7 @@ pub fn shared_with_adapter(
                 adir.display()
             ),
             None => format!(
-                "Failed to load {ckpt} from {}. Run `lemmata download --checkpoint {ckpt}` first, or pass `--backend mock` to simulate it.",
+                "Failed to load {ckpt} from {}. Run `lemmata models download {ckpt}` first, or pass `--backend mock` to simulate it.",
                 dir.display()
             ),
         }

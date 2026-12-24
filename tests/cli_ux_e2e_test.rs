@@ -485,7 +485,7 @@ fn test_missing_weights_are_an_error_or_a_labelled_simulation() {
     };
     let (code, err) = run("native");
     assert_eq!(code, Some(1), "{err}");
-    assert!(err.contains("`lemmata download --checkpoint "), "{err}");
+    assert!(err.contains("`lemmata models download "), "{err}");
     assert!(err.contains("`--backend mock`"), "{err}");
     let (code, err) = run("auto");
     assert_eq!(code, Some(0), "{err}");
