@@ -25,7 +25,7 @@ The first part of 0.2: one evaluation engine for the commands that score answers
 - **`lemmata learn`.** `lemmata guide` keeps the workflow recipes, and `guide --samples DIR` the sample files.
 - **`classify --url`.** It read a page with a home-made HTML parser, and could be pointed at local files. Pipe the text in: `curl -s URL | your-html-to-text | lemmata classify --stdin`.
 - **`--shortlist-k`.** It dropped options by matching words against a fixed list of support-ticket synonyms, and could drop the right one. Schemas with many options run in rounds without it.
-- **`calibrate --adaptive` and `--adaptive-gamma`** (Q-ATS). The scaling read hashed words. Temperatures for each question type and `--fit-bias` stay.
+- **`calibrate --adaptive` and `--adaptive-gamma`** (Q-ATS). The scaling read hashed words. Temperatures for each question type and `--fit-label-bias` stay.
 - From the Rust library: the guardrail policy engine, the web page reader, the option shortlist, hashed word features, the MLM prompt renderer, `email_questions`, `chunk_text_for_window`, and the second `TrainedInputsFilter`.
 
 ## [0.1.6] - 2026-12-24
