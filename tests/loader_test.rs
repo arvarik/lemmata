@@ -144,6 +144,7 @@ fn forbid_test_finds_the_training_rows_in_every_csv_layout() {
                 family: Checkpoint::English,
                 model_dir: Some(dir.join("base")),
                 adapter_dir: None,
+                remote: None,
             },
             hf: HfRepo::parse("hf:acme/tiny").unwrap(),
             direct_head: false,

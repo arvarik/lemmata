@@ -1602,6 +1602,7 @@ fn finetune_prepare_writes_direct_heads_hf_bases_and_long_context_options() {
         family: Checkpoint::ModernBertZeroShot,
         model_dir: Some(hf_dir.clone()),
         adapter_dir: None,
+        remote: None,
     };
 
     let class_weights =
@@ -1694,6 +1695,14 @@ fn finetune_prepare_writes_direct_heads_hf_bases_and_long_context_options() {
         o.grad_checkpointing = "auto".into();
     };
     assert_eq!(id("id_host", &other_host), bm["run_id"].as_str().unwrap());
+    let reworded = tmp.join("reworded.json");
+    let schema = std::fs::read_to_string(&schema_path).unwrap();
+    let mut schema: serde_json::Value = serde_json::from_str(&schema).unwrap();
+    schema["refund"]["instructions"] = "Money back?".into();
+    std::fs::write(&reworded, schema.to_string()).unwrap();
+    let held_out = tmp.join("held_out.jsonl");
+    let row = rows(&[("ho1", "The card was declined", "billing", 1, false)]);
+    std::fs::write(&held_out, row).unwrap();
     let ids: std::collections::BTreeSet<String> = [
         bm["run_id"].as_str().unwrap().to_string(),
         id("id_rank", &|o| o.rank = 8),
@@ -1704,9 +1713,12 @@ fn finetune_prepare_writes_direct_heads_hf_bases_and_long_context_options() {
         id("id_chunk", &|o| o.chunk_strategy = ChunkStrategy::HeadTail),
         id("id_windows", &|o| o.max_windows = 3),
         id("id_weights", &|o| o.class_weights = "none".into()),
+        id("id_schema", &|o| o.schema_path = reworded.clone()),
+        id("id_val", &|o| o.val_file = Some(held_out.clone())),
+        id("id_cal", &|o| o.cal_file = Some(held_out.clone())),
     ]
     .into();
-    assert_eq!(ids.len(), 9, "{ids:?}");
+    assert_eq!(ids.len(), 12, "{ids:?}");
     // Without --lr-head, the heads' rate moves with --lr.
     let lr_head = |out: &str, lr: Option<f64>| {
         let mut o = opts(out);

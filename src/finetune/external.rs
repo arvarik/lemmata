@@ -28,10 +28,11 @@ use tokenizers::Tokenizer;
 
 use super::{
     BundleManifest, FinetuneMethod, PrepareOptions, PrepareReport, RunOutcome,
-    canonical_json_string, dir_files_bytes_recursive, is_teacher_row, option_index, pack_bundle,
-    position_limit, prepare_bundle, signals, verify_run, watch,
+    canonical_json_string, dir_files_bytes_recursive, is_teacher_row, pack_bundle, position_limit,
+    prepare_bundle, signals, verify_run, watch,
 };
 use crate::datasource::DataItem;
+use crate::engine::eval::QuestionJudge;
 use crate::engine::metrics::{
     parse_noul_ground_truth, parse_score_ground_truth, resolve_ground_truth_for_question,
 };
@@ -40,7 +41,7 @@ use crate::model::adapter::AdapterConfig;
 use crate::model::native::load_tokenizer;
 use crate::model::{
     Checkpoint, HfRepo, ModelSpec, Question, QuestionType, TRAINING_MANIFEST_VERSION,
-    TrainingManifest, inspect_safetensors, safetensors_header_sha256, sha256_file,
+    TrainingManifest, home, inspect_safetensors, safetensors_header_sha256, sha256_file,
 };
 use crate::ui::clean;
 use crate::ui::progress::{Dashboard, EventTail, JobState, ProgressMode};
@@ -276,6 +277,14 @@ pub fn prepare_external(opts: &PrepareOptions, ext: &ExternalOptions) -> Result<
     if base.remote_code && trainer == Trainer::Custom && !ext.trust_remote_code {
         bail!(
             "{hf} has Python code in its own repository (`auto_map` in its config). A trainer that loads this model runs that code, and the code can do all that you can do on the GPU host. Read the repository's .py files, and pass --trust-remote-code if you trust them. Then train on a host that holds no cloud credentials and no other data."
+        );
+    }
+    // The record in that folder names the commit, and the Hub also serves the commits of pull
+    // requests, which everyone can open.
+    if ext.trust_remote_code && trainer == Trainer::Custom && home::is_unnamed(&base_dir) {
+        bail!(
+            "The GPU host would run the Python code of {hf} at the commit that {} names, and the current folder can be the project of someone else. If you trust that copy, pass `--models-dir models`. If not, pass `--models-dir` with the folder of your own copy.",
+            base_dir.display()
         );
     }
     check_options(opts, ext, trainer)?;
@@ -764,10 +773,13 @@ fn vendor_options(qtype: QuestionType, criteria: &Value) -> Vec<(String, String)
 /// The option that `truth` names, as an index into `options`. It is read as `train.py` reads it.
 fn answer_index(q: &Question, options: &[(String, String)], truth: &Value) -> Option<usize> {
     match q.qtype {
-        QuestionType::Choice => match truth {
-            Value::String(s) => option_index(q, s),
-            other => option_index(q, &other.to_string()),
-        },
+        QuestionType::Choice => {
+            let judge = QuestionJudge::new("", q, &BTreeMap::new());
+            match truth {
+                Value::String(s) => judge.find(s),
+                other => judge.find(&other.to_string()),
+            }
+        }
         QuestionType::Noul => {
             let id = parse_noul_ground_truth(truth)?.to_string();
             options.iter().position(|(option, _)| *option == id)
@@ -1285,6 +1297,9 @@ axolotl)
     uv pip install --exclude-newer "$newest" \
         "axolotl==$version" torch==2.13.0 torchvision==0.28.0
     export PATH="$VIRTUAL_ENV/bin:$PATH" AXOLOTL_DO_NOT_TRACK=1 DO_NOT_TRACK=1
+    # It starts `python -m`, which imports from the current folder first. That is this bundle, and
+    # a json.py in it can come from the project of another person.
+    export PYTHONSAFEPATH=1
     axolotl train external/config.yaml --launcher torchrun -- --standalone --nproc_per_node="$gpus"
     # Its own export holds the last step. The checkpoint that stays has the lowest loss on val.
     set -- "$out"/checkpoint-*
@@ -1302,6 +1317,7 @@ nemo_automodel)
     git -C "$code" fetch -q --depth 1 https://github.com/NVIDIA-NeMo/Automodel "$version"
     git -C "$code" checkout -q --detach "$version"
     uv sync --project "$code" --locked --no-dev
+    export PYTHONSAFEPATH=1 # as for Axolotl
     "$code/.venv/bin/automodel" external/config.yaml --nproc-per-node "$gpus"
     # The recipe names the checkpoint that did best on val. NVIDIA's export script reads stage.json.
     step=$(python3 -I -c 'import json, sys
@@ -1426,9 +1442,6 @@ pub fn finish_external(run_dir: &Path) -> Result<Vec<String>> {
         let settings = config
             .as_object_mut()
             .with_context(|| format!("{} is not a PEFT config", path.display()))?;
-        // Axolotl writes null for `fan_in_fan_out`, where lemmata reads a boolean. PEFT takes the
-        // default for a setting that is not there.
-        settings.retain(|_, value| !value.is_null());
         // The trainer names a path on the GPU host here, and PEFT loads the base that this names.
         settings.insert("base_model_name_or_path".into(), json!(run.base_repo));
         settings.insert("revision".into(), json!(run.base_revision));

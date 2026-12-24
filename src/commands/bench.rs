@@ -45,13 +45,14 @@ pub fn handle_bench(args: BenchArgs) -> Result<()> {
     }
 
     let batched = args.mode == BenchMode::Batched;
-    let gpu_batch = native::runs_on_gpu().then(native::batch_size);
+    let asks_server = cfg.asks_server();
+    let gpu_batch = (native::runs_on_gpu() && !asks_server).then(native::batch_size);
     if batched && gpu_batch == Some(1) {
         eprintln!(
             "⚠️  --gpu-batch is 1, so the GPU scores one item at a time. Set it, for example --gpu-batch 16."
         );
     }
-    let (model, device) = (model_name(&cfg), native::device_label());
+    let (model, device) = (model_name(&cfg), cfg.device());
     log_status(
         args.json,
         format!(
@@ -66,14 +67,20 @@ pub fn handle_bench(args: BenchArgs) -> Result<()> {
         .with_warmup(args.warmup)
         .with_cold_load(args.include_cold_load)
         .run(&items, &questions, args.iterations)?;
-    let peak_vram_mib = peak_vram_mib(|| {
-        BenchmarkRunner::new(&classifier)
-            .with_mode(args.mode)
-            .with_warmup(0)
-            .run(&items, &questions, 1)
-            .map(drop)
-    })?;
-    let peak_rss_mib = peak_rss_mib();
+    // Nobody sees the memory of a server from here, and a look at the GPU scores the items again.
+    let (peak_vram_mib, peak_rss_mib) = match asks_server {
+        true => (None, None),
+        false => {
+            let vram = peak_vram_mib(|| {
+                BenchmarkRunner::new(&classifier)
+                    .with_mode(args.mode)
+                    .with_warmup(0)
+                    .run(&items, &questions, 1)
+                    .map(drop)
+            })?;
+            (vram, peak_rss_mib())
+        }
+    };
 
     if args.json {
         // An item of a batch has no latency of its own.
@@ -109,11 +116,13 @@ pub fn handle_bench(args: BenchArgs) -> Result<()> {
     } else {
         println!("{}", report.to_table());
         let mib = |v: Option<f64>| v.map_or("N/A".to_string(), |v| format!("{v:.0} MiB"));
-        println!(
-            "Peak memory: {} of RAM, {} on the GPU.",
-            mib(peak_rss_mib),
-            mib(peak_vram_mib)
-        );
+        if !asks_server {
+            println!(
+                "Peak memory: {} of RAM, {} on the GPU.",
+                mib(peak_rss_mib),
+                mib(peak_vram_mib)
+            );
+        }
     }
     Ok(())
 }

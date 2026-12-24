@@ -211,7 +211,8 @@ impl ConsensusEngine {
     }
 
     /// `ensemble:<12 hex>`, from the SHA-256 of the member ids and weights: the model name of
-    /// the pool's decisions, receipts, and cache entries.
+    /// the pool's decisions, receipts, and cache entries. It ends in `+remote` when a member is on
+    /// a server.
     pub fn id(&self) -> String {
         self.id_over(&self.ids)
     }
@@ -226,7 +227,12 @@ impl ConsensusEngine {
     fn id_over(&self, member_ids: &[String]) -> String {
         let canonical = serde_json::json!({ "member_ids": member_ids, "weights": self.weights });
         let digest = crate::engine::attest::to_hex(&Sha256::digest(canonical.to_string()));
-        format!("ensemble:{}", &digest[..12])
+        let remote = self
+            .active()
+            .iter()
+            .any(|(_, m)| m.config().remote.is_some());
+        let remote = if remote { "+remote" } else { "" };
+        format!("ensemble:{}{remote}", &digest[..12])
     }
 
     /// This ensemble as a file, with its members as `-c` took them.
@@ -267,7 +273,7 @@ impl ConsensusEngine {
             .members
             .iter()
             .map(|m| {
-                ModelSpec::resolve(&rebase_member(m, dir), None)
+                ModelSpec::resolve_in_file(&rebase_member(m, dir), path)
                     .with_context(|| format!("Ensemble member {m} in {}", path.display()))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -318,6 +324,8 @@ impl ConsensusEngine {
             }
             cfg
         };
+        // The pool asks its members, and this config is not one of them.
+        cfg.remote = None;
         cfg.model_id_override = Some(self.id());
         cfg.ensemble = Some(std::sync::Arc::new(self));
         cfg
@@ -833,6 +841,10 @@ fn pool_answer(q: &Question, members: &[(f64, &DecisionAnswer)], threshold: f64)
     let heaviest = members
         .iter()
         .fold(&members[0], |h, m| if m.0 > h.0 { m } else { h });
+    // A member that would rather not decide sends the item to a person, also when the others are
+    // sure.
+    let abstained = members.iter().any(|(w, a)| *w > 0.0 && a.abstained);
+    let act = (0.05 + 0.9 * (1.0 - negentropy)).clamp(0.0, 1.0);
     DecisionAnswer {
         qtype: q.qtype,
         choice,
@@ -841,9 +853,11 @@ fn pool_answer(q: &Question, members: &[(f64, &DecisionAnswer)], threshold: f64)
         noul,
         confidence: round4((0.25 * negentropy + 0.75 * margin).clamp(0.0, 1.0)),
         probabilities,
-        act_probability: Some(round4((0.05 + 0.9 * (1.0 - negentropy)).clamp(0.0, 1.0))),
+        act_probability: Some(if abstained { 1.0 } else { round4(act) }),
         logits: Some(logits),
         evidence: heaviest.1.evidence.clone(),
+        abstained,
+        ..Default::default()
     }
 }
 
@@ -928,6 +942,7 @@ mod tests {
                     act_probability: None,
                     logits: None,
                     evidence: None,
+                    ..Default::default()
                 },
             )]),
             input_tokens: 10,
@@ -975,6 +990,7 @@ mod tests {
             act_probability: None,
             logits: None,
             evidence: None,
+            ..Default::default()
         }
     }
 

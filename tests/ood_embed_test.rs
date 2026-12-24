@@ -243,6 +243,28 @@ fn fpr_holds_for_tickets_that_the_fit_did_not_see() {
     });
 }
 
+/// Three wordings of one ticket are one group: a new ticket does not have two others in the fit.
+#[test]
+fn the_items_of_a_group_count_once() {
+    let dir = Dir::new("ood_groups");
+    let rows = (0..180).map(|i| {
+        let (text, dept) = ticket(i / 3);
+        let text = text + ["", " Thanks!", " Best regards, Kim"][i % 3];
+        let group = json!({"leakage_group_id": format!("case {}", i / 3)});
+        json!({"id": i.to_string(), "text": text, "ground_truth": {"dept": dept}, "metadata": group})
+    });
+    let known = dir.write("known.jsonl", &rows.collect::<Vec<_>>());
+    let fit = |fpr| fit("mock", &dir, &known, &["--question", "dept", "--fpr", fpr]);
+    let err = error(&fit("0.01"));
+    assert!(err.contains("the 180 items are from 60."), "{err}");
+    assert!(err.contains("--fpr 0.017"), "{err}");
+
+    ok(&fit("0.1"));
+    let flagged = flagged("mock", &dir, &dir.tickets("new.jsonl", 60..260)).len();
+    // The range holds 998 of 1000 samples of new tickets. 127 were flagged when each row counted.
+    assert!((2..=54).contains(&flagged), "{flagged} of 200");
+}
+
 #[test]
 fn teacher_select_flags_the_rows_that_ood_score_flags() {
     with_backends(|backend| {

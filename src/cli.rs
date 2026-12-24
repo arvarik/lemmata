@@ -11,7 +11,7 @@ pub use provider::*;
 #[derive(Parser, Debug)]
 #[command(
     name = "lemmata",
-    about = "High-performance System 1 decision platform for bidirectional encoders (Laya, ModernBERT, DeBERTa-v3, EuroBERT, NeoBERT)",
+    about = "High-performance System 1 decision platform for bidirectional encoders (Laya, ModernBERT, DeBERTa-v3, EuroBERT, NeoBERT, BERT family)",
     version,
     author,
     after_help = "Get started: `lemmata guide quickstart`. Sample data and schemas: `lemmata guide --samples .`",
@@ -38,6 +38,12 @@ pub struct Cli {
         default_value_t = DeviceChoice::Auto
     )]
     pub device: DeviceChoice,
+
+    /// Allow a model to run the Python code that it needs: its own (vllm-sr Decision and d3, NVIDIA
+    /// Nemotron Decision) or a package of its authors (vega-U). That code can do everything that you
+    /// can do on this machine, so read it first. SECURITY.md says how to allow one exact commit
+    #[arg(long, global = true)]
+    pub trust_remote_code: bool,
 
     /// Items a GPU scores in one batch (CUDA or Metal; the CPU runs items in parallel instead).
     /// Measure before raising it: on Apple Metal, 16 ran slower than 1. Each item's `latency_ms`
@@ -92,6 +98,37 @@ pub struct Cli {
     /// ~/.cache/lemmata/models ($XDG_CACHE_HOME/lemmata/models), where new downloads go
     #[arg(long, global = true, value_name = "DIR")]
     pub models_dir: Option<PathBuf>,
+
+    /// Requests at the same time to a model on a server, which `-c 'https://host|model'` or
+    /// `-c 'https://host|model|revision'` names. LEMMATA_REMOTE_API_KEY holds its API key
+    #[arg(
+        long,
+        global = true,
+        env = "LEMMATA_REMOTE_CONCURRENCY",
+        default_value_t = 4,
+        value_parser = clap::value_parser!(u32).range(1..=256)
+    )]
+    pub remote_concurrency: u32,
+
+    /// Seconds for one request to a server, from the connection to the end of the reply
+    #[arg(
+        long,
+        global = true,
+        env = "LEMMATA_REMOTE_TIMEOUT",
+        default_value_t = 120,
+        value_parser = clap::value_parser!(u64).range(1..=3600)
+    )]
+    pub remote_timeout: u64,
+
+    /// Allow http:// to a server on another machine. Every network on the way can read the texts
+    /// and the API key
+    #[arg(long, global = true)]
+    pub remote_allow_http: bool,
+
+    /// Allow a climb plan, its ledger, or an ensemble file to name a server, which gets the texts
+    /// and the API key
+    #[arg(long, global = true)]
+    pub remote_allow_in_files: bool,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -319,7 +356,7 @@ pub struct LedgerArgs {
 
 #[derive(Args, Debug)]
 pub struct DownloadArgs {
-    /// Model checkpoint (english, multilingual, typed-decisions, route, modernbert-zeroshot, modernbert-nli, deberta-v3, eurobert, neobert)
+    /// Model checkpoint (english, multilingual, typed-decisions, route, modernbert-zeroshot, modernbert-nli, deberta-v3, eurobert, neobert, minilm-nli)
     #[arg(
         short,
         long,
@@ -388,7 +425,7 @@ pub struct ClassifyArgs {
     #[arg(short, long, default_value = "billing,technical,sales,other")]
     pub labels: String,
 
-    /// Model checkpoint slug or local checkpoint directory (english, multilingual, typed-decisions, route, modernbert-zeroshot, modernbert-nli, deberta-v3, eurobert, neobert, or `<DIR>`)
+    /// Model checkpoint slug or local checkpoint directory (english, multilingual, typed-decisions, route, modernbert-zeroshot, modernbert-nli, deberta-v3, eurobert, neobert, minilm-nli, `<DIR>`, or `'https://host|model'` for a model on a server)
     #[arg(
         short,
         long,
@@ -614,7 +651,7 @@ pub struct EvalArgs {
     #[arg(short, long)]
     pub schema: Option<PathBuf>,
 
-    /// Model checkpoint slug or local checkpoint directory (english, multilingual, typed-decisions, route, modernbert-zeroshot, modernbert-nli, deberta-v3, eurobert, neobert, or `<DIR>`)
+    /// Model checkpoint slug or local checkpoint directory (english, multilingual, typed-decisions, route, modernbert-zeroshot, modernbert-nli, deberta-v3, eurobert, neobert, minilm-nli, `<DIR>`, or `'https://host|model'` for a model on a server)
     #[arg(
         short,
         long,
@@ -762,7 +799,7 @@ pub struct BenchArgs {
     #[arg(short, long, default_value_t = 3)]
     pub warmup: usize,
 
-    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert)
+    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert, minilm-nli)
     #[arg(
         short,
         long,
@@ -810,7 +847,7 @@ pub struct BenchArgs {
 
 #[derive(Args, Debug)]
 pub struct InfoArgs {
-    /// Model checkpoint (all, english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert)
+    /// Model checkpoint (all, english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert, minilm-nli)
     #[arg(
         short,
         long,
@@ -843,7 +880,7 @@ pub struct InspectArgs {
     #[arg(short, long)]
     pub file: Option<PathBuf>,
 
-    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert)
+    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert, minilm-nli)
     #[arg(short, long, short_alias = 'm', visible_alias = "model")]
     pub checkpoint: Option<String>,
 
@@ -882,7 +919,7 @@ pub struct ExplainArgs {
     #[arg(long)]
     pub contrast: Option<String>,
 
-    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert)
+    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert, minilm-nli)
     #[arg(
         short,
         long,
@@ -926,7 +963,7 @@ pub enum ConformalCommands {
 /// The model of a conformal profile. It must be the same one in each command.
 #[derive(Args, Debug)]
 pub struct ConformalModelArgs {
-    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert)
+    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert, minilm-nli)
     #[arg(
         short,
         long,
@@ -962,7 +999,8 @@ pub struct ConformalFitArgs {
     pub schema: PathBuf,
 
     /// Share of new items whose set may miss the right label: 0.05 gives sets that hold it for 95%.
-    /// An alpha takes at least 1/alpha - 1 labelled items: 19 for 0.05, 99 for 0.01
+    /// An alpha takes at least 1/alpha - 1 labelled items: 19 for 0.05, 99 for 0.01. Items with the
+    /// same `leakage_group_id` count once
     #[arg(short, long, default_value_t = 0.05)]
     pub alpha: f64,
 
@@ -1094,7 +1132,7 @@ pub struct SchemaValidateArgs {
     /// Path to schema JSON file to validate
     pub schema: PathBuf,
 
-    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert)
+    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert, minilm-nli)
     #[arg(
         short,
         long,
@@ -1119,7 +1157,7 @@ pub struct SchemaInferArgs {
     #[arg(long)]
     pub target_cols: Option<String>,
 
-    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert)
+    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert, minilm-nli)
     #[arg(
         short,
         long,
@@ -1286,7 +1324,7 @@ pub struct DeferFitArgs {
     #[arg(long, default_value_t = 0.005)]
     pub system2_cost: f64,
 
-    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert)
+    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert, minilm-nli)
     #[arg(
         short,
         long,
@@ -1341,7 +1379,7 @@ pub struct DeferRunArgs {
     #[arg(short, long)]
     pub schema: Option<PathBuf>,
 
-    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert)
+    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert, minilm-nli)
     #[arg(
         short,
         long,
@@ -1515,7 +1553,7 @@ pub struct TaxonomyRunArgs {
     #[arg(long)]
     pub escalate_only: bool,
 
-    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert)
+    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert, minilm-nli)
     #[arg(
         short,
         long,
@@ -1536,7 +1574,7 @@ pub struct TaxonomyShowArgs {
     #[arg(short, long)]
     pub schema: PathBuf,
 
-    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert)
+    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert, minilm-nli)
     #[arg(
         short,
         long,
@@ -1553,7 +1591,7 @@ pub struct TaxonomyValidateArgs {
     #[arg(short, long)]
     pub schema: PathBuf,
 
-    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert)
+    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert, minilm-nli)
     #[arg(
         short,
         long,
@@ -1594,7 +1632,7 @@ pub struct TaxonomyBenchArgs {
     #[arg(long)]
     pub json: bool,
 
-    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert)
+    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert, minilm-nli)
     #[arg(
         short,
         long,
@@ -1640,7 +1678,7 @@ pub struct CalibrateArgs {
     #[arg(long)]
     pub fit_label_bias: bool,
 
-    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert)
+    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert, minilm-nli)
     #[arg(
         short,
         long,
@@ -1889,7 +1927,7 @@ pub struct OodFitArgs {
     pub question: Option<String>,
 
     /// Share of new in-distribution items that may be flagged. A rate takes at least 1/rate - 1
-    /// items: 19 for 0.05, 99 for 0.01
+    /// items: 19 for 0.05, 99 for 0.01. Items with the same `leakage_group_id` count once
     #[arg(long, default_value_t = 0.05)]
     pub fpr: f64,
 
@@ -1910,6 +1948,11 @@ pub struct OodFitArgs {
     /// File to write the profile to
     #[arg(short, long)]
     pub output: PathBuf,
+
+    /// Fit on items that the model was trained on. Only for debugging: the profile flags too many
+    /// new items
+    #[arg(long)]
+    pub allow_leakage: bool,
 }
 
 #[derive(Args, Debug)]
@@ -2479,7 +2522,7 @@ pub struct FinetunePrepareArgs {
     #[arg(short, long)]
     pub schema: PathBuf,
 
-    /// Base checkpoint to fine-tune (`english`, `multilingual`, `typed-decisions`, `modernbert-zeroshot`, `modernbert-nli`, `deberta-v3`, `eurobert`, `neobert`), or a downloaded `hf:<org>/<repo>`
+    /// Base checkpoint to fine-tune (`english`, `multilingual`, `typed-decisions`, `modernbert-zeroshot`, `modernbert-nli`, `deberta-v3`, `eurobert`, `neobert`, `minilm-nli`), or a downloaded `hf:<org>/<repo>`
     #[arg(
         short,
         long,

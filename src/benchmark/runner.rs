@@ -142,6 +142,13 @@ impl<'a> BenchmarkRunner<'a> {
         questions: &BTreeMap<String, Question>,
         iterations: usize,
     ) -> Result<BenchmarkReport> {
+        if let Some(worker) = &self.classifier.config().worker {
+            // What goes with a timing is lemmata's own: the device, the memory, the token budgets.
+            bail!(
+                "lemmata times only the models that it runs itself, and the Python code of its authors runs {}. `lemmata eval` scores it, and `lemmata classify --format jsonl` prints the latency of each item.",
+                worker.model_id()
+            );
+        }
         if items.is_empty() {
             bail!("No items to time");
         }

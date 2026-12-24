@@ -71,7 +71,7 @@ pub fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
     });
     if backend() != Backend::Mock {
         for (spec, name) in members.iter().zip(engine.member_names()) {
-            if lemmata::engine::load_model_calibration(spec).is_none() {
+            if spec.remote.is_none() && lemmata::engine::load_model_calibration(spec).is_none() {
                 eprintln!(
                     "⚠️  {name} has no saved calibration, so its probabilities may be over-confident. Run `lemmata calibrate -c <model> --persist-to-model` on labelled data."
                 );

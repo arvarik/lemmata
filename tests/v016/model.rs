@@ -362,6 +362,7 @@ fn prepare_options(tmp: &Path) -> PrepareOptions {
             family: Checkpoint::English,
             model_dir: Some(tmp.join("base")),
             adapter_dir: None,
+            remote: None,
         },
         hf: HfRepo::parse("hf:acme/tiny").unwrap(),
         direct_head: false,
@@ -538,6 +539,7 @@ fn a_setup_that_cannot_train_is_refused_before_any_data_is_read() {
         family: Checkpoint::ModernBertZeroShot,
         model_dir: Some(tmp.join("classifier")),
         adapter_dir: None,
+        remote: None,
     };
 
     // The files these options name for train and val do not exist.
@@ -593,6 +595,7 @@ fn options_too_long_for_a_round_still_get_finite_scores() {
         family: Checkpoint::English,
         model_dir: Some(tmp.clone()),
         adapter_dir: None,
+        remote: None,
     };
     let got = logits(&spec, "w8 w9", &options);
     assert!(got.iter().all(|z| z.is_finite()), "{got:?}");
@@ -681,6 +684,7 @@ fn the_fingerprint_covers_the_training_manifest() {
         family: Checkpoint::English,
         model_dir: Some(PathBuf::from("no/such/base")),
         adapter_dir: Some(tmp.clone()),
+        remote: None,
     };
     let first = spec.portable_fingerprint().unwrap();
     assert!(first.starts_with("v2:"), "{first}");

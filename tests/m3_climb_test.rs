@@ -206,6 +206,7 @@ fn fake_uv(dir: &Path) {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let script = r#"#!/bin/sh
+cd "$LEMMATA_STARTED_IN" || exit 1
 here=$(dirname "$0"); bundle=$4; art="$(dirname "$bundle")/artifacts"
 echo "$bundle" >> "$here/calls"
 cp "$bundle/data/val.jsonl" "$here/val.$(wc -l < "$here/calls" | tr -d ' ')"
@@ -527,6 +528,80 @@ fn a_run_belongs_to_the_weights_of_its_base() {
     assert_eq!(ledger(&dir).len(), 2, "not known to be others");
     assert_eq!(runs(2.0, true), 4, "both are other models now");
     assert_eq!(runs(2.0, false), 4, "and scored once");
+}
+
+/// Where the gold labels are sets, a stock model is asked for sets too. Asked for one label, it
+/// would lose to a fine-tune that serves sets by the form of its answers. Here both answer the same.
+#[test]
+fn a_stock_model_is_asked_for_sets_when_the_gold_labels_are_sets() {
+    // Without a row of one label in cal, a fit for one label has nothing to fit on.
+    for single in [0, 2] {
+        let dir = teams(&format!("label_sets_{single}"), &[]);
+        for split in ["train", "val", "cal", "test"] {
+            let mut text = String::new();
+            for i in 0..30 {
+                let (id, state) = (format!("{split}_{i}"), format!("apple {split} {i}"));
+                // Asked for a set, the mock serves both.
+                let gold = match i < single {
+                    true => json!("north"),
+                    false => json!(["north", "south"]),
+                };
+                let row = json!({"id": id, "text": state, "ground_truth": {"team": gold}});
+                text += &format!("{row}\n");
+            }
+            std::fs::write(dir.join(format!("splits/{split}.jsonl")), text).unwrap();
+        }
+        let tuned = trained_on(&dir, "tuned", "train");
+        let manifest = dir.join("tuned/training_manifest.json");
+        let mut trained: Value =
+            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        trained["hyperparameters"] = json!({"multi_label": true});
+        std::fs::write(&manifest, trained.to_string()).unwrap();
+
+        let candidates = [eval("tuned", &tuned), eval("stock", "eurobert")];
+        let stages = json!([{"name": "b", "candidates": candidates}]);
+        plan(&dir, json!({}), stages);
+        let out = ok(&run(&dir, &["climb", "run"]));
+        assert!(closing(&out).contains("statistically tied"), "{out}");
+        let right = f64::from(30 - single) / 30.0;
+        // A report has 4 decimals.
+        let is_right = |accuracy: &Value| (accuracy.as_f64().unwrap() - right).abs() < 1e-4;
+        let runs = ledger(&dir);
+        for r in &runs {
+            assert!(is_right(&r["metrics"]["accuracy"]), "{r}");
+        }
+        let [tuned, stock] = [id(&runs[0]), id(&runs[1])];
+        let diff = ["climb", "diff", stock, tuned, "--format", "json"];
+        let test = "climb finalize --test splits/test.jsonl --format json";
+        let mut finalize: Vec<&str> = test.split(' ').collect();
+        finalize.extend(["--run", tuned, "--baseline", stock]);
+        for (args, of) in [
+            (&diff[..], "/diff/primary/accuracy"),
+            (&finalize, "/primary/accuracy"),
+        ] {
+            let report = stdout_json(&run(&dir, args));
+            let accuracy = report.pointer(of).unwrap();
+            assert!(is_right(&accuracy["base"]), "{accuracy}");
+            assert!(is_right(&accuracy["candidate"]), "{accuracy}");
+        }
+
+        // An ensemble file cannot ask its stock models for sets.
+        let candidates = [eval("stock", "eurobert"), eval("other", "deberta-v3")];
+        let stages = json!([{"name": "b", "candidates": candidates},
+            {"name": "e", "ensemble_top_k": 2}]);
+        plan(&dir, json!({"ledger": "runs/stock.jsonl"}), stages);
+        let out = ok(&run(&dir, &["climb", "run"]));
+        assert!(out.contains("no ensemble to pool"), "{out}");
+
+        let init = "climb init --split-dir splits --schema schema.json --out new.json --candidate";
+        let mut init: Vec<&str> = init.split(' ').collect();
+        init.push("english");
+        ok(&run(&dir, &init));
+        let new: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("new.json")).unwrap()).unwrap();
+        let tuned = &new["stages"][1]["candidates"][0]["finetune"];
+        assert_eq!(tuned["multi_label"], true, "{new}");
+    }
 }
 
 /// A run is judged on test with the `--max-len` that it was ranked with.

@@ -82,6 +82,9 @@ assert m["accuracy"] == 0.8, m
 nll = lambda margin: math.log(1 + math.exp(-margin))
 assert m["true_nll"] == round((4 * nll(2) + nll(-2)) / 5, 6), m
 assert "micro_f1" not in m, m
+# A score is the level nearest to its mean, 1 here, and not the most probable one.
+m, _ = metrics([([2.0, 1.9, 2.0], example("risk", 1, bucket="score:3-5"))])
+assert m["accuracy"] == 1, m
 
 # Multi-label: from probability 0.40 (a logit of -0.405) on, and at least one option.
 rows = [
@@ -103,6 +106,21 @@ for temp in (0.5, 1.0, 3.0):
     assert abs(t["compute_bucket_metrics"](buckets["choice:3-5"], temp)[1] - loss(temp)) < 1e-9
 fitted = t["fit_temperature_buckets"](buckets, "repo", "cal")[0]["temperature_by_options"]
 assert loss(fitted["choice:3-5"]) < loss(1.0), fitted
+
+# The temperature with the lowest loss makes the ECE worse here. That matters for a choice of one
+# label only: a score and a set of labels have no ECE, as in `lemmata calibrate`.
+measure, fit = t["compute_bucket_metrics"], t["fit_temperature_buckets"]
+samples = [([7.0, 0.0], 0)] * 18 + [([7.0, 0.0], 1)] * 2 + [([2.4, 0.0], 0)] * 20
+raw_ece = measure(samples, 1.0)[0]
+one = fit({"choice:2": samples, "score:2": samples}, "repo", "cal")[0]
+temps = one["temperature_by_options"]
+assert measure(samples, temps["choice:2"])[0] <= raw_ece + 1e-9, temps
+ece, nll, _ = measure(samples, temps["score:2"])
+assert nll < min(measure(samples, i / 100)[1] for i in range(50, 500)) + 1e-6 and ece > raw_ece, temps
+assert one["metadata"]["raw_mean_ece"] == round(raw_ece, 6), one
+sets = fit({"choice:2": samples}, "repo", "cal", multi_label=True)[0]
+assert sets["temperature_by_options"]["choice:2"] == temps["score:2"], sets
+assert sets["metadata"]["raw_mean_ece"] is None, sets
 
 # `split_mlm_template` and the default prompts of src/model/native.rs.
 def q(kind, instructions, template=None):

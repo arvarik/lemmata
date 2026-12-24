@@ -13,14 +13,15 @@ use lemmata::cli::{
     ModelsImportArgs, ModelsInfoArgs, ModelsPushArgs, ModelsSearchArgs,
 };
 use lemmata::engine::dataset::sha256_hex;
-use lemmata::model::adapter::AdapterConfig;
-use lemmata::model::direct::is_direct_classifier;
+use lemmata::finetune::external::{Trainer, trainer_for};
+use lemmata::model::adapter::{AdapterConfig, needs_task_head};
+use lemmata::model::direct::{HEAD_CONFIG, is_direct_classifier};
 use lemmata::model::downloader::{download, refuse_other_model, refuse_shards};
 use lemmata::model::hub::{self, Content, Hub, Plan, PlanFile, SourceRecord, Upload};
 use lemmata::model::{
     Checkpoint, Downloader, HeadParadigm, HfCli, HfRepo, ModelSpec, Question, TrainingManifest,
     detect_checkpoint_family, home, inspect_model_directory, inspect_safetensors, is_base_encoder,
-    scan_registered_models,
+    scan_registered_models, worker,
 };
 use lemmata::ui::clean;
 
@@ -138,6 +139,8 @@ fn checkpoint_domain_summary(ckpt: Checkpoint) -> &'static str {
             "Compact 250M English representation encoder (4k context, RoPE + SwiGLU)"
         }
         Checkpoint::ModernBertNli => "Zero-shot NLI encoder baseline comparison profile",
+        Checkpoint::MiniLmNli => "Small English NLI zero-shot cross-encoder (512 context)",
+        Checkpoint::Remote => "A model on a server that speaks System One",
     }
 }
 
@@ -383,7 +386,7 @@ fn named<'a>(model: &'a Option<String>, checkpoint: &'a Option<String>) -> &'a s
 }
 
 /// The built-in checkpoints: what `-c` calls each one, its weights in bytes, and its license.
-const BUILT_IN: [(&str, Checkpoint, u64, &str); 8] = [
+const BUILT_IN: [(&str, Checkpoint, u64, &str); 9] = [
     ("english", Checkpoint::English, 842_609_210, "apache-2.0"),
     (
         "multilingual",
@@ -422,12 +425,23 @@ const BUILT_IN: [(&str, Checkpoint, u64, &str); 8] = [
         "apache-2.0",
     ),
     ("neobert", Checkpoint::NeoBert, 980_567_608, "mit"),
+    (
+        "minilm-nli",
+        Checkpoint::MiniLmNli,
+        328_499_560,
+        "apache-2.0",
+    ),
 ];
 
 const NATIVE: &str = "lemmata";
+const TUNED: &str = "lemmata, once fine-tuned";
+/// The Python code of its authors runs the model, in a worker process that lemmata starts.
+const WORKER: &str = "lemmata, with --trust-remote-code";
+/// lemmata asks the server that runs the model.
+const SERVER: &str = "vLLM or SGLang, with -c 'URL|MODEL'";
 
 /// Other models worth knowing: repo, parameters, weights in bytes, context window, license, and
-/// what runs it. lemmata cannot call the servers yet: that is planned for v0.3.
+/// what runs it.
 const OTHERS: [(&str, &str, u64, usize, &str, &str); 5] = [
     (
         "answerdotai/ModernBERT-base",
@@ -435,7 +449,7 @@ const OTHERS: [(&str, &str, u64, usize, &str, &str); 5] = [
         598_635_032,
         8192,
         "apache-2.0",
-        "lemmata, once fine-tuned",
+        TUNED,
     ),
     (
         "vllm-sr/Decision-2.0-Kai-0.6B",
@@ -443,7 +457,7 @@ const OTHERS: [(&str, &str, u64, usize, &str, &str); 5] = [
         1_507_642_792,
         8192,
         "apache-2.0",
-        "v0.3, with vllm-sr",
+        WORKER,
     ),
     (
         "vllm-sr/d3-lite",
@@ -451,7 +465,7 @@ const OTHERS: [(&str, &str, u64, usize, &str, &str); 5] = [
         1_707_072_248,
         262_144,
         "apache-2.0",
-        "v0.3, with vllm-sr",
+        WORKER,
     ),
     (
         "t-tech/T-Decision-1-0.8B",
@@ -459,15 +473,15 @@ const OTHERS: [(&str, &str, u64, usize, &str, &str); 5] = [
         2_723_154_808,
         262_144,
         "apache-2.0",
-        "v0.3, with vLLM or SGLang",
+        SERVER,
     ),
     (
         "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16",
         "8.5B",
         16_979_143_792,
-        262_144,
+        131_072,
         "openmdw-1.1",
-        "v0.3, with transformers serve",
+        WORKER,
     ),
 ];
 
@@ -543,22 +557,28 @@ fn list_models(json: bool) -> Result<()> {
     }
     // What is installed beside the recommended models.
     for m in local {
-        let is_hf = m.local_path.parent().is_some_and(|p| p.ends_with("hf"));
+        // Not a copy that the name does not mean: that one has only its path.
+        let hf = HfRepo::parse(&format!("hf:{}", m.model_id)).ok().flatten();
+        let is_hf = hf.is_some_and(|hf| hf.local_dir() == m.local_path);
         let name = match is_hf {
             true => format!("hf:{}", m.model_id),
             false => m.local_path.display().to_string(),
         };
         // What `inspect` says: a sharded model from --raw has a known family, and no loader.
         let is_whole = missing_files(&m.local_path)?.is_empty();
-        let runs_in =
-            (is_whole && detect_checkpoint_family(&m.local_path).is_ok()).then_some(NATIVE);
+        let native = is_whole && detect_checkpoint_family(&m.local_path).is_ok();
+        let runs_in = match native {
+            true if is_base_encoder(&m.local_path) => Some(TUNED),
+            true => Some(NATIVE),
+            false => (is_whole && worker::serves(&m.local_path)).then_some(WORKER),
+        };
         // Without them, these numbers are guesses.
         let has_weights = m.local_path.join("model.safetensors").exists();
         let parameters = format!("{:.0}M", m.total_parameters as f64 / 1e6);
         let model = json!({"model": name, "repo_id": is_hf.then_some(m.model_id),
             "parameters": has_weights.then_some(parameters),
             "weights_bytes": m.disk_usage_bytes,
-            "context_window": runs_in.map(|_| m.max_position_embeddings),
+            "context_window": native.then_some(m.max_position_embeddings),
             "license": null, "runs_in": runs_in});
         add(model, &m.local_path);
     }
@@ -843,18 +863,42 @@ fn model_info(args: &ModelsInfoArgs, json: bool) -> Result<()> {
     let hub = Hub::from_env()?;
     let info = hub.info(&repo, &args.revision)?;
     let plan = hub.plan(&repo, &info.commit, &args.subfolder, false);
-    let plan = plan.and_then(|plan| refuse_shards(&plan).map(|()| plan));
-    // `is_base_encoder` reads the weights, and those are not here. The tags say the same.
-    let is_base = info.pipeline_tag.as_deref() == Some("fill-mask")
-        && info
-            .tags
-            .iter()
-            .any(|tag| tag == "modernbert" || tag.contains("deberta"));
+    let plan = plan.and_then(|plan| match repo.to_string() == worker::VEGA_READER {
+        true => Err(anyhow!(
+            "it answers no questions, and vega-U reads its input with it"
+        )),
+        false => refuse_shards(&plan).map(|()| plan),
+    });
+    let config = plan.as_ref().ok();
+    let config = config.and_then(|plan| hub.read_json(plan, "config.json").ok());
+    let config: Value = serde_json::from_slice(&config.unwrap_or_default()).unwrap_or_default();
+    let by_worker = worker::serves_config(&config);
+    // `is_base_encoder` reads the weights, and those are not here. The config says the same.
+    let tune_first = plan.as_ref().ok().and_then(|plan| {
+        if !needs_task_head(config["model_type"].as_str().unwrap_or_default())
+            || plan.files.iter().any(|f| f.name.ends_with(HEAD_CONFIG))
+        {
+            return None;
+        }
+        let classes = config["architectures"].as_array().into_iter().flatten();
+        let has_head = classes
+            .filter_map(Value::as_str)
+            .any(|class| class.ends_with("ForSequenceClassification"));
+        match has_head {
+            false => Some(("finetune run", "it is a base encoder")),
+            true if !has_nli_labels(&config) => Some((
+                "finetune run --direct-head",
+                "its labels are not NLI labels",
+            )),
+            true => None,
+        }
+    });
     let here = installed(&dir);
     if json {
         let mut out = serde_json::to_value(&info)?;
         out["runs_in_lemmata"] = plan.is_ok().into();
-        out["needs_fine_tuning"] = (plan.is_ok() && is_base).into();
+        out["needs_fine_tuning"] = tune_first.is_some().into();
+        out["needs_trust_remote_code"] = by_worker.into();
         out["why_not"] = plan.as_ref().err().map(|e| format!("{e:#}")).into();
         out["download_bytes"] = plan.as_ref().ok().map(Plan::total_bytes).into();
         out["download_files"] = json!(plan.as_ref().ok().map(|p| &p.files));
@@ -869,11 +913,14 @@ fn model_info(args: &ModelsInfoArgs, json: bool) -> Result<()> {
     };
     let (runs, size) = match &plan {
         Ok(plan) => (
-            match is_base {
-                true => "after `lemmata finetune run`, because it is a base encoder",
-                false => "yes",
-            }
-            .to_string(),
+            match tune_first {
+                _ if by_worker => {
+                    "with --trust-remote-code, because only the Python code of its authors can run it"
+                        .into()
+                }
+                Some((command, why)) => format!("after `lemmata {command}`, because {why}"),
+                None => "yes".into(),
+            },
             format!(
                 "{} files, {}",
                 plan.files.len(),
@@ -916,6 +963,12 @@ fn print_fields(fields: &[(&str, String)]) {
 /// Every command that scores or embeds text with a model.
 const SCORING: &str = "classify, eval, bench, compare, explain, calibrate, conformal, defer, ensemble, probe, ood, teacher select";
 
+/// The same commands: those that take a model that a Python worker runs, and the others.
+const WORKER_SCORING: [&str; 2] = [
+    "classify, eval, defer, conformal",
+    "bench, compare, explain, calibrate, ensemble, probe, ood, teacher select",
+];
+
 fn inspect_model(model: &str, json: bool) -> Result<()> {
     // An installed `<org>/<repo>`, as the other commands take it. A folder of that name goes first.
     let full_name = match hub_model(model) {
@@ -939,8 +992,9 @@ fn inspect_model(model: &str, json: bool) -> Result<()> {
     if adapter.is_none() && !base.join("config.json").exists() && !weights.exists() {
         match (&spec, named.is_ok() || is_hf.is_some()) {
             (_, true) => bail!(
-                "{model} is not in {}. Get it with `lemmata models download {model}`",
-                base.display()
+                "{model} is not in {}. Get it with `lemmata models download {model}`.{}",
+                base.display(),
+                is_hf.map_or_else(String::new, |hf| home::passed_over_hint(&hf.local_subdir()))
             ),
             (Err(e), _) => bail!("{}", clean(&format!("{e:#}"))),
             _ => bail!("{} holds no model", base.display()),
@@ -986,8 +1040,12 @@ fn inspect_model(model: &str, json: bool) -> Result<()> {
     // An adapter is whole without its base, which is another folder. `locate` checked its files.
     let result = match &spec {
         _ if adapter.is_some() || missing.is_empty() => Ok(()),
-        Err(e) => Err(anyhow!("{}", clean(&format!("{e:#}")))),
-        Ok(_) => Err(anyhow!(
+        Err(e) if !worker::serves(&base) => match trainer_for(model, None) {
+            // Only the GPU host downloads the weights of an external trainer's base.
+            Ok(t) if t != Trainer::TrainPy && missing == ["model.safetensors"] => Ok(()),
+            _ => Err(anyhow!("{}", clean(&format!("{e:#}")))),
+        },
+        _ => Err(anyhow!(
             "{model} is incomplete: lemmata needs {}",
             missing.join(", ")
         )),
@@ -1067,7 +1125,7 @@ fn inspect_model(model: &str, json: bool) -> Result<()> {
     if result.is_err() {
         eprintln!("❌ Missing required files in {}:", base.display());
         for name in &missing {
-            eprintln!("   - {name}");
+            eprintln!("   - {}", clean(name));
         }
         return result;
     }
@@ -1083,9 +1141,19 @@ fn inspect_model(model: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Whether one of the classes in a config.json is entailment.
+fn has_nli_labels(config: &Value) -> bool {
+    let labels = config["id2label"].as_object().into_iter().flatten();
+    let mut names = labels.filter_map(|(_, name)| name.as_str());
+    names.any(|name| name.to_lowercase().starts_with("entail"))
+}
+
 /// The files that lemmata needs in the model folder `dir` and that are not there: the check of
 /// `lemmata download --verify-only`.
 fn missing_files(dir: &Path) -> Result<Vec<String>> {
+    if worker::serves(dir) {
+        return Ok(worker::missing_files(dir));
+    }
     let verifier = Downloader {
         cli: HfCli::named("hf"),
     };
@@ -1106,11 +1174,7 @@ fn support(
     let incomplete = || format!("{} has no {}", base.display(), missing.join(", "));
     let is_nli = head == Some(HeadParadigm::PairwiseNliCrossEncoder);
     let config = std::fs::read_to_string(base.join("config.json")).unwrap_or_default();
-    let labels = serde_json::from_str::<Value>(&config).unwrap_or_default()["id2label"].clone();
-    let entails = labels.as_object().is_some_and(|labels| {
-        let mut names = labels.values().filter_map(Value::as_str);
-        names.any(|name| name.to_lowercase().starts_with("entail"))
-    });
+    let entails = has_nli_labels(&serde_json::from_str(&config).unwrap_or_default());
     let scoring = match ModelSpec::resolve(model, None) {
         Err(e) => Err(format!("{e:#}")),
         Ok(_) if !missing.is_empty() => Err(incomplete()),
@@ -1129,7 +1193,12 @@ fn support(
     let is_hf = matches!(HfRepo::parse(model), Ok(Some(_)));
     let by_name = is_hf || Checkpoint::from_str(model.trim()).is_ok();
     let finetune = match spec {
-        Err(_) => Err("lemmata cannot load it".into()),
+        Err(_) => match trainer_for(model, None) {
+            Ok(trainer) if trainer != Trainer::TrainPy => {
+                Ok(format!("{} trains it on a GPU host", trainer.name()))
+            }
+            _ => Err("lemmata cannot load it".into()),
+        },
         Ok(_) if !by_name || own != base => {
             Err("It trains a checkpoint name or a downloaded hf:<org>/<repo>".into())
         }
@@ -1151,14 +1220,23 @@ fn support(
         Some(_) => Ok(String::new()),
         None => Err("It publishes a fine-tuned model".to_string()),
     };
-    [
-        (SCORING, scoring),
+    let scoring = match worker::serves(base) {
+        false => vec![(SCORING, scoring)],
+        true => {
+            let takes = match missing.is_empty() {
+                true => Ok("Only with --trust-remote-code, and `eval` without timed passes".into()),
+                false => Err(incomplete()),
+            };
+            WORKER_SCORING.into_iter().zip([takes, scoring]).collect()
+        }
+    };
+    let others = [
         ("finetune run", finetune),
         ("finetune merge", merge),
         ("models push", push),
-    ]
-    .into_iter()
-    .map(|(commands, result)| match result {
+    ];
+    let rows = scoring.into_iter().chain(others);
+    rows.map(|(commands, result)| match result {
         Ok(note) => (commands, true, note),
         Err(why) => (commands, false, why),
     })

@@ -40,6 +40,7 @@ use ureq::http::{HeaderValue, Response, Uri};
 use super::adapter::{AdapterConfig, detect_checkpoint_family, sha256_file};
 use super::direct::{HEAD_CONFIG, HEAD_WEIGHTS};
 use super::downloader::HfRepo;
+use super::safetensors::pickle_advice;
 use crate::engine::dataset::sha256_hex;
 use crate::engine::model_calibration::{MODEL_CALIBRATION_FILENAME, record_calibration_sha256};
 use crate::ui::clean;
@@ -1150,6 +1151,13 @@ fn choose(
         false => b"{}".to_vec(),
     };
     let parsed: Value = parse(&format!("{what}: config.json"), &config)?;
+    // The authors' own code runs these models, when the user allows it (see `worker`). That code
+    // needs the whole repository, and the limits of lemmata's own loaders do not apply.
+    let by_worker = super::worker::serves_config(&parsed) || what == super::worker::VEGA_READER;
+    if by_worker {
+        let all = listed.keys().filter(|name| *name != SourceRecord::FILE);
+        names.extend(all.cloned());
+    }
     for key in COMPOSITE_KEYS {
         let mut values = Vec::new();
         strings_in(&parsed[key], &mut values);
@@ -1158,7 +1166,7 @@ fn choose(
             names.insert(named("config.json", name)?);
         }
     }
-    if let Some(hint) = check {
+    if let Some(hint) = check.filter(|_| !by_worker) {
         check_runnable(what, listed, &names, &config, read, hint)?;
     }
 
@@ -1550,7 +1558,8 @@ fn check_runnable(
             .collect();
         let Some(first) = folders.first() else {
             bail!(
-                "{what} has no safetensors weights (it may hold only PyTorch .bin files). lemmata loads only safetensors"
+                "{what} has no safetensors weights (it may hold only PyTorch .bin files). {}",
+                pickle_advice("lemmata models download")
             );
         };
         // Only a folder on this computer comes without a hint.
@@ -1618,7 +1627,13 @@ fn check_runnable(
         anyhow!("lemmata cannot run this model: {}{hint}", clean(&why))
     })?;
     if base && !names.iter().any(|name| name.ends_with("tokenizer.json")) {
-        bail!("{what} has no tokenizer.json, and lemmata needs a fast tokenizer file");
+        let advice = match hint {
+            "" => "",
+            _ => {
+                ". `lemmata models download --raw` gets the other files, and then `lemmata models inspect` names the command that makes it"
+            }
+        };
+        bail!("{what} has no tokenizer.json, and lemmata needs that file{advice}");
     }
     Ok(())
 }

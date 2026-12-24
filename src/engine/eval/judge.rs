@@ -200,7 +200,9 @@ impl QuestionJudge {
         }))
     }
 
-    fn find(&self, name: &str) -> Option<usize> {
+    /// The index of the label that `name` names, in any case: the label, the text of its option, or
+    /// its part before the first colon when no other label shares it.
+    pub fn find(&self, name: &str) -> Option<usize> {
         let name = name.trim();
         let exact = self.index.get(name);
         exact

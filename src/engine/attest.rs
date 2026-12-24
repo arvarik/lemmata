@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::datasource::DataItem;
 use crate::engine::metrics::{fnv1a64, format_utc_iso8601};
+use crate::model::remote::RemoteModelIdentity;
 use crate::model::{DecisionResult, ModelSpec, Question};
 
 /// Receipt format this build writes and verifies: SHA-256 digests and HMAC-SHA256 signatures.
@@ -46,7 +47,7 @@ pub fn schema_digest(questions: &BTreeMap<String, Question>) -> Result<String> {
 pub fn model_provenance_id(spec: &ModelSpec) -> Result<String> {
     let fp = spec.portable_fingerprint()?;
     let id = spec.display_model_id();
-    if spec.is_custom_or_adapted() {
+    if spec.is_custom_or_adapted() || spec.remote.is_some() {
         return Ok(id);
     }
     Ok(format!("{id}@{}", &fp[..15.min(fp.len())]))
@@ -81,6 +82,10 @@ pub struct DecisionReceipt {
     pub act_probabilities: BTreeMap<String, f64>,
     pub policy_rule: Option<String>,
     pub action: GuardAction,
+    /// `remote_unverified` when a model on a server answered, alone or in an ensemble: nothing
+    /// here has hashed its weights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_provenance: Option<String>,
     pub receipt_digest: String,
     pub signature: String,
 }
@@ -108,7 +113,7 @@ impl DecisionReceipt {
             .map(|(k, v)| (k.as_str(), canonical_f64_bits(*v)))
             .collect();
         // Deterministic JSON array prevents delimiter-collision attacks and preserves exact IEEE-754 bits.
-        serde_json::to_string(&(
+        let payload = serde_json::to_string(&(
             &self.version,
             &self.receipt_id,
             &self.parent_hash,
@@ -123,7 +128,12 @@ impl DecisionReceipt {
             &act_bits,
             &self.timestamp,
         ))
-        .expect("DecisionReceipt canonical JSON serialization cannot fail")
+        .expect("DecisionReceipt canonical JSON serialization cannot fail");
+        // Only when it is there, so that the digests of all other receipts stay the same.
+        match &self.weight_provenance {
+            Some(provenance) => format!("{payload}{}", serde_json::json!(provenance)),
+            None => payload,
+        }
     }
 
     fn compute_digest(&self) -> String {
@@ -252,6 +262,9 @@ impl AttestationEngine {
             act_probabilities,
             policy_rule: policy_rule.map(|s| s.to_string()),
             action,
+            weight_provenance: (decision.model.starts_with("remote:")
+                || decision.model.ends_with("+remote"))
+            .then(|| RemoteModelIdentity::WEIGHT_PROVENANCE.to_string()),
             receipt_digest: String::new(),
             signature: String::new(),
         };
@@ -352,6 +365,7 @@ mod tests {
                 act_probability: Some(0.04),
                 logits: None,
                 evidence: None,
+                ..Default::default()
             },
         );
 

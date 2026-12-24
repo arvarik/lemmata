@@ -67,10 +67,12 @@ pub fn head_paradigm_for(ckpt: Checkpoint) -> HeadParadigm {
         Checkpoint::English
         | Checkpoint::Multilingual
         | Checkpoint::TypedDecisions
-        | Checkpoint::AutoRoute => HeadParadigm::JointSinglePass,
+        | Checkpoint::AutoRoute
+        | Checkpoint::Remote => HeadParadigm::JointSinglePass,
         Checkpoint::ModernBertZeroShot
         | Checkpoint::DebertaV3ZeroShot
-        | Checkpoint::ModernBertNli => HeadParadigm::PairwiseNliCrossEncoder,
+        | Checkpoint::ModernBertNli
+        | Checkpoint::MiniLmNli => HeadParadigm::PairwiseNliCrossEncoder,
         Checkpoint::EuroBert | Checkpoint::NeoBert => HeadParadigm::GenerativeMlmVerbalizer,
     }
 }

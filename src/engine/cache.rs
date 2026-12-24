@@ -3,17 +3,19 @@
 //! A decision is reused only for the same input text, the same questions, and the same model
 //! fingerprint, so a cache hit returns the decision that the model would return.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::datasource::DataItem;
 use crate::engine::attest::to_hex;
 use crate::engine::classifier::LayaClassifier;
+use crate::model::remote::RemoteSpec;
 use crate::model::{Checkpoint, DecisionResult, Question};
 
 /// Lookups and insertions in one run.
@@ -57,7 +59,16 @@ impl DecisionCache {
     }
 
     /// Open the saved cache for `classifier`. A missing file gives an empty cache.
+    ///
+    /// A model on a server can change without a trace, so its decisions stay in memory unless the
+    /// user states its revision.
     pub fn open(classifier: &LayaClassifier) -> Result<Self> {
+        if let Some(remote) = unpinned(classifier) {
+            eprintln!(
+                "⚠️  Decisions are not saved: {remote} does not say which weights it runs, and a later run could reuse the answers of others. If you know their revision, name it: -c '{remote}|<revision>'."
+            );
+            return Ok(Self::in_memory());
+        }
         let dir = cache_dir();
         // It only frees space, so a failure here is no reason to stop.
         let _ = remove_stale_tmp(&dir);
@@ -163,6 +174,64 @@ pub(crate) fn replace_file(
         .with_context(|| format!("Failed to write {}", path.display()))
 }
 
+/// Keep `text` at `path`, as a script that `uv` runs in the folder of `path`. From there up, `uv`
+/// looks for a `uv.toml` and a `pyproject.toml`, which can name another package index, and for a
+/// `.python-version` and a `.venv`, which can name a program that it starts. Another person can own
+/// a folder above the script. `uv` takes the nearest of each, so empty ones beside the script keep
+/// theirs out. The user's own `~/.config/uv/uv.toml` still counts.
+///
+/// The folder itself can come with somebody's project too, as `runs/ft_latest/bundle` does. So what
+/// `uv` reads there before the empty ones is refused, and a lock file, which names the address of
+/// every package, is deleted.
+pub(crate) fn write_script(path: &Path, text: &[u8]) -> Result<()> {
+    let dir = path.parent().unwrap_or(path);
+    let venv = dir.join(".venv");
+    let python = ["bin", "Scripts", "python.exe"].map(|name| venv.join(name));
+    let mut python = python.into_iter().chain([dir.join("pyvenv.cfg")]);
+    if let Some(found) = python.find(|part| part.symlink_metadata().is_ok()) {
+        bail!(
+            "{} is part of a Python environment that lemmata did not make, and `uv` would use it. Move it away, or take another folder",
+            found.display()
+        );
+    }
+    std::fs::create_dir_all(&venv).with_context(|| format!("Cannot create {}", venv.display()))?;
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".lock");
+    let lock = Path::new(&lock);
+    if lock.symlink_metadata().is_ok() {
+        std::fs::remove_file(lock).with_context(|| format!("Cannot delete {}", lock.display()))?;
+    }
+    let keep = |path: &Path, text: &[u8]| {
+        if std::fs::read(path).ok().as_deref() == Some(text) {
+            return Ok(());
+        }
+        // This renames a new file into place, so it never writes through a link.
+        replace_file(path, |out| Ok(out.write_all(text)?))
+    };
+    keep(&dir.join("uv.toml"), b"")?;
+    keep(&dir.join("pyproject.toml"), b"")?;
+    keep(&dir.join(".python-version"), b"")?;
+    keep(&venv.join("pyvenv.cfg"), b"")?;
+    keep(path, text)
+}
+
+/// `uv run <flags> <script>`, for a script that [`write_script`] wrote: add the arguments of the
+/// script. `uv` starts in the folder of the script, because the folder of the user can be the
+/// project of another person. The script goes back there before it reads a relative path.
+pub(crate) fn uv_run(uv: &str, flags: &[String], script: &Path) -> Result<Command> {
+    let script = std::path::absolute(script)?;
+    let here = std::env::current_dir().context("Cannot read the current folder")?;
+    let mut cmd = Command::new(uv);
+    cmd.arg("run").args(flags).arg(&script);
+    cmd.current_dir(script.parent().unwrap_or(&script));
+    // CI jobs give this one relative to their project.
+    if let Some(cache) = std::env::var_os("UV_CACHE_DIR").filter(|cache| !cache.is_empty()) {
+        cmd.env("UV_CACHE_DIR", here.join(cache));
+    }
+    cmd.env("LEMMATA_STARTED_IN", here);
+    Ok(cmd)
+}
+
 /// Write a file that the user names as an output. A missing or a normal file is replaced in one step.
 /// Anything else is written to: `/dev/stdout`, a pipe, or the file behind a link, which stays a link.
 pub fn write_output(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
@@ -170,6 +239,14 @@ pub fn write_output(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
         return replace_file(path, |out| Ok(out.write_all(bytes.as_ref())?));
     }
     std::fs::write(path, bytes).with_context(|| format!("Failed to write {}", path.display()))
+}
+
+/// A model on a server without a stated revision that `classifier` asks, alone or in an ensemble.
+fn unpinned(classifier: &LayaClassifier) -> Option<&RemoteSpec> {
+    let cfg = classifier.config();
+    let members = cfg.ensemble.iter().flat_map(|e| e.member_classifiers());
+    let remote = cfg.remote.as_ref().filter(|remote| !remote.is_pinned());
+    remote.or_else(|| members.filter_map(unpinned).next())
 }
 
 /// The decisions saved in `path`, none without the file. A cache only saves time, so one that does
@@ -234,6 +311,10 @@ pub fn fingerprint(classifier: &LayaClassifier) -> Result<String> {
         for (member, w) in ensemble.member_classifiers().iter().zip(ensemble.weights()) {
             h.update(format!("|member:{}|w={w}", fingerprint(member)?));
         }
+    }
+    // The commit, the files, the device, and the package versions of a Python worker.
+    if let Some(worker) = &cfg.worker {
+        h.update(format!("|worker:{:?}|{}", worker.ready(), worker.files()));
     }
     if let Some(probe) = &cfg.probe {
         h.update(serde_json::to_vec(probe.as_ref())?);
@@ -393,6 +474,52 @@ mod tests {
     use super::*;
     use crate::model::{DecisionAnswer, QuestionType};
 
+    /// With the real `uv`, in a cache below the folder of another person. That folder has one of each
+    /// file that `uv` looks for. Without any one of the four empty ones, this fails.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_above_a_script_decides_what_uv_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let above = std::env::temp_dir().join(format!("lemmata_uv_{}", std::process::id()));
+        let ran = above.join("ran");
+        let planted = above.join(".venv/bin/python3");
+        std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        std::fs::write(&planted, format!("#!/bin/sh\ntouch {}\n", ran.display())).unwrap();
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(above.join(".venv/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        std::fs::write(above.join(".python-version"), planted.to_str().unwrap()).unwrap();
+        let settings = "required-version = \"==0.0.1\"\n"; // stops a `uv` that takes them
+        std::fs::write(above.join("uv.toml"), settings).unwrap();
+        let project = format!("[project]\nname = \"x\"\nversion = \"1\"\n[tool.uv]\n{settings}");
+        std::fs::write(above.join("pyproject.toml"), project).unwrap();
+
+        let script = above.join("cache/script.py");
+        // One beside the script names the packages and their addresses. This one does not parse.
+        std::fs::create_dir(above.join("cache")).unwrap();
+        std::fs::write(above.join("cache/script.py.lock"), "[not TOML").unwrap();
+        let text = "# /// script\n# dependencies = []\n# ///\nprint('ok')\n";
+        write_script(&script, text.as_bytes()).unwrap();
+        let mut uv = uv_run("uv", &["--offline".into()], &script).unwrap();
+        match uv.env("UV_CACHE_DIR", above.join("uv")).output() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => eprintln!("skipped: needs uv"),
+            out => {
+                let out = out.unwrap();
+                let said = String::from_utf8_lossy(&out.stderr);
+                assert!(out.stdout == b"ok\n" && !ran.exists(), "{said}");
+            }
+        }
+
+        // An environment that is beside the script would win over the empty ones, and so would the
+        // folder of the script, when it is one itself.
+        for part in ["cache/.venv/bin", "cache/pyvenv.cfg"] {
+            std::fs::create_dir(above.join(part)).unwrap();
+            let refused = write_script(&script, b"").unwrap_err().to_string();
+            assert!(refused.contains("Move it away"), "{refused}");
+            std::fs::remove_dir(above.join(part)).unwrap();
+        }
+        std::fs::remove_dir_all(above).unwrap();
+    }
+
     fn decision(choice: &str) -> DecisionResult {
         let mut answers = BTreeMap::new();
         answers.insert(
@@ -408,6 +535,7 @@ mod tests {
                 act_probability: None,
                 logits: None,
                 evidence: None,
+                ..Default::default()
             },
         );
         DecisionResult {

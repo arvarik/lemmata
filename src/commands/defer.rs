@@ -130,7 +130,11 @@ fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
     };
     let spec_str = match &args.ensemble {
         Some(file) => file.display().to_string(),
-        None => specs[0].as_arg(&args.checkpoint, args.adapter.as_deref()),
+        None => match specs.first() {
+            Some(spec) => spec.as_arg(&args.checkpoint, args.adapter.as_deref()),
+            // A Python worker runs the model.
+            None => args.checkpoint.trim().to_string(),
+        },
     };
     if let Some(rec) = LedgerRecord::from_defer(&fit, &spec_str, &rates) {
         record_run(&args.ledger, &scored_on(rec, &args.val_data)?);
@@ -163,9 +167,10 @@ pub fn handle_defer(args: DeferArgs) -> Result<()> {
                         serde_json::from_reader(std::fs::File::open(path)?)?;
                     let fitted_for = &policy.checkpoint;
                     // Lemmata 0.1.6 named only the repo of the base, also for an adapter.
-                    let (is_same, name) = match &config.ensemble {
-                        Some(pool) => (pool.is_recorded_as(fitted_for), name),
-                        None => {
+                    let (is_same, name) = match (&config.ensemble, &config.worker) {
+                        (Some(pool), _) => (pool.is_recorded_as(fitted_for), name),
+                        (_, Some(_)) => (*fitted_for == name, name),
+                        _ => {
                             let spec = config.model_spec();
                             let is_same = fitted_for == config.checkpoint.repo_id()
                                 || spec.is_recorded_as(fitted_for)?;

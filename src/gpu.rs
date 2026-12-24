@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
+use crate::engine::cache::uv_run;
 use crate::engine::cache_dir;
 use crate::finetune::{CudaBackend, shared_train_py};
 use crate::model::native::NO_CUDA;
@@ -456,7 +457,9 @@ pub fn setup(opts: &SetupOptions) -> Result<()> {
         .filter(|p| p.is_dir())
         .filter_map(disk)
         .collect();
-    let mut scratch = opts.scratch_dir.clone();
+    // The shell that loads .env.lemmata can be in another folder.
+    let scratch = opts.scratch_dir.as_deref().map(std::path::absolute);
+    let mut scratch = scratch.transpose().context("Cannot use --nvme-dir")?;
     if scratch.is_none() {
         match scratch_dir(&disks) {
             Some(d) if d.writable => scratch = Some(d.path.clone()),
@@ -510,9 +513,7 @@ pub fn setup(opts: &SetupOptions) -> Result<()> {
         if !opts.dry_run {
             let cache = env.iter().find(|(key, _)| *key == "LEMMATA_CACHE_DIR");
             let cache = cache.map_or_else(cache_dir, |(_, dir)| dir.clone());
-            let status = Command::new(&uv)
-                .args(["run", "--script"])
-                .arg(shared_train_py(&cache, wheels)?)
+            let status = uv_run(&uv, &[], &shared_train_py(&cache, wheels)?)?
                 .arg("--check-cuda")
                 .envs(env.iter().map(|(k, v)| (*k, v.as_os_str())))
                 .status()

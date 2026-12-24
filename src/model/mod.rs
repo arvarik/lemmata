@@ -1,4 +1,5 @@
 pub mod adapter;
+pub mod bert;
 pub mod checkpoint;
 pub mod chunking;
 pub mod direct;
@@ -11,8 +12,10 @@ pub mod meta_router;
 pub mod native;
 pub mod neobert;
 pub mod registry;
+pub mod remote;
 pub mod safetensors;
 pub mod schema;
+pub mod worker;
 
 pub use adapter::{
     AdapterConfig, MergeReport, ModelSpec, PeftBackend, TRAINING_MANIFEST_VERSION,

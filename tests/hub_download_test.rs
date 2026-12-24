@@ -414,6 +414,66 @@ fn shards_come_from_the_index_at_the_root_and_in_a_subfolder() {
 }
 
 #[test]
+fn a_model_that_a_worker_runs_comes_with_its_whole_repository() {
+    let config =
+        json!({"auto_map": {"AutoModel": "modeling_nemotron_decision.NemotronForDecision"}});
+    let shard = "model.safetensors-00001-of-00001.safetensors";
+    let index = json!({"weight_map": {"w": shard}}).to_string();
+    let nemotron = files(&[
+        ("LICENSE", b"OpenMDW-1.1"),
+        ("assets/banner.png", b"png"),
+        ("config.json", config.to_string().as_bytes()),
+        ("modeling_nemotron_decision.py", b"import torch"),
+        (shard, &blob(13)),
+        ("model.safetensors.index.json", index.as_bytes()),
+        // Pushed from a directory that lemmata had downloaded.
+        ("lemmata_source.json", b"{}"),
+    ]);
+    let served = nemotron.clone();
+    let server = Server::start(move |r| answer(&served, r));
+    let hub = hub(&server);
+    let plan = hub.plan(&repo(), "main", "", false).unwrap();
+    let mut wanted: Vec<&str> = nemotron.keys().map(String::as_str).collect();
+    wanted.retain(|n| *n != SourceRecord::FILE);
+    assert_eq!(names(&plan), wanted);
+    refuse_shards(&plan).unwrap();
+
+    let dir = temp_dir("worker");
+    let record = hub.download(&plan, &dir).unwrap();
+    assert_eq!(
+        record.files["modeling_nemotron_decision.py"],
+        sha256_hex(b"import torch")
+    );
+    let text = repo().ready(&dir).unwrap();
+    assert!(text.contains("--trust-remote-code"), "{text}");
+    // The Hugging Face CLI leaves no record.
+    std::fs::remove_file(dir.join(SourceRecord::FILE)).unwrap();
+    let e = repo().verify_download(&dir).unwrap_err().to_string();
+    assert!(e.contains("lemmata models download hf:org/model"), "{e}");
+    std::fs::remove_dir_all(dir).unwrap();
+
+    // vega-U reads its input with this model. It has no code, but no native loader either.
+    let qwen = files(&[
+        ("config.json", b"{\"model_type\": \"qwen3_5\"}"),
+        (shard, &blob(14)),
+        ("model.safetensors.index.json", index.as_bytes()),
+        ("vocab.json", b"{}"),
+    ]);
+    let wanted: Vec<String> = qwen.keys().cloned().collect();
+    let server = Server::start(move |r| {
+        let mut request = r.clone();
+        request.path = r.path.replace("Qwen/Qwen3.5-0.8B", "org/model");
+        answer(&qwen, &request)
+    });
+    let reader = HfRepo::parse(lemmata::model::worker::VEGA_READER);
+    let plan = self::hub(&server)
+        .plan(&reader.unwrap().unwrap(), "main", "", false)
+        .unwrap();
+    assert_eq!(names(&plan), wanted);
+    refuse_shards(&plan).unwrap();
+}
+
+#[test]
 fn adapters_and_direct_heads_need_their_own_weights() {
     let adapter = files(&[
         (
@@ -457,10 +517,10 @@ fn adapters_and_direct_heads_need_their_own_weights() {
 
 #[test]
 fn an_unsupported_model_is_refused_before_any_weight_request() {
-    let mut roberta = plain_repo();
-    roberta.insert(
+    let mut xlnet = plain_repo();
+    xlnet.insert(
         "config.json".into(),
-        b"{\"model_type\": \"xlm\\u001b[2J-roberta\"}".to_vec(),
+        b"{\"model_type\": \"xl\\u001b[2Jnet\"}".to_vec(),
     );
     let mut pickles = plain_repo();
     pickles.remove(WEIGHTS);
@@ -476,7 +536,7 @@ fn an_unsupported_model_is_refused_before_any_weight_request() {
             in_folders,
             "in these folders: large, small. Name one with `lemmata models download --subfolder <folder>`",
         ),
-        (roberta, "model_type 'xlm-roberta'"),
+        (xlnet, "model_type 'xlnet'"),
         (pickles, "no safetensors weights"),
         (slow_tokenizer, "no tokenizer.json"),
     ] {

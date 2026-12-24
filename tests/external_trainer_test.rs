@@ -747,6 +747,10 @@ fn a_test_split_never_gets_near_a_trainer() {
         .bundle_dir;
     // train.py could not train this base, so it is not there to be started by mistake.
     assert!(!bundle.join("train.py").exists());
+    // `uv` takes the nearest of each, so no folder above the bundle has a say in what it installs.
+    for name in ["uv.toml", "pyproject.toml", ".python-version"] {
+        assert_eq!(std::fs::read(bundle.join(name)).unwrap(), b"");
+    }
     let files = Command::new("grep")
         .arg("-rl")
         .arg("locked test text")
@@ -815,6 +819,28 @@ fn a_models_own_code_runs_only_after_an_opt_in() {
     let bundle = prepare_external(&options(&dir, TDECISION), &with_command("./trainer"));
     let run = read_json(&bundle.unwrap().bundle_dir.join("external.json"));
     assert_eq!(run["trust_remote_code"], false);
+
+    // The project of someone else can bring a `models` folder, which says what commit it is.
+    let config = json!({"model_type": "acme", "auto_map": {"AutoModel": "modeling_acme.Acme"}});
+    let dir = run_directory("project", config, 9_000_000_000);
+    std::fs::create_dir_all(dir.join("models/hf")).unwrap();
+    std::fs::rename(dir.join("base"), dir.join("models/hf/acme--code")).unwrap();
+    let prepare = |home: &str| {
+        let args = "finetune prepare -c hf:acme/code --split-dir splits --schema schema.json \
+                    --out run --trainer-cmd true --trust-remote-code";
+        let mut lemmata = Command::new(env!("CARGO_BIN_EXE_lemmata"));
+        lemmata.args(args.split_whitespace().chain(home.split_whitespace()));
+        lemmata.env_remove("LEMMATA_MODELS_DIR").current_dir(&dir);
+        let out = lemmata.output().unwrap();
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let refused = prepare("");
+    assert!(refused.contains("pass `--models-dir models`"), "{refused}");
+    assert!(!dir.join("run").exists());
+    let said = prepare("--models-dir models");
+    let run = dir.join("run/bundle/external.json");
+    assert!(run.exists(), "{said}");
+    assert_eq!(read_json(&run)["base_revision"], REVISION);
 }
 
 #[test]
@@ -1025,6 +1051,8 @@ fn a_run_with_axolotl_ends_as_a_verified_artifact() {
     let env = read(&dir.join("env"));
     assert!(!env.contains("hf_1") && !env.contains("aws_1"), "{env}");
     assert!(env.contains("HF_HUB_OFFLINE=1"), "{env}");
+    // It imports nothing from the bundle, which can come from the project of another person.
+    assert!(env.contains("PYTHONSAFEPATH=1\n"), "{env}");
 
     // The best checkpoint is the result, and not the last step.
     let artifacts = dir.join("run/artifacts");
@@ -1115,6 +1143,8 @@ fn a_run_with_your_own_command_keeps_its_directory_and_its_keys() {
             "{env}"
         );
         assert_eq!(env.contains("HF_HUB_OFFLINE=1"), trust, "{env}");
+        // Your script can import the modules beside it.
+        assert!(!env.contains("PYTHONSAFEPATH"), "{env}");
         assert!(env.contains(&format!("LEMMATA_TRUST_REMOTE_CODE={}\n", u8::from(trust))));
 
         // The manifest describes the adapter, and never the command: that can hold a key.
@@ -1187,6 +1217,7 @@ echo '{"method": "lora"}' > $out/step_00000001/stage.json
         calls.contains("trainer external/config.yaml --nproc-per-node 1\n"),
         "{calls}"
     );
+    assert!(read(&dir.join("env")).contains("PYTHONSAFEPATH=1\n"));
 
     std::fs::remove_dir(dir.join("run/artifacts")).unwrap();
     std::fs::rename(host.join("artifacts"), dir.join("run/artifacts")).unwrap();

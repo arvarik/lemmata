@@ -317,6 +317,7 @@ mod tests {
             family: Checkpoint::English,
             model_dir: Some(dir),
             adapter_dir: None,
+            remote: None,
         }
     }
 

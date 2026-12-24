@@ -22,12 +22,14 @@ use candle_nn::var_builder::SimpleBackend;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::bert;
 use super::checkpoint::Checkpoint;
 use super::direct::{HEAD_CONFIG, HEAD_WEIGHTS, encoder_prefix, is_direct_classifier};
 use super::downloader::HfRepo;
 use super::head_dispatch::head_paradigm_for;
 use super::registry::inspect_model_directory;
-use super::safetensors::{inspect_safetensors, safetensors_header_sha256};
+use super::remote::{RemoteSpec, check_in_file, shared};
+use super::safetensors::{inspect_safetensors, is_classifier_output, safetensors_header_sha256};
 use crate::ui::clean;
 
 /// Canonical schema version for `training_manifest.json`.
@@ -64,6 +66,11 @@ fn default_bias_mode() -> String {
     "none".to_string()
 }
 
+/// Reads null as false, as PEFT does.
+fn null_is_false<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+    Ok(Option::deserialize(value)?.unwrap_or_default())
+}
+
 /// Hugging Face PEFT `adapter_config.json` specification.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdapterConfig {
@@ -79,7 +86,8 @@ pub struct AdapterConfig {
     pub use_rslora: bool,
     #[serde(default)]
     pub use_dora: bool,
-    #[serde(default)]
+    /// Axolotl writes null here when its own config does not set it.
+    #[serde(default, deserialize_with = "null_is_false")]
     pub fan_in_fan_out: bool,
     #[serde(default)]
     pub lora_dropout: f64,
@@ -447,6 +455,9 @@ pub struct ModelSpec {
     pub model_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter_dir: Option<PathBuf>,
+    /// A model on a server, with `family` [`Checkpoint::Remote`]. Never read from a file.
+    #[serde(skip)]
+    pub remote: Option<RemoteSpec>,
 }
 
 impl From<Checkpoint> for ModelSpec {
@@ -461,6 +472,7 @@ impl ModelSpec {
             family,
             model_dir: None,
             adapter_dir: None,
+            remote: None,
         }
     }
 
@@ -469,9 +481,11 @@ impl ModelSpec {
         self.model_dir.is_some() || self.adapter_dir.is_some()
     }
 
-    /// A stock model as downloaded: no adapter, and no weights that a fine-tune wrote.
+    /// A stock model as downloaded: no adapter, no weights that a fine-tune wrote, and not on a
+    /// server, where nobody knows that.
     pub fn is_zero_shot(&self) -> bool {
-        self.adapter_dir.is_none()
+        self.remote.is_none()
+            && self.adapter_dir.is_none()
             && !self
                 .base_weights_dir()
                 .join("training_manifest.json")
@@ -499,6 +513,7 @@ impl ModelSpec {
     /// [`Self::portable_fingerprint`] over the calibration that training fitted too, so
     /// `DecisionResult.model` and signed `DecisionReceipt`s bind cryptographically to the exact
     /// base header, adapter weights, and calibration.
+    /// A model on a server has its identity, `remote:<server>:<model>:<revision>`.
     pub fn display_model_id(&self) -> String {
         self.display_id_over(self.recorded_weights().as_deref())
     }
@@ -509,6 +524,11 @@ impl ModelSpec {
     }
 
     fn display_id_over(&self, weights: Option<&str>) -> String {
+        if self.remote.is_some() {
+            // `resolve_or_connect` did connect, so this does not fail.
+            let identity = self.portable_fingerprint();
+            return identity.unwrap_or_else(|_| self.family.repo_id().to_string());
+        }
         if !self.is_custom_or_adapted() {
             return self.family.repo_id().to_string();
         }
@@ -575,6 +595,9 @@ impl ModelSpec {
     /// that `calibrate --persist-to-model` replaces. Policies and ensembles weigh calibrated
     /// probabilities, and record [`Self::display_model_id`], which covers it.
     pub fn portable_fingerprint(&self) -> Result<String> {
+        if let Some(remote) = &self.remote {
+            return Ok(shared(remote)?.identity().to_string());
+        }
         let weights = self.recorded_weights();
         self.fingerprint_v2(&self.fingerprint_v1()?, weights.as_deref(), false)
     }
@@ -590,6 +613,9 @@ impl ModelSpec {
     /// training manifest or the SHA-256 of the base weights out. Those still count, with one
     /// notice per process.
     pub fn is_recorded_as(&self, recorded: &str) -> Result<bool> {
+        if self.remote.is_some() {
+            return Ok(recorded == self.portable_fingerprint()?);
+        }
         let is_built_in = !self.is_custom_or_adapted();
         if is_built_in && recorded == self.family.repo_id() {
             return Ok(true);
@@ -609,7 +635,7 @@ impl ModelSpec {
             || (weights.is_some() && is_over(None)?);
         if !is_older {
             // A copy without the record of the download: only the weights themselves tell.
-            let read = |dir: &Path| sha256_file(&dir.join("model.safetensors")).ok();
+            let read = super::home::weights_sha256;
             return match weights.is_none().then(|| self.base_weights_sha256(read)) {
                 Some(Some(sha)) => is_over(Some(&sha)),
                 _ => Ok(false),
@@ -710,6 +736,32 @@ impl ModelSpec {
         Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
     }
 
+    /// [`Self::resolve`], or a model on a server (`URL|model[|revision]`), for a name that the user
+    /// typed. A name from a file goes to [`Self::resolve_in_file`].
+    pub fn resolve_or_connect(checkpoint_arg: &str, adapter_arg: Option<&Path>) -> Result<Self> {
+        let Some(remote) = RemoteSpec::parse(checkpoint_arg)? else {
+            return Self::resolve(checkpoint_arg, adapter_arg);
+        };
+        if adapter_arg.is_some() {
+            bail!(
+                "--adapter needs the weights of its base, and {remote} is on a server. Serve the merged model from `lemmata finetune merge`, and name that one"
+            );
+        }
+        // Connects now, so that a server that is down stops the command before it does work.
+        shared(&remote)?;
+        Ok(Self {
+            remote: Some(remote),
+            ..Self::from_checkpoint(Checkpoint::Remote)
+        })
+    }
+
+    /// [`Self::resolve_or_connect`] for a name in `file`, which does not choose a server unless the
+    /// user allows it.
+    pub fn resolve_in_file(spec: &str, file: &Path) -> Result<Self> {
+        check_in_file(spec, file)?;
+        Self::resolve_or_connect(spec, None)
+    }
+
     /// Resolve CLI `--checkpoint <slug|dir|hf:<org>/<repo>|base+adapter>` and optional
     /// `--adapter <dir>` to a model lemmata can classify with: a base encoder without a task
     /// head is refused, with the command that fine-tunes it.
@@ -754,6 +806,9 @@ impl ModelSpec {
         allow: bool,
     ) -> Result<Self> {
         let trimmed = checkpoint_arg.trim();
+        if let Some(remote) = RemoteSpec::parse(trimmed)? {
+            bail!("{remote} is on a server, and this needs the weights. Use a local model");
+        }
 
         // Support inline `base+adapter_dir` specification (e.g. in `compare` or `experiment`).
         if adapter_arg.is_none()
@@ -840,6 +895,7 @@ impl ModelSpec {
                 family: parsed_ckpt.unwrap_or(Checkpoint::English),
                 model_dir,
                 adapter_dir: None,
+                remote: None,
             });
         };
         if parsed_ckpt == Some(Checkpoint::AutoRoute) {
@@ -885,6 +941,7 @@ impl ModelSpec {
                 family: detect_checkpoint_family(&adir)?,
                 model_dir: Some(adir),
                 adapter_dir: None,
+                remote: None,
             });
         }
 
@@ -910,10 +967,10 @@ impl ModelSpec {
             family,
             model_dir,
             adapter_dir: Some(adir.clone()),
+            remote: None,
         };
         // Then the weights: a directory, or another revision under the same name. A retrained base
-        // has the header of the old one, so the SHA-256 of the file counts too: the one that its
-        // download recorded, because reading gigabytes at each start takes seconds. A direct
+        // has the header of the old one, so the SHA-256 of the file counts too. A direct
         // classifier's full fine-tune brings its own.
         let dir = spec.base_weights_dir();
         let base = dir.join("model.safetensors");
@@ -927,14 +984,12 @@ impl ModelSpec {
                 other = (here != trained_on).then_some(("safetensors header", trained_on, here));
             }
             let run = manifest.extra.get("trained_as");
-            if let Some(trained_on) = run.and_then(|run| run.get("base_sha256")?.as_str())
-                && other.is_none()
+            if other.is_none()
+                && let Some(trained_on) = run.and_then(|run| run.get("base_sha256")?.as_str())
+                && let Some(here) = super::home::weights_sha256(&dir)
+                && here != trained_on
             {
-                let here = match super::home::recorded_weights(&dir) {
-                    Some(sha256) => sha256,
-                    None => sha256_file(&base)?,
-                };
-                other = (here != trained_on).then_some(("weights SHA-256", trained_on, here));
+                other = Some(("weights SHA-256", trained_on, here));
             }
             if let Some((part, trained_on, here)) = other {
                 let short = |sha: &str| sha.chars().take(12).collect::<String>();
@@ -959,7 +1014,7 @@ impl ModelSpec {
             if s.is_empty() {
                 continue;
             }
-            out.push(Self::resolve(s, None)?);
+            out.push(Self::resolve_or_connect(s, None)?);
         }
         if out.is_empty() {
             bail!("At least one checkpoint or model directory must be specified");
@@ -1149,24 +1204,41 @@ pub fn infer_base_checkpoint_from_adapter(adapter_dir: &Path) -> Option<Checkpoi
     }
 }
 
-/// A ModernBERT or DeBERTa encoder without the classification head lemmata's NLI loaders read,
-/// such as `answerdotai/ModernBERT-base` (an MLM head) or `microsoft/deberta-v3-base`. It can
-/// only be served once fine-tuned. EuroBERT and NeoBERT bases are served by MLM cloze instead,
-/// and direct-classifier heads beside the weights make any encoder servable.
+/// `model_type` in `dir`'s config.json.
+pub(crate) fn config_model_type(dir: &Path) -> Option<String> {
+    let config = std::fs::read_to_string(dir.join("config.json")).ok()?;
+    let config: serde_json::Value = serde_json::from_str(&config).ok()?;
+    config["model_type"].as_str().map(str::to_lowercase)
+}
+
+/// Whether lemmata scores with an encoder of this `model_type` only when it has a task head.
+pub fn needs_task_head(model_type: &str) -> bool {
+    model_type == "modernbert"
+        || model_type.contains("deberta")
+        || bert::MODEL_TYPES.contains(&model_type)
+}
+
+/// A ModernBERT, DeBERTa or BERT-family encoder without the classification head lemmata's NLI
+/// loaders read, such as `answerdotai/ModernBERT-base` (an MLM head) or
+/// `microsoft/deberta-v3-base`. It can only be served once fine-tuned. EuroBERT and NeoBERT bases
+/// are served by MLM cloze instead, and direct-classifier heads beside the weights make any
+/// encoder servable.
 pub fn is_base_encoder(dir: &Path) -> bool {
-    let model_type = std::fs::read_to_string(dir.join("config.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|c| c["model_type"].as_str().map(str::to_lowercase));
-    model_type.is_some_and(|mt| mt == "modernbert" || mt.contains("deberta"))
+    config_model_type(dir).is_some_and(|mt| needs_task_head(&mt))
         && !is_direct_classifier(dir)
         && inspect_safetensors(&dir.join("model.safetensors")).is_ok_and(|st| {
-            !st.is_laya_compatible && !st.tensor_shapes.contains_key("classifier.weight")
+            !st.is_laya_compatible && !st.tensor_shapes.keys().any(|k| is_classifier_output(k))
         })
 }
 
 /// Detect the native `Checkpoint` loader family for an arbitrary local model directory.
 pub fn detect_checkpoint_family(dir: &Path) -> Result<Checkpoint> {
+    if super::worker::serves(dir) {
+        bail!(
+            "This command cannot use the model in {}: only the Python code of its authors can run it, as `lemmata classify --trust-remote-code` does",
+            dir.display()
+        );
+    }
     if let Some(manifest) = TrainingManifest::load_if_present(dir)? {
         if let Ok(c) = Checkpoint::from_str(&manifest.base_model.checkpoint_slug) {
             return Ok(c);
@@ -1224,6 +1296,8 @@ pub fn detect_checkpoint_family(dir: &Path) -> Result<Checkpoint> {
         Ok(Checkpoint::EuroBert)
     } else if mt == "neobert" {
         Ok(Checkpoint::NeoBert)
+    } else if bert::MODEL_TYPES.contains(&&*mt) {
+        Ok(Checkpoint::MiniLmNli)
     } else {
         bail!(
             "Unsupported model_type '{}' in {}",
@@ -2086,6 +2160,16 @@ mod tests {
         }
         let err = ModelSpec::resolve("hf:acme/../x", None).unwrap_err();
         assert!(err.to_string().contains("hf:<org>/<repo>"), "{err}");
+    }
+
+    /// `compare --paired` asks a stock base for sets of labels, and a server gives one label.
+    #[test]
+    fn a_model_on_a_server_is_no_stock_model() {
+        let spec = ModelSpec {
+            remote: RemoteSpec::parse("https://host|m").unwrap(),
+            ..ModelSpec::from_checkpoint(Checkpoint::Remote)
+        };
+        assert!(spec.remote.is_some() && !spec.is_zero_shot());
     }
 
     #[test]

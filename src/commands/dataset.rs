@@ -10,8 +10,9 @@ use lemmata::engine::{
     parse_value_map_specs,
 };
 use lemmata::load_questions_from_file;
+use lemmata::model::ModelSpec;
 
-use super::{chunk_strategy_arg, parse_checkpoint, resolve_model_spec};
+use super::{chunk_strategy_arg, parse_checkpoint};
 
 fn parse_csv_list(opt: &Option<String>) -> Vec<String> {
     opt.as_deref()
@@ -181,9 +182,10 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
                 time_col: d.time_col,
                 drop_leaky_cols: d.drop_leaky_cols,
                 interactive: d.interactive,
+                // The checks read the tokenizer and the embeddings, so the weights must be here.
                 model: d
                     .checkpoint
-                    .map(|c| resolve_model_spec(&c, None))
+                    .map(|c| ModelSpec::resolve(&c, None))
                     .transpose()?,
                 chunk_strategy: chunk_strategy_arg(&d.chunk_strategy)?,
                 find_label_errors: d.find_label_errors,

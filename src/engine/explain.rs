@@ -3,7 +3,8 @@ use comfy_table::{Cell, Color, Table};
 use std::collections::BTreeMap;
 
 use super::classifier::LayaClassifier;
-use crate::model::{DecisionAnswer, Question, QuestionType};
+use super::eval::QuestionJudge;
+use crate::model::{DecisionAnswer, Question};
 
 #[derive(Debug, Clone)]
 pub struct TokenAttribution {
@@ -32,7 +33,8 @@ impl<'a> AttributionEngine<'a> {
     }
 
     /// Explain the decision margin between `target_choice` and `contrast_choice`
-    /// via parallel leave-one-out contrastive token ablation.
+    /// via parallel leave-one-out contrastive token ablation. Both can be any name that
+    /// [`QuestionJudge::find`] takes.
     pub fn explain(
         &self,
         text: &str,
@@ -49,17 +51,10 @@ impl<'a> AttributionEngine<'a> {
         let mut q_map = BTreeMap::new();
         q_map.insert(qid.to_string(), question.clone());
 
-        let opt_keys: Vec<String> = match question.qtype {
-            QuestionType::Score => (0..question.render_options().len())
-                .map(|i| i.to_string())
-                .collect(),
-            QuestionType::Noul => vec!["false".into(), "true".into()],
-            QuestionType::Choice => question
-                .render_options()
-                .into_iter()
-                .map(|o| o.split(':').next().unwrap_or(&o).trim().to_string())
-                .collect(),
-        };
+        let judge = QuestionJudge::new(qid, question, &BTreeMap::new());
+        let opt_keys = judge.labels();
+        let label = |name| judge.find(name).map_or(name, |i| opt_keys[i].as_str());
+        let (target_choice, contrast_choice) = (label(target_choice), label(contrast_choice));
         let bkey = self
             .classifier
             .get_temperature_bucket(question.qtype, opt_keys.len().max(2));
@@ -80,13 +75,8 @@ impl<'a> AttributionEngine<'a> {
             .get(qid)
             .ok_or_else(|| anyhow::anyhow!("Question '{}' missing in results", qid))?;
 
-        let baseline_margin = contrastive_margin(
-            base_ans,
-            &opt_keys,
-            target_choice,
-            contrast_choice,
-            eff_temp,
-        );
+        let baseline_margin =
+            contrastive_margin(base_ans, opt_keys, target_choice, contrast_choice, eff_temp);
 
         // Leave-one-out token ablation, in parallel on the CPU
         let positions: Vec<usize> = (0..words.len()).collect();
@@ -103,7 +93,7 @@ impl<'a> AttributionEngine<'a> {
 
                 let pert_margin = contrastive_margin(
                     pert_ans,
-                    &opt_keys,
+                    opt_keys,
                     target_choice,
                     contrast_choice,
                     eff_temp,

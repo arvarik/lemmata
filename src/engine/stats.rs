@@ -190,7 +190,9 @@ impl StatsEngine {
         questions: &BTreeMap<String, Question>,
         data_file: Option<&Path>,
     ) -> Result<(SystemStatsReport, Evaluation)> {
-        let mode = match native::runs_on_gpu() && native::batch_size() > 1 {
+        // The GPU of this machine says nothing about a server.
+        let on_gpu = native::runs_on_gpu() && self.classifier.config().remote.is_none();
+        let mode = match on_gpu && native::batch_size() > 1 {
             true => BenchMode::Batched,
             false => BenchMode::Sequential,
         };
@@ -267,10 +269,7 @@ impl StatsEngine {
         let head_utilization = question_stats.values().map(|q| q.head_utilization_pct);
         let overall = &evaluation.report.overall;
         let report = SystemStatsReport {
-            checkpoint: config.ensemble.as_ref().map_or_else(
-                || config.checkpoint.repo_id().to_string(),
-                |ensemble| ensemble.id(),
-            ),
+            checkpoint: config.recorded_model(),
             head_budget,
             dataset_items: items.len(),
             benchmark_iterations: self.iterations,

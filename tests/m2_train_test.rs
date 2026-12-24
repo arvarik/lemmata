@@ -110,7 +110,8 @@ fn the_flags_of_train_py_reach_the_bundles_command_and_the_run() {
     let uv_run = "uv run --with wandb --with tensorboard";
 
     let said = finetune("prepare", &asked);
-    let next = format!("run `{uv_run} prepare/bundle/train.py {given}`");
+    let here = "LEMMATA_STARTED_IN=\"$OLDPWD\"";
+    let next = format!("run `(cd prepare/bundle && {here} {uv_run} train.py {given})`");
     assert!(said.contains(&next), "{said}");
     let run_md = read("prepare/bundle/RUN.md");
     for command in [
@@ -143,19 +144,52 @@ fn the_flags_of_train_py_reach_the_bundles_command_and_the_run() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// `finetune run` changes nothing in a directory where a train.py still trains, and its own train.py
+/// finds the lock free.
+#[cfg(unix)]
+#[test]
+fn a_run_leaves_the_directory_of_a_running_training_alone() {
+    // As `only_trainer` in train.py takes it, in the folder of the user.
+    let dir = workspace(
+        "in_use",
+        "cd \"$LEMMATA_STARTED_IN\" && python3 -c 'import fcntl, os; \
+         fcntl.flock(os.open(\"run/artifacts\", 0), fcntl.LOCK_EX | fcntl.LOCK_NB)' \
+         && touch \"$0.locked\"\nexit 1\n",
+    );
+    let artifacts = dir.join("run/artifacts");
+    let (events, uv) = (artifacts.join("events.jsonl"), dir.join("bin/uv.locked"));
+    std::fs::create_dir_all(&artifacts).unwrap();
+    std::fs::write(&events, "{}\n").unwrap();
+    let lock = std::fs::File::open(&artifacts).unwrap();
+    lock.try_lock().unwrap();
+    for flags in ["--cpu", "--cpu --resume"] {
+        let said = finetune(&dir, "run", "run", flags);
+        assert!(said.contains("Another train.py still writes"), "{said}");
+        assert!(
+            events.exists() && !dir.join("run/bundle").exists(),
+            "{said}"
+        );
+    }
+    lock.unlock().unwrap();
+    let said = finetune(&dir, "run", "run", "--cpu");
+    assert!(uv.exists() && !events.exists(), "{said}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// `uv` makes one environment per script path, and Python compiles all of PyTorch in each new one.
 /// So every run with the same train.py starts the same copy of it. This `uv` lets the real train.py
-/// check the bundle.
+/// check the bundle, when it was started beside the files that keep out the ones of other folders.
 #[cfg(unix)]
 #[test]
 fn every_run_with_the_same_train_py_starts_the_same_copy() {
-    let uv = "echo \"$2\" >> \"$0.scripts\"\nshift\nexec python3 \"$@\" --dry-validate\n";
+    let uv = "[ -f .venv/pyvenv.cfg ] && [ -f \"${2##*/}\" ] || exit 9
+              echo \"$2\" >> \"$0.scripts\"; shift; exec python3 \"$@\" --dry-validate\n";
     let dir = workspace("shared", uv);
     let read = |file: &Path| std::fs::read_to_string(dir.join(file)).unwrap();
     // The script that the last run started.
     let start = |out: &str, flags: &str| {
         let said = finetune(&dir, "run", out, flags);
-        // It found the bundle, and it wrote next to the bundle.
+        // It found the bundle by a relative path, and it wrote next to the bundle.
         let written = dir.join(out).join("artifacts/dry_run_inputs.sha256.bin");
         std::fs::remove_file(written).expect(&said);
         let script = PathBuf::from(read("bin/uv.scripts".as_ref()).lines().last().unwrap());
@@ -174,7 +208,10 @@ fn every_run_with_the_same_train_py_starts_the_same_copy() {
 
     // Something else in its place is replaced. The file behind a link stays as it is.
     std::fs::write(&shared, "exit('old')").unwrap();
+    let config = shared.with_file_name("uv.toml");
+    std::fs::write(&config, "offline = false").unwrap();
     assert_eq!(start("a", "--cpu"), shared);
+    assert_eq!(read(&config), "");
     std::fs::write(dir.join("mine.py"), "exit('mine')").unwrap();
     std::fs::remove_file(&shared).unwrap();
     std::os::unix::fs::symlink(dir.join("mine.py"), &shared).unwrap();
@@ -191,13 +228,17 @@ fn every_run_with_the_same_train_py_starts_the_same_copy() {
     });
     let started = read("bin/uv.scripts".as_ref());
     assert!(started.lines().all(|l| Path::new(l) == shared), "{started}");
-    let left = std::fs::read_dir(shared.parent().unwrap()).unwrap().count();
-    assert_eq!(left, 1, "a temporary file is left");
+    let left = std::fs::read_dir(shared.parent().unwrap()).unwrap();
+    let mut left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+    left.sort();
+    // `uv` takes the nearest of the empty ones, so no folder above the script has a say.
+    let guards = [".python-version", ".venv", "pyproject.toml"];
+    assert_eq!(left, [&guards[..], &["train.py", "uv.toml"]].concat());
 
     // Without a cache to write to, the bundle's own file trains.
     std::fs::remove_dir_all(dir.join("cache")).unwrap();
     std::fs::write(dir.join("cache"), "").unwrap();
-    assert_eq!(start("a", "--cpu"), Path::new("a/bundle/train.py"));
+    assert!(start("a", "--cpu").ends_with("a/bundle/train.py"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -207,7 +248,8 @@ fn every_run_with_the_same_train_py_starts_the_same_copy() {
 #[test]
 fn gpu_setup_and_a_later_run_start_the_same_copy() {
     use std::os::unix::fs::symlink;
-    let uv = "echo \"$*\" >> \"$0.args\"\necho 0, NVIDIA L4, 23034, 570.133.20, 8.9\n";
+    let uv = "[ \"$1\" != run ] || [ -f .venv/pyvenv.cfg ] || exit 9
+              echo \"$*\" >> \"$0.args\"\necho 0, NVIDIA L4, 23034, 570.133.20, 8.9\n";
     let dir = workspace("setup", uv);
     symlink("uv", dir.join("bin/nvidia-smi")).unwrap();
     symlink(env!("CARGO_BIN_EXE_lemmata"), dir.join("bin/lemmata")).unwrap();

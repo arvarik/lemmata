@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use super::checkpoint::Checkpoint;
 use super::head_dispatch::HeadParadigm;
 use super::home;
-use super::safetensors::inspect_safetensors;
+use super::safetensors::{inspect_safetensors, is_classifier_output};
 use crate::ui::clean;
 
 /// Dynamically inspected Hugging Face / Laya checkpoint specification.
@@ -117,14 +117,21 @@ pub fn inspect_model_directory(dir: &Path) -> Result<DynamicModelSpec> {
         architectures.push("LayaDecisionModel".to_string());
     }
 
-    let hidden_size = get_usize("hidden_size").unwrap_or(768);
+    // The last name of each is DistilBERT's.
+    let hidden_size = get_usize("hidden_size")
+        .or_else(|| get_usize("dim"))
+        .unwrap_or(768);
     let num_hidden_layers = get_usize("num_hidden_layers")
         .or_else(|| get_usize("num_layers"))
+        .or_else(|| get_usize("n_layers"))
         .unwrap_or(12);
     let num_attention_heads = get_usize("num_attention_heads")
         .or_else(|| get_usize("num_heads"))
+        .or_else(|| get_usize("n_heads"))
         .unwrap_or(12);
-    let max_position_embeddings = get_usize("max_position_embeddings")
+    // The tokens that a model reads, which for RoBERTa is two less than its table has rows.
+    let max_position_embeddings = super::native::position_limit(&cfg)
+        .or_else(|| get_usize("max_position_embeddings"))
         .or_else(|| get_usize("max_length"))
         .or_else(|| get_usize("max_len"))
         .unwrap_or(512);
@@ -150,11 +157,9 @@ pub fn inspect_model_directory(dir: &Path) -> Result<DynamicModelSpec> {
         && architectures
             .iter()
             .all(|a| a.ends_with("ForMaskedLM") || a.ends_with("LMHead"))
-        && !st_report.as_ref().is_some_and(|s| {
-            s.tensor_shapes
-                .keys()
-                .any(|k| k == "classifier.weight" || k.ends_with(".classifier.weight"))
-        });
+        && !st_report
+            .as_ref()
+            .is_some_and(|s| s.tensor_shapes.keys().any(|k| is_classifier_output(k)));
 
     let has_classifier_head = st_report
         .as_ref()
@@ -211,7 +216,7 @@ pub fn inspect_model_directory(dir: &Path) -> Result<DynamicModelSpec> {
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or("custom");
-            format!("{base}+ft:{run_id}")
+            clean(&format!("{base}+ft:{run_id}"))
         });
 
     let model_id = canonical_model_id(dir)
@@ -247,6 +252,7 @@ pub fn inspect_model_directory(dir: &Path) -> Result<DynamicModelSpec> {
 
 /// Every model in the model homes: the built-in checkpoints, then each other directory with a
 /// config, `hf:` downloads included. A model in two homes is listed once, where lemmata reads it.
+/// The copy that lemmata does not take by its name ([`home::passed_over`]) is one more model.
 pub fn scan_registered_models() -> Vec<DynamicModelSpec> {
     let homes = home::model_homes();
     let mut names: Vec<String> = Checkpoint::downloadable_checkpoints()
@@ -268,17 +274,18 @@ pub fn scan_registered_models() -> Vec<DynamicModelSpec> {
     let mut visited = HashSet::new();
     let mut specs = Vec::new();
     for name in names {
-        let dir = home::checkpoint_dir(&name);
-        let key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-        if visited.insert(key)
-            && let Ok(mut spec) = inspect_model_directory(&dir)
-        {
-            // An hf: download's directory names its repository, and its config.json often names
-            // the model it was tuned from.
-            if let Some(repo) = name.strip_prefix("hf/") {
-                spec.model_id = repo.replacen("--", "/", 1);
+        for dir in std::iter::once(home::checkpoint_dir(&name)).chain(home::passed_over(&name)) {
+            let key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if visited.insert(key)
+                && let Ok(mut spec) = inspect_model_directory(&dir)
+            {
+                // An hf: download's directory names its repository, and its config.json often names
+                // the model it was tuned from.
+                if let Some(repo) = name.strip_prefix("hf/") {
+                    spec.model_id = repo.replacen("--", "/", 1);
+                }
+                specs.push(spec);
             }
-            specs.push(spec);
         }
     }
     specs

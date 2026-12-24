@@ -59,5 +59,6 @@ pub fn serve(
         act_probability: None,
         logits: Some(logits.to_vec()),
         evidence: None,
+        ..Default::default()
     }
 }

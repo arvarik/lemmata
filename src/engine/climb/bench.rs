@@ -5,14 +5,13 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use super::{Candidate, ClimbPlan, climb_dir, is_ensemble_file, is_zero_shot};
+use super::{Candidate, ClimbPlan, climb_dir, is_ensemble_file, is_stock, is_zero_shot};
 use crate::datasource::trajectory::{held_rewrite, item_transform};
 use crate::datasource::{DataItem, DataSource, FileSource};
 use crate::engine::cache::compute_schema_hash;
@@ -27,6 +26,7 @@ use crate::engine::eval::{
     write_predictions,
 };
 use crate::engine::ledger::{self, Constraint, LedgerRecord, Metric};
+use crate::engine::metrics::resolve_ground_truth_for_question;
 use crate::engine::model_calibration::apply_persisted_calibration;
 use crate::engine::paired_eval::{
     MIN_PROMOTE_UNITS, MetricDeltaCi, PairedComparisonSummary, PairedExperimentConfig,
@@ -35,7 +35,7 @@ use crate::engine::paired_eval::{
 use crate::engine::probe::probe_labels;
 use crate::engine::slicing::SliceBy;
 use crate::finetune::guard_eval_against_training_leakage;
-use crate::model::home::recorded_weights;
+use crate::model::home::weights_sha256;
 use crate::model::{Checkpoint, DecisionResult, ModelSpec, Question, QuestionType, native};
 
 pub(super) type Questions = BTreeMap<String, Question>;
@@ -88,6 +88,8 @@ pub(super) struct Bench {
     pub held_out: Option<Rows>,
     /// SHA-256 of the whole val split.
     whole_val: String,
+    /// Whether val has gold labels that are sets. A stock model is asked for sets then.
+    pub label_sets: bool,
     pub cal: Option<(Vec<DataItem>, String)>,
     /// [`Self::leaks_of_fine_tunes`], for the record of each one.
     pub own_leaks: Option<Value>,
@@ -131,7 +133,12 @@ impl Bench {
             Some(p) => Some((read_dataset_items(&p, &questions)?, file_sha256_hex(&p)?)),
             None => None,
         };
+        let judges = val
+            .items
+            .iter()
+            .chain(held_out.iter().flat_map(|r| &r.items));
         Ok(Self {
+            label_sets: has_label_sets(judges, &questions),
             schema_sha: compute_schema_hash(&questions),
             slice_by: plan.slice_by()?,
             plan,
@@ -164,6 +171,7 @@ impl Bench {
             },
             held_out: None,
             whole_val: String::new(),
+            label_sets: false,
             cal: None,
             own_leaks: None,
             current: RefCell::default(),
@@ -184,7 +192,7 @@ impl Bench {
         questions: &Questions,
         allow: bool,
     ) -> Result<Option<Value>> {
-        let (models, ensemble) = models(spec)?;
+        let (models, ensemble) = models(spec, &self.plan.ledger)?;
         let mut leaks = Map::new();
         for rows in self.judges() {
             let mut why = BTreeSet::new();
@@ -256,12 +264,17 @@ impl Bench {
             }
             return Ok(LayaClassifier::new(ensemble.into_config()));
         }
-        let spec = ModelSpec::resolve(&r.model_spec, None)?;
+        let spec = ModelSpec::resolve_in_file(&r.model_spec, &self.plan.ledger)?;
+        // A stock model gives one label or a set, as it is asked. Asked for one label, it would lose
+        // to a fine-tune that serves sets by the form of its answers.
+        let sets = self.label_sets && is_stock(&r.model_spec);
         let mut cfg = ClassifierConfig::with_model_spec(&spec);
+        cfg.multi_label |= sets;
         if !spec.is_custom_or_adapted()
             && let Some((cal, _)) = &self.cal
         {
-            let (_, fit) = CalibrationTuner::with_model_spec(&spec).fit(cal, questions, "cal")?;
+            let tuner = CalibrationTuner::with_model_spec(&spec).with_label_sets(sets);
+            let (_, fit) = tuner.fit(cal, questions, "cal")?;
             apply_persisted_calibration(&mut cfg, &fit);
         }
         Ok(LayaClassifier::new(cfg))
@@ -321,7 +334,7 @@ impl Bench {
             rec.config[SETTINGS] = json!({
                 "max_len": native::max_len_override(),
                 "transform": item_transform().record(),
-                "model": fingerprint(&rec.model_spec)?,
+                "model": fingerprint(&rec.model_spec, &self.plan.ledger)?,
             });
             self.current.borrow_mut().insert(rec.run_id.clone(), true);
         }
@@ -412,7 +425,7 @@ impl Bench {
     pub fn is_current(&self, r: &LedgerRecord) -> bool {
         let mut known = self.current.borrow_mut();
         *known.entry(r.run_id.clone()).or_insert_with(|| {
-            let same = changed(r).is_none();
+            let same = changed(r, &self.plan.ledger).is_none();
             if !same {
                 eprintln!(
                     "⚠️  {} changed since {} scored it, so that run cannot be the champion",
@@ -893,10 +906,10 @@ fn note_leaks(leaks: &mut Map<String, Value>, rows: &Rows, why: impl IntoIterato
     }
 }
 
-/// The models that `spec` runs, and the ensemble that pools them, if it is one.
-fn models(spec: &str) -> Result<(Vec<ModelSpec>, Option<ConsensusEngine>)> {
+/// The models that `spec`, which `file` names, runs, and the ensemble that pools them, if it is one.
+fn models(spec: &str, file: &Path) -> Result<(Vec<ModelSpec>, Option<ConsensusEngine>)> {
     if !is_ensemble_file(spec) {
-        return Ok((vec![ModelSpec::resolve(spec, None)?], None));
+        return Ok((vec![ModelSpec::resolve_in_file(spec, file)?], None));
     }
     let ensemble = ConsensusEngine::load(Path::new(spec))?;
     Ok((ensemble.members().to_vec(), Some(ensemble)))
@@ -906,8 +919,8 @@ fn models(spec: &str) -> Result<(Vec<ModelSpec>, Option<ConsensusEngine>)> {
 const ABSENT: &str = "<no weights>";
 
 /// What tells the model that `spec` names now from another one that was, or will be, at its path.
-fn fingerprint(spec: &str) -> Result<String> {
-    let (models, ensemble) = models(spec)?;
+fn fingerprint(spec: &str, file: &Path) -> Result<String> {
+    let (models, ensemble) = models(spec, file)?;
     let pooled = ensemble.iter().map(|e| format!("{:?}", e.weights()));
     let mut parts: Vec<String> = pooled.collect();
     for m in models {
@@ -920,31 +933,18 @@ fn fingerprint(spec: &str) -> Result<String> {
             ],
             _ => vec![m.base_weights_dir()],
         };
-        let sha = |dir| weights_sha256(dir).unwrap_or_else(|| ABSENT.into());
+        let sha = |dir: PathBuf| weights_sha256(&dir).unwrap_or_else(|| ABSENT.into());
         parts.extend(bases.into_iter().map(sha));
     }
     Ok(parts.join(" "))
 }
 
-/// The SHA-256 of the whole weights in `dir`, if they are there. A model's id covers only their
-/// header, which others of their shape have too.
-fn weights_sha256(dir: PathBuf) -> Option<String> {
-    // The fine-tunes of a climb share one base. Without the record of its download, it is read.
-    static KNOWN: Mutex<BTreeMap<PathBuf, Option<String>>> = Mutex::new(BTreeMap::new());
-    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
-    let read = |dir: &PathBuf| {
-        let file = dir.join("model.safetensors");
-        recorded_weights(dir).or_else(|| file_sha256_hex(&file).ok())
-    };
-    known.entry(dir).or_insert_with_key(read).clone()
-}
-
-/// The fingerprint of the model at the path of `r`, when it is not the one that `r` scored. `None`
-/// too when that is not known: an older lemmata kept no fingerprint, or the model is gone, or the
-/// weights under it, as in a copy of this directory on another machine.
-pub(super) fn changed(r: &LedgerRecord) -> Option<String> {
+/// The fingerprint of the model at the path of `r` in `ledger`, when it is not the one that `r`
+/// scored. `None` too when that is not known: an older lemmata kept no fingerprint, or the model is
+/// gone, or the weights under it, as in a copy of this directory on another machine.
+pub(super) fn changed(r: &LedgerRecord, ledger: &Path) -> Option<String> {
     let then = r.config[SETTINGS]["model"].as_str()?;
-    let now = fingerprint(&r.model_spec).ok()?;
+    let now = fingerprint(&r.model_spec, ledger).ok()?;
     let is_gone = now.contains(ABSENT) && !then.contains(ABSENT);
     (now != then && !is_gone).then_some(now)
 }
@@ -1076,6 +1076,21 @@ fn write_whole(path: &Path, text: &str) -> Result<()> {
     std::fs::rename(&tmp, path).with_context(|| format!("Cannot write {}", path.display()))
 }
 
+/// Whether `items` have a gold label that is a set: more than one label, or none of them.
+pub(super) fn has_label_sets<'a>(
+    items: impl IntoIterator<Item = &'a DataItem>,
+    questions: &Questions,
+) -> bool {
+    let is_set = |i: &DataItem, qid: &str, q: &Question| {
+        let gold = i.ground_truth.as_ref();
+        let gold = resolve_ground_truth_for_question(gold, qid, q, questions.len());
+        let set = gold.and_then(Value::as_array);
+        q.qtype == QuestionType::Choice && set.is_some_and(|labels| labels.len() != 1)
+    };
+    let mut items = items.into_iter();
+    items.any(|i| questions.iter().any(|(qid, q)| is_set(i, qid, q)))
+}
+
 /// Refuse an objective or a constraint that no run can have a value for. It would show only once
 /// the first model is trained and scored.
 pub(super) fn check_metrics(
@@ -1093,12 +1108,12 @@ pub(super) fn check_metrics(
     );
     let has = |t: QuestionType| questions.values().any(|q| q.qtype == t);
     let label_sets = || {
-        let gold = val.iter().filter_map(|i| i.ground_truth.as_ref());
-        let settings = plan.stages.iter().flat_map(|s| &s.candidates);
-        gold.flat_map(|g| g.values()).any(Value::is_array)
-            || settings
-                .filter_map(|c| c.finetune.as_ref()?.get("multi_label"))
-                .any(|v| *v == json!(true))
+        let mut settings = plan.stages.iter().flat_map(|s| &s.candidates);
+        has_label_sets(val, questions)
+            || settings.any(|c| {
+                let finetune = c.finetune.as_ref();
+                finetune.is_some_and(|f| f.get("multi_label") == Some(&json!(true)))
+            })
     };
     let constraints = plan.constraints.iter().map(Constraint::metric);
     for metric in std::iter::once(plan.objective).chain(constraints) {

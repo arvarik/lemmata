@@ -371,7 +371,7 @@ fn auto_eval_runs_eval_and_records_its_numbers() {
     let uv = dir.join("bin/uv");
     std::fs::create_dir(dir.join("bin")).unwrap();
     let script = r#"#!/bin/sh
-cd "$4/../artifacts" || exit 1
+cd "$LEMMATA_STARTED_IN" && cd "$4/../artifacts" || exit 1
 echo '{"manifest_version": "lemmata-ft-2026.1", "run_id": "fake", "status": "completed",
   "base_model": {"checkpoint_slug": "eurobert"}, "method": {"mode": "lora", "r": 16},
   "environment": {"gpu_name": "fake", "wall_time_secs": 5}}' > training_manifest.json

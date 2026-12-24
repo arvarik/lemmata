@@ -779,6 +779,47 @@ fn scores_move_only_with_proof_and_labels_only_to_one_close_option() {
     assert_eq!(clean.len(), cases.len());
 }
 
+/// The doctor names what it cannot repair, and leaves it in the output. The file is UTF-16 here,
+/// which it reads. A text in an encoding that it does not know is refused.
+#[test]
+fn a_flaw_without_a_safe_repair_is_named_and_stays() {
+    let dir = Dir::new("named");
+    let rows = [
+        json!({"id": "a", "state": "Where is my invoice", "ground_truth": {"department": "billing", "team": "x"}}),
+        json!({"id": "b", "state": "The app crashes", "ground_truth": {"department": "legal"}}),
+        json!({"id": "c", "state": "the app  crashes", "ground_truth": {"department": "legal"}}),
+        json!({"id": "d", "state": "The caf\u{FFFD} is closed", "ground_truth": {"needs_human": "perhaps"}}),
+    ];
+    let text = format!("\u{FEFF}{}", jsonl(&rows));
+    for bytes in [u16::to_le_bytes, u16::to_be_bytes] {
+        let utf16: Vec<u8> = text.encode_utf16().flat_map(bytes).collect();
+        let (report, left) = run(&fix(&dir, &dir.write("raw.jsonl", utf16)));
+        for (code, rows, ids) in [
+            ("UTF16", 0, ""),
+            ("ORPHAN_GROUND_TRUTH_KEY", 1, "a"),
+            ("OOV_CHOICE_LABEL", 2, "b c"),
+            ("EXACT_DUPLICATES", 1, "c"),
+            ("LOST_CHARACTERS", 1, "d"),
+            ("MALFORMED_TARGET_VALUE", 1, "d"),
+        ] {
+            let found = report.findings.iter().find(|f| f.code == code);
+            let found = found.map(|f| (f.rows, f.sample_ids.join(" ")));
+            assert_eq!(found, Some((rows, ids.to_string())), "{code}");
+        }
+        assert_eq!(repairs(&report), Vec::<String>::new());
+        for (row, raw) in left.iter().zip(&rows) {
+            let same = |key: &str| row[key] == raw[key];
+            assert!(same("state") && same("ground_truth"), "{row}");
+        }
+        assert_eq!(left.len(), rows.len());
+    }
+    let cyrillic = dir.write(
+        "mail.csv",
+        b"id,text\n1,\xcf\xf0\xe8\xe2\xe5\xf2 \xec\xe8\xf0\n",
+    );
+    assert!(refusal(&DoctorOptions::new(&cyrillic)).contains("does not look like Windows-1252"));
+}
+
 /// Each flaw of an agent trajectory is reported with its row, and `--fix` leaves the row alone. In a
 /// sound run a tool can return nothing, a call can fail, and a call can be the last turn.
 #[test]
@@ -1246,7 +1287,10 @@ fn drift_is_found_when_it_is_there_and_not_when_it_is_not() {
             compare_to: Some(other.to_path_buf()),
             ..DoctorOptions::new(&reference)
         };
-        let drift = doctor::run(&opts, &schema()).unwrap().drift.unwrap();
+        let report = doctor::run(&opts, &schema()).unwrap();
+        let warned = codes(&report).contains("DATA_DRIFT");
+        let drift = report.drift.unwrap();
+        assert_eq!(warned, drift.measures.iter().any(|m| m.shifted));
         assert!(
             drift
                 .measures

@@ -120,7 +120,7 @@ fn resolve_experiment_candidate(
             ModelSpec::resolve(&norm, None)?
         }
     } else {
-        ModelSpec::resolve(&norm, None)?
+        ModelSpec::resolve_or_connect(&norm, None)?
     };
     let artifact_dir = spec.adapter_dir.clone().or_else(|| spec.model_dir.clone());
     Ok((spec, artifact_dir, None))
@@ -186,11 +186,15 @@ pub fn handle_experiment(args: ExperimentArgs) -> Result<()> {
     }
 
     let base_spec = if let Some(base_str) = &args.base {
-        ModelSpec::resolve(base_str, None)?
+        ModelSpec::resolve_or_connect(base_str, None)?
     } else if let Some((_, Some(art_dir), _)) = resolved_candidates.first()
         && let Some(inferred) = infer_base_checkpoint_from_artifact(art_dir)
     {
         ModelSpec::resolve(&inferred, None)?
+    } else if resolved_candidates[0].0.remote.is_some() {
+        bail!(
+            "Name the model to compare with: --base. A model on a server has no base of its own."
+        );
     } else {
         ModelSpec::from_checkpoint(resolved_candidates[0].0.family)
     };

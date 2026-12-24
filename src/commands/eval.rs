@@ -108,8 +108,7 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
     };
     let classifier = LayaClassifier::new(cfg);
     let (evaluation, speed) = if timed {
-        let device = lemmata::model::native::device_label();
-        log_status(quiet, format!("Device: {device}"));
+        log_status(quiet, format!("Device: {}", classifier.config().device()));
         let (mut speed, mut evaluation) = StatsEngine::new(classifier)
             .with_iterations(args.iterations.unwrap_or(1))
             .with_warmup(args.warmup.unwrap_or(0))
