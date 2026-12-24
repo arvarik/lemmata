@@ -1221,6 +1221,7 @@ fn an_output_does_not_replace_an_input() {
     let test = ["test", "--file", &data, "--schema", &schema];
     let test = [&test[..], &["--baseline", &baseline]].concat();
     let paired = ["compare", "--paired", "-k", "multilingual", "-f", &data];
+    let folder = ["eval", "--data-dir", dir.to_str().unwrap()];
     for (command, output, target) in [
         (&test[..], "--predictions-out", &data),
         (&test, "--predictions-out", &baseline),
@@ -1229,6 +1230,8 @@ fn an_output_does_not_replace_an_input() {
         (&report, "--output", &link),
         (&report, "--predictions-out", &data),
         (&paired, "--output", &link),
+        (&folder, "--output", &data),
+        (&folder, "--save-baseline", &data),
     ] {
         let (ok, _, errors) = run(&[command, &[output, target]].concat());
         let refused = format!("{output} would replace ");

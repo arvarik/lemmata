@@ -156,10 +156,26 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
+/// The command without its hidden subcommands. clap_complete offers them like the others.
+fn without_hidden(cmd: &clap::Command) -> clap::Command {
+    // clap keeps names as `&'static str`, and the program ends after this.
+    let keep = |s: &str| -> &'static str { s.to_string().leak() };
+    let subcommands = cmd.get_subcommands().filter(|c| !c.is_hide_set());
+    let mut shown = clap::Command::new(keep(cmd.get_name()))
+        .version(cmd.get_version().map(keep))
+        .visible_aliases(cmd.get_visible_aliases().map(keep).collect::<Vec<_>>())
+        .args(cmd.get_arguments().cloned())
+        .subcommands(subcommands.map(without_hidden));
+    if let Some(about) = cmd.get_about() {
+        shown = shown.about(about.clone());
+    }
+    shown
+}
+
 fn handle_completions(args: CompletionsArgs) -> Result<()> {
     use clap_complete::generate;
 
-    let mut cmd = Cli::command();
+    let mut cmd = without_hidden(&Cli::command());
     let mut buf = Vec::new();
     generate(args.shell, &mut cmd, "lemmata", &mut buf);
     let mut stdout = std::io::stdout();

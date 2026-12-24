@@ -55,11 +55,9 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
         ("--predictions-out", args.predictions_out.as_deref()),
         ("--html-out", args.html_out.as_deref()),
     ];
+    let saved = ("--save-baseline", args.save_baseline.as_deref());
     keep_inputs(&outputs, &inputs)?;
-    keep_inputs(
-        &[("--save-baseline", args.save_baseline.as_deref())],
-        &inputs,
-    )?;
+    keep_inputs(&[saved], &inputs)?;
     // `--save-baseline` can replace the file of `--baseline`, but the other outputs cannot.
     keep_inputs(&outputs, &[("--baseline", args.baseline.as_deref())])?;
     let slice_by = args.slice_by.as_deref().map(str::parse::<SliceBy>);
@@ -71,15 +69,19 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
         args.ensemble.as_deref(),
     )?;
     let questions = load_questions_or_inline(args.schema.as_deref(), "Classify topic")?;
-    let items = resolve_data_source_filtered(
+    let source = resolve_data_source_filtered(
         &args.data_dir,
         args.file.as_deref(),
         args.stdin,
         args.text.as_deref(),
         args.extensions.as_deref(),
         args.no_recursive,
-    )?
-    .read_items_for(&questions)?;
+    )?;
+    let found = source.files();
+    let found: Vec<_> = found.iter().map(|f| ("--data-dir", Some(&**f))).collect();
+    keep_inputs(&outputs, &found)?;
+    keep_inputs(&[saved], &found)?;
+    let items = source.read_items_for(&questions)?;
 
     // A run without data must not pass its gates.
     if items.is_empty() {
@@ -144,6 +146,8 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
             let sliced = evaluation.predictions.report(&options)?;
             evaluation.report.slice_by = sliced.slice_by;
             evaluation.report.slices = sliced.slices;
+            evaluation.report.slices_left_out = sliced.slices_left_out;
+            evaluation.report.slice_items_left_out = sliced.slice_items_left_out;
             speed.evaluation = Some(evaluation.report.clone());
         }
         (evaluation, Some(speed))

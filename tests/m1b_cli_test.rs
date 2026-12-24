@@ -281,6 +281,14 @@ fn eval_has_what_test_and_report_had() {
     let timed = json(&stdout);
     assert_eq!(timed["accuracy"], 0.75);
     assert_eq!(timed["slices"], report["slices"]);
+    let unjudged = format!("{ROWS}{}\n", r#"{"id":"e","text":"τιμολόγιο"}"#);
+    std::fs::write(dir.join("unjudged.jsonl"), unjudged).unwrap();
+    for timed in ["", "-i 1"] {
+        let line = format!("eval -f unjudged.jsonl -s q.json --slice-by script --json {timed}");
+        let report = json(&run(&dir, &line).1);
+        let left_out = [&report["slices_left_out"], &report["slice_items_left_out"]];
+        assert_eq!(left_out, [1, 1], "{timed}");
+    }
     assert!(timed["speed"]["latency_p95_ms"].as_f64() > Some(0.0));
     assert!(timed["uncertainty"]["mean_entropy"].is_number());
     assert_eq!(timed["performance"]["total_items_processed"], 8);

@@ -11,6 +11,7 @@ use lemmata::model::{Checkpoint, HierarchicalSchema, Question, QuestionType, ins
 use lemmata::resolve_data_source_filtered;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::process::Command;
 
 #[test]
 fn test_laya_question_schemas() {
@@ -1078,15 +1079,29 @@ fn test_schema_hash_isolation_and_exact_keys() {
 
 #[test]
 fn test_shell_completions_generation() {
-    use clap::CommandFactory;
-    use clap_complete::Shell;
-
-    let mut cmd = lemmata::cli::Cli::command();
-    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
-        let mut buf = Vec::new();
-        clap_complete::generate(shell, &mut cmd, "lemmata", &mut buf);
-        assert!(!buf.is_empty());
-        let content = String::from_utf8_lossy(&buf);
-        assert!(content.contains("lemmata"));
+    let script = |shell: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_lemmata"))
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{shell}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for shell in ["zsh", "fish", "powershell", "elvish"] {
+        assert!(script(shell).contains("taxonomy"), "{shell}");
+    }
+    // The old names work until v0.3, and nothing offers them.
+    let bash = script("bash");
+    for (command, name, offered) in [
+        ("lemmata", "eval", true),
+        ("lemmata", "models", true),
+        ("lemmata", "download", false),
+        ("lemmata", "pull", false),
+        ("lemmata", "experiment", false),
+        ("lemmata__subcmd__teacher", "round", true),
+        ("lemmata__subcmd__teacher", "refresh", false),
+    ] {
+        let entry = format!(" {command},{name})");
+        assert_eq!(bash.contains(&entry), offered, "{entry}");
     }
 }
