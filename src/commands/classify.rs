@@ -5,7 +5,7 @@ use comfy_table::{Cell, Color, Table};
 use std::io::Write;
 
 use lemmata::cli::OutputFormat;
-use lemmata::datasource::{DataItem, DataSource};
+use lemmata::datasource::DataItem;
 use lemmata::engine::{AttestationEngine, DecisionCache, LayaClassifier, compute_schema_hash};
 use lemmata::{create_inline_question, load_questions_from_file, resolve_data_source_filtered};
 
@@ -68,23 +68,14 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
     }
     let inline_text = args.text.as_deref().or(args.positional_text.as_deref());
 
-    let source: Box<dyn DataSource> = if let Some(url_str) = &args.url {
-        Box::new(lemmata::datasource::trajectory::Prepared(Box::new(
-            lemmata::datasource::WebSource::new(
-                vec![url_str.clone()],
-                lemmata::datasource::ScrapeOptions::default(),
-            ),
-        )))
-    } else {
-        resolve_data_source_filtered(
-            &args.data_dir,
-            args.file.as_deref(),
-            args.stdin,
-            inline_text,
-            args.extensions.as_deref(),
-            args.no_recursive,
-        )?
-    };
+    let source = resolve_data_source_filtered(
+        &args.data_dir,
+        args.file.as_deref(),
+        args.stdin,
+        inline_text,
+        args.extensions.as_deref(),
+        args.no_recursive,
+    )?;
 
     if let Some(hier_path) = &args.taxonomy {
         let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;

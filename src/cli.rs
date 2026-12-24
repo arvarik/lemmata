@@ -320,7 +320,7 @@ pub struct DownloadArgs {
 #[derive(Args, Debug)]
 pub struct ClassifyArgs {
     /// Inline text snippet to classify (positional shortcut for --text)
-    #[arg(value_name = "TEXT", conflicts_with_all = ["text", "file", "stdin", "url"])]
+    #[arg(value_name = "TEXT", conflicts_with_all = ["text", "file", "stdin"])]
     pub positional_text: Option<String>,
 
     /// Directory to ingest data from (default: data)
@@ -328,20 +328,16 @@ pub struct ClassifyArgs {
     pub data_dir: PathBuf,
 
     /// Specific file to ingest (JSON, JSONL, CSV, TXT)
-    #[arg(short, long, conflicts_with_all = ["stdin", "text", "url"])]
+    #[arg(short, long, conflicts_with_all = ["stdin", "text"])]
     pub file: Option<PathBuf>,
 
     /// Read data streamed from standard input
-    #[arg(long, conflicts_with_all = ["text", "url"])]
+    #[arg(long, conflicts_with = "text")]
     pub stdin: bool,
 
     /// Classify inline text snippet directly from command line
-    #[arg(short, long, conflicts_with = "url")]
+    #[arg(short, long)]
     pub text: Option<String>,
-
-    /// Target web URL to scrape, extract, and classify directly
-    #[arg(short = 'u', long)]
-    pub url: Option<String>,
 
     /// Path to a JSON schema file defining questions (Laya format)
     #[arg(short, long)]

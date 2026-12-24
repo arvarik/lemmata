@@ -1155,66 +1155,6 @@ fn test_stats_engine_export_file() {
 }
 
 #[test]
-fn test_web_scraper_html_extraction_and_classification() {
-    let scraper = lemmata::datasource::WebScraper::new(
-        lemmata::datasource::ScrapeOptions::default().with_offline(true),
-    );
-    let doc = scraper.scrape("https://example.com/ai-article").unwrap();
-
-    assert_eq!(doc.title, "Fast Non-Autoregressive Decision Encoders");
-    assert!(doc.word_count > 20);
-    assert!(!doc.is_likely_spa);
-    assert!(
-        doc.markdown
-            .contains("# Fast Non-Autoregressive Decision Encoders")
-    );
-    assert!(!doc.markdown.contains("analytics tracking code"));
-
-    // Classify using Laya
-    let classifier = LayaClassifier::with_checkpoint(Checkpoint::English);
-    let mut criteria = serde_json::Map::new();
-    criteria.insert(
-        "encoders".into(),
-        serde_json::json!("ModernBERT, non-autoregressive, classification models"),
-    );
-    criteria.insert(
-        "cooking".into(),
-        serde_json::json!("culinary, kitchen, recipes, ingredients"),
-    );
-    let q = Question {
-        qtype: QuestionType::Choice,
-        instructions: "Is this article about machine learning encoders or culinary cooking?".into(),
-        criteria: Some(serde_json::Value::Object(criteria)),
-        hypothesis_template: None,
-    };
-    let mut questions = std::collections::BTreeMap::new();
-    questions.insert("topic".to_string(), q);
-
-    let res = classifier
-        .classify(&serde_json::json!({ "text": doc.markdown }), &questions)
-        .unwrap();
-    let ans = res.answers.get("topic").unwrap();
-    assert_eq!(ans.choice.as_deref(), Some("encoders"));
-    assert!(ans.confidence > 0.5);
-}
-
-#[test]
-fn test_web_source_parallel_read_items() {
-    let urls = vec![
-        "https://example.com/page1".to_string(),
-        "https://example.com/page2".to_string(),
-    ];
-    let web_source = lemmata::datasource::WebSource::new(
-        urls,
-        lemmata::datasource::ScrapeOptions::default().with_offline(true),
-    );
-    let items = web_source.read_items().unwrap();
-    assert_eq!(items.len(), 2);
-    assert_eq!(items[0].id, "https://example.com/page1");
-    assert!(items[0].state.get("title").is_some());
-}
-
-#[test]
 fn test_schema_hash_isolation_and_exact_keys() {
     use lemmata::create_inline_question;
     use lemmata::engine::{DecisionCache, compute_schema_hash};
@@ -1237,25 +1177,6 @@ fn test_schema_hash_isolation_and_exact_keys() {
     let key_sentiment = DecisionCache::key("hello world", &hash_sentiment);
 
     assert_ne!(key_support, key_sentiment);
-}
-
-#[test]
-fn test_html_extractor_edge_cases_and_consecutive_lines() {
-    use lemmata::datasource::HtmlExtractor;
-
-    // Consecutive lines should have newline between them
-    let html = "<p>First paragraph.</p><p>Second paragraph.</p>";
-    let doc = HtmlExtractor::extract(html, "https://example.com");
-    assert!(
-        doc.markdown
-            .contains("First paragraph.\n\nSecond paragraph.")
-    );
-
-    // Entities next to tags
-    let html_entity = "<div>AT&T <br> 5 &lt; 10</div>";
-    let doc_entity = HtmlExtractor::extract(html_entity, "https://example.com");
-    assert!(doc_entity.markdown.contains("AT&T"));
-    assert!(doc_entity.markdown.contains("5 < 10"));
 }
 
 #[test]
