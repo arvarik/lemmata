@@ -340,7 +340,9 @@ fn ood_fit_then_score_flags_shifted_text_and_refuses_another_model() {
     );
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&profile).unwrap()).unwrap();
     assert_eq!(saved["model"], json!("convaiinnovations/laya"));
-    assert_eq!(saved["fingerprint"].as_str().map(str::len), Some(64));
+    // A SHA-256, after the version prefix if it has one.
+    let sha256 = saved["fingerprint"].as_str().unwrap().rsplit(':').next();
+    assert_eq!(sha256.map(str::len), Some(64));
 
     let score = |file: &Path, checkpoint: &str| {
         lemmata(&[
