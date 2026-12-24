@@ -1,10 +1,272 @@
 use anyhow::{Context, Result, bail};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use super::traits::{DataItem, DataSource};
+use crate::engine::metrics::resolve_ground_truth_for_question;
+use crate::model::Question;
+
+type Questions = BTreeMap<String, Question>;
+type Row = serde_json::Map<String, serde_json::Value>;
+
+/// Fields that hold labels in every row, the most trusted first. None is ever an input.
+const LABEL_FIELDS: [&str; 3] = ["ground_truth", "target", "label"];
+
+/// What the name of a column says about it.
+pub(crate) enum Column {
+    Input,
+    /// One of [`LABEL_FIELDS`].
+    LabelField,
+    /// The label of this question: `gt_x`, `gt:x`, `label:x`, `target:x`, or `target_x` when `x` is
+    /// a question of the schema.
+    LabelOf(String),
+    /// `target_x` where `x` is no known question. It may be an input, such as `target_audience`.
+    MaybeLabelOf(String),
+}
+
+/// The one rule that tells labels from inputs, for every reader. A label taken for an input is shown
+/// to the model, and an input taken for a label is lost. Both give wrong results without an error.
+pub(crate) fn classify_column(name: &str, questions: Option<&Questions>) -> Column {
+    if LABEL_FIELDS.iter().any(|f| name.eq_ignore_ascii_case(f)) {
+        return Column::LabelField;
+    }
+    for prefix in ["gt", "label", "target"] {
+        let Some((head, rest)) = name.split_at_checked(prefix.len()) else {
+            continue;
+        };
+        if !head.eq_ignore_ascii_case(prefix) || rest.len() < 2 {
+            continue;
+        }
+        let by_colon = rest.starts_with(':');
+        if let Some(id) = rest.strip_prefix([':', '_']) {
+            let id = question_id(id, questions);
+            // `gt` is lemmata's own prefix and no input has it. `target` and `label` are words.
+            let known = questions.is_some_and(|q| q.contains_key(&id));
+            return if by_colon || known || prefix == "gt" {
+                Column::LabelOf(id)
+            } else {
+                Column::MaybeLabelOf(id)
+            };
+        }
+    }
+    Column::Input
+}
+
+/// The question called `id`, in the spelling of the schema.
+pub(crate) fn find_question<'a>(id: &str, questions: Option<&'a Questions>) -> Option<&'a str> {
+    let questions = questions?;
+    let (known, _) = questions
+        .get_key_value(id)
+        .or_else(|| questions.iter().find(|(k, _)| k.eq_ignore_ascii_case(id)))?;
+    Some(known)
+}
+
+/// [`find_question`], or `id` itself when the schema does not have it.
+fn question_id(id: &str, questions: Option<&Questions>) -> String {
+    find_question(id, questions).unwrap_or(id).to_string()
+}
+
+/// The label columns of `row`, the most trusted first, each with the question it names. `taken` are
+/// columns that already have a use. `beside_state`: the input is in another field, so that no
+/// `target_x` can be one.
+pub(crate) fn label_columns(
+    row: &Row,
+    questions: Option<&Questions>,
+    beside_state: bool,
+    taken: impl Fn(&str) -> bool,
+    notes: &mut LabelNotes,
+) -> Vec<(String, Option<String>)> {
+    let names: Vec<&String> = row.keys().filter(|name| !taken(name)).collect();
+    let mut columns = Vec::new();
+    for field in LABEL_FIELDS {
+        let same = names.iter().filter(|name| name.eq_ignore_ascii_case(field));
+        columns.extend(same.map(|name| (name.to_string(), None)));
+    }
+    for name in names {
+        let id = match classify_column(name, questions) {
+            Column::LabelOf(id) => id,
+            Column::MaybeLabelOf(id) if beside_state => id,
+            Column::MaybeLabelOf(_) => {
+                notes.inputs.insert(name.clone());
+                continue;
+            }
+            Column::LabelField | Column::Input => continue,
+        };
+        if questions.is_some_and(|q| !q.is_empty() && !q.contains_key(&id)) {
+            notes.unused.insert(name.clone());
+        }
+        columns.push((name.clone(), Some(id)));
+    }
+    columns
+}
+
+/// Puts the labels in `columns` of `row` into `gt`, where the first one for a question counts.
+/// `convert` gets a question, the name the label came under, and the label. Returns what the other
+/// labels say against the first ones.
+pub(crate) fn merge_labels(
+    gt: &mut BTreeMap<String, serde_json::Value>,
+    row: &Row,
+    columns: &[(String, Option<String>)],
+    questions: Option<&Questions>,
+    convert: &mut impl FnMut(&str, &str, serde_json::Value) -> Result<Option<serde_json::Value>>,
+) -> Result<Vec<String>> {
+    let only_question = questions
+        .filter(|q| q.len() == 1)
+        .and_then(|q| q.keys().next());
+    let mut named = Vec::new();
+    let mut unnamed = Vec::new();
+    for (column, question) in columns {
+        match (question.as_ref(), row.get(column)) {
+            (_, None) => {}
+            (None, Some(serde_json::Value::Object(answers))) => {
+                for (id, value) in answers {
+                    named.push((question_id(id, questions), column, id, value));
+                }
+            }
+            (question, Some(value)) => match question.or(only_question) {
+                Some(id) => named.push((id.clone(), column, column, value)),
+                None => unnamed.push((column, value)),
+            },
+        }
+    }
+
+    let mut against = Vec::new();
+    for (id, column, name, value) in &named {
+        let converted = convert(id, name, (*value).clone());
+        let Some(first) = gt.get(id) else {
+            if let Some(value) = converted? {
+                gt.insert(id.clone(), value);
+            }
+            continue;
+        };
+        if !converted.is_ok_and(|v| v.is_none_or(|v| same_answer(&v, first))) {
+            against.push(format!("`{column}` says {value} for '{id}', not {first}"));
+        }
+    }
+    // `default` answers every question without an answer of its own. A label that only repeats a
+    // named one must not be there, or it answers another question that has the same option.
+    for (column, value) in unnamed {
+        let repeats = |known: &serde_json::Value| same_answer(known, value);
+        if named.iter().any(|(_, _, _, v)| repeats(v)) || gt.values().any(repeats) {
+            continue;
+        }
+        let Some(converted) = convert("default", column, value.clone())? else {
+            continue;
+        };
+        let alone = BTreeMap::from([("default".to_string(), converted.clone())]);
+        let adds = !gt.contains_key("default")
+            && questions.into_iter().flatten().any(|(id, q)| {
+                let total = questions.map_or(0, BTreeMap::len);
+                !gt.contains_key(id)
+                    && resolve_ground_truth_for_question(Some(&alone), id, q, total).is_some()
+            });
+        if !gt.is_empty() && !adds {
+            against.push(format!("`{column}` says {value}, unlike the other labels"));
+        }
+        gt.entry("default".to_string()).or_insert(converted);
+    }
+    Ok(against)
+}
+
+/// What a reader is not sure about, told once per file and not once per row.
+#[derive(Default)]
+pub(crate) struct LabelNotes {
+    /// Columns that look like labels and stay in the model's input.
+    inputs: BTreeSet<String>,
+    /// Label columns of a question that the schema does not have.
+    unused: BTreeSet<String>,
+    /// How many items have labels that disagree, and what is wrong with the first of them.
+    conflicts: usize,
+    first_conflict: String,
+    /// What is wrong with a label's value, and in how many items.
+    bad_labels: BTreeMap<String, usize>,
+}
+
+impl LabelNotes {
+    /// Records what [`merge_labels`] returned for the item `id`.
+    pub(crate) fn add_conflict(&mut self, id: &str, against: &[String]) {
+        if against.is_empty() {
+            return;
+        }
+        if self.conflicts == 0 {
+            self.first_conflict = format!("'{id}': {}", against.join(", "));
+        }
+        self.conflicts += 1;
+    }
+
+    pub(crate) fn add_bad_label(&mut self, problem: String) {
+        *self.bad_labels.entry(problem).or_default() += 1;
+    }
+
+    pub(crate) fn warnings(&self, source: &str) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .bad_labels
+            .iter()
+            .take(20)
+            .map(|(problem, items)| format!("{source}: {problem}, in {items} item(s)"))
+            .collect();
+        if self.bad_labels.len() > out.len() {
+            let more = self.bad_labels.len() - out.len();
+            out.push(format!(
+                "{source}: {more} more label values have such a problem"
+            ));
+        }
+        if !self.inputs.is_empty() {
+            out.push(format!(
+                "{source}: {:?} may be labels, but no known question has that name, so the model reads them as input. If one is a label, use `dataset import --label-map <question>=<column>`",
+                self.inputs
+            ));
+        }
+        if !self.unused.is_empty() {
+            out.push(format!(
+                "{source}: {:?} are labels of no question in the schema. The model does not read them, and they stay in `ground_truth`",
+                self.unused
+            ));
+        }
+        if self.conflicts > 0 {
+            out.push(format!(
+                "{source}: {} item(s) with labels that disagree, first {}. Correct them, or choose the column with `dataset import --label-map <question>=<column>`",
+                self.conflicts, self.first_conflict
+            ));
+        }
+        out
+    }
+}
+
+fn is_blank(v: &serde_json::Value) -> bool {
+    v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty())
+}
+
+/// `"Sales"` and `"sales"`, or `1` and `"1"`, are the same answer.
+fn same_answer(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    let text = |v: &serde_json::Value| match v.as_str() {
+        Some(s) => s.trim().to_lowercase(),
+        None => v.to_string(),
+    };
+    text(a) == text(b)
+}
+
+/// Takes the labels out of a row and leaves its inputs in their order.
+fn take_labels(
+    row: &mut Row,
+    id: &str,
+    questions: Option<&Questions>,
+    beside_state: bool,
+    notes: &mut LabelNotes,
+) -> BTreeMap<String, serde_json::Value> {
+    let columns = label_columns(row, questions, beside_state, |_| false, notes);
+    let mut gt = BTreeMap::new();
+    let mut keep = |_: &str, _: &str, v| Ok((!is_blank(&v)).then_some(v));
+    // `keep` never fails, so neither does this.
+    let against = merge_labels(&mut gt, row, &columns, questions, &mut keep).unwrap_or_default();
+    notes.add_conflict(id, &against);
+    for (column, _) in columns {
+        row.shift_remove(&column);
+    }
+    gt
+}
 
 /// Ingests data from a single local file.
 pub struct FileSource {
@@ -16,7 +278,16 @@ impl FileSource {
         Self { path: path.into() }
     }
 
+    /// Reads `path` without a schema. A `label_x` or `target_x` column then stays an input, and a
+    /// warning says so: only [`DataSource::read_items_for`] knows which `x` is a question.
     pub fn parse_file(path: &Path) -> Result<Vec<DataItem>> {
+        Self::parse_file_for(path, None)
+    }
+
+    pub(super) fn parse_file_for(
+        path: &Path,
+        questions: Option<&Questions>,
+    ) -> Result<Vec<DataItem>> {
         if !path.exists() {
             bail!("Input file does not exist: {}", path.display());
         }
@@ -34,25 +305,34 @@ impl FileSource {
             .to_lowercase();
 
         let path_str = path.display().to_string();
+        let mut notes = LabelNotes::default();
 
-        match ext.as_str() {
-            "json" => Self::parse_json(path),
-            "jsonl" => Self::parse_jsonl(path),
-            "csv" => Self::parse_csv(path),
+        let items = match ext.as_str() {
+            "json" => Self::parse_json(path, questions, &mut notes),
+            "jsonl" => Self::parse_jsonl(path, questions, &mut notes),
+            "csv" => Self::parse_csv(path, questions, &mut notes),
             "txt" | "md" | "text" => Self::parse_plain_text(path),
             _ => {
                 // Try JSON first, fallback to lines
-                if let Ok(items) = Self::parse_json(path) {
+                if let Ok(items) = Self::parse_json(path, questions, &mut notes) {
                     Ok(items)
                 } else {
                     Self::parse_plain_text(path)
                 }
             }
         }
-        .with_context(|| format!("Failed to parse data file: {path_str}"))
+        .with_context(|| format!("Failed to parse data file: {path_str}"))?;
+        for warning in notes.warnings(&path_str) {
+            eprintln!("⚠️  {warning}");
+        }
+        Ok(items)
     }
 
-    fn parse_json(path: &Path) -> Result<Vec<DataItem>> {
+    fn parse_json(
+        path: &Path,
+        questions: Option<&Questions>,
+        notes: &mut LabelNotes,
+    ) -> Result<Vec<DataItem>> {
         let file = File::open(path)?;
         let reader = BufReader::new(file);
         let val: serde_json::Value = serde_json::from_reader(reader)?;
@@ -70,6 +350,8 @@ impl FileSource {
                         ),
                         v,
                         &path_str,
+                        questions,
+                        notes,
                     ));
                 }
                 Ok(items)
@@ -80,13 +362,19 @@ impl FileSource {
                     .and_then(|s| s.to_str())
                     .unwrap_or("item")
                     .to_string();
-                Ok(vec![Self::json_value_to_item(id, val, &path_str)])
+                Ok(vec![Self::json_value_to_item(
+                    id, val, &path_str, questions, notes,
+                )])
             }
             _ => bail!("JSON must be an object or array of objects"),
         }
     }
 
-    fn parse_jsonl(path: &Path) -> Result<Vec<DataItem>> {
+    fn parse_jsonl(
+        path: &Path,
+        questions: Option<&Questions>,
+        notes: &mut LabelNotes,
+    ) -> Result<Vec<DataItem>> {
         let file = File::open(path)?;
         let reader = BufReader::new(file);
         let path_str = path.display().to_string();
@@ -105,6 +393,8 @@ impl FileSource {
                         format!("{stem}:{idx}"),
                         val,
                         &path_str,
+                        questions,
+                        notes,
                     ));
                 }
                 Err(err) => {
@@ -120,19 +410,11 @@ impl FileSource {
         Ok(items)
     }
 
-    fn strip_gt_prefix(raw_key: &str) -> Option<&str> {
-        for prefix in ["gt_", "gt:", "label_", "label:", "target_", "target:"] {
-            if raw_key.len() > prefix.len()
-                && raw_key.is_char_boundary(prefix.len())
-                && raw_key[..prefix.len()].eq_ignore_ascii_case(prefix)
-            {
-                return Some(&raw_key[prefix.len()..]);
-            }
-        }
-        None
-    }
-
-    fn parse_csv(path: &Path) -> Result<Vec<DataItem>> {
+    fn parse_csv(
+        path: &Path,
+        questions: Option<&Questions>,
+        notes: &mut LabelNotes,
+    ) -> Result<Vec<DataItem>> {
         let file = File::open(path)?;
         let mut rdr = csv::Reader::from_reader(file);
         let raw_headers = rdr.headers()?.clone();
@@ -154,27 +436,17 @@ impl FileSource {
         for (idx, result) in rdr.records().enumerate() {
             let record = result?;
             let mut map = serde_json::Map::new();
-            let mut gt = BTreeMap::new();
             let mut id = format!("{stem}:{idx}");
 
             for (header, val) in headers.iter().zip(record.iter()) {
-                let header_lower = header.to_ascii_lowercase();
-                if header_lower == "id" || header_lower == "item_id" {
+                if header.eq_ignore_ascii_case("id") || header.eq_ignore_ascii_case("item_id") {
                     id = val.to_string();
-                } else if header_lower == "target"
-                    || header_lower == "label"
-                    || header_lower == "ground_truth"
-                {
-                    gt.insert(
-                        "default".to_string(),
-                        serde_json::Value::String(val.to_string()),
-                    );
-                } else if let Some(key) = Self::strip_gt_prefix(header) {
-                    gt.insert(key.to_string(), serde_json::Value::String(val.to_string()));
                 } else {
                     map.insert(header.clone(), serde_json::Value::String(val.to_string()));
                 }
             }
+            // Every other column of a CSV row is an input, a `state` column too.
+            let gt = take_labels(&mut map, &id, questions, false, notes);
 
             let mut item = DataItem::new(id, serde_json::Value::Object(map), &path_str);
             if !gt.is_empty() {
@@ -202,83 +474,57 @@ impl FileSource {
         Ok(vec![DataItem::new(id, state, path_str)])
     }
 
-    pub fn json_value_to_item(
+    pub(super) fn json_value_to_item(
         default_id: String,
         val: serde_json::Value,
         source_uri: &str,
+        questions: Option<&Questions>,
+        notes: &mut LabelNotes,
     ) -> DataItem {
         match val {
+            // `shift_remove` keeps the order of the other fields, which is the order the model reads.
             serde_json::Value::Object(mut map) => {
+                let as_id = |v| match v {
+                    serde_json::Value::String(s) => Some(s),
+                    serde_json::Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                };
                 let id = map
-                    .remove("id")
-                    .and_then(|v| match v {
-                        serde_json::Value::String(s) => Some(s),
-                        serde_json::Value::Number(n) => Some(n.to_string()),
-                        _ => None,
-                    })
+                    .shift_remove("id")
+                    .and_then(as_id)
+                    .or_else(|| map.shift_remove("item_id").and_then(as_id))
                     .unwrap_or(default_id);
-
-                let gt = map
-                    .remove("ground_truth")
-                    .or_else(|| map.remove("target"))
-                    .or_else(|| map.remove("label"))
-                    .and_then(|v| match v {
-                        serde_json::Value::Object(obj) => {
-                            Some(obj.into_iter().collect::<BTreeMap<_, _>>())
-                        }
-                        serde_json::Value::String(_)
-                        | serde_json::Value::Number(_)
-                        | serde_json::Value::Bool(_)
-                        | serde_json::Value::Array(_) => {
-                            let mut m = BTreeMap::new();
-                            m.insert("default".to_string(), v);
-                            Some(m)
-                        }
-                        serde_json::Value::Null => None,
-                    });
-
-                let mut prefixed_gt = BTreeMap::new();
-                for key in map.keys().cloned().collect::<Vec<_>>() {
-                    if let Some(qid) = Self::strip_gt_prefix(&key) {
-                        let qid_owned = qid.to_string();
-                        if let Some(val) = map.remove(&key) {
-                            prefixed_gt.insert(qid_owned, val);
-                        }
-                    }
-                }
-
-                let mut final_gt = gt.unwrap_or_default();
-                final_gt.extend(prefixed_gt);
+                let has_state = map.contains_key("state");
+                let gt = take_labels(&mut map, &id, questions, has_state, notes);
 
                 // A "metadata" object is never model-visible, with or without an explicit "state".
-                let metadata: BTreeMap<_, _> = match map.remove("metadata") {
-                    Some(serde_json::Value::Object(obj)) => obj.into_iter().collect(),
-                    Some(other) => {
-                        map.insert("metadata".to_string(), other);
-                        BTreeMap::new()
-                    }
-                    None => BTreeMap::new(),
+                let metadata: BTreeMap<_, _> = match map.get("metadata") {
+                    Some(serde_json::Value::Object(_)) => map
+                        .shift_remove("metadata")
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or_default(),
+                    _ => BTreeMap::new(),
                 };
+                let resolved_source = map
+                    .shift_remove("source_uri")
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_else(|| source_uri.to_string());
                 // If "state" is explicitly provided, treat this object as a canonical DataItem envelope
-                // and preserve any sibling "source_uri" / "evidence_units" fields cleanly.
+                // and preserve any sibling "evidence_units" field cleanly.
                 let mut evidence_units = Vec::new();
-                let (state, resolved_source) = if let Some(st) = map.remove("state") {
+                let state = if let Some(st) = map.shift_remove("state") {
                     evidence_units = map
-                        .remove("evidence_units")
+                        .shift_remove("evidence_units")
                         .and_then(|v| serde_json::from_value(v).ok())
                         .unwrap_or_default();
-                    let src = map
-                        .remove("source_uri")
-                        .and_then(|v| v.as_str().map(str::to_string))
-                        .unwrap_or_else(|| source_uri.to_string());
-                    (st, src)
+                    st
                 } else {
-                    (serde_json::Value::Object(map), source_uri.to_string())
+                    serde_json::Value::Object(map)
                 };
 
                 let mut item = DataItem::new(id, state, resolved_source);
-                if !final_gt.is_empty() {
-                    item = item.with_ground_truth(final_gt);
+                if !gt.is_empty() {
+                    item = item.with_ground_truth(gt);
                 }
                 if !metadata.is_empty() {
                     item = item.with_metadata(metadata);
@@ -302,11 +548,20 @@ impl DataSource for FileSource {
     fn read_items(&self) -> Result<Vec<DataItem>> {
         Self::parse_file(&self.path)
     }
+
+    fn read_items_for(&self, questions: &Questions) -> Result<Vec<DataItem>> {
+        Self::parse_file_for(&self.path, Some(questions))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read(id: &str, val: serde_json::Value, questions: Option<&Questions>) -> DataItem {
+        let notes = &mut LabelNotes::default();
+        FileSource::json_value_to_item(id.into(), val, "test", questions, notes)
+    }
 
     #[test]
     fn test_json_value_to_item_with_label_variants() {
@@ -316,7 +571,7 @@ mod tests {
             "text": "sample query",
             "label": "billing"
         });
-        let item_str = FileSource::json_value_to_item("default".into(), val_str, "test");
+        let item_str = read("default", val_str, None);
         assert_eq!(item_str.id, "item1");
         assert_eq!(
             item_str
@@ -335,7 +590,7 @@ mod tests {
             "text": "score query",
             "label": 3
         });
-        let item_num = FileSource::json_value_to_item("default".into(), val_num, "test");
+        let item_num = read("default", val_num, None);
         assert_eq!(
             item_num
                 .ground_truth
@@ -353,7 +608,7 @@ mod tests {
             "text": "bool query",
             "label": true
         });
-        let item_bool = FileSource::json_value_to_item("default".into(), val_bool, "test");
+        let item_bool = read("default", val_bool, None);
         assert!(
             item_bool
                 .ground_truth
@@ -372,7 +627,16 @@ mod tests {
             "label_urgency": 4,
             "GT_ticketType": "incident"
         });
-        let item_multi = FileSource::json_value_to_item("default".into(), val_multi, "test");
+        // Only the schema tells that `label_urgency` is a label. `gt_` columns always are.
+        let without_schema = read("default", val_multi.clone(), None);
+        assert_eq!(without_schema.ground_truth.as_ref().unwrap().len(), 2);
+        assert_eq!(
+            without_schema.state_text(),
+            r#"{"text":"multi query","label_urgency":4}"#
+        );
+        let questions =
+            ["dept", "urgency", "ticketType"].map(|id| (id.into(), Question::new_noul("?")));
+        let item_multi = read("default", val_multi, Some(&questions.into()));
         let gt = item_multi.ground_truth.as_ref().unwrap();
         assert_eq!(gt.get("dept").unwrap().as_str().unwrap(), "support");
         assert_eq!(gt.get("urgency").unwrap().as_u64().unwrap(), 4);
@@ -385,7 +649,7 @@ mod tests {
             "text": "refund and urgent outage",
             "label": ["billing", "urgent"]
         });
-        let item_arr = FileSource::json_value_to_item("default".into(), val_arr, "test");
+        let item_arr = read("default", val_arr, None);
         assert_eq!(item_arr.id, "42");
         assert_eq!(
             item_arr.ground_truth.unwrap()["default"],
@@ -404,7 +668,7 @@ mod tests {
             char_span: [0, 5],
         }];
         let serialized = serde_json::to_value(&orig).unwrap();
-        let restored = FileSource::json_value_to_item("fallback".into(), serialized, "other");
+        let restored = read("fallback", serialized, None);
         assert_eq!(restored.id, "id_meta");
         assert_eq!(restored.state_text(), "clean text");
         assert_eq!(restored.metadata["tenant"], serde_json::json!("acme"));
