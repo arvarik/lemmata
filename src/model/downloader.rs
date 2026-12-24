@@ -167,6 +167,15 @@ impl HfCli {
         cmd.args(&self.argv[1..]);
         cmd
     }
+
+    /// The arguments of `login` or `whoami`: `hf` keeps them under `auth`, and the older
+    /// `huggingface-cli` does not.
+    fn auth_args<'a>(&self, subcommand: &'a str) -> Vec<&'a str> {
+        match self.argv.last().is_some_and(|a| a == "huggingface-cli") {
+            true => vec![subcommand],
+            false => vec!["auth", subcommand],
+        }
+    }
 }
 
 impl std::fmt::Display for HfCli {
@@ -189,7 +198,8 @@ impl Downloader {
 
     /// Check if the user is authenticated in Hugging Face CLI.
     pub fn check_auth(&self) -> Option<String> {
-        let output = self.cli.command().args(["auth", "whoami"]).output().ok()?;
+        let mut whoami = self.cli.command();
+        let output = whoami.args(self.cli.auth_args("whoami")).output().ok()?;
 
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -323,9 +333,10 @@ impl Downloader {
             .with_context(|| format!("Failed to execute {} download", self.cli))?;
         if !status.success() {
             bail!(
-                "`{shown}` failed with exit code {:?}. Check the repo name and your network; a gated repo needs `{} auth login`.",
+                "`{shown}` failed with exit code {:?}. Check the repo name and your network; a gated repo needs `{} {}`.",
                 status.code(),
-                self.cli
+                self.cli,
+                self.cli.auth_args("login").join(" ")
             );
         }
         hf.verify_download(dir)?;
@@ -385,23 +396,11 @@ impl Downloader {
         self.verify(target_dir)
     }
 
-    /// Verify that essential model files (Laya or standard Hugging Face Safetensors layout) are present.
+    /// Verify that essential model files (Laya or standard Hugging Face Safetensors layout) are
+    /// present in `target_dir` itself: a subfolder holds another checkpoint.
     pub fn verify(&self, target_dir: &Path) -> Result<VerificationReport> {
-        let resolved_dir = if target_dir.exists()
-            && !target_dir.join("rl_agent_config.json").exists()
-            && !target_dir.join("config.json").exists()
-        {
-            ["multilingual", "typed-decisions"]
-                .iter()
-                .map(|sub| target_dir.join(sub))
-                .find(|p| p.join("rl_agent_config.json").exists() || p.join("config.json").exists())
-                .unwrap_or_else(|| target_dir.to_path_buf())
-        } else {
-            target_dir.to_path_buf()
-        };
-
-        let is_laya_layout = resolved_dir.join("rl_agent_config.json").exists()
-            || resolved_dir.join("encoder/config.json").exists();
+        let is_laya_layout = target_dir.join("rl_agent_config.json").exists()
+            || target_dir.join("encoder/config.json").exists();
 
         let required_files: &[&str] = if is_laya_layout {
             &[
@@ -418,7 +417,7 @@ impl Downloader {
         let mut missing = Vec::new();
 
         for &rel in required_files {
-            let p = resolved_dir.join(rel);
+            let p = target_dir.join(rel);
             if p.exists() {
                 let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
                 found.push((rel.to_string(), size));
@@ -429,7 +428,7 @@ impl Downloader {
 
         let is_valid = missing.is_empty();
         Ok(VerificationReport {
-            path: resolved_dir,
+            path: target_dir.to_path_buf(),
             is_valid,
             found,
             missing,
@@ -564,5 +563,10 @@ mod hf_cli_tests {
         assert_eq!(cmd.get_args().count(), 3);
         let err = found(&[]).unwrap_err().to_string();
         assert!(err.contains("astral.sh/uv/install.sh"), "{err}");
+        // `huggingface-cli` refuses `auth whoami` and `auth login`.
+        let login = |cli: &str| found(&[cli]).unwrap().auth_args("login").join(" ");
+        assert_eq!(login("hf"), "auth login");
+        assert_eq!(login("uvx"), "auth login");
+        assert_eq!(login("huggingface-cli"), "login");
     }
 }
