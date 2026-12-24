@@ -6,6 +6,7 @@ use comfy_table::{Cell, Color, Table};
 use lemmata::cli::{
     SchemaArgs, SchemaCommands, SchemaInferArgs, SchemaOptimizeArgs, SchemaValidateArgs,
 };
+use lemmata::engine::hierarchical::is_taxonomy;
 use lemmata::engine::{SchemaKnapsackOptimizer, SchemaSynthesizer};
 use lemmata::load_questions_from_file;
 use lemmata::teacher::{draft::write_questions, label::Teacher};
@@ -162,6 +163,12 @@ fn handle_schema_infer(args: SchemaInferArgs) -> Result<()> {
 
 fn handle_schema_optimize(args: SchemaOptimizeArgs) -> Result<()> {
     let questions = load_questions_from_file(&args.schema)?;
+    if is_taxonomy(&questions) {
+        bail!(
+            "{} is a taxonomy, and `schema optimize` writes a flat schema without its branches. Shorten the texts by hand. `lemmata taxonomy validate` shows how long they are",
+            args.schema.display()
+        );
+    }
     let spec = resolve_model_spec(&args.checkpoint, None)?;
     let result = SchemaKnapsackOptimizer::new(&spec)?.optimize(&questions, args.budget)?;
     let reduction = if result.original_tokens > 0 {

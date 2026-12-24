@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
-use crate::engine::eval::InvalidLabel;
+use crate::datasource::DataItem;
+use crate::engine::eval::{InvalidLabel, QuestionJudge};
 use crate::engine::probe::choice_labels;
 use crate::model::{DecisionAnswer, Question, QuestionType};
 use crate::ui::clean;
@@ -215,6 +216,40 @@ pub fn resolve_ground_truth_for_question<'a>(
         QuestionType::Score => parse_score_ground_truth(default_val).map(|_| default_val),
         QuestionType::Noul => parse_noul_ground_truth(default_val).map(|_| default_val),
     }
+}
+
+/// For [`has_label_sets`]: when to ask a stock model for sets, to compare it with a model that serves
+/// them. It gives one label or a set, as it is asked. Asked for sets, it is wrong on many rows of one
+/// label, so it is right more often only from about half on.
+pub const SETS_FOR_STOCK: usize = 2;
+
+/// For [`has_label_sets`]: when a fine-tune learns sets. Fewer can be mistakes in the labels.
+pub const SETS_FOR_FINETUNE: usize = 20;
+
+/// Whether the gold labels are sets: at least 1 in `one_in` of those of the `choice` questions names
+/// more than one option, or none. A model answers all questions in one form, so they count together.
+pub fn has_label_sets<'a>(
+    items: impl IntoIterator<Item = &'a DataItem>,
+    questions: &BTreeMap<String, Question>,
+    one_in: usize,
+) -> bool {
+    let choices = questions
+        .iter()
+        .filter(|(_, q)| q.qtype == QuestionType::Choice)
+        .map(|(qid, q)| (qid, q, QuestionJudge::new(qid, q, &BTreeMap::new())));
+    let choices: Vec<_> = choices.collect();
+    let (mut sets, mut labelled) = (0, 0);
+    for item in items {
+        for (qid, q, judge) in &choices {
+            let gold = item.ground_truth.as_ref();
+            let gold = resolve_ground_truth_for_question(gold, qid, q, questions.len());
+            if let Ok(Some(gold)) = judge.gold(gold) {
+                labelled += 1;
+                sets += usize::from(gold.labels.len() != 1);
+            }
+        }
+    }
+    sets > 0 && sets * one_in >= labelled
 }
 
 /// Cohen's kappa of the labels that two raters gave to the same items: 1 when they always agree,

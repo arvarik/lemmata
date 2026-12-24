@@ -467,6 +467,10 @@ fn check_options(opts: &PrepareOptions, ext: &ExternalOptions, trainer: Trainer)
         (opts.lr_head.is_some(), "--lr-head"),
         (opts.multi_label, "--multi-label"),
         (class_weights, "--class-weights"),
+        (
+            !opts.taxonomy_depth_weights.is_empty(),
+            "--taxonomy-depth-weights",
+        ),
         (opts.focal_gamma > 0.0, "--focal-gamma"),
         (opts.rdrop_alpha > 0.0, "--rdrop-alpha"),
         (opts.grad_checkpointing == "off", "--grad-checkpointing off"),

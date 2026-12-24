@@ -38,8 +38,11 @@
 //! | Brier, one label and Score | sum over the options of `(p - y)^2`, 0 to 2 | |
 //! | Brier, Noul | `(p - y)^2`, 0 to 1 | |
 //! | Brier, label set | mean over the labels of `(p - y)^2`, 0 to 1 | |
-//! | AURC | mean risk over all coverages, by the largest option probability, overall and per question. Equal confidences share their average rank | |
-//! | Risk of an item | 1 minus the smallest of its answers' largest option probabilities. All its answers count, labelled or not | |
+//! | AURC | mean risk over all coverages, by the largest option probability, overall and per question. Equal confidences share their average rank. The answers in which the model abstained are left out | `experiment` keeps them |
+//! | Risk of an item | 1 minus the smallest of its answers' largest option probabilities. All its answers count, labelled or not, and in a taxonomy those on its path. An item in which the model abstained goes to System 2 before its risk is compared with a threshold | |
+//! | Abstain rate | share of the answers in which the model abstained. `None`, as the next two, when no answer says whether the model abstained | |
+//! | Decided accuracy | accuracy of the answers in which the model did not abstain | |
+//! | Overall selective risk | share of all answers that the model decided and got wrong | |
 //! | Macro-F1 | mean over the questions of every type | |
 //! | Score soft accuracy | `1 - min(abs(score - y) / max(levels - 1, 1), 1)` | |
 //! | Kappa of two models | one per question over all items, labelled or not, and their mean. 1 when both give one and the same label throughout | |

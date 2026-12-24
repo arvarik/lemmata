@@ -11,12 +11,11 @@ pub mod ui;
 
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 
 use datasource::{DataItem, DataSource, DirectorySource, MemorySource, StdinSource};
-use model::{Question, QuestionType};
+use engine::hierarchical::is_taxonomy;
+use model::{HierarchicalSchema, Question, QuestionType};
 
 /// Load question definitions from a JSON file.
 /// Format follows the Laya questions dict:
@@ -25,13 +24,27 @@ use model::{Question, QuestionType};
 ///   "urgency": { "type": "score", "instructions": "...", "criteria": [ ... ] },
 ///   "churn_risk": { "type": "noul", "instructions": "..." }
 /// }
+/// A taxonomy file gives one question per node ([`HierarchicalSchema::node_questions`]).
 pub fn load_questions_from_file(path: &Path) -> Result<BTreeMap<String, Question>> {
-    let file = File::open(path)
+    let text = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to open questions schema file: {}", path.display()))?;
-    let reader = BufReader::new(file);
-    let map: BTreeMap<String, Question> = serde_json::from_reader(reader)
-        .with_context(|| format!("Malformed questions schema in: {}", path.display()))?;
-    Ok(map)
+    match serde_json::from_str(&text) {
+        Ok(questions) => {
+            if is_taxonomy(&questions) {
+                eprintln!(
+                    "ℹ️  {} is read as a taxonomy, because an option of `coarse` is the name of another question. A label of that question counts only where `coarse` has this option.",
+                    path.display()
+                );
+            }
+            Ok(questions)
+        }
+        Err(e) => match HierarchicalSchema::from_json_str(&text) {
+            Ok(taxonomy) => taxonomy.node_questions(),
+            Err(_) => {
+                Err(e).with_context(|| format!("Malformed questions schema in: {}", path.display()))
+            }
+        },
+    }
 }
 
 /// Create a single default inline question for CLI usage.

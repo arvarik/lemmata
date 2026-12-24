@@ -566,12 +566,7 @@ fn columns(head: &Head, q: &Question, options: &[String]) -> Result<Vec<usize>> 
     // one, so the longest part that ends at a colon counts.
     let named = LazyCell::new(|| {
         let judge = QuestionJudge::new(&head.id, q, &BTreeMap::new());
-        let option = |h: &String| {
-            let mut ends = h.rmatch_indices(':').map(|(end, _)| end);
-            judge
-                .find(h)
-                .or_else(|| ends.find_map(|end| judge.find(&h[..end])))
-        };
+        let option = |h: &String| judge.find_option(h);
         head.options.iter().map(option).collect::<Vec<_>>()
     });
     options

@@ -1,5 +1,14 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
+
+use crate::engine::eval::QuestionJudge;
+use crate::engine::probe::probe_labels;
+
+/// The option of a choice by which a model abstains: it says that it cannot decide.
+const ABSTAIN: &str = "abstain";
+
+/// The text of [`ABSTAIN`] in a schema that does not have the option in its own words.
+const ABSTAIN_DESCRIPTION: &str = "none of the other options fits, or the text does not say enough";
 
 /// Primitive question types supported natively by Laya System 1 models.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,6 +25,7 @@ pub enum QuestionType {
 
 /// A typed question schema definition conforming to the Laya request specification.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(remote = "Self")] // the derived functions, which the impls below call
 pub struct Question {
     #[serde(rename = "type")]
     pub qtype: QuestionType,
@@ -24,9 +34,70 @@ pub struct Question {
     pub criteria: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hypothesis_template: Option<String>,
+    /// Whether a model may abstain here. A choice then has the option `abstain`: reading the schema
+    /// adds it when it is missing. A score or a yes/no question has no such option, so only a model
+    /// with a signal of its own abstains there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_abstain: bool,
+}
+
+impl<'de> Deserialize<'de> for Question {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        let mut question = Self::deserialize(from)?;
+        question.add_abstain_option();
+        Ok(question)
+    }
+}
+
+impl Serialize for Question {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, to)
+    }
 }
 
 impl Question {
+    fn add_abstain_option(&mut self) {
+        let is_abstain = |o: &String| o.split(':').next().is_some_and(is_abstain);
+        if !self.allow_abstain
+            || self.qtype != QuestionType::Choice
+            || self.render_options().iter().any(is_abstain)
+        {
+            return;
+        }
+        match &mut self.criteria {
+            Some(serde_json::Value::Object(options)) => {
+                options.insert(ABSTAIN.into(), ABSTAIN_DESCRIPTION.into());
+            }
+            Some(serde_json::Value::Array(options)) => {
+                options.push(format!("{ABSTAIN}: {ABSTAIN_DESCRIPTION}").into());
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether a model that picks `option` abstains.
+    pub(crate) fn abstains_by(&self, option: &str) -> bool {
+        self.allow_abstain && self.qtype == QuestionType::Choice && is_abstain(option)
+    }
+
+    /// Whether `answer` picked the option to abstain.
+    pub(crate) fn picks_abstain(&self, answer: &DecisionAnswer) -> bool {
+        match &answer.selected_labels {
+            Some(set) => set.iter().any(|option| self.abstains_by(option)),
+            None => (answer.choice.iter()).any(|option| self.abstains_by(option)),
+        }
+    }
+
+    /// Notes in `answer` whether the model picked the option to abstain, and its probability. An
+    /// abstention by a signal of the model's own stays.
+    pub(crate) fn note_abstention(&self, answer: &mut DecisionAnswer) {
+        let mut options = answer.probabilities.iter();
+        if let Some((_, p)) = options.find(|(option, _)| self.abstains_by(option)) {
+            answer.abstain_prob = Some(*p);
+            answer.abstained = Some(answer.abstained == Some(true) || self.picks_abstain(answer));
+        }
+    }
+
     pub fn new_choice(instructions: impl Into<String>, labels: Vec<String>) -> Self {
         let mut map = serde_json::Map::new();
         for label in labels {
@@ -37,6 +108,7 @@ impl Question {
             instructions: instructions.into(),
             criteria: Some(serde_json::Value::Object(map)),
             hypothesis_template: None,
+            allow_abstain: false,
         }
     }
 
@@ -47,6 +119,7 @@ impl Question {
             instructions: instructions.into(),
             criteria: Some(serde_json::Value::Array(arr)),
             hypothesis_template: None,
+            allow_abstain: false,
         }
     }
 
@@ -56,6 +129,7 @@ impl Question {
             instructions: instructions.into(),
             criteria: None,
             hypothesis_template: None,
+            allow_abstain: false,
         }
     }
 
@@ -158,6 +232,11 @@ impl Question {
             }
             QuestionType::Noul => {}
         }
+        if self.allow_abstain && self.qtype != QuestionType::Choice {
+            warnings.push(format!(
+                "Question '{qid}' allows to abstain, but it is no choice: only a model with an abstain signal of its own can do that."
+            ));
+        }
 
         let est_tokens: usize = options.iter().map(|o| estimate_tokens(o)).sum::<usize>()
             + estimate_tokens(&self.instructions).saturating_sub(4);
@@ -171,6 +250,10 @@ impl Question {
 
         Ok(warnings)
     }
+}
+
+fn is_abstain(option: &str) -> bool {
+    option.trim().eq_ignore_ascii_case(ABSTAIN)
 }
 
 /// Estimate subword token count for both whitespace-delimited and non-Latin/CJK scripts.
@@ -215,14 +298,27 @@ pub struct DecisionAnswer {
     /// in several windows (sliding windows over a long text).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Vec<Evidence>>,
-    /// The model itself did not decide: it is less sure than its own calibrated threshold. Only a
-    /// model that flags its answers sets this (vega-U, or one on a server), or an ensemble with
-    /// such an answer of a member.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub abstained: bool,
+    /// Whether the model itself did not decide: it picked the option to abstain, or it is less sure
+    /// than its own calibrated threshold (vega-U, a model on a server, or an ensemble with such an
+    /// answer of a member). `None` where it cannot say so: the question has no such option, and the
+    /// model gave no signal. This is not a deferral: `lemmata defer` compares the risk of the answers
+    /// with a threshold, and never keeps an item with an abstention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abstained: Option<bool>,
+    /// The probability of the option to abstain, 0 to 1. `None` where the question has no such option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abstain_prob: Option<f64>,
     /// Whether the input is unlike the data that the model was calibrated on. Only vega-U sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unbound: Option<bool>,
+}
+
+impl DecisionAnswer {
+    /// Whether the answer needs a review: the model abstained, or its uncertainty reaches
+    /// `threshold`.
+    pub fn escalates(&self, threshold: f64) -> bool {
+        self.abstained == Some(true) || self.act_probability.unwrap_or(0.0) >= threshold
+    }
 }
 
 /// One window of a state read in several windows: where it is, how much the window pooling
@@ -311,6 +407,13 @@ impl HierarchicalSchema {
 
     /// Parse a hierarchical schema from a JSON string (supports single schema or map wrapper).
     pub fn from_json_str(content: &str) -> anyhow::Result<Self> {
+        // It has a `coarse` question too, and the others would go away without a message.
+        if serde_json::from_str(content).is_ok_and(|q| crate::engine::hierarchical::is_taxonomy(&q))
+        {
+            anyhow::bail!(
+                "These are the questions of a taxonomy as a flat map, as a training run saves them. Use the taxonomy file, which has them under `branches`"
+            );
+        }
         if let Ok(schema) = serde_json::from_str::<HierarchicalSchema>(content) {
             return Ok(schema);
         }
@@ -326,20 +429,27 @@ impl HierarchicalSchema {
 
     /// Calculate total leaf classes in this hierarchy
     pub fn total_leaf_count(&self) -> usize {
-        let mut count = 0;
-        let coarse_options = self.coarse.render_options();
-        for opt in &coarse_options {
-            let key = opt.split(':').next().unwrap_or(opt).trim();
-            if let Some(node) = self.branches.get(key) {
-                match node {
-                    HierarchicalNode::Leaf(q) => count += q.render_options().len(),
-                    HierarchicalNode::Subtree(sub) => count += sub.total_leaf_count(),
-                }
-            } else {
-                count += 1;
-            }
-        }
-        count
+        let leaves = |label: &String| match self.branch(label) {
+            Some(HierarchicalNode::Leaf(q)) => q.render_options().len(),
+            Some(HierarchicalNode::Subtree(sub)) => sub.total_leaf_count(),
+            None => 1,
+        };
+        probe_labels(&self.coarse).iter().map(leaves).sum()
+    }
+
+    fn judge(&self) -> QuestionJudge {
+        QuestionJudge::new("", &self.coarse, &BTreeMap::new())
+    }
+
+    /// The branch below `label`, an option of the coarse question.
+    pub(crate) fn branch(&self, label: &str) -> Option<&HierarchicalNode> {
+        self.branches.get(label).or_else(|| {
+            let judge = self.judge();
+            let option = judge.find(label)?;
+            let mut branches = self.branches.iter();
+            let branch = branches.find(|(key, _)| judge.find_option(key) == Some(option));
+            branch.map(|(_, node)| node)
+        })
     }
 
     /// Calculate maximum tree depth (1 for single coarse, 2 for coarse + branch, etc.)
@@ -373,15 +483,9 @@ impl HierarchicalSchema {
         let mut max_branch_tokens = 0;
 
         // 2. Validate all branch questions and ensure every branch key maps to a coarse option
+        let judge = self.judge();
         for (branch_key, node) in &self.branches {
-            let bk_clean = branch_key.trim().to_lowercase();
-            let bk_prefix = bk_clean.split(':').next().unwrap_or(&bk_clean).trim();
-            let matches_coarse = coarse_options.iter().any(|opt| {
-                let opt_clean = opt.trim().to_lowercase();
-                let opt_prefix = opt_clean.split(':').next().unwrap_or(&opt_clean).trim();
-                opt_clean == bk_clean || opt_prefix == bk_prefix
-            });
-            if !matches_coarse {
+            if judge.find_option(branch_key).is_none() {
                 return Err(format!(
                     "Hierarchical schema branch key '{}' does not match any coarse option",
                     branch_key
@@ -448,7 +552,8 @@ impl HierarchicalSchema {
     fn render_branches_into(&self, out: &mut String, base_indent: &str) {
         let coarse_options = self.coarse.render_options();
         let total_coarse = coarse_options.len();
-        for (i, opt) in coarse_options.iter().enumerate() {
+        let labels = probe_labels(&self.coarse);
+        for (i, (key, opt)) in labels.iter().zip(&coarse_options).enumerate() {
             let is_last_coarse = i + 1 == total_coarse;
             let prefix = if is_last_coarse {
                 "└── "
@@ -461,17 +566,7 @@ impl HierarchicalSchema {
                 if is_last_coarse { "    " } else { "│   " }
             );
 
-            let key = opt.split(':').next().unwrap_or(opt).trim();
-            let matched = self.branches.get(key).or_else(|| {
-                let key_low = key.to_lowercase();
-                self.branches.iter().find_map(|(bk, node)| {
-                    let bk_low = bk.trim().to_lowercase();
-                    let bk_pref = bk_low.split(':').next().unwrap_or(&bk_low).trim();
-                    (bk_low == key_low || bk_pref == key_low).then_some(node)
-                })
-            });
-
-            if let Some(node) = matched {
+            if let Some(node) = self.branch(key) {
                 match node {
                     HierarchicalNode::Leaf(q) => {
                         let sub_opts = q.render_options();
@@ -699,6 +794,7 @@ mod tests {
             instructions: "Escalate?".into(),
             criteria,
             hypothesis_template: None,
+            allow_abstain: false,
         };
         let object = q(Some(
             serde_json::json!({"false": "routine", "true": "urgent"}),

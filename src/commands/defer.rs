@@ -119,7 +119,17 @@ fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
                 p.coverage * 100.0,
                 p.confidence * 100.0,
                 p.accuracy_lower_bound * 100.0,
-                p.deferral_rate * 100.0
+                (1.0 - p.coverage) * 100.0
+            );
+        }
+        if fit.abstain_rate > 0.0 {
+            let deferred = fit.policy.as_ref().map(|p| p.deferral_rate * 100.0);
+            println!(
+                "The model abstained on {:.1}% of the items{}.",
+                fit.abstain_rate * 100.0,
+                deferred.map_or(String::new(), |d| format!(
+                    ", and the threshold defers {d:.1}%"
+                ))
             );
         }
     }
@@ -232,7 +242,7 @@ pub fn handle_defer(args: DeferArgs) -> Result<()> {
                         for dec in &decisions {
                             wtr.write_record([
                                 dec.item_id.as_str(),
-                                dec.tier.badge(),
+                                dec.badge(),
                                 &format!("{:.4}", dec.risk),
                                 &format!("{:.4}", dec.cost_usd),
                             ])?;
@@ -244,7 +254,7 @@ pub fn handle_defer(args: DeferArgs) -> Result<()> {
                             println!(
                                 "{} => {} (risk={:.3}, cost=${:.4})",
                                 clean(&dec.item_id),
-                                dec.tier.badge(),
+                                dec.badge(),
                                 dec.risk,
                                 dec.cost_usd
                             );
@@ -261,7 +271,7 @@ pub fn handle_defer(args: DeferArgs) -> Result<()> {
                         for dec in &decisions {
                             table.add_row(vec![
                                 Cell::new(clean(&dec.item_id)),
-                                Cell::new(dec.tier.badge()),
+                                Cell::new(dec.badge()),
                                 Cell::new(format!("{:.4}", dec.risk)),
                                 Cell::new(format!("${:.4}", dec.cost_usd)),
                             ]);
@@ -270,6 +280,21 @@ pub fn handle_defer(args: DeferArgs) -> Result<()> {
                         println!("Risk threshold τ = {risk_threshold:.3}");
                     }
                 }
+            }
+            // On stderr, so that a file with the decisions holds nothing else.
+            let sum = CascadeRouter::summarize(&decisions, &items, &questions, &classifier)?;
+            let [kept, deferred] = [sum.coverage, sum.deferral_rate].map(|share| share * 100.0);
+            let abstained = sum.abstain_rate.map_or(String::new(), |share| {
+                format!(" The model abstained on {:.1}%.", share * 100.0)
+            });
+            eprintln!(
+                "System 1 keeps {kept:.1}% of the items.{abstained} The threshold defers {deferred:.1}%."
+            );
+            if let Some(accuracy) = sum.kept_accuracy {
+                eprintln!(
+                    "Accuracy of the kept items with a label: {:.1}%",
+                    accuracy * 100.0
+                );
             }
         }
     }

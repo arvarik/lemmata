@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use super::traits::{DataItem, DataSource};
 use crate::engine::dataset::{ImportConfig, Loader};
+use crate::engine::hierarchical::{is_taxonomy, level_name};
 use crate::engine::metrics::resolve_ground_truth_for_question;
 use crate::model::Question;
 
@@ -42,7 +43,7 @@ pub(crate) fn classify_column(name: &str, questions: Option<&Questions>) -> Colu
         if let Some(id) = rest.strip_prefix([':', '_']) {
             let id = question_id(id, questions);
             // `gt` is lemmata's own prefix and no input has it. `target` and `label` are words.
-            let known = questions.is_some_and(|q| q.contains_key(&id));
+            let known = named_question(&id, questions).is_some();
             return if by_colon || known || prefix == "gt" {
                 Column::LabelOf(id)
             } else {
@@ -53,18 +54,28 @@ pub(crate) fn classify_column(name: &str, questions: Option<&Questions>) -> Colu
     Column::Input
 }
 
-/// The question called `id`, in the spelling of the schema.
+/// The question that a column called `id` answers, in the spelling of the schema. In a taxonomy it
+/// is a level (`coarse`, `fine`), because a column `cards` can be an input: `node_columns` tells.
 pub(crate) fn find_question<'a>(id: &str, questions: Option<&'a Questions>) -> Option<&'a str> {
-    let questions = questions?;
-    let (known, _) = questions
-        .get_key_value(id)
-        .or_else(|| questions.iter().find(|(k, _)| k.eq_ignore_ascii_case(id)))?;
-    Some(known)
+    let known = named_question(id, questions)?;
+    (!is_taxonomy(questions?) || level_name(known).is_some()).then_some(known)
 }
 
-/// [`find_question`], or `id` itself when the schema does not have it.
+/// The question, or the level of a taxonomy, that a label names: `gt_id`, or `id` in `ground_truth`.
+pub(crate) fn named_question<'a>(id: &str, questions: Option<&'a Questions>) -> Option<&'a str> {
+    let questions = questions?;
+    let known = questions
+        .get_key_value(id)
+        .or_else(|| questions.iter().find(|(k, _)| k.eq_ignore_ascii_case(id)));
+    match known {
+        Some((known, _)) => Some(known),
+        None => level_name(id).filter(|_| is_taxonomy(questions)),
+    }
+}
+
+/// [`named_question`], or `id` itself when the schema does not have it.
 fn question_id(id: &str, questions: Option<&Questions>) -> String {
-    find_question(id, questions).unwrap_or(id).to_string()
+    named_question(id, questions).unwrap_or(id).to_string()
 }
 
 /// The label columns of `row`, the most trusted first, each with the question it names. `taken` are
@@ -93,7 +104,7 @@ pub(crate) fn label_columns(
             }
             Column::LabelField | Column::Input => continue,
         };
-        if questions.is_some_and(|q| !q.is_empty() && !q.contains_key(&id)) {
+        if questions.is_some_and(|q| !q.is_empty()) && named_question(&id, questions).is_none() {
             notes.unused.insert(name.clone());
         }
         columns.push((name.clone(), Some(id)));
@@ -162,12 +173,14 @@ pub(crate) fn merge_labels(
             continue;
         }
         let alone = BTreeMap::from([("default".to_string(), converted.clone())]);
+        let answers = |(id, q): (&String, &Question)| {
+            let total = questions.map_or(0, BTreeMap::len);
+            !gt.contains_key(id)
+                && resolve_ground_truth_for_question(Some(&alone), id, q, total).is_some()
+        };
+        // A path of a taxonomy is an option of no question. `label_nodes` checks it.
         let adds = !gt.contains_key("default")
-            && questions.into_iter().flatten().any(|(id, q)| {
-                let total = questions.map_or(0, BTreeMap::len);
-                !gt.contains_key(id)
-                    && resolve_ground_truth_for_question(Some(&alone), id, q, total).is_some()
-            });
+            && (questions.is_some_and(is_taxonomy) || questions.into_iter().flatten().any(answers));
         if !gt.is_empty() && !adds {
             against.push(format!("`{column}` says {value}, unlike the other labels"));
         }
@@ -185,6 +198,10 @@ pub(crate) struct LabelNotes {
     pub(crate) answers: BTreeSet<String>,
     /// Columns called like a question that stay in the model's input, beside a `--label-map`.
     pub(crate) named: BTreeSet<String>,
+    /// The columns called like a node of a taxonomy, from `node_columns`.
+    pub(crate) nodes: BTreeMap<String, (String, Option<bool>)>,
+    /// Those of them that stay in the model's input, because they have no label of the node.
+    pub(crate) others: BTreeSet<String>,
     /// Label columns of a question that the schema does not have.
     unused: BTreeSet<String>,
     /// Columns that nothing reads, because a flag names the ones of the input.
@@ -241,6 +258,12 @@ impl LabelNotes {
             out.push(format!(
                 "{source}: {:?} have the name of a question, and the model reads them as input. If they hold the answers, make them labels with `dataset import --label-map <question>=<column>`",
                 self.named
+            ));
+        }
+        if !self.others.is_empty() {
+            out.push(format!(
+                "{source}: {:?} have the name of a question, but none of its options, so the model reads them as input. If they hold the answers, correct the values",
+                self.others
             ));
         }
         if !self.unused.is_empty() {

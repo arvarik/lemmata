@@ -453,6 +453,13 @@ def sample_weight(row: dict[str, Any], qid: str, teacher_weight: float) -> float
     return teacher_weight * float(conf.get(qid, 1.0) if isinstance(conf, dict) else 1.0)
 
 
+def taxonomy_weight(row: dict[str, Any], qid: str) -> float:
+    """The share of node `qid` in the loss of a taxonomy row, which `finetune prepare` wrote; 1.0 without
+    a taxonomy."""
+    weights = row_metadata(row).get("taxonomy_weights")
+    return float(weights.get(qid, 1.0)) if isinstance(weights, dict) else 1.0
+
+
 def teacher_probs_vector(
     row: dict[str, Any], qid: str, q: dict[str, Any], options: list[str]
 ) -> list[float] | None:
@@ -2337,7 +2344,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
                 qtype = q["type"].lower()
                 bucket = get_temperature_bucket(qtype, max(len(options), 2))
                 teacher = {
-                    "weight": sample_weight(row, qid, distill["teacher_weight"]),
+                    "weight": sample_weight(row, qid, distill["teacher_weight"]) * taxonomy_weight(row, qid),
                     "teacher_probs": teacher_probs_vector(row, qid, q, options),
                 }
 
@@ -3912,6 +3919,41 @@ def self_test_batches() -> int:
     return 0
 
 
+def self_test_taxonomy() -> int:
+    """A label of a taxonomy counts by the weight that `finetune prepare` gave its node, and at 0 it
+    teaches nothing."""
+    row = {"metadata": {"taxonomy_weights": {"coarse": 0.5, "cards": 0.25}}}
+    assert [taxonomy_weight(row, q) for q in ("coarse", "cards", "other")] == [0.5, 0.25, 1.0]
+    assert taxonomy_weight({"state": "s"}, "coarse") == 1.0
+    node = {"type": "choice", "instructions": "Team", "criteria": {"billing": "money", "support": "bugs"}}
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        write_tiny_base(root / "base", "nli_cross_encoder")
+
+        def heads(label: str, weight: float) -> str:
+            """The trained heads when every label of the node `cards` is `label` and has this weight."""
+            out = root / f"{label}{weight}"
+            train, listed = out / "bundle/data/train.jsonl", out / "bundle/bundle_manifest.json"
+            schema = {"coarse": node, "cards": node}
+            write_tiny_bundle(out / "bundle", "direct_classifier", schema=schema, epochs=1)
+            rows = [json.loads(line) for line in train.read_text(encoding="utf-8").splitlines()]
+            for r in rows:
+                r["ground_truth"]["cards"] = label
+                r["metadata"] = {"taxonomy_weights": {"coarse": 1.0, "cards": weight}}
+            train.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            manifest = json.loads(listed.read_text(encoding="utf-8"))
+            manifest["splits"]["train"]["file_sha256"] = sha256_file(train)
+            listed.write_text(json.dumps(manifest), encoding="utf-8")
+            assert train_tiny(root / "base", out / "bundle", out) == 0
+            return read_manifest(out)["artifacts"]["direct_head_sha256"]
+
+        without = heads("billing", 0.0)
+        assert heads("support", 0.0) == without, "a label with the weight 0 changed the model"
+        assert heads("support", 0.5) != without, "a label with the weight 0.5 changed nothing"
+    print("Taxonomy self-test OK: a label counts by the weight of its node")
+    return 0
+
+
 def self_test_recovery() -> int:
     """A killed run goes on from its last checkpoint, a pass that does not fit in memory gets
     smaller, a run that diverges keeps its best weights, and no unfinished run disowns a model."""
@@ -4312,6 +4354,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Check on tiny CPU runs how batches, gradients, and labels count, then exit",
     )
     p.add_argument(
+        "--self-test-taxonomy",
+        action="store_true",
+        help="Check on tiny CPU runs that a label of a taxonomy counts by the weight of its node, then exit",
+    )
+    p.add_argument(
         "--self-test-recovery",
         action="store_true",
         help="Check on tiny CPU runs what happens after a kill, without memory, and with NaN losses, then exit",
@@ -4381,6 +4428,8 @@ def main() -> int:
         self_tests.append(self_test_stale_cleanup)
     if args.self_test_batches:
         self_tests.append(self_test_batches)
+    if args.self_test_taxonomy:
+        self_tests.append(self_test_taxonomy)
     if args.self_test_recovery:
         self_tests.append(self_test_recovery)
     if args.self_test_device:

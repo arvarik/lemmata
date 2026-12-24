@@ -37,6 +37,10 @@ All notable changes to lemmata are listed here. The format follows [Keep a Chang
 - **`conformal fit`, `conformal eval`, and `conformal predict`.** `fit` writes a profile with the size of the prediction sets for every question, `eval` measures their coverage on other labelled items, and `predict` shows the sets. A profile is refused for another model, calibration, or probe, `eval` refuses the items of the fit, and `fit` those that a fine-tuned model was trained on. `classify --conformal` adds the sets to its answers, and `teacher select --conformal` reads the same file.
 - **`teacher round --retry-errors`** asks again for the items whose answer was an error, also those of earlier rounds.
 - teacher.py has the prices of Claude Opus 5.6 and Claude Sonnet 5.6.
+- **`taxonomy eval`** measures a labelled file: hierarchical precision, recall, and F1, whole paths, and the accuracy at each depth. A label is a path (`cards/lost_or_stolen`), or one label per level.
+- **A taxonomy file is a `--schema`** in every command but `schema optimize`, also in `dataset import`, `split`, `verify`, and `doctor`. Each node is a question of its own, and a row has a label only for the nodes on its path. `split` keeps the leaves in proportion.
+- **`finetune prepare` and `finetune run` train a taxonomy.** A row trains the questions on its path. Its labels share its weight, or have the weights that `--taxonomy-depth-weights 2,1` gives each depth.
+- **`"allow_abstain": true` lets a model say that it cannot decide.** A choice with it has the option `abstain`, and its answers have `abstained` and `abstain_prob`. `eval` measures the abstain rate, the accuracy of the decided answers, and the overall selective risk. `defer` sends an abstention to System 2 before its threshold, `classify --escalate-only` lists it, and `teacher select` queues it. `defer fit` and `defer run` report the coverage, the abstain rate, the deferral rate, and the accuracy of the kept items, each on its own.
 - **`climb` ranks by the metric that you choose, within bounds.** `climb init --objective macro_f1 --constraint "p95_ms<=45"` writes both into the plan. Besides the metrics of `eval`, the objective can be the weakest slice, the cost of 1,000 correct answers, or the latency. A run that breaks a bound never becomes the champion, and `climb board --pareto` leaves it out.
 - **`confirm_fraction` in a climb plan** holds out a share of val that ranks and trains nothing, and judges only the leaders. `climb init` sets it to 0.3 when val has 200 leakage groups or more.
 - **`climb run` says whether the champion really beats the best stock model.** It ends with a paired test, whose p-value is multiplied by the number of models that were tried on the same rows.
@@ -96,9 +100,7 @@ The old names work until v0.3, with the same flags and exit codes. Each one prin
   - A gold label that the schema does not have is left out. It counted as wrong, which made a coverage or a certified accuracy look worse than it is. A label in a list of one, `["billing"]`, counts.
   - `defer fit` gives the accuracy of a threshold that keeps no item as `null`, not 0.
   - `calibrate --loss ece` fits scores and label sets on their NLL, because they have no ECE. Cost weights no longer weight its rows.
-- **`compare --paired` and `climb finalize` ask a stock base for label sets when the candidate serves them**, and the report says so. A base that gives one label lost to a multi-label fine-tune by the form of its answers. A base that was trained for one label stays as it is, unless you give `--multi-label`.
-  - `climb run` asks every stock model for sets when the gold labels of val are sets, and fits it on cal for them. It asked for one label, so a multi-label fine-tune won for no reason, and a cal split with only sets stopped the stock model.
-  - `climb init` writes `multi_label` into the fine-tunes when the gold labels of train are sets. They learned only from the rows with one label.
+- **A stock model is asked for sets when at least half of the gold labels are sets** (more than one label, or none): by `climb`, and by `compare --paired` against a model that serves sets. Both say so. In a climb, val decides that for all its commands. From 1 in 20 on, `climb init` writes `multi_label` into the fine-tunes, and a plan that uses `micro_f1` asks its stock models for sets. Asked in the wrong form, a stock model lost to a fine-tune for no reason. A trained model keeps its own form, unless you give `--multi-label`.
 - **`probe refresh` and `teacher round` measure val as `test` does**, so their gate can decide otherwise than before.
   - A question with label sets counts. It was left out.
   - Score questions no longer count in the ECE, which is `null` for a schema with nothing else.
@@ -109,6 +111,8 @@ The old names work until v0.3, with the same flags and exit codes. Each one prin
   - The latency leaves out the time to load the weights, which `cold_load_ms` in the JSON gives. On a few items, the latency was mostly that time.
   - `--slice-by` leaves out a slice without a labelled item, and shows `N/A` in place of an accuracy of 0 % when nothing is labelled.
 - **`ood fit` and `ood score` read the embeddings of the frozen encoder.** They measured the distance on hashed words, and `--fpr 0.05` flagged 11 to 12 % of new support tickets that belong. One threshold for both signals now keeps the rate. A profile from an older version is refused, with the command that fits a new one.
+- **`taxonomy run` escalates on the geometric mean of the probabilities on the path**, the new field `path_score`. Their product, which it compared before, falls with the depth, so that a deep path escalated for its length alone. `--raw-path-product` goes back to it.
+- **`taxonomy bench` warms up** before it measures, as `bench` does. The first pass, which loads the model, was part of the times.
 - **An ensemble answers yes at a probability of exactly 0.5**, as every other command does, and a tie goes to the first option of the schema. Its latency is the sum of its members' times in every path, because they run one after the other.
 
 ### Changed: how data files are read
@@ -147,6 +151,7 @@ The old names work until v0.3, with the same flags and exit codes. Each one prin
 - **A score label outside the levels of its question trained as the nearest level.** It is left out, and a warning counts such labels.
 - **A choice key that holds a colon, such as `api:billing`, was read as `api`.** With a description, `--class-weights` and `teacher_probs` refused such a key. In a schema with several questions, a label column that does not name its question lost these labels. `explain` could compare other options than those you named. The whole key counts now. The part before the colon still names an option, but only when no other option shares it.
 - **A direct classifier read the column of another option**, when two keys such as `api:billing` and `api:limits` have the same start and a description was edited after the training. It finds the column by the whole key now.
+- **A taxonomy used the branch of another option**, when two options such as `api:billing` and `api:limits` have the same start and only one has a branch. `taxonomy show` counted too few leaves. A branch belongs to the option with its whole key now.
 - **After a fine-tune, the ECE limited the temperature of scores and label sets**, which have no ECE. `train.py` now fits them on their loss alone and leaves them out of the mean ECE, as `calibrate` does.
 - **`train.py` counted another answer for a score than `eval`**: the most probable level, and not the one nearest to the mean. So the accuracy and the macro-F1 on the val split differed. Early stopping reads the loss, so no training changes.
 - **On a full GPU, the error said to download the model.** It now says that the GPU has no memory left, and what to do.
@@ -168,6 +173,7 @@ The old names work until v0.3, with the same flags and exit codes. Each one prin
 - **`lemmata ensemble` and `--ensemble` could give two answers to one question.** One picked the answer before the probabilities were rounded, and the other after it, so a near tie went to another option. Both report the same answer now.
 - **`test --slice-by` left out a slice without a judged answer** and did not say so. The table and the JSON (`slices_left_out`, `slice_items_left_out`) now count these slices and their items.
 - **`ood fit` wrote over the old profile in place**, so an interrupted run left a damaged file. The new profile now replaces the old one when it is complete.
+- **`taxonomy run` and `taxonomy bench` showed the model a label column** such as `target_coarse`, because they read the file without the questions of the taxonomy.
 - **A truncated `trained_inputs.sha256.bin` passed the leakage check.** A file cut to 0, 8, or 16 bytes read as a filter that knows no trained row, so `finetune verify` printed PASS on test rows that the model had trained on. It is an error now.
 - **A journal with one answer per item was reused for `--teacher-samples 5`**, when 0.1.5 had written it.
 - **Two runs with the same `--output` both paid** for the same items. The second one now stops.

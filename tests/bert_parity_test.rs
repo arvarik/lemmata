@@ -447,6 +447,64 @@ fn published_checkpoint_matches(model: &Value, device: &Device) {
     }
 }
 
+/// The path of `taxonomy run` is the one that the answers of `classify` lead to, node by node, and
+/// it ends in an abstention where the model picks that option.
+#[test]
+fn a_taxonomy_and_the_option_to_abstain_work() {
+    let models = tiny_models(&Device::Cpu);
+    let m = models.iter().find(|m| m.cfg["model_type"] == "bert");
+    let (dir, _) = tiny_directory(m.unwrap(), &m.unwrap().weights, "taxonomy");
+    // With its own text, the option to abstain fits into the 16 tokens of this model.
+    let node = |a: &str, b: &str| {
+        json!({"type": "choice", "instructions": "w7", "allow_abstain": true,
+            "criteria": {(a): a, (b): b, "abstain": "w12"}, "hypothesis_template": "{}"})
+    };
+    let tree = json!({"coarse": node("w8", "w9"),
+        "branches": {"w8": node("w10", "w11"), "w9": node("w13", "w14")}});
+    std::fs::write(dir.join("tree.json"), tree.to_string()).unwrap();
+    let rows = (3..39).map(|i| json!({"text": format!("w{i} w{}", i + 1)}).to_string() + "\n");
+    std::fs::write(dir.join("rows.jsonl"), rows.collect::<String>()).unwrap();
+    let run = |args: &str| -> Vec<Value> {
+        let done = Command::new(env!("CARGO_BIN_EXE_lemmata"))
+            .args(args.split(' '))
+            .args(["-s", "tree.json", "-f", "rows.jsonl", "-c", "."])
+            .args(["--format", "jsonl"])
+            .current_dir(&dir)
+            .env("LEMMATA_CACHE_DIR", dir.join("cache"))
+            .output()
+            .unwrap();
+        let [out, err] = [done.stdout, done.stderr].map(|b| String::from_utf8(b).unwrap());
+        assert!(done.status.success(), "{args}: {err}");
+        out.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let flat = run("classify");
+    let routed = run("taxonomy run --beam 1 --path-threshold 0");
+    assert_eq!((flat.len(), routed.len()), (36, 36));
+    let mut abstentions = 0;
+    for (flat, routed) in flat.iter().zip(&routed) {
+        let mut path = vec![];
+        let mut answer = &flat["answers"]["coarse"];
+        loop {
+            let choice = answer["choice"].as_str().unwrap();
+            path.push(choice);
+            assert_eq!(answer["abstained"] == true, choice == "abstain", "{flat}");
+            assert_eq!(answer["abstain_prob"], answer["probabilities"]["abstain"]);
+            match &flat["answers"][choice] {
+                Value::Null => break,
+                next => answer = next,
+            }
+        }
+        assert_eq!(routed["path"], json!(path), "{flat} {routed}");
+        let abstained = path.last() == Some(&"abstain");
+        assert_eq!(routed["escalated"], abstained, "{routed}");
+        abstentions += usize::from(abstained);
+    }
+    assert!((1..36).contains(&abstentions), "{abstentions}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A score that is not a number is an error of its item, and no answer. The items beside it keep
 /// theirs. Each command runs in a process of its own, so this test does not use the GPU itself.
 #[test]

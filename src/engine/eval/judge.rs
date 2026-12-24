@@ -210,6 +210,14 @@ impl QuestionJudge {
             .copied()
     }
 
+    /// [`Self::find`] for the text of an option that can have another description than here: its longest
+    /// part before a colon that names a label counts.
+    pub(crate) fn find_option(&self, option: &str) -> Option<usize> {
+        let mut ends = option.rmatch_indices(':').map(|(end, _)| end);
+        let part = || ends.find_map(|end| self.find(&option[..end]));
+        self.find(option).or_else(part)
+    }
+
     /// The label or the set that `answer` predicts, as in [`Judged::predicted`]. Fails when
     /// `answer` does not answer this question: another type, no value, or an unknown label.
     pub fn predicted(&self, answer: &DecisionAnswer) -> Result<Vec<usize>> {

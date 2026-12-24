@@ -392,6 +392,7 @@ fn prepare_options(tmp: &Path) -> PrepareOptions {
         distill_alpha: 0.5,
         distill_temp: 1.0,
         teacher_weight: 0.7,
+        taxonomy_depth_weights: vec![],
         cuda: CudaBackend::Cpu,
         seed: 7,
         create_tar: false,

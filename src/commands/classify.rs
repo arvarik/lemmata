@@ -8,6 +8,7 @@ use lemmata::cli::OutputFormat;
 use lemmata::datasource::DataItem;
 use lemmata::engine::{
     AttestationEngine, ConformalProfile, DecisionCache, LayaClassifier, compute_schema_hash,
+    deciding_answers,
 };
 use lemmata::ui::clean;
 use lemmata::{create_inline_question, load_questions_from_file, resolve_data_source_filtered};
@@ -17,8 +18,14 @@ use super::{
     model_name, open_output_writer, scoring_model, use_probe,
 };
 
+/// Whether an item needs a review: one of its [`deciding_answers`] does.
+fn escalates(result: &lemmata::model::DecisionResult, threshold: f64) -> bool {
+    let answers = deciding_answers(&result.answers);
+    answers.values().any(|answer| answer.escalates(threshold))
+}
+
 /// Append one signed receipt per decision to `path`, continuing the hash chain of the receipts
-/// already in it. An item is escalated when any answer reaches `escalate_threshold`.
+/// already in it.
 fn append_receipts(
     path: &std::path::Path,
     key: &str,
@@ -42,11 +49,7 @@ fn append_receipts(
     let schema_digest = lemmata::engine::schema_digest(questions)?;
     let mut lines = String::new();
     for (item, (_, decision)) in items.iter().zip(decisions) {
-        let escalated = decision
-            .answers
-            .values()
-            .any(|a| a.act_probability.unwrap_or(0.0) >= escalate_threshold);
-        let action = if escalated {
+        let action = if escalates(decision, escalate_threshold) {
             lemmata::engine::GuardAction::Escalate
         } else {
             lemmata::engine::GuardAction::Allow
@@ -248,11 +251,7 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
             raw_results
                 .into_iter()
                 .enumerate()
-                .filter(|(_, (_, res))| {
-                    res.answers
-                        .values()
-                        .any(|ans| ans.act_probability.unwrap_or(0.0) >= args.escalate_threshold)
-                })
+                .filter(|(_, (_, res))| escalates(res, args.escalate_threshold))
                 .collect()
         } else {
             raw_results.into_iter().enumerate().collect()
@@ -363,7 +362,7 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
                         Some(n) => format!("true: {:.2}%", n * 100.0),
                         None => format_answer_value(ans, ", "),
                     };
-                    let esc_str = if ans.act_probability.unwrap_or(0.0) >= args.escalate_threshold {
+                    let esc_str = if ans.escalates(args.escalate_threshold) {
                         "YES (⚠️)"
                     } else {
                         "no"

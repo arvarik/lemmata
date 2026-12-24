@@ -36,8 +36,8 @@ pub use calibrate::{
     CalibrationReport, CalibrationTuner, LabelBiasFit, parse_cost_weights,
 };
 pub use cascade::{
-    CascadeConfig, CascadeDecision, CascadeRouter, DeferFit, DeferPoint, DeferPolicy, RISK_GRID,
-    SystemTier, binomial_lower_bound,
+    CascadeConfig, CascadeDecision, CascadeRouter, DeferFit, DeferPoint, DeferPolicy, DeferSummary,
+    RISK_GRID, SystemTier, binomial_lower_bound,
 };
 pub use classifier::{ClassifierConfig, LayaClassifier};
 pub use conformal::{ConformalEngine, ConformalEval, ConformalProfile, ConformalReport, SetReport};
@@ -66,8 +66,9 @@ pub use guide::{
 };
 pub use hierarchical::{
     HierarchicalBenchResult, HierarchicalDecisionResult, HierarchicalRouter, HierarchicalStep,
+    deciding_answers,
 };
-pub use metrics::{calculate_ece, resolve_ground_truth_for_question};
+pub use metrics::{calculate_ece, has_label_sets, resolve_ground_truth_for_question};
 pub use model_calibration::{
     MODEL_CALIBRATION_FILENAME, apply_persisted_calibration, calibrate_and_persist_checkpoints,
     calibration_path_for, load_checkpoint_calibration, load_checkpoint_calibration_from,

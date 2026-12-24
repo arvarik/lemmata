@@ -72,8 +72,9 @@ pub struct AccuracyStats {
     /// Mean negative log probability of the true option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nll: Option<f64>,
-    /// Area under the risk-coverage curve over all labelled decisions (lower is better).
-    pub aurc: f64,
+    /// Area under the risk-coverage curve over all labelled decisions (lower is better). `None` when
+    /// the model abstained in every one.
+    pub aurc: Option<f64>,
 }
 
 /// A true label that the model gave another label, and how often.
@@ -223,9 +224,9 @@ impl StatsEngine {
         let answers = |qid: Option<&str>| {
             let rows = evaluation.predictions.rows.iter();
             let answers: Vec<&DecisionAnswer> = rows
-                .flat_map(|row| &row.answers)
-                .filter(|(id, _)| qid.is_none_or(|qid| qid == id.as_str()))
-                .map(|(_, p)| &p.answer)
+                .flat_map(|row| row.deciding_answers())
+                .filter(|(id, _)| qid.is_none_or(|qid| qid == *id))
+                .map(|(_, answer)| answer)
                 .collect();
             answers
         };
@@ -290,7 +291,7 @@ impl StatsEngine {
                 expected_calibration_error: overall.ece,
                 brier_score: overall.brier_score,
                 nll: overall.nll,
-                aurc: overall.aurc.unwrap_or_default(),
+                aurc: overall.aurc,
             }),
             uncertainty: UncertaintyStats::new(&answers(None), config.escalate_threshold),
             questions: question_stats,
@@ -398,13 +399,13 @@ impl StatsEngine {
             |v: Option<f64>| v.map_or("N/A".to_string(), |v| format!("{:.1}%", v * 100.0));
         let acc_str = if let Some(acc) = &report.accuracy {
             format!(
-                "ACC: {:.1}% (Soft: {:.1}%, ECE: {}, NLL: {}, Brier: {}, AURC: {:.3})",
+                "ACC: {:.1}% (Soft: {:.1}%, ECE: {}, NLL: {}, Brier: {}, AURC: {})",
                 acc.overall_accuracy * 100.0,
                 acc.soft_accuracy * 100.0,
                 short(acc.expected_calibration_error),
                 short(acc.nll),
                 short(acc.brier_score),
-                acc.aurc
+                short(acc.aurc)
             )
         } else {
             "ACC: N/A (unlabeled)".into()
@@ -494,7 +495,7 @@ impl StatsEngine {
                 accuracy.and_then(|a| a.brier_score),
                 "score",
             ),
-            ("accuracy", "aurc", accuracy.map(|a| a.aurc), "area"),
+            ("accuracy", "aurc", accuracy.and_then(|a| a.aurc), "area"),
             (
                 "uncertainty",
                 "mean_confidence",
@@ -564,17 +565,25 @@ impl UncertaintyStats {
     fn new(answers: &[&DecisionAnswer], escalate_threshold: f64) -> Self {
         let mean = |values: Vec<f64>| values.iter().sum::<f64>() / values.len().max(1) as f64;
         let (margins, entropies) = answers.iter().map(|a| margin_and_entropy(a)).unzip();
-        let escalated: Vec<f64> = answers
-            .iter()
-            .filter_map(|a| Some(f64::from(a.act_probability? >= escalate_threshold)))
-            .collect();
         Self {
             mean_confidence: mean(answers.iter().map(|a| a.confidence).collect()),
             mean_top2_margin: mean(margins),
             mean_entropy: mean(entropies),
-            act_escalate_rate: (!escalated.is_empty()).then(|| mean(escalated)),
+            act_escalate_rate: escalate_rate(answers, escalate_threshold),
         }
     }
+}
+
+/// The share of `answers` that [escalate](DecisionAnswer::escalates). One without an act probability
+/// says nothing about it, unless the model can abstain. `None` when no answer says anything.
+pub(crate) fn escalate_rate(answers: &[&DecisionAnswer], threshold: f64) -> Option<f64> {
+    let can_abstain = answers.iter().any(|a| a.abstained.is_some());
+    let says = answers
+        .iter()
+        .filter(|a| can_abstain || a.act_probability.is_some());
+    let all = says.clone().count();
+    let escalated = says.filter(|a| a.escalates(threshold)).count();
+    (all > 0).then(|| escalated as f64 / all as f64)
 }
 
 /// The gap between an answer's two largest option probabilities, and the entropy of all of them as

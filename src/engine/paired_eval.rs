@@ -32,7 +32,7 @@ use crate::engine::dataset::{
     compute_state_merkle_sha256, file_sha256_hex, short_digest,
 };
 use crate::engine::eval::{InvalidLabel, Judged, JudgedAnswer, Predictions, QuestionJudge, number};
-use crate::engine::metrics::label_warning;
+use crate::engine::metrics::{SETS_FOR_STOCK, has_label_sets, label_warning};
 use crate::engine::probe::probe_labels;
 use crate::engine::slicing::SliceBy;
 use crate::model::adapter::trained_inputs_filter;
@@ -94,6 +94,8 @@ pub struct ExperimentParticipant {
     pub artifact_dir: Option<PathBuf>,
     /// How this model is asked, when that is not the experiment's wording.
     questions: Option<BTreeMap<String, Question>>,
+    /// Whether the caller chose one label or sets for this model.
+    as_configured: bool,
 }
 
 impl ExperimentParticipant {
@@ -103,6 +105,7 @@ impl ExperimentParticipant {
             classifier,
             artifact_dir: None,
             questions: None,
+            as_configured: false,
         }
     }
 
@@ -114,6 +117,13 @@ impl ExperimentParticipant {
     /// Ask this model `questions`: the experiment's decisions in other words.
     pub fn with_questions(mut self, questions: BTreeMap<String, Question>) -> Self {
         self.questions = Some(questions);
+        self
+    }
+
+    /// Ask this model for one label or for sets as its classifier says. Without this, a stock model
+    /// can be asked for sets against a model that serves them (see [`has_label_sets`]).
+    pub fn as_configured(mut self) -> Self {
+        self.as_configured = true;
         self
     }
 
@@ -148,6 +158,7 @@ impl ExperimentParticipant {
             classifier: LayaClassifier::new(cfg),
             artifact_dir: self.artifact_dir.clone(),
             questions: self.questions.clone(),
+            as_configured: true,
         }
     }
 }
@@ -1393,22 +1404,18 @@ impl PairedExperimentRunner {
             bail!("--alpha, --confidence, and --target-accuracy must be strictly between 0 and 1");
         }
 
-        // A stock model gives one label or a set, as it is asked. Asked for one label, it would
-        // lose to a candidate that serves sets by the form of its answers. A trained model and an
-        // ensemble keep the form that they are served in.
-        let cfg = base.classifier.config();
-        let ask_for_sets = candidate.classifier.config().multi_label
-            && !cfg.multi_label
-            && cfg.ensemble.is_none()
-            && cfg.model_spec().is_zero_shot()
-            && questions.values().any(|q| q.qtype == QuestionType::Choice);
-        let with_sets;
-        let base = if ask_for_sets {
-            with_sets = base.asked_for_sets();
-            &with_sets
-        } else {
-            base
-        };
+        // A stock model gives one label or a set, as it is asked. Asked for one label where the gold
+        // labels are sets, it would lose to a model that serves sets by the form of its answers. A
+        // trained model and an ensemble keep the form that they are served in.
+        let sets = has_label_sets(test_items, questions, SETS_FOR_STOCK);
+        let with_sets = [(base, candidate), (candidate, base)].map(|(p, other)| {
+            let cfg = p.classifier.config();
+            let is_stock = cfg.ensemble.is_none() && cfg.model_spec().is_zero_shot();
+            let ask = sets && other.classifier.config().multi_label && !cfg.multi_label;
+            (ask && is_stock && !p.as_configured).then(|| p.asked_for_sets())
+        });
+        let base = with_sets[0].as_ref().unwrap_or(base);
+        let candidate = with_sets[1].as_ref().unwrap_or(candidate);
 
         // 1. 5-layer provenance & train/test leakage guard, on every member of an ensemble
         let asked = [base.asked(questions)?, candidate.asked(questions)?];
@@ -1461,10 +1468,10 @@ impl PairedExperimentRunner {
             provenance.absorb(own);
         }
 
-        if ask_for_sets {
+        for p in with_sets.iter().flatten() {
             provenance.warnings.push(format!(
-                "The candidate answers a choice with a set of labels, so {} was asked for sets too, as with --multi-label.",
-                base.label
+                "At least half of the gold labels are sets, and the other model serves sets, so {} was asked for sets too, as with --multi-label.",
+                p.label
             ));
         }
 
@@ -2307,6 +2314,7 @@ fn at_temperatures(
                 && let Some(logits) = raw_logits(answer, &labels)
             {
                 *answer = answer_at(answer, softmax(logits, t), qid, &labels, cfg);
+                question.note_abstention(answer);
             }
         }
     }

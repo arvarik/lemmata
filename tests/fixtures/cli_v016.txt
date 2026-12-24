@@ -2175,7 +2175,7 @@ exit 0
 
 $ lemmata taxonomy run --schema schema/banking_hierarchy.json --text refund
 +-+-+-+-+-+-+-+
-| # | Input Snippet | Coarse Intent | Branch Intent | Comp.Conf | Status | Latency |
+| # | Input Snippet | Coarse Intent | Branch Intent | Path Score | Status | Latency |
 +=+
 | # | refund | transfers:# | transfer_limit:# | # | ESCALATED | #ms |
 +-+-+-+-+-+-+-+

@@ -131,6 +131,7 @@ fn test_mlm_verbalizer_contrast_scoring_works_without_custom_hypothesis_template
             "account": "login, username, sso, permissions"
         })),
         hypothesis_template: None,
+        allow_abstain: false,
     };
 
     let contrast_state = "To clarify: we were NOT charged twice and there is no invoice issue. Instead, our production service is crashing with critical database exception errors!";

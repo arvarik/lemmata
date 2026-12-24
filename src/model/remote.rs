@@ -175,9 +175,9 @@ pub struct RemoteReply {
     /// [`Question::render_options`]. There are no raw logits: `ln p` stands in for them where a
     /// constant shift does not matter (temperatures), but not for energy scores.
     pub probabilities: BTreeMap<String, Vec<f64>>,
-    /// The questions that the server would rather not decide (`abstain`). Their probabilities are
-    /// its best guess.
-    pub abstained: Vec<String>,
+    /// Whether the server would rather not decide a question (`abstain`), for each one where it
+    /// says so. The probabilities are then its best guess.
+    pub abstained: BTreeMap<String, bool>,
     /// The server cut the text to fit its model, so its answers are about a part of it.
     pub truncated: bool,
     /// 0 when the server does not say.
@@ -752,10 +752,10 @@ fn check(
     let ids: Vec<&str> = questions.keys().map(String::as_str).collect();
     let answers = reply.answers.in_order(&ids, "question")?;
     let mut probabilities = BTreeMap::new();
-    let mut abstained = Vec::new();
+    let mut abstained = BTreeMap::new();
     for ((id, q), answer) in questions.iter().zip(answers) {
-        if answer.abstain == Some(true) {
-            abstained.push(id.clone());
+        if let Some(abstains) = answer.abstain {
+            abstained.insert(id.clone(), abstains);
         }
         let p = distribution(q, answer).with_context(|| format!("question '{id}'"))?;
         probabilities.insert(id.clone(), p);
