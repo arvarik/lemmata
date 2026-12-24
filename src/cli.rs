@@ -593,6 +593,10 @@ pub struct TestArgs {
     #[arg(long, value_name = "FILE")]
     pub predictions_out: Option<PathBuf>,
 
+    /// Write the evaluation as one web page with charts, which opens offline
+    #[arg(long, value_name = "FILE")]
+    pub html_out: Option<PathBuf>,
+
     /// Print evaluation output as JSON instead of table
     #[arg(long)]
     pub json: bool,
@@ -1481,7 +1485,8 @@ pub struct ReportArgs {
     #[arg(long, value_enum, default_value_t = ReportFormat::Table)]
     pub format: ReportFormat,
 
-    /// Also write the report to this file: .csv, .md, or JSON for any other extension
+    /// Also write the report to this file: .csv, .md, .html (a web page with charts, which opens
+    /// offline), or JSON for any other extension
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 

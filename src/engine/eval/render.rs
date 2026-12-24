@@ -14,12 +14,21 @@ const MAX_MATRIX_LABELS: usize = 15;
 /// Labels that such a question shows, the lowest F1 first.
 const MAX_LABEL_ROWS: usize = 10;
 
+/// The sections that the HTML page adds a chart to.
+pub(super) const RELIABILITY_TITLE: &str = "Reliability";
+pub(super) const COVERAGE_TITLE: &str = "Accuracy of the most confident answers";
+pub(super) fn thresholds_title(qid: &str) -> String {
+    format!("Thresholds of {qid}")
+}
+
 /// A title, lines of text, and a table.
 pub(crate) struct Section {
     pub title: String,
     pub notes: Vec<String>,
     pub header: Vec<String>,
     pub rows: Vec<Vec<String>>,
+    /// The first column of a confusion matrix, which goes to the last column.
+    pub matrix_from: Option<usize>,
 }
 
 impl Section {
@@ -29,6 +38,7 @@ impl Section {
             notes: Vec::new(),
             header: header.iter().map(|h| h.to_string()).collect(),
             rows,
+            matrix_from: None,
         }
     }
 
@@ -194,7 +204,7 @@ impl EvalReport {
         })
     }
 
-    fn sections(&self) -> Vec<Section> {
+    pub(super) fn sections(&self) -> Vec<Section> {
         let questions = self.questions.iter();
         let questions = questions.map(|(qid, q)| (qid.as_str(), &q.metrics));
         let groups: Vec<_> = [("all", &self.overall)]
@@ -224,7 +234,7 @@ impl EvalReport {
             question_sections(qid, question, &mut sections);
         }
         sections.push(Section::new(
-            "Reliability",
+            RELIABILITY_TITLE,
             &[
                 "Confidence",
                 "Answers",
@@ -247,7 +257,7 @@ impl EvalReport {
                 .collect(),
         ));
         sections.push(Section::new(
-            "Accuracy of the most confident answers",
+            COVERAGE_TITLE,
             &["Coverage", "Answers", "Lowest probability", "Accuracy"],
             self.risk_coverage
                 .iter()
@@ -407,6 +417,7 @@ fn question_sections(qid: &str, question: &QuestionReport, sections: &mut Vec<Se
         .iter()
         .map(|l| format!("Predicted {}", l.label))
         .collect();
+    let matrix_from = matrix.is_some().then_some(header.len());
     if matrix.is_some() {
         header.extend(predicted.iter().map(String::as_str));
     }
@@ -434,7 +445,9 @@ fn question_sections(qid: &str, question: &QuestionReport, sections: &mut Vec<Se
         );
         row
     });
-    sections.push(Section::new(title, &header, rows.collect()));
+    let mut section = Section::new(title, &header, rows.collect());
+    section.matrix_from = matrix_from;
+    sections.push(section);
 
     if matrix.is_none() {
         sections.push(Section::new(
@@ -462,7 +475,7 @@ fn question_sections(qid: &str, question: &QuestionReport, sections: &mut Vec<Se
         rows.extend(t.best_f1.as_ref().map(|p| row("best F1", p)));
         rows.push(row("lowest cost", &t.lowest_cost));
         let mut section = Section::new(
-            format!("Thresholds of {qid}"),
+            thresholds_title(qid),
             &[
                 "Threshold",
                 "true from",

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use lemmata::cli::{ReportArgs, ReportFormat, TestArgs};
 use lemmata::engine::{
@@ -83,13 +83,15 @@ pub fn handle_test(args: TestArgs) -> Result<()> {
     if let Some(file) = &args.file {
         engine = engine.with_data_file(file)?;
     }
-    let Evaluation {
-        predictions,
-        report,
-    } = engine.evaluate(&items, &questions)?;
-    save_predictions(args.predictions_out.as_deref(), &predictions, args.json)?;
+    let evaluation = engine.evaluate(&items, &questions)?;
+    let report = &evaluation.report;
+    save_predictions(
+        args.predictions_out.as_deref(),
+        &evaluation.predictions,
+        args.json,
+    )?;
     if args.json {
-        warn_labels(&report);
+        warn_labels(report);
     }
     if report.overall.sample_count == 0 {
         let why = report.label_warning().unwrap_or_default();
@@ -104,18 +106,21 @@ pub fn handle_test(args: TestArgs) -> Result<()> {
         baseline,
         max_regression: args.max_regression,
     };
-    let verdict = check_gates(&report, &gates);
+    let verdict = check_gates(report, &gates);
     let failures = verdict.failures();
 
+    if let Some(path) = &args.html_out {
+        save_html(path, &evaluation, args.json)?;
+    }
     if let Some(save_path) = &args.save_baseline {
-        write_json_file(save_path, &report)?;
+        write_json_file(save_path, report)?;
         log_status(
             args.json,
             format!("💾 Saved baseline metrics to: {}", save_path.display()),
         );
     }
     if args.json {
-        let mut json = serde_json::to_value(&report)?;
+        let mut json = serde_json::to_value(report)?;
         if !verdict.rows.is_empty() {
             json["gates"] = serde_json::to_value(&verdict)?;
         }
@@ -152,6 +157,17 @@ fn save_predictions(path: Option<&Path>, predictions: &Predictions, quiet: bool)
             predictions.rows.len(),
             path.display()
         ),
+    );
+    Ok(())
+}
+
+fn save_html(path: &Path, evaluation: &Evaluation, quiet: bool) -> Result<()> {
+    ensure_parent_dir(path)?;
+    std::fs::write(path, evaluation.to_html()?)
+        .with_context(|| format!("Failed to write {}", path.display()))?;
+    log_status(
+        quiet,
+        format!("💾 Wrote the web page to: {}", path.display()),
     );
     Ok(())
 }
@@ -230,8 +246,15 @@ pub fn handle_report(args: ReportArgs) -> Result<()> {
     }
 
     if let Some(dest) = &args.output {
-        StatsEngine::export_report(&report, dest)?;
-        log_status(quiet, format!("💾 Report written to: {}", dest.display()));
+        if dest
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("html"))
+        {
+            save_html(dest, &evaluation, quiet)?;
+        } else {
+            StatsEngine::export_report(&report, dest)?;
+            log_status(quiet, format!("💾 Report written to: {}", dest.display()));
+        }
     }
 
     match args.format {

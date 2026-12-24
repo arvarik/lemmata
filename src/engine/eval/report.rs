@@ -424,7 +424,10 @@ impl<'a> Groups<'a> {
         let curves: Vec<Curve> = self
             .labels
             .keys()
-            .filter_map(|qid| Curve::new(answers.iter().filter(|a| a.question_id == *qid)))
+            .filter_map(|qid| {
+                let answers = answers.iter().copied();
+                Curve::new(answers.filter(|a| a.question_id == *qid))
+            })
             .collect();
 
         let metrics = Metrics {
@@ -646,7 +649,7 @@ fn question_report(
         confused_pairs,
         reliability: reliability(answers),
         risk_coverage: risk_coverage(&ranked(answers, |j| j.top_probability)),
-        thresholds: Curve::new(answers.iter()).map(|c| c.thresholds(judge.noul_costs())),
+        thresholds: Curve::new(answers.iter().copied()).map(|c| c.thresholds(judge.noul_costs())),
     }
 }
 
@@ -755,16 +758,16 @@ fn equal_mass_error(ranked: &[(f64, f64)]) -> Option<f64> {
 }
 
 /// Every threshold on the probability of `true` that one `noul` question's answers can tell apart.
-struct Curve {
+pub(super) struct Curve {
     /// Threshold, and the wrong and the right `true` answers from it on, from the highest.
     points: Vec<(f64, usize, usize)>,
-    negatives: usize,
-    positives: usize,
+    pub negatives: usize,
+    pub positives: usize,
 }
 
 impl Curve {
     /// `None` when `answers` are not to a `noul` question.
-    fn new<'a>(answers: impl Iterator<Item = &'a &'a JudgedAnswer<'a>>) -> Option<Self> {
+    pub fn new<'a>(answers: impl Iterator<Item = &'a JudgedAnswer<'a>>) -> Option<Self> {
         let mut scored: Vec<(f64, bool)> = answers
             .filter_map(|a| Some((a.answer.noul?, a.judged.gold == [1])))
             .collect();
@@ -787,13 +790,19 @@ impl Curve {
     }
 
     /// The steps of the curve: false and true positives before and after each threshold.
-    fn steps(&self) -> impl Iterator<Item = ([f64; 2], [f64; 2])> {
+    pub fn steps(&self) -> impl Iterator<Item = ([f64; 2], [f64; 2])> {
         let after = self.points.iter().map(|p| [p.1 as f64, p.2 as f64]);
         std::iter::once([0.0; 2]).chain(after.clone()).zip(after)
     }
 
-    fn has_both_classes(&self) -> bool {
+    pub fn has_both_classes(&self) -> bool {
         self.negatives > 0 && self.positives > 0
+    }
+
+    /// The wrong and the right `true` answers from `threshold` on.
+    pub fn at(&self, threshold: f64) -> (usize, usize) {
+        let last = self.points.iter().rev().find(|p| p.0 >= threshold);
+        last.map_or((0, 0), |p| (p.1, p.2))
     }
 
     fn roc_auc(&self) -> Option<f64> {
@@ -826,7 +835,7 @@ impl Curve {
                     / (self.negatives + self.positives) as f64,
             }
         };
-        let from_half = self.points.iter().rev().find(|p| p.0 >= 0.5);
+        let (wrong, right) = self.at(0.5);
         // Probabilities have 4 decimals, so this is the next threshold above them all.
         let never = (((self.points[0].0 + 1e-4) * 1e4).round() / 1e4, 0, 0);
         let points = || self.points.iter().map(|p| at(*p));
@@ -835,11 +844,7 @@ impl Curve {
         Thresholds {
             false_positive_cost,
             false_negative_cost,
-            at_half: at((
-                0.5,
-                from_half.map_or(0, |p| p.1),
-                from_half.map_or(0, |p| p.2),
-            )),
+            at_half: at((0.5, wrong, right)),
             best_f1: points().reduce(better).filter(|_| self.positives > 0),
             lowest_cost: points().fold(at(never), cheaper),
         }

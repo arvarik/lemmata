@@ -1122,3 +1122,48 @@ fn bench_times_one_request_or_a_batch() {
     assert_eq!(cold["total_items"], items + 1);
     assert_eq!(cold["cold_load_included"], true);
 }
+
+#[test]
+fn the_web_page_draws_the_curves_and_runs_nothing() {
+    // Two false items score below three true ones, so one threshold separates them.
+    let urgent = Question::new_noul("Is it urgent?");
+    let answers = [
+        (false, 0.1),
+        (false, 0.3),
+        (true, 0.4),
+        (true, 0.7),
+        (true, 0.9),
+    ];
+    let page = evaluate(&urgent, &answers.map(|(gold, p)| (json!(gold), noul(p))));
+    let page = page.to_html().unwrap();
+    // The ROC curve goes straight up to (0, 1), and then to (1, 1).
+    let [left, right, top, bottom] = [56, 364, 12, 246];
+    let roc = format!("points=\"{left}.0,{bottom}.0 {left}.0,");
+    assert!(page.contains(&roc), "{page}");
+    assert!(page.contains(&format!("{left}.0,{top}.0 ")));
+    assert!(page.contains(&format!("{right}.0,{top}.0\"/>")));
+    assert!(page.contains("ROC curve, area 1.0000") && page.contains("Reliability diagram"));
+
+    // Text of the data stays text, and the page loads nothing.
+    let bad = "<script>alert('1')</script>";
+    let choice_of = Question::new_choice("Pick.", vec![bad.to_string(), "b".to_string()]);
+    let answer = choice(&[(bad, 0.7), ("b", 0.3)]);
+    let page = evaluate(
+        &choice_of,
+        &[(json!(bad), answer.clone()), (json!("b"), answer)],
+    );
+    let page = page.to_html().unwrap();
+    assert!(page.contains("&lt;script&gt;alert(&#39;1&#39;)&lt;/script&gt;"));
+    for active in ["<script", "http://", "https://", "src=", "url(", "@import"] {
+        assert!(!page.contains(active), "{active}");
+    }
+    assert!(page.contains("default-src 'none'"));
+
+    // Without a gold label there is nothing to draw, and no metric is 0.
+    let unlabelled = evaluate(
+        &urgent,
+        &[(Value::Null, noul(0.9)), (Value::Null, noul(0.2))],
+    );
+    let page = unlabelled.to_html().unwrap();
+    assert!(page.contains("N/A") && !page.contains("NaN") && !page.contains("ROC curve"));
+}

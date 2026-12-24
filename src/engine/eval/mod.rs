@@ -5,6 +5,7 @@
 //! predictions file. [`QuestionJudge`] decides for all of them what is correct.
 
 mod gates;
+mod html;
 mod judge;
 mod predictions;
 mod render;

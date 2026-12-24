@@ -205,14 +205,10 @@ impl GateReport {
                     .to_string(),
             );
         }
-        Section {
-            title: "Gates".to_string(),
-            notes,
-            header: ["Metric", "Baseline", "Current", "Change", "Limit", "Status"]
-                .map(String::from)
-                .to_vec(),
-            rows: self.rows.iter().map(row).collect(),
-        }
+        let header = ["Metric", "Baseline", "Current", "Change", "Limit", "Status"];
+        let mut section = Section::new("Gates", &header, self.rows.iter().map(row).collect());
+        section.notes = notes;
+        section
     }
 
     /// The gates as a table, with the failures above it.
