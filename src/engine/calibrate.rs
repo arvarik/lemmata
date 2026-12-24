@@ -88,9 +88,9 @@ pub fn parse_cost_weights(spec: &str) -> Result<BTreeMap<String, f64>> {
             .trim()
             .parse()
             .map_err(|_| anyhow::anyhow!("Invalid numeric cost weight in '{}'", part))?;
-        if w <= 0.0 {
+        if !(w > 0.0 && w.is_finite()) {
             bail!(
-                "Cost weight for '{}' must be positive (got {})",
+                "Cost weight for '{}' must be a positive number (got {})",
                 k.trim(),
                 w
             );

@@ -379,3 +379,147 @@ fn a_script_behind_an_interpreter_is_called_out_once() {
     assert_eq!(warnings("cat"), 0);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// The flags of a split read its files as they are, in every command that takes them, and a model
+/// trained on them asks for the same flags.
+#[test]
+fn every_command_reads_a_preprocessed_split_as_it_is() {
+    let dir = tmp("preprocessed_split");
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let (raw, splits, log, schema) = (path("raw"), path("splits"), path("log"), path("schema"));
+    let raw = raw + ".jsonl";
+    let question = json!({"department": {
+        "type": "choice",
+        "instructions": "Which team owns this ticket?",
+        "criteria": {"billing": "invoices", "technical": "errors"}
+    }});
+    fs::write(&schema, question.to_string()).unwrap();
+    // Made-up words, so that no two tickets are near-duplicates.
+    let word = |n: u64| -> String {
+        let n = n * 2_654_435_761 % 26u64.pow(5);
+        (0..5)
+            .map(|i| char::from(b'a' + (n / 26u64.pow(i) % 26) as u8))
+            .collect()
+    };
+    let rows: String = (0..240)
+        .map(|i| {
+            let words: Vec<String> = (1..=12).map(|k| word(i * 13 + k)).collect();
+            let department = ["billing", "technical"][i as usize % 2];
+            let row = json!({
+                "id": format!("t{i}"),
+                "state": words.join(" "),
+                "ground_truth": {"department": department}
+            });
+            format!("{row}\n")
+        })
+        .collect();
+    fs::write(&raw, rows).unwrap();
+    let prep = format!("tee -a {log}");
+    let logged = || fs::read_to_string(&log).unwrap().lines().count();
+    let split = ["dataset", "split", "-s", &schema, "--file"];
+    ok(&[
+        &split[..],
+        &[&raw, "--out-dir", &splits, "--preprocessor", &prep],
+    ]
+    .concat());
+    assert_eq!(logged(), 240);
+    let read = |path: String| -> Value {
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    };
+    let record = read(format!("{splits}/dataset_manifest.json"))["preprocessor"].clone();
+    assert_eq!(record["command"], json!(prep));
+
+    // What `finetune run` on that split makes: the manifest names the flags.
+    let adapter = dir.join("adapter");
+    write_adapter(&adapter, |m| m["preprocessor"] = record.clone());
+    let adapter = adapter.to_str().unwrap();
+    let file = |name: &str| format!("{splits}/{name}.jsonl");
+    let (train, cal, test) = (file("train"), file("cal"), file("test"));
+    let (run_dir, plan) = (path("run"), path("climb.json"));
+    let experiment = ["experiment", "--base", "english", "--split-dir", &splits];
+    let climb = ["climb", "init", "--split-dir", &splits, "--force", "--out"];
+    let prepare = ["finetune", "prepare", "--split-dir", &splits, "--out"];
+    let commands = [
+        vec!["dataset", "verify", "--split-dir", &splits],
+        vec!["test", "-f", &test],
+        vec!["test", "--adapter", adapter, "-f", &test],
+        vec!["report", "--adapter", adapter, "-f", &test],
+        vec!["calibrate", "-v", &cal],
+        [&experiment[..], &["--candidate", adapter]].concat(),
+        [&climb[..], &[&plan]].concat(),
+        [&prepare[..], &[&run_dir]].concat(),
+    ];
+    for command in &commands {
+        let on =
+            |prep: &str| run(&[&command[..], &["-s", &schema, "--preprocessor", prep]].concat());
+        let (code, _, e) = on(&prep);
+        assert_eq!(code, Some(0), "{command:?}: {e}");
+        assert_eq!(logged(), 240, "{command:?} preprocessed the split again");
+        let (code, _, e) = on("cat");
+        assert_eq!(code, Some(1), "{command:?}: {e}");
+        // An adapter names its own mismatch first.
+        assert!(
+            e.contains("already hold its output") || e.contains("Pass the same flags"),
+            "{command:?}: {e}"
+        );
+    }
+    let bundle = format!("{run_dir}/bundle");
+    assert_eq!(
+        read(format!("{bundle}/bundle_manifest.json"))["preprocessor"],
+        record
+    );
+    let states = |path: &str| -> Vec<Value> {
+        let text = fs::read_to_string(path).unwrap();
+        let rows = text.lines().map(serde_json::from_str::<Value>);
+        rows.map(|r| r.unwrap()["state"].clone()).collect()
+    };
+    assert_eq!(
+        states(&format!("{bundle}/data/train.jsonl")),
+        states(&train)
+    );
+
+    // Without the flags the split is still read as it is, but the model could not say so.
+    let out = ok(&[&prepare[..], &[&path("unnamed"), "-s", &schema]].concat());
+    assert!(out.contains("Pass the flags of the split"), "{out}");
+
+    // Split again without the flag, its rows still hold the output.
+    let again = path("again");
+    ok(&[&split[..], &[&train, "--out-dir", &again]].concat());
+    let resplit = read(format!("{again}/dataset_manifest.json"));
+    assert_eq!(resplit["preprocessor"], record);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_evaluation_with_allow_leakage_still_refuses_a_damaged_adapter() {
+    let dir = tmp("allow_leakage_eval");
+    let evaluate = |name: &str, edit: &Edit, command: &[&str]| {
+        let adapter = dir.join(name);
+        write_adapter(&adapter, |m| {
+            let sha = lemmata::engine::file_sha256_hex(Path::new(DATA)).unwrap();
+            m["dataset_provenance"] = json!({"train": {"file_sha256": sha}});
+            edit(m);
+        });
+        let flags = [adapter.to_str().unwrap(), "-f", DATA, "-s", SCHEMA];
+        run(&[command, &flags, &["--allow-leakage"]].concat())
+    };
+    let test = ["test", "--adapter"];
+    let report = ["report", "--adapter"];
+    let experiment = ["experiment", "--base", "english", "--candidate"];
+    for command in [&test[..], &report, &experiment] {
+        let (code, _, e) = evaluate("leaky", &|_| {}, command);
+        assert_eq!(code, Some(0), "{command:?}: {e}");
+        let tamper = |m: &mut Value| m["artifacts"]["adapter_safetensors_sha256"] = json!("00");
+        let (code, _, e) = evaluate("tampered", &tamper, command);
+        assert!(code == Some(1) && e.contains("SHA-256"), "{command:?}: {e}");
+        let transform = |m: &mut Value| {
+            m["preprocessor"] = json!({"trajectory_format": "turns", "max_tool_chars": 2000});
+        };
+        let (code, _, e) = evaluate("transform", &transform, command);
+        assert!(
+            code == Some(1) && e.contains("--trajectory-format"),
+            "{command:?}: {e}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

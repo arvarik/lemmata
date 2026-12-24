@@ -348,7 +348,7 @@ fn names_test_file(s: &str) -> bool {
 
 /// `finetune run`'s arguments, so a candidate's options parse exactly as on the command line.
 #[derive(Parser)]
-#[command(no_binary_name = true)]
+#[command(no_binary_name = true, mut_args(crate::cli::finite_float))]
 pub(crate) struct FinetuneArgv {
     #[command(flatten)]
     pub(crate) run: FinetuneRunArgs,

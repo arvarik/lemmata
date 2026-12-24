@@ -1051,14 +1051,14 @@ impl LayaClassifier {
             );
         }
         if let Some(expected_fp) = &probe.model_fingerprint
-            && let Ok(actual_fp) = self.config.model_spec().portable_fingerprint()
-            && expected_fp != &actual_fp
+            && let spec = self.config.model_spec()
+            && spec.is_recorded_as(expected_fp).is_ok_and(|same| !same)
         {
             bail!(
                 "The probe for '{}' was fitted on weights/adapter fingerprint {}, which differs from the active model ({}). Refit the probe with `lemmata probe fit`.",
                 probe.question_id,
                 &expected_fp[..expected_fp.len().min(12)],
-                &actual_fp[..actual_fp.len().min(12)]
+                spec.display_model_id()
             );
         }
         let embedding = match embedding {

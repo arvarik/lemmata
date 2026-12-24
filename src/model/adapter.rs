@@ -318,6 +318,9 @@ pub struct TrainingManifest {
     /// How train.py sliced long text; inference slices the same way.
     #[serde(default)]
     pub chunking: Option<TrainedChunking>,
+    /// Every other field, such as `preprocessor`, so that `finetune merge` keeps it.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl TrainingManifest {

@@ -48,7 +48,7 @@ impl OodProfile {
                 self.name,
                 spec.display_model_id()
             );
-        } else if self.fingerprint != spec.portable_fingerprint()? {
+        } else if !spec.is_recorded_as(&self.fingerprint)? {
             bail!(
                 "OOD profile '{}' was fitted with {}, not {}: another model's energies are not comparable. Fit a profile for it with `lemmata ood fit`.",
                 self.name,

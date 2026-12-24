@@ -1,7 +1,7 @@
 #![allow(clippy::field_reassign_with_default, clippy::too_many_arguments)]
 
 use anyhow::{Context, Result, bail};
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use comfy_table::{Cell, Color, Table};
 use std::io::Write;
 use std::str::FromStr;
@@ -37,8 +37,20 @@ use lemmata::{
     resolve_data_source_filtered,
 };
 
+/// Whether `-c` was typed for this command. Its default gives way to the base an adapter names.
+fn checkpoint_given(mut args: &clap::ArgMatches) -> bool {
+    while let Some((_, command)) = args.subcommand() {
+        args = command;
+    }
+    args.try_contains_id("checkpoint").is_ok()
+        && args.value_source("checkpoint") == Some(clap::parser::ValueSource::CommandLine)
+}
+
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let args = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&args).unwrap_or_else(|e| e.exit());
+    lemmata::model::adapter::set_checkpoint_given(checkpoint_given(&args));
+    lemmata::model::adapter::set_allow_base_mismatch(cli.allow_base_mismatch);
     lemmata::model::native::set_backend(cli.backend);
     lemmata::model::native::set_device(cli.device);
     lemmata::model::native::set_batch_size(cli.gpu_batch as usize);
@@ -114,7 +126,6 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn handle_completions(args: CompletionsArgs) -> Result<()> {
-    use clap::CommandFactory;
     use clap_complete::generate;
 
     let mut cmd = Cli::command();
@@ -503,7 +514,7 @@ fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
         None => create_inline_question(&args.qtype, &args.instruction, &args.labels)?,
     };
 
-    let mut items = source.read_items()?;
+    let mut items = source.read_items_for(&questions)?;
     if let Some(limit) = args.limit {
         items.truncate(limit);
     }
@@ -764,7 +775,7 @@ fn handle_compare(args: CompareArgs) -> Result<()> {
         }
     }
     let items =
-        resolve_data_source(&args.data_dir, args.file.as_deref(), false, None)?.read_items()?;
+        resolve_data_source(&args.data_dir, args.file.as_deref(), false, None)?.read_items_for(&questions)?;
     if items.is_empty() {
         bail!("No data items found for Model Arena comparison.");
     }
@@ -834,7 +845,7 @@ fn handle_test(args: TestArgs) -> Result<()> {
         args.extensions.as_deref(),
         args.no_recursive,
     )?
-    .read_items()?;
+    .read_items_for(&questions)?;
 
     if items.is_empty() {
         eprintln!("⚠️  No labeled items found in data source.");
@@ -990,7 +1001,7 @@ fn handle_bench(args: BenchArgs) -> Result<()> {
         args.extensions.as_deref(),
         args.no_recursive,
     )?
-    .read_items()?;
+    .read_items_for(&questions)?;
 
     if items.is_empty() {
         eprintln!("⚠️  No items found to benchmark. Please supply items in data/ or via --file.");
@@ -1417,7 +1428,7 @@ fn handle_conformal(args: ConformalArgs) -> Result<()> {
     let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
     let questions = load_questions_or_inline(args.schema.as_deref(), "Classify department")?;
     let items =
-        resolve_data_source(&args.data_dir, args.file.as_deref(), false, None)?.read_items()?;
+        resolve_data_source(&args.data_dir, args.file.as_deref(), false, None)?.read_items_for(&questions)?;
 
     let (qid, question) = if let Some(target_qid) = &args.qid {
         questions
@@ -1666,7 +1677,7 @@ fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
     }
     let mut fit_record = None;
     if let Some(path) = &args.fit_weights {
-        let labelled = prepare_file_items(path, FileSource::new(path).read_items()?)?;
+        let labelled = prepare_file_items(path, FileSource::new(path).read_items_for(&questions)?)?;
         let members = engine.member_results(&labelled, &questions)?;
         let fit = engine.fit_weights(&labelled, &questions, &members)?;
         eprintln!(
@@ -1742,7 +1753,7 @@ fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
         args.stdin,
         args.text.as_deref(),
     )?
-    .read_items()?;
+    .read_items_for(&questions)?;
     if items.is_empty() {
         eprintln!("⚠️  No data items found for the ensemble.");
         return Ok(());
@@ -1857,7 +1868,7 @@ fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
     let questions = load_questions_from_file(&args.schema)?;
     let items = prepare_file_items(
         &args.val_data,
-        FileSource::new(&args.val_data).read_items()?,
+        FileSource::new(&args.val_data).read_items_for(&questions)?,
     )?;
     let mut config = config;
     config.probe = load_probe(args.probe.as_deref())?;
@@ -1974,7 +1985,8 @@ fn handle_defer(args: DeferArgs) -> Result<()> {
                     let policy: lemmata::engine::DeferPolicy =
                         serde_json::from_reader(std::fs::File::open(path)?)?;
                     let same_checkpoint = config.ensemble.is_none()
-                        && policy.checkpoint == config.checkpoint.repo_id();
+                        && (policy.checkpoint == config.checkpoint.repo_id()
+                            || config.model_spec().is_recorded_as(&policy.checkpoint)?);
                     if policy.checkpoint != name && !same_checkpoint {
                         eprintln!(
                             "⚠️  The policy was fitted for {}, not {name}. Its accuracy bound does not carry over.",
@@ -1996,7 +2008,7 @@ fn handle_defer(args: DeferArgs) -> Result<()> {
                 false,
                 run_args.text.as_deref(),
             )?
-            .read_items()?;
+            .read_items_for(&questions)?;
             if items.is_empty() {
                 bail!("No items found to route");
             }
@@ -2340,7 +2352,7 @@ fn handle_probe_fit(args: lemmata::cli::ProbeFitArgs) -> Result<()> {
     let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
     let questions = load_questions_from_file(&args.schema)?;
     let items = resolve_data_source(std::path::Path::new("data"), Some(&args.data), false, None)?
-        .read_items()?;
+        .read_items_for(&questions)?;
     let opts = lemmata::engine::ProbeFitOptions {
         strategy: probe_strategy(&spec, &args.chunk_strategy)?,
         teacher_weight: args.teacher_weight,
@@ -2515,13 +2527,13 @@ fn handle_ood(args: lemmata::cli::OodArgs) -> Result<()> {
                     questions.len()
                 ),
             };
+            let items =
+                resolve_data_source(std::path::Path::new("data"), Some(&a.file), false, None)?
+                    .read_items_for(&questions)?;
             let q = questions
                 .remove(&qid)
                 .ok_or_else(|| anyhow::anyhow!("Question '{qid}' is not in the schema"))?;
             let questions = std::collections::BTreeMap::from([(qid.clone(), q)]);
-            let items =
-                resolve_data_source(std::path::Path::new("data"), Some(&a.file), false, None)?
-                    .read_items()?;
             let name = a
                 .file
                 .file_stem()
@@ -2558,7 +2570,7 @@ fn handle_ood(args: lemmata::cli::OodArgs) -> Result<()> {
             let detector = OodDetector::new(profile)?;
             let items =
                 resolve_data_source(std::path::Path::new("data"), Some(&a.file), false, None)?
-                    .read_items()?;
+                    .read_items_for(&questions)?;
             let evals = detector.evaluate_batch(
                 &items,
                 &LayaClassifier::with_model_spec(&spec),
@@ -2612,7 +2624,7 @@ fn handle_calibrate(args: CalibrateArgs) -> Result<()> {
         .map_err(|e| anyhow::anyhow!(e))?;
     let questions = load_schema_or_default(args.schema.as_deref())?;
     let items =
-        resolve_data_source(&args.data_dir, args.val_data.as_deref(), false, None)?.read_items()?;
+        resolve_data_source(&args.data_dir, args.val_data.as_deref(), false, None)?.read_items_for(&questions)?;
 
     if items.is_empty() {
         bail!("No validation items found to calibrate. Check --val-data path or data directory.");
@@ -2738,7 +2750,7 @@ fn handle_report(args: ReportArgs) -> Result<()> {
         args.extensions.as_deref(),
         args.no_recursive,
     )?
-    .read_items()?;
+    .read_items_for(&questions)?;
     if items.is_empty() {
         eprintln!("⚠️  No data items found for the report.");
         return Ok(());
@@ -3351,16 +3363,30 @@ fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
             let all = l::read(&ledger)?;
             let spend = l::training_spend(&all);
             let records = l::board_rows(all, sort, pareto);
-            match format {
-                ExperimentFormat::Json => println!("{}", serde_json::to_string_pretty(&records)?),
-                ExperimentFormat::Md => print!("{}\n{spend}\n", l::board_markdown(&records)),
-                ExperimentFormat::Table => println!("{}\n{spend}", l::board_table(&records)),
-            }
-            if let Some(by) = slice_by {
-                let by = by
-                    .parse::<lemmata::engine::SliceBy>()
-                    .map_err(|e| anyhow::anyhow!(e))?;
-                climb::slice_champion(&plan, &by)?;
+            let slice_by = slice_by
+                .map(|by| by.parse::<lemmata::engine::SliceBy>())
+                .transpose()
+                .map_err(|e| anyhow::anyhow!(e))?;
+            match (format, slice_by) {
+                (ExperimentFormat::Json, None) => {
+                    println!("{}", serde_json::to_string_pretty(&records)?)
+                }
+                (ExperimentFormat::Json, Some(by)) => {
+                    let slices = climb::champion_slices(&plan, &by)?;
+                    let board = serde_json::json!({"runs": records, "champion_slices": slices});
+                    println!("{}", serde_json::to_string_pretty(&board)?);
+                }
+                (_, by) => {
+                    match format {
+                        ExperimentFormat::Md => {
+                            print!("{}\n{spend}\n", l::board_markdown(&records))
+                        }
+                        _ => println!("{}\n{spend}", l::board_table(&records)),
+                    }
+                    if let Some(by) = by {
+                        climb::slice_champion(&plan, &by)?;
+                    }
+                }
             }
         }
         C::Diff {
@@ -3398,11 +3424,13 @@ fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
             test,
             run,
             champion: _,
+            baseline,
             plan,
             force,
             format,
         } => {
-            let (report, rec) = climb::finalize(&plan, &test, run.as_deref(), force)?;
+            let (report, rec) =
+                climb::finalize(&plan, &test, run.as_deref(), baseline.as_deref(), force)?;
             match format {
                 ExperimentFormat::Json => {
                     println!("{}", PairedExperimentRunner::format_json(&report)?)
@@ -3713,6 +3741,8 @@ fn handle_experiment(args: ExperimentArgs) -> Result<()> {
         timing_iterations: args.iterations,
         allow_leakage: args.allow_leakage,
         top_regressions: 5,
+        min_promote_units: args.min_eval_units,
+        allow_calibration_only_promote: args.allow_calibration_only_promote,
     };
 
     let mut reports = Vec::with_capacity(resolved_candidates.len());

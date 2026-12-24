@@ -148,8 +148,9 @@ pub fn refresh(opts: &RefreshOptions) -> Result<RefreshReport> {
         true => Some(ProbeBundle::load(&bundle_path)?),
         false => None,
     };
-    let fingerprint = opts.spec.portable_fingerprint()?;
-    if let Some(c) = current.as_ref().filter(|c| c.fingerprint != fingerprint) {
+    if let Some(c) = &current
+        && !opts.spec.is_recorded_as(&c.fingerprint)?
+    {
         bail!(
             "{} holds probes for {}, not {}. Refresh this model into another --out.",
             bundle_path.display(),

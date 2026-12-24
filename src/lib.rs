@@ -13,7 +13,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
-use datasource::{DataItem, DataSource, DirectorySource, FileSource, MemorySource, StdinSource};
+use datasource::{DataItem, DataSource, DirectorySource, MemorySource, StdinSource};
 use model::{Question, QuestionType};
 
 /// Load question definitions from a JSON file.
@@ -96,20 +96,17 @@ pub fn resolve_data_source_filtered(
     extensions: Option<&str>,
     no_recursive: bool,
 ) -> Result<Box<dyn DataSource>> {
-    let source = raw_data_source(
-        data_dir,
-        file,
-        is_stdin,
-        inline_text,
-        extensions,
-        no_recursive,
-    )?;
-    Ok(Box::new(datasource::trajectory::Prepared(source)))
+    use datasource::trajectory::{Prepared, PreparedFile};
+    // Only a file can hold rows that `dataset split` has rewritten already.
+    if let (Some(file), None, false) = (file, inline_text, is_stdin) {
+        return Ok(Box::new(PreparedFile(file.to_path_buf())));
+    }
+    let source = raw_data_source(data_dir, is_stdin, inline_text, extensions, no_recursive)?;
+    Ok(Box::new(Prepared(source)))
 }
 
 fn raw_data_source(
     data_dir: &Path,
-    file: Option<&Path>,
     is_stdin: bool,
     inline_text: Option<&str>,
     extensions: Option<&str>,
@@ -122,10 +119,6 @@ fn raw_data_source(
 
     if is_stdin {
         return Ok(Box::new(StdinSource::new()));
-    }
-
-    if let Some(f) = file {
-        return Ok(Box::new(FileSource::new(f)));
     }
 
     // Default: ingest from data directory with optional filtering

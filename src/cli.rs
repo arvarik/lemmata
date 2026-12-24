@@ -75,6 +75,10 @@ pub struct Cli {
     #[arg(long, global = true, env = "LEMMATA_PREPROCESSOR")]
     pub preprocessor: Option<String>,
 
+    /// Load an adapter on a base it was not trained on, with a warning instead of an error
+    #[arg(long, global = true)]
+    pub allow_base_mismatch: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -2457,6 +2461,9 @@ pub enum ClimbCommands {
         /// Score the run with the best val accuracy (the default)
         #[arg(long)]
         champion: bool,
+        /// Run id to compare with instead of the best zero-shot run on val
+        #[arg(long)]
+        baseline: Option<String>,
         /// Plan whose splits and ledger to use
         #[arg(long, default_value = "climb.json")]
         plan: PathBuf,
@@ -2581,6 +2588,14 @@ pub struct ExperimentArgs {
     /// Override hard failure when train/val/cal leakage is detected in `test`
     #[arg(long)]
     pub allow_leakage: bool,
+
+    /// Fewest labelled test items (or leakage groups, when the split has them) a promotion can rest on
+    #[arg(long, default_value_t = crate::engine::paired_eval::MIN_PROMOTE_UNITS)]
+    pub min_eval_units: usize,
+
+    /// Promote a candidate whose NLL is lower but whose answers are no better
+    #[arg(long)]
+    pub allow_calibration_only_promote: bool,
 
     /// Exit with non-zero status if any candidate receives a `REGRESSED` verdict
     #[arg(long)]

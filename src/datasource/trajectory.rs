@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 
 use super::file::FileSource;
 use super::traits::{DataItem, DataSource, EvidenceUnit, state_to_text};
+use crate::model::Question;
 
 /// Default `--max-tool-chars`.
 pub const DEFAULT_MAX_TOOL_CHARS: usize = 2000;
@@ -266,6 +267,10 @@ impl DataSource for Prepared {
     fn read_items(&self) -> Result<Vec<DataItem>> {
         prepare_items(self.0.read_items()?)
     }
+
+    fn read_items_for(&self, questions: &BTreeMap<String, Question>) -> Result<Vec<DataItem>> {
+        prepare_items(self.0.read_items_for(questions)?)
+    }
 }
 
 /// A [`FileSource`] whose items go through [`prepare_file_items`].
@@ -278,6 +283,10 @@ impl DataSource for PreparedFile {
 
     fn read_items(&self) -> Result<Vec<DataItem>> {
         prepare_file_items(&self.0, FileSource::new(&self.0).read_items()?)
+    }
+
+    fn read_items_for(&self, questions: &BTreeMap<String, Question>) -> Result<Vec<DataItem>> {
+        prepare_file_items(&self.0, FileSource::new(&self.0).read_items_for(questions)?)
     }
 }
 

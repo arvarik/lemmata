@@ -244,18 +244,19 @@ impl ConsensusEngine {
                     .with_context(|| format!("Ensemble member {m} in {}", path.display()))
             })
             .collect::<Result<Vec<_>>>()?;
+        for ((member, was), spec) in file.members.iter().zip(&file.member_ids).zip(&specs) {
+            if !spec.is_recorded_as(was)? {
+                bail!(
+                    "Ensemble member {member} changed since {} was written: it was {was} and is now {}. Fit the ensemble again with `lemmata ensemble --export-ensemble`.",
+                    path.display(),
+                    spec.display_model_id()
+                );
+            }
+        }
         let mut engine = Self::new(specs)
             .with_weights(file.weights)?
             .with_threshold(file.disagreement_threshold);
         engine.fit = file.fit;
-        for ((member, was), now) in file.members.iter().zip(&file.member_ids).zip(&engine.names) {
-            if was != now {
-                bail!(
-                    "Ensemble member {member} changed since {} was written: it was {was} and is now {now}. Fit the ensemble again with `lemmata ensemble --export-ensemble`.",
-                    path.display()
-                );
-            }
-        }
         Ok(engine)
     }
 

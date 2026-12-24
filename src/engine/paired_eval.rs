@@ -388,11 +388,9 @@ pub fn verify_experiment_provenance_with_base_dir(
             let mut non_test_items = Vec::new();
             for forbidden in ["train", "val", "cal"] {
                 let fp = split_dir.join(format!("{forbidden}.jsonl"));
-                if fp.exists()
-                    && test_path.is_none_or(|tp| tp != fp)
-                    && let Ok(its) = crate::engine::dataset::read_dataset_items(&fp, questions)
-                {
-                    non_test_items.extend(its);
+                if fp.exists() && test_path.is_none_or(|tp| tp != fp) {
+                    non_test_items
+                        .extend(crate::engine::dataset::read_dataset_items(&fp, questions)?);
                 }
             }
             if !non_test_items.is_empty() {
@@ -419,8 +417,7 @@ pub fn verify_experiment_provenance_with_base_dir(
     // Check candidate `training_manifest.json` + `trained_inputs.sha256.bin`
     if let Some(art_dir) = candidate_artifact_dir {
         if let Some(e) = crate::finetune::transform_mismatch(art_dir) {
-            report.leakage_detected = true;
-            hard_errors.push(e);
+            bail!("{e}");
         }
         let tm_path = art_dir.join("training_manifest.json");
         if tm_path.exists() {

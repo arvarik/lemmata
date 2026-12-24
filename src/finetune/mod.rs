@@ -13,7 +13,10 @@ use comfy_table::{Cell, Color, Table};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::datasource::trajectory::{PreprocessorRecord, item_transform, prepare_items};
+use crate::datasource::trajectory::{
+    PreprocessorRecord, describe, held_rewrite, item_transform, prepare_file_items,
+    raw_input_transform,
+};
 use crate::datasource::{DataItem, DataSource, FileSource};
 use crate::engine::compute_schema_hash;
 use crate::engine::metrics::resolve_ground_truth_for_question;
@@ -557,8 +560,8 @@ fn compute_state_merkle(items: &[DataItem]) -> String {
 
 /// A split's rows. A malformed `.jsonl` line is an error here: the reader only warns and skips it,
 /// and the bundle would train or validate on fewer rows than the file has.
-fn read_split(path: &Path) -> Result<Vec<DataItem>> {
-    let items = FileSource::new(path).read_items()?;
+fn read_split(path: &Path, questions: &BTreeMap<String, Question>) -> Result<Vec<DataItem>> {
+    let items = FileSource::new(path).read_items_for(questions)?;
     let jsonl = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
@@ -1105,16 +1108,6 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         let ds_manifest = std::fs::read_to_string(sdir.join("dataset_manifest.json"))
             .ok()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-        if let Some(cmd) = ds_manifest
-            .as_ref()
-            .and_then(|v| v.pointer("/preprocessor/command")?.as_str())
-            && item_transform().preprocessor.is_some()
-        {
-            bail!(
-                "{} was split with --preprocessor `{cmd}`, so its files already hold its output: drop --preprocessor here, or split the raw data without it",
-                sdir.display()
-            );
-        }
         let ds_manifest_id = ds_manifest.and_then(|v| {
             v.get("split_id")
                 .and_then(|x| x.as_str())
@@ -1158,9 +1151,21 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         );
     }
 
-    let train_items = read_split(&train_src)?;
-    let val_items = read_split(&val_src)?;
-    let cal_items = cal_src.as_deref().map(read_split).transpose()?;
+    // Every file of a split holds the same rewrite, so one warning is enough.
+    if item_transform().preprocessor.is_none()
+        && let Some(held) = held_rewrite(&train_src)?
+    {
+        warnings.push(format!(
+            "{} was split with {}. Pass the flags of the split here too: the rows are read as they are, and the model's manifest then names the rewrite that its inputs need",
+            train_src.display(),
+            describe(Some(&held))
+        ));
+    }
+
+    let read = |path: &Path| read_split(path, &questions);
+    let train_items = read(&train_src)?;
+    let val_items = read(&val_src)?;
+    let cal_items = cal_src.as_deref().map(read).transpose()?;
 
     if train_items.is_empty() {
         bail!("Training split {} is empty", train_src.display());
@@ -1229,9 +1234,12 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
     };
     let mut teacher = teacher_rows(&train_items);
     let transformed = item_transform().is_active();
-    let train_items = prepare_items(train_items)?;
-    let val_items = prepare_items(val_items)?;
-    let cal_items = cal_items.map(prepare_items).transpose()?;
+    let train_items = prepare_file_items(&train_src, train_items)?;
+    let val_items = prepare_file_items(&val_src, val_items)?;
+    let cal_items = match &cal_src {
+        Some(path) => cal_items.map(|c| prepare_file_items(path, c)).transpose()?,
+        None => None,
+    };
     if transformed {
         filter.extend_from(&filter_of([
             Some(&train_items),
@@ -1280,11 +1288,11 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
             }
             Ok(())
         };
-        let test_items = FileSource::new(ts).read_items()?;
+        let test_items = FileSource::new(ts).read_items_for(&questions)?;
         refuse_teacher_rows(ts, &test_items)?;
         check(&test_items)?;
         if transformed {
-            check(&prepare_items(test_items)?)?;
+            check(&prepare_file_items(ts, test_items)?)?;
         }
         Some(sha256_file(ts)?)
     } else {
@@ -1428,7 +1436,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         canonical_json_string(&method)?,
         canonical_json_string(&hyperparameters)?,
         canonical_json_string(&chunking)?,
-        canonical_json_string(&item_transform().record())?,
+        canonical_json_string(&raw_input_transform().record())?,
     );
     if direct {
         id_seed.push_str("|direct_classifier");
@@ -1473,7 +1481,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         method,
         hyperparameters,
         chunking,
-        preprocessor: item_transform().record(),
+        preprocessor: raw_input_transform().record(),
     };
 
     std::fs::write(
@@ -1779,8 +1787,12 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
             bail!("Test file does not exist: {}", test_path.display());
         }
         let test_sha = sha256_file(test_path)?;
-        // train.py hashed the served text, so hash the test rows the same way.
-        let test_items = prepare_items(FileSource::new(test_path).read_items()?)?;
+        // train.py hashed the served text, so hash the test rows the same way. The ids of the
+        // questions it was trained on tell their label columns from the inputs.
+        let trained = &manifest.schema.questions;
+        let questions = trained.keys().map(|id| (id.clone(), Question::new_noul("")));
+        let rows = FileSource::new(test_path).read_items_for(&questions.collect())?;
+        let test_items = prepare_file_items(test_path, rows)?;
         let test_merkle = compute_state_merkle(&test_items);
         let dp = &manifest.dataset_provenance;
         let mut split_collision = false;
@@ -1872,7 +1884,7 @@ pub fn transform_mismatch(artifact_dir: &Path) -> Option<String> {
     let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let trained: Option<PreprocessorRecord> =
         serde_json::from_value(manifest.get("preprocessor")?.clone()).ok()?;
-    let serving = item_transform().record();
+    let serving = raw_input_transform().record();
     let show = |r: &Option<PreprocessorRecord>| serde_json::to_string(r).unwrap_or_default();
     (trained != serving).then(|| {
         format!(
@@ -1897,14 +1909,15 @@ pub fn guard_eval_against_training_leakage(
         return Ok(None);
     }
 
-    let mut report = verify_artifact(&VerifyArtifactOptions {
+    let opts = VerifyArtifactOptions {
         artifact_dir: active_dir.clone(),
         split_dir: None,
         test_file: test_file.map(Path::to_path_buf),
         schema_path: None,
         // A whole model's own weights are not the base it was trained on.
         base_dir: spec.adapter_dir.is_some().then(|| spec.base_weights_dir()),
-    })?;
+    };
+    let mut report = verify_artifact(&opts)?;
 
     let cur_schema_sha = compute_schema_hash(questions);
     if let Some(manifest) = TrainingManifest::load_opt(&active_dir)
@@ -1950,6 +1963,21 @@ pub fn guard_eval_against_training_leakage(
             active_dir.display(),
             report.errors.join("\n  - ")
         );
+    }
+    if !report.valid {
+        // --allow-leakage excuses the overlap with the evaluation items and nothing else. An error
+        // that is left without a test file is one of the artifact itself.
+        let artifact = verify_artifact(&VerifyArtifactOptions {
+            test_file: None,
+            ..opts
+        })?;
+        if !artifact.valid {
+            bail!(
+                "Refusing to evaluate invalid fine-tuned artifact '{}' (--allow-leakage covers only the overlap with training data):\n  - {}",
+                active_dir.display(),
+                artifact.errors.join("\n  - ")
+            );
+        }
     }
     Ok(Some(report))
 }
