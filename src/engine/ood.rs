@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::datasource::DataItem;
 use crate::engine::attest::GuardAction;
-use crate::engine::cache::replace_file;
+use crate::engine::cache::write_output;
 use crate::engine::classifier::LayaClassifier;
 use crate::engine::dataset::DeterministicRng;
 use crate::engine::metrics::{
@@ -263,10 +263,10 @@ impl OodProfile {
         Ok(())
     }
 
-    /// Replace the file `path` by this profile, on one line: the covariance alone can hold 256
+    /// Write this profile to the file `path`, on one line: the covariance alone can hold 256
     /// rows of 1024 numbers.
     pub fn save(&self, path: &Path) -> Result<()> {
-        replace_file(path, |out| Ok(serde_json::to_writer(out, self)?))
+        write_output(path, serde_json::to_vec(self)?)
     }
 }
 

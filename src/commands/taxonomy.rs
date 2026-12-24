@@ -8,7 +8,7 @@ use lemmata::engine::{ClassifierConfig, DecisionCache, HierarchicalRouter, LayaC
 use lemmata::model::{HierarchicalSchema, ModelSpec};
 use lemmata::resolve_data_source;
 
-use super::{parse_checkpoint, resolve_model_spec};
+use super::{parse_checkpoint, resolve_model_spec, write_output};
 
 fn run_taxonomy_classification(
     schema_path: &std::path::Path,
@@ -63,7 +63,7 @@ fn run_taxonomy_classification(
     };
 
     if let Some(out_path) = output {
-        std::fs::write(out_path, rendered)?;
+        write_output(out_path, rendered)?;
         println!(
             "💾 Successfully wrote {} hierarchical decision(s) to {}",
             results.len(),

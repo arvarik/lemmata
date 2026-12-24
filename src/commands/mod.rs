@@ -28,6 +28,7 @@ use std::io::Write;
 use std::str::FromStr;
 
 use lemmata::datasource::DataItem;
+use lemmata::engine::cache::write_output;
 use lemmata::engine::ledger::LedgerRecord;
 use lemmata::engine::{ClassifierConfig, ConsensusEngine};
 use lemmata::model::{Checkpoint, ModelSpec};
@@ -174,8 +175,7 @@ fn ensure_parent_dir(path: &std::path::Path) -> Result<()> {
 
 fn write_json_file<T: serde::Serialize>(path: &std::path::Path, value: &T) -> Result<()> {
     ensure_parent_dir(path)?;
-    serde_json::to_writer_pretty(std::fs::File::create(path)?, value)?;
-    Ok(())
+    write_output(path, serde_json::to_vec_pretty(value)?)
 }
 
 fn open_output_writer(output: Option<&std::path::Path>) -> Result<Box<dyn Write>> {

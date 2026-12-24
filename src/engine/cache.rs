@@ -160,6 +160,15 @@ pub(crate) fn replace_file(
         .with_context(|| format!("Failed to write {}", path.display()))
 }
 
+/// Write a file that the user names as an output. A missing or a normal file is replaced in one step.
+/// Anything else is written to: `/dev/stdout`, a pipe, or the file behind a link, which stays a link.
+pub fn write_output(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
+    if std::fs::symlink_metadata(path).map_or(true, |m| m.is_file()) {
+        return replace_file(path, |out| Ok(out.write_all(bytes.as_ref())?));
+    }
+    std::fs::write(path, bytes).with_context(|| format!("Failed to write {}", path.display()))
+}
+
 /// The decisions saved in `path`, none without the file. A cache only saves time, so one that does
 /// not parse warns instead of failing the run, and the next save replaces it.
 fn read_entries(path: &Path) -> Result<HashMap<String, DecisionResult>> {

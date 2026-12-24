@@ -6,7 +6,7 @@ use comfy_table::Table;
 use lemmata::engine::{LayaClassifier, OodDetector};
 use lemmata::{load_questions_from_file, resolve_data_source};
 
-use super::{ensure_parent_dir, resolve_model_spec};
+use super::{ensure_parent_dir, resolve_model_spec, write_output};
 
 pub fn handle_ood(args: lemmata::cli::OodArgs) -> Result<()> {
     match args.action {
@@ -60,7 +60,7 @@ pub fn handle_ood(args: lemmata::cli::OodArgs) -> Result<()> {
                     .iter()
                     .map(|e| serde_json::to_string(e).map(|l| l + "\n"))
                     .collect::<Result<_, _>>()?;
-                std::fs::write(path, lines)?;
+                write_output(path, lines)?;
             }
             if a.format == "json" {
                 let out = serde_json::json!({"items": evals, "ood_count": ood_count});

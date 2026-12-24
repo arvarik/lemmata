@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 
 use lemmata::cli::{EvalArgs, ReportFormat};
 use lemmata::engine::eval::Metrics;
@@ -14,7 +14,7 @@ use lemmata::resolve_data_source_filtered;
 
 use super::{
     apply_calibrated_config, chunk_strategy_arg, ensure_parent_dir, guard_leakage, load_probe,
-    load_questions_or_inline, log_status, model_name, scoring_model, write_json_file,
+    load_questions_or_inline, log_status, model_name, scoring_model, write_json_file, write_output,
 };
 
 /// Fail when the file of an output flag is one that the command reads, also by another path or
@@ -209,8 +209,7 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
     }
     for (path, text) in files {
         ensure_parent_dir(path)?;
-        std::fs::write(path, text)
-            .with_context(|| format!("Failed to write {}", path.display()))?;
+        write_output(path, text)?;
         log_status(quiet, format!("💾 Report written to: {}", path.display()));
     }
     print!("{}", text(format)?);

@@ -9,7 +9,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -20,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::datasource::DataItem;
 use crate::engine::ConsensusEngine;
-use crate::engine::cache::{compute_schema_hash, replace_file};
+use crate::engine::cache::{compute_schema_hash, write_output};
 use crate::engine::calibrate::{
     MAX_TEMPERATURE, MIN_TEMPERATURE, ValidationSample, compute_bucket_metrics,
     golden_section_search, softmax,
@@ -1863,7 +1862,7 @@ impl PairedExperimentRunner {
             (_, [report]) => Self::format_json(report)?,
             _ => serde_json::to_string_pretty(reports)?,
         };
-        replace_file(path, |out| Ok(out.write_all(content.as_bytes())?))
+        write_output(path, content)
     }
 }
 

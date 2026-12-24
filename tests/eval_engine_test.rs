@@ -1105,14 +1105,18 @@ fn lemmata(command: &str, args: &[&str]) -> (bool, Value, String) {
     run(&[&[command], &BENCHMARK[..], args].concat())
 }
 
-/// Runs `lemmata` on the mock with `args`: whether it succeeded, the JSON of its output, and its
-/// error text.
-fn run(args: &[&str]) -> (bool, Value, String) {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_lemmata"))
+/// Runs `lemmata` on the mock with `args`.
+fn output(args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_lemmata"))
         .args(["--backend", "mock"])
         .args(args)
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+/// [`output`]: whether it succeeded, the JSON of its output, and its error text.
+fn run(args: &[&str]) -> (bool, Value, String) {
+    let out = output(args);
     let json = serde_json::from_slice(&out.stdout).unwrap_or_default();
     let errors = String::from_utf8_lossy(&out.stderr).into_owned();
     (out.status.success(), json, errors)
@@ -1238,6 +1242,35 @@ fn an_output_does_not_replace_an_input() {
         assert!(!ok && errors.contains(&refused), "{refused}: {errors}");
     }
     assert_eq!(read(), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A link stays a link, and the file behind it gets the output. `/dev/stdout` is a pipe here.
+#[cfg(unix)]
+#[test]
+fn an_output_can_be_a_link_or_a_pipe() {
+    let dir = temp_dir("linked");
+    let path = |name: &str| dir.join(name).display().to_string();
+    let (file, link) = (path("report-1"), path("latest"));
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let eval = [&["eval"], &BENCHMARK[..]].concat();
+    let paired = "compare --paired -k multilingual --bootstrap-samples 50 --permutations 50";
+    let paired: Vec<&str> = paired.split(' ').chain(BENCHMARK).collect();
+    for (command, flag, text) in [
+        (&eval, "--output", "\"macro_f1\""),
+        (&eval, "--html-out", "<html"),
+        (&eval, "--predictions-out", "\"schema_sha256\""),
+        (&eval, "--save-baseline", "\"macro_f1\""),
+        (&paired, "--output", "\"candidates_compared\""),
+    ] {
+        std::fs::write(&file, "the last run").unwrap();
+        let (ok, _, errors) = run(&[&command[..], &[flag, &link]].concat());
+        assert!(ok && Path::new(&link).is_symlink(), "{flag}: {errors}");
+        assert!(std::fs::read_to_string(&file).unwrap().contains(text));
+        let out = output(&[&command[..], &[flag, "/dev/stdout"]].concat());
+        let printed = String::from_utf8_lossy(&out.stdout);
+        assert!(printed.contains(text) && out.status.success(), "{out:?}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
