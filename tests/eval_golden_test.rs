@@ -33,19 +33,18 @@
 //! | Brier, label set | mean over the labels of `(p - y)^2`, 0 to 1 | `test`, `report`: left out |
 //! | AURC | mean risk over all coverages, by the largest option probability, overall and per question. Equal confidences share their average rank | `report`, `experiment`: equal confidences keep the input order, and the confidence is the probability of the answer, which is not the largest for some Scores or with cost weights. `report` per question: the blended `confidence` |
 //! | Score soft accuracy | `1 - min(abs(score - y) / max(levels - 1, 1), 1)` | `test`, `report`: divides by 5 for every rubric |
-//! | Label set is right | the selected set equals the true set | `defer`: a true list is always wrong. `teacher_audit`: so is one of two or more labels, because the teacher may give only one. `experiment`: ignores a true label that is no option. One true label as text: `report`, `defer` accept any set that has it, and `test`, `probe_refresh` compare only the first selected label |
+//! | Label set is right | the selected set equals the true set | `teacher_audit`: two or more true labels are always wrong, because the teacher may give only one. `experiment`: ignores a true label that is no option. One true label as text: `report`, `defer` accept any set that has it, and `test`, `probe_refresh` compare only the first selected label |
 //!
 //! These have no agreed definition yet, and the loops disagree:
 //!
-//! - Text for a Noul label: `test`, `report`, `calibrate`, `probe_refresh` read true, yes, t, 1,
-//!   false, no, f, 0, and any number. `experiment` reads only true, false, 1, 0, and integers.
-//!   `defer` takes every text but true and 1 for false, and no float is right. `teacher_audit`
-//!   refuses t, f, 1, and 0 as text. `conformal` matches only true and false.
-//! - A label that a loop cannot read: `test` and `report` count it as false or level 0. `defer`,
-//!   and the kappa and McNemar of `compare`, count it as wrong. `conformal` counts it as not
-//!   covered. The weights fit of `ensemble` counts it as probability 0. The others leave it out,
-//!   but `calibrate` takes a Score label of 2.0 or "high" for level 0.
-//! - Spaces around a Choice label: only `experiment` and `teacher_audit` ignore them.
+//! - A label that is no option of a Choice question: `test`, `report`, `compare`, `defer`, and
+//!   `probe_refresh` count the answer as wrong, and `conformal` as not covered. The others leave
+//!   the label out.
+//! - A Score label above the last level: `calibrate` takes it for the last level, and so does
+//!   `experiment` for NLL and Brier. `teacher_audit` leaves it out. For the others the answer is
+//!   wrong or not covered.
+//! - A label with spaces around it: `probe_refresh` calls the answer wrong. The command itself
+//!   trims the labels when it reads them.
 //! - A right Score: `abs(score - y) < 0.5`, but the most likely level for `calibrate`.
 //! - Brier of a Score: `experiment` and `calibrate` include it. `test` and `report` leave it out.
 //! - ECE: `experiment` leaves out Scores and label sets when there is another decision. `test` and
@@ -72,7 +71,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use anyhow::Result;
 use lemmata::benchmark::BenchmarkRunner;
-use lemmata::datasource::{DataItem, FileSource};
+use lemmata::datasource::{DataItem, DataSource, FileSource};
 use lemmata::engine::cascade::{CascadeConfig, CascadeRouter, DeferFit};
 use lemmata::engine::consensus::{ConsensusEngine, MemberResults};
 use lemmata::engine::ledger::{LedgerMetrics, LedgerRecord, Rates, content_id};
@@ -144,10 +143,11 @@ impl Case {
             })
             .collect();
         let rows = data["items"].as_array().unwrap();
-        let items: Vec<DataItem> = rows
-            .iter()
-            .map(|r| FileSource::json_value_to_item(String::new(), r.clone(), "cases.json"))
-            .collect();
+        // Read as the commands read a file: the schema says which fields are labels.
+        std::fs::create_dir_all(TMP).unwrap();
+        let path = format!("{TMP}/{name}.json");
+        std::fs::write(&path, data["items"].to_string()).unwrap();
+        let items = FileSource::new(path).read_items_for(&questions).unwrap();
         let specs: Vec<ModelSpec> = families
             .iter()
             .map(|&family| ModelSpec {
@@ -296,6 +296,8 @@ fn experiment(c: &Case) -> Result<Value> {
         slice_by: Some(SliceBy::AutoPrefix),
         warmup_runs: 0,
         top_regressions: 2,
+        // Some cases have fewer labelled items than this, and some have more.
+        min_promote_units: 10,
         ..PairedExperimentConfig::default()
     };
     let (base, candidate) = (c.classifier(0), c.classifier(1));
@@ -371,7 +373,8 @@ fn ensemble(c: &Case) -> Result<Value> {
     let pool = engine.pool(&c.items, &c.questions, &c.decisions);
     let pool = pool.into_iter().map(|item| {
         let questions = item.questions.into_iter().map(|(qid, q)| {
-            let votes: Vec<_> = q.checkpoint_votes.into_values().collect();
+            let votes = engine.member_names().iter();
+            let votes: Vec<_> = votes.map(|m| q.checkpoint_votes.get(m)).collect();
             let answer = json!([
                 q.consensus_prediction,
                 q.consensus_confidence,
@@ -476,6 +479,7 @@ fn teacher_audit(c: &Case) -> Result<Value> {
         round: 1,
         output: file("out.jsonl"),
         audit_cache_dir: file("cache"),
+        retry_errors: false,
     })?;
     Ok(json!({ "audit": summary.audit }))
 }
@@ -705,13 +709,14 @@ fn mock_numbers_match_the_golden() {
     // `experiment` computes the probabilities again from the logits, so the order of equal ones
     // (and with it the AURC) depends on the last digit of the platform's `exp`.
     let mut golden = run(&cases, &["experiment/ties"]);
-    // Rounding picks the best weights among equal members.
-    golden["ensemble/ties"]["fit_weights"]["weights"].take();
     // When a digest changes, the decisions changed, and the loops above may only follow them.
     for c in &cases {
         let digests = c.decisions.iter().map(|d| {
-            let id = content_id("decisions", &stable(json!(d)));
-            json!(id)
+            let answers: Map<_, _> = d
+                .iter()
+                .map(|(id, r)| (id.clone(), json!(r.answers)))
+                .collect();
+            json!(content_id("decisions", &stable(Value::Object(answers))))
         });
         golden.insert(format!("decisions/{}", c.name), digests.collect());
     }
