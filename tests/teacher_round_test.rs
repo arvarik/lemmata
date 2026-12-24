@@ -42,10 +42,16 @@ fn ready() -> bool {
 }
 
 fn lemmata(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_lemmata"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lemmata"));
+    // On the CPU, unless LEMMATA_TEST_DEVICE names another device.
+    match std::env::var("LEMMATA_TEST_DEVICE") {
+        Ok(device) => command.env("LEMMATA_DEVICE", device),
+        Err(_) => command
+            .env("LEMMATA_DEVICE", "cpu")
+            .env("CUDA_VISIBLE_DEVICES", ""),
+    };
+    command
         .current_dir(dir)
-        .env("LEMMATA_DEVICE", "cpu")
-        .env("CUDA_VISIBLE_DEVICES", "")
         .env("LEMMATA_CACHE_DIR", dir.join("cache"))
         .env("UV_OFFLINE", "1")
         .env_remove("LEMMATA_BACKEND")

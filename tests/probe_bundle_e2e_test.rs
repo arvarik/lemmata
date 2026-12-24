@@ -299,8 +299,10 @@ fn refresh_refuses_teacher_rows_in_val_or_cal() {
 }
 
 fn lemmata(args: &[&str]) -> std::process::Output {
+    // On the CPU, unless LEMMATA_TEST_DEVICE names another device.
+    let device = std::env::var("LEMMATA_TEST_DEVICE").unwrap_or_else(|_| "cpu".into());
     Command::new(env!("CARGO_BIN_EXE_lemmata"))
-        .env("LEMMATA_DEVICE", "cpu")
+        .env("LEMMATA_DEVICE", device)
         .env_remove("LEMMATA_BACKEND")
         .env_remove("LEMMATA_TRAJECTORY_FORMAT")
         .env_remove("LEMMATA_PREPROCESSOR")
