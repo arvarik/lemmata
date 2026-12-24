@@ -241,6 +241,11 @@ fn an_adapter_loads_only_on_the_base_it_was_trained_on() {
     trained_on(ENGLISH);
     let err = ModelSpec::resolve("typed-decisions", Some(&adapter)).unwrap_err();
     assert!(err.to_string().contains("pass -c english"), "{err:#}");
+
+    // A damaged manifest names no base. It turned the check off.
+    std::fs::write(adapter.join("training_manifest.json"), "{\"run_id\": ").unwrap();
+    let err = ModelSpec::resolve("typed-decisions", Some(&adapter)).unwrap_err();
+    assert!(err.to_string().contains("damaged"), "{err:#}");
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -434,6 +439,10 @@ fn prepare_writes_the_rows_lemmata_read() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
+    // `trained_inputs.sha256.bin` says that a fine-tune owns the models beside it. After a dry run
+    // that wrote it, training deleted the user's own model there.
+    let dry_run = tmp.join("run/artifacts/dry_run_inputs.sha256.bin");
+    assert!(dry_run.exists() && !dry_run.with_file_name("trained_inputs.sha256.bin").exists());
     let bundle: Value = serde_json::from_str(&read("bundle_manifest.json")).unwrap();
     let split = &bundle["splits"]["train"];
     assert_eq!(split["rows"], 2);
@@ -445,6 +454,67 @@ fn prepare_writes_the_rows_lemmata_read() {
     std::fs::write(tmp.join("train.jsonl"), cut).unwrap();
     let err = prepare_bundle(&opts).unwrap_err();
     assert!(err.to_string().contains("train.jsonl"), "{err:#}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// 1.6: the bundle kept the labels as they were in the file, and train.py has its own rules: 0.8 was
+// a yes, "y" was nothing, and so was a label without a name beside a second question.
+#[test]
+fn prepare_writes_the_labels_that_the_metrics_read() {
+    let tmp = super::tmp("labels");
+    tiny_laya(&tmp.join("base"), 0);
+    let schema = json!({
+        "tier": {"type": "choice", "instructions": "w5", "criteria": ["0", "1", "gold"]},
+        "vip": {"type": "noul", "instructions": "w6"},
+    });
+    write_json(tmp.join("schema.json"), &schema);
+    let (given, want): (Vec<Value>, Vec<Value>) = [
+        (
+            json!({"tier": 0, "vip": "y"}),
+            json!({"tier": "0", "vip": true}),
+        ),
+        (
+            json!({"tier": 1, "vip": 0.0}),
+            json!({"tier": "1", "vip": false}),
+        ),
+        (
+            json!({"tier": ["1"], "vip": "F"}),
+            json!({"tier": "1", "vip": false}),
+        ),
+        (json!({"tier": "0", "vip": 0.8}), json!({"tier": "0"})),
+        (json!("gold"), json!({"tier": "gold"})),
+        (json!({"tier": ["0", "1"], "vip": 1}), json!({"vip": true})),
+    ]
+    .into_iter()
+    .unzip();
+    let rows = |name: &str| -> String {
+        let row = |(i, l): (usize, &Value)| json!({"id": format!("{name}{i}"), "text": format!("{name} w{i}"), "label": l});
+        given
+            .iter()
+            .enumerate()
+            .map(|r| format!("{}\n", row(r)))
+            .collect()
+    };
+    for name in ["train", "val"] {
+        std::fs::write(tmp.join(format!("{name}.jsonl")), rows(name)).unwrap();
+    }
+    let report = prepare_bundle(&prepare_options(&tmp)).unwrap();
+    for name in ["train", "val"] {
+        let path = report.bundle_dir.join(format!("data/{name}.jsonl"));
+        let read: Vec<Value> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["ground_truth"].clone())
+            .collect();
+        assert_eq!(read, want, "{name}");
+        let told = format!("{name}.jsonl: left out 2 label(s)");
+        let warned = report.warnings.iter().find(|w| w.contains(&told));
+        assert!(
+            warned.is_some_and(|w| w.contains("0.8 for 'vip'")),
+            "{:?}",
+            report.warnings
+        );
+    }
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -618,6 +688,23 @@ fn the_fingerprint_covers_the_training_manifest() {
         assert!(spec.is_recorded_as(recorded).unwrap(), "{recorded}");
     }
     assert!(!spec.is_recorded_as(&"0".repeat(64)).unwrap());
+
+    // `calibrate --persist-to-model` replaces the profile that training fitted. A probe reads
+    // embeddings, and stays valid. A policy weighs calibrated probabilities, and does not.
+    let [old, new] = ["a", "b"].map(|digit| {
+        let mut calibrated = manifest("lora", ENGLISH);
+        calibrated["artifacts"]["calibration_sha256"] = json!(digit.repeat(64));
+        write_json(tmp.join("training_manifest.json"), &calibrated);
+        (
+            spec.portable_fingerprint().unwrap(),
+            spec.display_model_id(),
+        )
+    });
+    assert_eq!(old.0, new.0);
+    assert_ne!(old.1, new.1);
+    assert!(spec.is_recorded_as(&old.0).unwrap());
+    assert!(!spec.is_recorded_as(&old.1).unwrap());
+
     let mut retrained = manifest("lora", ENGLISH);
     retrained["results"] = json!({"best_step": 9});
     write_json(tmp.join("training_manifest.json"), &retrained);

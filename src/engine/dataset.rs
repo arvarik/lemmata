@@ -311,6 +311,20 @@ impl LeakageOverlapReport {
     }
 }
 
+/// The texts by which a leakage check knows `item`: the one the model reads, and for a row with
+/// several fields also the one with sorted keys. lemmata 0.1.5 sorted the keys of the files it
+/// split, so a row and its raw copy can differ in nothing but their order.
+pub fn leakage_texts(item: &DataItem) -> Vec<String> {
+    let text = item.state_text().into_owned();
+    let sorted = crate::finetune::canonical_sorted_json_value(&item.state);
+    let sorted = crate::datasource::traits::state_to_text(&sorted).into_owned();
+    if sorted == text {
+        vec![text]
+    } else {
+        vec![text, sorted]
+    }
+}
+
 /// Compact sorted `u64` SHA-256 prefix set for `<1 ms` row-level train/val/cal vs test
 /// leakage detection (`trained_inputs.sha256.bin`).
 ///
@@ -327,8 +341,7 @@ impl TrainedInputsFilter {
     pub fn from_items(items: &[DataItem]) -> Self {
         let mut exact = Vec::with_capacity(items.len());
         let mut norm = Vec::with_capacity(items.len());
-        for item in items {
-            let raw = item.state_text();
+        for raw in items.iter().flat_map(leakage_texts) {
             exact.push(sha256_u64_prefix(raw.as_bytes()));
             let n = normalize_state_for_leakage(&raw);
             if !n.is_empty() {
@@ -440,18 +453,21 @@ impl TrainedInputsFilter {
     pub fn check_overlap(&self, test_items: &[DataItem]) -> LeakageOverlapReport {
         let mut report = LeakageOverlapReport::default();
         for item in test_items {
-            let raw = item.state_text();
-            let exact_h = sha256_u64_prefix(raw.as_bytes());
-            if self.exact_prefixes.binary_search(&exact_h).is_ok() {
+            let texts = leakage_texts(item);
+            let known = |set: &[u64], text: &str| {
+                set.binary_search(&sha256_u64_prefix(text.as_bytes()))
+                    .is_ok()
+            };
+            if texts.iter().any(|t| known(&self.exact_prefixes, t)) {
                 report.exact_overlap_ids.push(item.id.clone());
                 continue;
             }
-            let norm = normalize_state_for_leakage(&raw);
-            if !norm.is_empty() {
-                let norm_h = sha256_u64_prefix(norm.as_bytes());
-                if self.normalized_prefixes.binary_search(&norm_h).is_ok() {
-                    report.normalized_overlap_ids.push(item.id.clone());
-                }
+            let normalized = texts.iter().map(|t| normalize_state_for_leakage(t));
+            if normalized
+                .filter(|n| !n.is_empty())
+                .any(|n| known(&self.normalized_prefixes, &n))
+            {
+                report.normalized_overlap_ids.push(item.id.clone());
             }
         }
         report
@@ -1547,6 +1563,26 @@ fn lookup_nested<'a>(
     Some(cur)
 }
 
+/// Takes the nested column `a.b` out of `map`, or a label in it would stay in the model's text. A
+/// plain column is left out by its name.
+fn remove_nested(map: &mut serde_json::Map<String, serde_json::Value>, col_spec: &str) {
+    if map.contains_key(col_spec) {
+        return;
+    }
+    let Some((head, rest)) = col_spec.split_once('.') else {
+        return;
+    };
+    let Some(serde_json::Value::Object(inner)) = map.get_mut(head) else {
+        return;
+    };
+    if inner.shift_remove(rest).is_none() {
+        remove_nested(inner, rest);
+    }
+    if inner.is_empty() {
+        map.shift_remove(head);
+    }
+}
+
 fn return_nested_step<'a>(
     map: &'a serde_json::Map<String, serde_json::Value>,
     col_spec: &str,
@@ -1873,6 +1909,10 @@ fn canonicalize_record(
         }
     }
 
+    for src_col in config.label_map.values() {
+        remove_nested(&mut map, src_col);
+    }
+
     // 2b. The fields and columns that are labels by their name, unless the user gave them another use
     let state_or_meta = |col: &str| {
         config.text_col.as_deref() == Some(col)
@@ -1921,6 +1961,11 @@ fn canonicalize_record(
             );
         }
         notes.add_conflict(&id, &against);
+    } else if !beside_state {
+        let shown = |c: &&String| !consumed_cols.contains(*c) && !state_or_meta(c);
+        let called_like_a_question = |c: &&String| find_question(c, schema).is_some();
+        let named = map.keys().filter(shown).filter(called_like_a_question);
+        notes.named.extend(named.cloned());
     }
 
     // 3. Resolve `metadata` (strictly kept out of model-visible `state`)
@@ -1938,6 +1983,7 @@ fn canonicalize_record(
         {
             metadata.insert(meta_col.clone(), val);
         }
+        remove_nested(&mut map, meta_col);
     }
 
     // 4. Resolve model-visible `state`
@@ -2414,6 +2460,12 @@ impl DatasetSplitter {
         // Stage 1: Explicit `--group-col` grouping (checks `metadata` first, then structured `state`)
         if let Some(gcol) = &config.group_col {
             let mut by_group: BTreeMap<String, usize> = BTreeMap::new();
+            let has = |i: &DataItem| i.metadata.contains_key(gcol) || i.state.get(gcol).is_some();
+            if !items.iter().any(has) {
+                bail!(
+                    "No row has the --group-col '{gcol}', so nothing would keep the rows of one group in one split"
+                );
+            }
             for (idx, item) in items.iter().enumerate() {
                 let val = item
                     .metadata

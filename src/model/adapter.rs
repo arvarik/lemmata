@@ -342,6 +342,20 @@ impl TrainingManifest {
     pub fn load_opt(dir: &Path) -> Option<Self> {
         Self::load(dir).ok()
     }
+
+    /// [`Self::load`], or `None` when `dir` has no manifest. A damaged one is an error: every
+    /// check that reads it would be off without a word.
+    fn load_if_present(dir: &Path) -> Result<Option<Self>> {
+        if !dir.join("training_manifest.json").exists() {
+            return Ok(None);
+        }
+        Self::load(dir).map(Some).with_context(|| {
+            format!(
+                "The manifest that names the base model of {} is damaged. Copy the artifacts again",
+                dir.display()
+            )
+        })
+    }
 }
 
 /// Compute streaming SHA-256 hex digest of a file on disk.
@@ -412,14 +426,18 @@ impl ModelSpec {
 
     /// Stable human-readable and receipt-safe model identifier.
     ///
-    /// For custom local checkpoints and PEFT adapters, appends `@` and the first 12 characters of
-    /// [`Self::portable_fingerprint`] so `DecisionResult.model` and signed `DecisionReceipt`s
-    /// bind cryptographically to the exact base header and adapter weights.
+    /// For custom local checkpoints and PEFT adapters, appends `@` and the first 12 hex digits of
+    /// [`Self::portable_fingerprint`] over the calibration that training fitted too, so
+    /// `DecisionResult.model` and signed `DecisionReceipt`s bind cryptographically to the exact
+    /// base header, adapter weights, and calibration.
     pub fn display_model_id(&self) -> String {
         if !self.is_custom_or_adapted() {
             return self.family.repo_id().to_string();
         }
-        self.display_id_with(self.portable_fingerprint().ok().as_deref())
+        let whole = self
+            .fingerprint_v1()
+            .and_then(|v1| self.fingerprint_v2(&v1, true));
+        self.display_id_with(whole.ok().as_deref())
     }
 
     fn display_id_with(&self, fingerprint: Option<&str>) -> String {
@@ -427,7 +445,10 @@ impl ModelSpec {
             return self.family.repo_id().to_string();
         }
         let short_sha = fingerprint
-            .map(|fp| format!("@{}", &fp[..12.min(fp.len())]))
+            .map(|fp| {
+                let digits = if fp.starts_with("v2:") { 15 } else { 12 };
+                format!("@{}", &fp[..digits.min(fp.len())])
+            })
             .unwrap_or_default();
         let active_dir = self.active_config_dir();
         if let Some(manifest) = TrainingManifest::load_opt(&active_dir)
@@ -471,8 +492,12 @@ impl ModelSpec {
     /// Machine-independent SHA-256 fingerprint over the base's safetensors header, the adapter
     /// weights, a direct classifier's heads, and `training_manifest.json`. `v2:` names what it
     /// covers. To check one that a file recorded, call [`Self::is_recorded_as`].
+    ///
+    /// Probes and OOD profiles record it. They read embeddings, so it leaves out the calibration
+    /// that `calibrate --persist-to-model` replaces. Policies and ensembles weigh calibrated
+    /// probabilities, and record [`Self::display_model_id`], which covers it.
     pub fn portable_fingerprint(&self) -> Result<String> {
-        self.fingerprint_v2(&self.fingerprint_v1()?)
+        self.fingerprint_v2(&self.fingerprint_v1()?, false)
     }
 
     /// Whether `recorded`, a fingerprint or a model id that a file kept, is this model's. Files
@@ -480,28 +505,37 @@ impl ModelSpec {
     /// still count, with one notice per process.
     pub fn is_recorded_as(&self, recorded: &str) -> Result<bool> {
         let v1 = self.fingerprint_v1()?;
-        let v2 = self.fingerprint_v2(&v1)?;
-        let is = |fp: &str| recorded == fp || recorded == self.display_id_with(Some(fp));
-        if is(&v2) || !is(&v1) {
-            return Ok(is(&v2));
+        let id = self.display_id_with(Some(&self.fingerprint_v2(&v1, true)?));
+        if recorded == id || recorded == self.fingerprint_v2(&v1, false)? {
+            return Ok(true);
+        }
+        if recorded != v1 && recorded != self.display_id_with(Some(&v1)) {
+            return Ok(false);
         }
         static NOTICE: Once = Once::new();
         NOTICE.call_once(|| {
             eprintln!(
                 "ℹ️  A file names {} by the fingerprint of lemmata 0.1.5 or older, which does not cover training_manifest.json. It still matches. Fit that file again to record the current fingerprint.",
-                self.display_id_with(Some(&v2))
+                id
             );
         });
         Ok(true)
     }
 
-    fn fingerprint_v2(&self, v1: &str) -> Result<String> {
+    fn fingerprint_v2(&self, v1: &str, with_calibration: bool) -> Result<String> {
         let mut h = Sha256::new();
         h.update(v1.as_bytes());
-        let manifest = self.active_config_dir().join("training_manifest.json");
-        if manifest.exists() {
+        let path = self.active_config_dir().join("training_manifest.json");
+        if path.exists() {
+            let mut text = std::fs::read_to_string(&path)?;
+            if !with_calibration
+                && let Some(sha) = TrainingManifest::load(&path)?.artifacts.calibration_sha256
+                && !sha.is_empty()
+            {
+                text = text.replace(&sha, "");
+            }
             h.update(b"|training_manifest.json:");
-            h.update(sha256_file(&manifest)?.as_bytes());
+            h.update(text.as_bytes());
         }
         let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
         Ok(format!("v2:{hex}"))
@@ -653,7 +687,7 @@ impl ModelSpec {
         };
 
         for dir in [&model_dir, &effective_adapter].into_iter().flatten() {
-            if let Some(manifest) = TrainingManifest::load_opt(dir) {
+            if let Some(manifest) = TrainingManifest::load_if_present(dir)? {
                 refuse_stale_artifact(dir, &manifest)?;
             }
         }

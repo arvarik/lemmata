@@ -764,6 +764,30 @@ fn stage_3_is_refused_without_a_cal_split() {
     assert!(parent.as_str().unwrap().starts_with("zs_"), "{parent}");
 }
 
+/// An ensemble whose weights were fitted on val, given as a candidate, was scored on val and could
+/// become the champion.
+#[test]
+fn an_ensemble_fitted_on_val_is_no_candidate() {
+    let dir = workdir("climb_val_ensemble");
+    let fit = [
+        "ensemble",
+        "splits/val.jsonl",
+        "-c",
+        "english,multilingual",
+        "-s",
+        "schema.json",
+        "--fit-weights",
+        "--export-ensemble",
+        "val_ensemble.json",
+        "--no-ledger",
+    ];
+    ok(&run(&dir, &fit));
+    let candidates = json!([{"id": "e", "eval": "val_ensemble.json"}]);
+    plan(&dir, json!([{"name": "b", "candidates": candidates}]));
+    refused(&run(&dir, &["climb", "run"]), &["fit", "val"]);
+    assert!(of_kind(&dir, "climb").is_empty(), "it was scored");
+}
+
 /// `--slice-by` printed a table after the JSON, so nothing could parse the output.
 #[test]
 fn board_json_holds_the_champions_slices() {

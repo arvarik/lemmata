@@ -97,32 +97,21 @@ pub fn resolve_data_source_filtered(
     no_recursive: bool,
 ) -> Result<Box<dyn DataSource>> {
     use datasource::trajectory::{Prepared, PreparedFile};
-    // Only a file can hold rows that `dataset split` has rewritten already.
-    if let (Some(file), None, false) = (file, inline_text, is_stdin) {
-        return Ok(Box::new(PreparedFile(file.to_path_buf())));
-    }
-    let source = raw_data_source(data_dir, is_stdin, inline_text, extensions, no_recursive)?;
-    Ok(Box::new(Prepared(source)))
-}
-
-fn raw_data_source(
-    data_dir: &Path,
-    is_stdin: bool,
-    inline_text: Option<&str>,
-    extensions: Option<&str>,
-    no_recursive: bool,
-) -> Result<Box<dyn DataSource>> {
     if let Some(text) = inline_text {
         let item = DataItem::new("cli_input", serde_json::json!({ "text": text }), "cli_arg");
-        return Ok(Box::new(MemorySource::new("InlineTextSource", vec![item])));
+        let source = MemorySource::new("InlineTextSource", vec![item]);
+        return Ok(Box::new(Prepared(Box::new(source))));
     }
-
     if is_stdin {
-        return Ok(Box::new(StdinSource::new()));
+        return Ok(Box::new(Prepared(Box::new(StdinSource::new()))));
+    }
+    // Only files can hold rows that `dataset split` has rewritten already.
+    if let Some(file) = file {
+        return Ok(Box::new(PreparedFile(file.to_path_buf())));
     }
 
     // Default: ingest from data directory with optional filtering
-    let mut dir_source = DirectorySource::new(data_dir);
+    let mut dir_source = DirectorySource::new(data_dir).prepared();
     if no_recursive {
         dir_source = dir_source.with_recursive(false);
     }

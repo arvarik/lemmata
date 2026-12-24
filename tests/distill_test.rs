@@ -297,7 +297,7 @@ fn teacher_fields_go_through_import_split_and_prepare_but_never_into_the_encoder
         .output()
         .unwrap();
     ok(&out);
-    let filter = TrainedInputsFilter::read(&artifacts.join("trained_inputs.sha256.bin")).unwrap();
+    let filter = TrainedInputsFilter::read(&artifacts.join("dry_run_inputs.sha256.bin")).unwrap();
     let state_only: Vec<DataItem> = teacher
         .iter()
         .map(|r| DataItem::new(r["id"].as_str().unwrap(), state_of(r), "x"))

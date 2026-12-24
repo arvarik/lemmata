@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use super::traits::{DataItem, DataSource};
 use crate::engine::metrics::resolve_ground_truth_for_question;
-use crate::model::Question;
+use crate::model::{Question, QuestionType};
 
 type Questions = BTreeMap<String, Question>;
 type Row = serde_json::Map<String, serde_json::Value>;
@@ -175,6 +175,8 @@ pub(crate) fn merge_labels(
 pub(crate) struct LabelNotes {
     /// Columns that look like labels and stay in the model's input.
     inputs: BTreeSet<String>,
+    /// Columns called like a question that stay in the model's input.
+    pub(crate) named: BTreeSet<String>,
     /// Label columns of a question that the schema does not have.
     unused: BTreeSet<String>,
     /// How many items have labels that disagree, and what is wrong with the first of them.
@@ -219,6 +221,12 @@ impl LabelNotes {
                 self.inputs
             ));
         }
+        if !self.named.is_empty() {
+            out.push(format!(
+                "{source}: {:?} have the name of a question, and the model reads them as input. If they hold the answers, make them labels with `dataset import --label-map <question>=<column>`",
+                self.named
+            ));
+        }
         if !self.unused.is_empty() {
             out.push(format!(
                 "{source}: {:?} are labels of no question in the schema. The model does not read them, and they stay in `ground_truth`",
@@ -232,6 +240,15 @@ impl LabelNotes {
             ));
         }
         out
+    }
+}
+
+/// Option names are text, and JSON may hold the label of one as a number: `{"tier": 0}`.
+fn option_text(label: serde_json::Value) -> serde_json::Value {
+    match label {
+        serde_json::Value::Number(_) | serde_json::Value::Bool(_) => label.to_string().into(),
+        serde_json::Value::Array(labels) => labels.into_iter().map(option_text).collect(),
+        other => other,
     }
 }
 
@@ -258,12 +275,24 @@ fn take_labels(
 ) -> BTreeMap<String, serde_json::Value> {
     let columns = label_columns(row, questions, beside_state, |_| false, notes);
     let mut gt = BTreeMap::new();
-    let mut keep = |_: &str, _: &str, v| Ok((!is_blank(&v)).then_some(v));
+    let mut keep = |qid: &str, _: &str, v| {
+        let choice = questions
+            .and_then(|q| q.get(qid))
+            .is_some_and(|q| q.qtype == QuestionType::Choice);
+        let v = if choice { option_text(v) } else { v };
+        Ok((!is_blank(&v)).then_some(v))
+    };
     // `keep` never fails, so neither does this.
     let against = merge_labels(&mut gt, row, &columns, questions, &mut keep).unwrap_or_default();
     notes.add_conflict(id, &against);
     for (column, _) in columns {
         row.shift_remove(&column);
+    }
+    if !beside_state {
+        let called_like_a_question = |name: &&String| find_question(name, questions).is_some();
+        notes
+            .named
+            .extend(row.keys().filter(called_like_a_question).cloned());
     }
     gt
 }

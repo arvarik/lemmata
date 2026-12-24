@@ -42,17 +42,15 @@ pub fn schema_digest(questions: &BTreeMap<String, Question>) -> Result<String> {
     Ok(sha256_hex(serde_json::to_string(questions)?.as_bytes()))
 }
 
-/// Portable cryptographic model provenance tag combining [`ModelSpec::display_model_id`] with
-/// the base safetensors-header + PEFT adapter SHA-256 fingerprint.
+/// The model id of a receipt: [`ModelSpec::display_model_id`], which leaves a stock model's
+/// fingerprint out, always with a fingerprint.
 pub fn model_provenance_id(spec: &ModelSpec) -> Result<String> {
     let fp = spec.portable_fingerprint()?;
-    let short = &fp[..12.min(fp.len())];
     let id = spec.display_model_id();
-    if id.ends_with(&format!("@{short}")) {
-        Ok(id)
-    } else {
-        Ok(format!("{id}@{short}"))
+    if spec.is_custom_or_adapted() {
+        return Ok(id);
     }
+    Ok(format!("{id}@{}", &fp[..15.min(fp.len())]))
 }
 
 /// A tamper-evident decision receipt: a SHA-256 digest, an HMAC-SHA256 signature, and a hash

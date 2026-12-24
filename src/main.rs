@@ -3190,7 +3190,8 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
                             val.display()
                         );
                         // The report scores the text the model trained on.
-                        let mut report = std::process::Command::new(std::env::current_exe()?);
+                        let exe = std::env::current_exe().unwrap_or_else(|_| "lemmata".into());
+                        let mut report = std::process::Command::new(exe);
                         let t = item_transform();
                         if let Some(f) = t
                             .format
@@ -3213,16 +3214,21 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
                             .arg(&prep.schema)
                             .arg("--output")
                             .arg(&json)
-                            .status()?;
-                        if status.success() {
+                            .status();
+                        let failure = match status {
+                            Ok(s) if s.success() => None,
+                            Ok(s) => Some(s.to_string()),
+                            // An upgrade during training replaced the program.
+                            Err(e) => Some(e.to_string()),
+                        };
+                        if failure.is_none() {
                             val_report = std::fs::read_to_string(&json)
                                 .ok()
                                 .and_then(|t| serde_json::from_str::<SystemStatsReport>(&t).ok());
-                        } else {
-                            // After the run is recorded: its GPU time is spent.
-                            unreported =
-                                Some(format!("`lemmata report` on {} failed", val.display()));
                         }
+                        // Told after the run is recorded: its GPU time is spent.
+                        unreported = failure
+                            .map(|e| format!("`lemmata report` on {} failed: {e}", val.display()));
                     }
                     None => eprintln!("⚠️  --auto-eval needs --split-dir or --val"),
                 }

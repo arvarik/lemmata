@@ -19,7 +19,11 @@ use crate::datasource::trajectory::{
 };
 use crate::datasource::{DataItem, DataSource, FileSource};
 use crate::engine::compute_schema_hash;
-use crate::engine::metrics::{is_ground_truth_for, resolve_ground_truth_for_question};
+use crate::engine::dataset::leakage_texts;
+use crate::engine::metrics::{
+    is_ground_truth_for, parse_noul_ground_truth, parse_score_ground_truth,
+    resolve_ground_truth_for_question,
+};
 use crate::model::adapter::{allow_base_mismatch, refuse_stale_artifact};
 use crate::model::{
     Checkpoint, ChunkStrategy, HfRepo, MergeReport, ModelSpec, Question, QuestionType,
@@ -105,7 +109,7 @@ impl FromStr for CudaBackend {
     }
 }
 
-fn canonical_sorted_json_value(val: &serde_json::Value) -> serde_json::Value {
+pub(crate) fn canonical_sorted_json_value(val: &serde_json::Value) -> serde_json::Value {
     match val {
         serde_json::Value::Object(map) => {
             let mut sorted: Vec<(&String, &serde_json::Value)> = map.iter().collect();
@@ -184,8 +188,7 @@ impl TrainedInputsFilter {
     pub fn from_items(items: &[DataItem]) -> Self {
         let mut exact = BTreeSet::new();
         let mut norm = BTreeSet::new();
-        for item in items {
-            let st = canonical_item_state_text(item);
+        for st in items.iter().flat_map(leakage_texts) {
             let nm = normalize_state_text(&st);
             exact.insert(sha256_u64_le(&st));
             if !nm.is_empty() {
@@ -313,14 +316,16 @@ impl TrainedInputsFilter {
         let mut exact_leaked_ids = Vec::new();
         let mut normalized_leaked_ids = Vec::new();
         for item in items {
-            let st = canonical_item_state_text(item);
-            let ex_h = sha256_u64_le(&st);
-            if self.exact_hashes.binary_search(&ex_h).is_ok() {
+            let texts = leakage_texts(item);
+            let known = |set: &[u64], text: &str| set.binary_search(&sha256_u64_le(text)).is_ok();
+            if texts.iter().any(|t| known(&self.exact_hashes, t)) {
                 exact_leaked_ids.push(item.id.clone());
                 continue;
             }
-            let nm_h = sha256_u64_le(&normalize_state_text(&st));
-            if self.norm_hashes.binary_search(&nm_h).is_ok() {
+            if texts
+                .iter()
+                .any(|t| known(&self.norm_hashes, &normalize_state_text(t)))
+            {
                 normalized_leaked_ids.push(item.id.clone());
             }
         }
@@ -576,6 +581,57 @@ fn read_split(path: &Path, questions: &BTreeMap<String, Question>) -> Result<Vec
         }
     }
     Ok(items)
+}
+
+/// Labels as every metric reads them, each under its question: train.py must learn from the answers
+/// that lemmata scores. Returns what was left out because training cannot use it, such as a yes/no
+/// label of 0.8.
+fn canonical_labels(
+    items: &mut [DataItem],
+    questions: &BTreeMap<String, Question>,
+    multi_label: bool,
+) -> Option<String> {
+    let mut left_out = 0usize;
+    let mut first = None;
+    for item in items {
+        let Some(gt) = item.ground_truth.take() else {
+            continue;
+        };
+        let mut labels = gt.clone();
+        let unnamed = labels.remove("default");
+        for (qid, q) in questions {
+            let Some(raw) = resolve_ground_truth_for_question(Some(&gt), qid, q, questions.len())
+            else {
+                continue;
+            };
+            let label = match q.qtype {
+                QuestionType::Noul => parse_noul_ground_truth(raw).map(Into::into),
+                QuestionType::Score if raw.is_number() => Some(raw.clone()),
+                QuestionType::Score => parse_score_ground_truth(raw).map(Into::into),
+                QuestionType::Choice => match raw.as_array() {
+                    Some(one) if !multi_label => one.first().filter(|_| one.len() == 1).cloned(),
+                    _ => is_ground_truth_for(q.qtype, raw).then(|| raw.clone()),
+                },
+            };
+            labels.retain(|known, _| !known.eq_ignore_ascii_case(qid));
+            if let Some(label) = label {
+                labels.insert(qid.clone(), label);
+            } else {
+                left_out += 1;
+                first.get_or_insert_with(|| format!("{raw} for '{qid}' in row {}", item.id));
+            }
+        }
+        if let Some(raw) = unnamed.filter(|_| labels.is_empty()) {
+            left_out += 1;
+            first.get_or_insert_with(|| format!("{raw} in row {}", item.id));
+        }
+        item.ground_truth = Some(labels);
+    }
+    first.map(|f| {
+        format!(
+            "left out {left_out} label(s) that training cannot use, first {f}. A list of labels needs --multi-label"
+        )
+    })
 }
 
 /// Write rows as lemmata read them, for train.py: it knows only `DataItem`'s fields, and both
@@ -1162,7 +1218,13 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         ));
     }
 
-    let read = |path: &Path| read_split(path, &questions);
+    let mut read = |path: &Path| -> Result<Vec<DataItem>> {
+        let mut items = read_split(path, &questions)?;
+        if let Some(left_out) = canonical_labels(&mut items, &questions, opts.multi_label) {
+            warnings.push(format!("{}: {left_out}", path.display()));
+        }
+        Ok(items)
+    };
     let train_items = read(&train_src)?;
     let val_items = read(&val_src)?;
     let cal_items = cal_src.as_deref().map(read).transpose()?;

@@ -193,6 +193,11 @@ fn calibrate_saves_a_profile_that_the_adapter_reads_back() {
         let a = adapter.to_str().unwrap();
         let before = probabilities(adapter);
         assert!(before[0].is_object(), "{before:?}");
+        let fingerprint = || {
+            let spec = lemmata::model::ModelSpec::resolve(a, None).unwrap();
+            spec.portable_fingerprint().unwrap()
+        };
+        let fitted_on = fingerprint();
         let args = ["calibrate", "--adapter", a, "-v", DATA, "-s", SCHEMA];
         let flags = ["--min-bucket-samples", "2", "--persist-to-model"];
         ok(&[&args[..], &flags].concat());
@@ -202,8 +207,9 @@ fn calibrate_saves_a_profile_that_the_adapter_reads_back() {
             before,
             "{a} ignores its saved profile"
         );
-        // The adapter still passes its integrity checks.
+        // The adapter still passes its integrity checks, and still loads the probes fitted on it.
         ok(&["finetune", "verify", "--artifact", a]);
+        assert_eq!(fingerprint(), fitted_on);
     }
     // The old directory is set aside, not deleted.
     assert!(broken.join(format!("{name}.v0.1.5")).join(name).is_file());
@@ -278,6 +284,27 @@ fn allow_leakage_never_excuses_a_damaged_artifact() {
 }
 
 #[test]
+fn the_base_is_the_adapters_own_unless_c_names_one() {
+    let dir = tmp("typed_base");
+    let base = lemmata::model::Checkpoint::Multilingual;
+    write_adapter(&dir, |m| {
+        m["base_model"] = json!({"checkpoint_slug": "multilingual", "repo_id": base.repo_id()});
+    });
+    let on = [
+        "classify",
+        "a ticket",
+        "-s",
+        SCHEMA,
+        "--adapter",
+        dir.to_str().unwrap(),
+    ];
+    ok(&on);
+    let e = fails(&[&on[..], &["-c", "english"]].concat());
+    assert!(e.contains("pass -c multilingual"), "{e}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn an_empty_schema_fails_without_a_panic() {
     let dir = tmp("empty_schema");
     let schema = dir.join("schema.json");
@@ -346,6 +373,11 @@ fn a_split_made_with_a_preprocessor_is_not_preprocessed_again() {
         assert!(code == Some(1), "{e}");
         assert!(e.contains("already hold its output"), "{e}");
     }
+    // Their directory is read the same way, and the record that the split wrote in it is no row.
+    let directory = ["classify", "--data-dir", &splits, "-s", SCHEMA];
+    let flags = ["--format", "json", "--preprocessor", &prep];
+    let rows: Vec<Value> = serde_json::from_str(&ok(&[&directory[..], &flags].concat())).unwrap();
+    assert_eq!((rows.len(), logged()), (40, 40));
     // A raw file is preprocessed, once.
     let (code, _, e) = on(&defer, &raw, &prep);
     assert_eq!(code, Some(0), "{e}");

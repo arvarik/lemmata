@@ -499,9 +499,9 @@ impl Bench {
     /// it trained with, or a stock model with temperatures fit on cal.
     fn classifier(&self, spec: &str) -> Result<LayaClassifier> {
         if is_ensemble_file(spec) {
-            return Ok(LayaClassifier::new(
-                ConsensusEngine::load(Path::new(spec))?.into_config(),
-            ));
+            let ensemble = ConsensusEngine::load(Path::new(spec))?;
+            ensemble.fit_leakage(&self.val_sha, false)?;
+            return Ok(LayaClassifier::new(ensemble.into_config()));
         }
         let spec = ModelSpec::resolve(spec, None)?;
         let mut cfg = ClassifierConfig::with_model_spec(&spec);

@@ -1013,6 +1013,9 @@ pub struct MetricDeltaCi {
     pub p_perm: f64,
     /// `true` when `higher_is_better` (`accuracy`, `f1`, `coverage`), `false` when `lower_is_better` (`nll`, `ece`, `brier`, `aurc`, `mae`).
     pub higher_is_better: bool,
+    /// Units with an answer that this metric covers: a Score MAE counts only those with a score.
+    #[serde(default)]
+    pub units: usize,
 }
 
 /// Per-label F1 delta and win/regression breakdown on a `Choice` question.
@@ -3029,6 +3032,9 @@ fn evaluate_paired_decisions(
             ci_method: ci_method.to_string(),
             p_perm: round6(p_perm),
             higher_is_better,
+            units: (0..num_units)
+                .filter(|&u| compute_pair(&[u], None).is_some())
+                .count(),
         })
     };
 
@@ -3139,6 +3145,7 @@ fn evaluate_paired_decisions(
                 ci_method: ci_method.to_string(),
                 p_perm: round6(p_perm),
                 higher_is_better,
+                units: unit_sums.iter().filter(|u| u.2 > 0).count(),
             })
         };
 
@@ -4144,6 +4151,8 @@ fn determine_verdict(
     let (nll, quality) = (&tested[0], &tested[1..]);
     let (units, unit_name) = (primary.evaluated_units, primary.unit_name());
     let powered = units >= config.min_promote_units;
+    // The floor holds for each metric alone: 3 of 100 items may carry the only score.
+    let enough = |m: &MetricDeltaCi| m.units >= config.min_promote_units;
     let acc_delta = primary.accuracy.delta;
     let ece = &primary.ece;
 
@@ -4154,7 +4163,12 @@ fn determine_verdict(
     // per metric. An estimate without an interval is proof of nothing.
     let worse = |t: &TestedMetric| {
         let (gain, _, high) = t.gain();
-        (gain < 0.0 && t.p < alpha) || (powered && high < 0.0 && t.m.ci_method != "point")
+        (gain < 0.0 && t.p < alpha) || (enough(t.m) && high < 0.0 && t.m.ci_method != "point")
+    };
+    // A promotion needs both: an adjusted p-value below alpha, and an interval clear of zero.
+    let better = |t: &TestedMetric| {
+        let (gain, low, _) = t.gain();
+        enough(t.m) && gain > 0.0 && low > 0.0 && t.p < alpha
     };
     let mut reasons: Vec<String> = quality
         .iter()
@@ -4165,7 +4179,14 @@ fn determine_verdict(
     if worse(nll) && nll.m.ci_low > 0.02 && acc_delta <= 0.0 {
         reasons.push(format!("{} got worse", nll.describe()));
     }
-    if powered && ece.delta > 0.05 && ece.ci_low > 0.0 && ece.ci_method != "point" {
+    // Better answers with worse confidence are for calibration to fix, unless it was tried.
+    let calibrate_first = cal.is_none() && quality.iter().any(better);
+    if enough(ece)
+        && ece.delta > 0.05
+        && ece.ci_low > 0.0
+        && ece.ci_method != "point"
+        && !calibrate_first
+    {
         reasons.push(format!(
             "Top-label ECE degraded by {:+.4} ({:.4} -> {:.4})",
             ece.delta, ece.base, ece.candidate
@@ -4185,11 +4206,6 @@ fn determine_verdict(
         return (ExperimentVerdict::Inconclusive, reasons);
     }
 
-    // A promotion needs both: an adjusted p-value below alpha, and an interval clear of zero.
-    let better = |t: &TestedMetric| {
-        let (gain, low, _) = t.gain();
-        gain > 0.0 && low > 0.0 && t.p < alpha
-    };
     reasons.extend(quality.iter().filter(|t| better(t)).map(|t| t.describe()));
     let quality_gain = !reasons.is_empty();
     let calibration_gain = better(nll) && acc_delta >= 0.0;

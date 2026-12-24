@@ -280,6 +280,64 @@ fn a_worse_score_error_is_a_regression() {
     assert!(why.contains("Score MAE"), "{why}");
 }
 
+/// The floor holds for each metric alone. The Score MAE of 3 items said REGRESSED here for a model
+/// that answers 100 of 200 items better.
+#[test]
+fn a_metric_that_few_items_carry_decides_nothing() {
+    let levels = ["low", "medium", "high"].map(String::from).to_vec();
+    let questions = BTreeMap::from([
+        ("a".to_string(), Question::new_noul("Is it so?")),
+        ("b".to_string(), Question::new_score("How bad?", levels)),
+    ]);
+    let ln = |p: [f64; 3]| p.map(f64::ln).to_vec();
+    let rows: Vec<Row> = (0..200)
+        .map(|i| {
+            let base = if i % 2 == 0 { YES } else { NO }.to_vec();
+            let score = if i < 3 { json!(1) } else { Value::Null };
+            let (sure, less) = (ln([0.01, 0.98, 0.01]), ln([0.01, 0.95, 0.04]));
+            Row {
+                cells: vec![(json!(true), base, YES.to_vec()), (score, sure, less)],
+                group: None,
+            }
+        })
+        .collect();
+    let report = paired(gate(), &model(), &questions, &rows, false);
+    let mae = report.primary.score_mae.as_ref().unwrap();
+    assert!(mae.units == 3 && mae.ci_low > 0.0, "{mae:?}");
+    let why = report.verdict_reasons.join("; ");
+    assert_eq!(report.verdict, ExperimentVerdict::Promote, "{why}");
+}
+
+/// Better answers with worse confidence are for calibration to fix. Without calibration data, the
+/// verdict was REGRESSED in about a third of simulated comparisons with a much better model.
+#[test]
+fn a_better_model_with_worse_confidence_is_to_be_calibrated() {
+    // Every answer has probability 0.62. The base is right on 60 of 100 items, the candidate on 85.
+    let gap = (0.62f64 / 0.38).ln();
+    let logits = |right: bool| {
+        if right {
+            vec![0.0, gap]
+        } else {
+            vec![gap, 0.0]
+        }
+    };
+    let rows: Vec<Row> = (0..100)
+        .map(|i| Row {
+            cells: vec![(json!(true), logits(i < 60), logits(i < 85))],
+            group: None,
+        })
+        .collect();
+    let report = paired(gate(), &model(), &nouls(1), &rows, false);
+    let (why, ece) = (report.verdict_reasons.join("; "), &report.primary.ece);
+    assert!(ece.delta > 0.05 && ece.ci_low > 0.0, "{ece:?}");
+    assert_eq!(
+        report.verdict,
+        ExperimentVerdict::PromoteWithCalibration,
+        "{why}"
+    );
+    assert!(why.contains("--cal-data"), "{why}");
+}
+
 /// A worse ECE is a regression only when its interval is clear of zero. An ECE on 30 items is noisy:
 /// by the estimate alone, about one in six simulated comparisons of equal models was a regression.
 #[test]

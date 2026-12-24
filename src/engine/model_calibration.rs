@@ -59,17 +59,19 @@ fn record_calibration_sha256(dir: &Path, profile: &Path) -> Result<()> {
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Ok(());
     };
-    let mut manifest: serde_json::Value = serde_json::from_str(&text)
+    let manifest: serde_json::Value = serde_json::from_str(&text)
         .with_context(|| format!("Malformed training manifest in {}", path.display()))?;
     let Some(recorded) = manifest
-        .pointer_mut("/artifacts/calibration_sha256")
-        .filter(|sha| sha.is_string())
+        .pointer("/artifacts/calibration_sha256")
+        .and_then(serde_json::Value::as_str)
+        .filter(|sha| !sha.is_empty())
     else {
         return Ok(());
     };
-    *recorded = crate::engine::file_sha256_hex(profile)?.into();
+    // Every other byte stays: the fingerprint that probes record covers them.
+    let text = text.replace(recorded, &crate::engine::file_sha256_hex(profile)?);
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&manifest)?)
+    std::fs::write(&tmp, text)
         .and_then(|()| std::fs::rename(&tmp, &path))
         .with_context(|| format!("Failed to write {}", path.display()))?;
     eprintln!(

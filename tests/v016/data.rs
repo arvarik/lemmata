@@ -3,8 +3,9 @@
 use super::{lemmata, tmp};
 use lemmata::datasource::{DataItem, DataSource, DirectorySource, FileSource};
 use lemmata::engine::{
-    CheckSeverity, DatasetSplitter, DatasetVerifier, DatasetVerifyConfig, DeterministicRng,
-    SplitConfig, SplitRatios, TrainedInputsFilter, read_dataset_items,
+    CheckSeverity, DatasetImporter, DatasetSplitter, DatasetVerifier, DatasetVerifyConfig,
+    DeterministicRng, ImportConfig, ImportSource, SplitConfig, SplitRatios, TrainedInputsFilter,
+    read_dataset_items,
 };
 use lemmata::model::{Question, clean_email_body};
 use serde_json::{Value, json};
@@ -225,6 +226,94 @@ fn both_readers_keep_the_key_order_and_so_the_hashes() {
     }
     let overlap = TrainedInputsFilter::from_items(&served).check_overlap(&dataset);
     assert_eq!(overlap.exact_overlap_ids.len(), 2, "{overlap:?}");
+}
+
+/// lemmata 0.1.5 split files with sorted keys. Once the order of the file was kept, the leakage
+/// checks took a row of such a split and its raw copy for two different rows.
+#[test]
+fn a_row_is_the_same_row_in_any_key_order() {
+    let row = |s: &str| vec![DataItem::new("x", serde_json::from_str(s).unwrap(), "t")];
+    let raw = row(r#"{"subject":"Refund","body":{"z":1,"a":"Charged twice"}}"#);
+    let split = row(r#"{"body":{"a":"Charged twice","z":1},"subject":"Refund"}"#);
+    let retyped = row(r#"{"body":{"a":"charged  TWICE","z":1},"subject":"Refund"}"#);
+    let other = row(r#"{"body":{"a":"Refund","z":1},"subject":"Charged twice"}"#);
+    for (trained, new) in [(&raw, &split), (&split, &raw)] {
+        let a = TrainedInputsFilter::from_items(trained);
+        let b = lemmata::finetune::TrainedInputsFilter::from_items(trained);
+        assert_eq!(a.check_overlap(new).exact_overlap_ids.len(), 1);
+        assert_eq!(b.check_items(new).exact_leaked_ids.len(), 1);
+        assert_eq!(a.check_overlap(&retyped).normalized_overlap_ids.len(), 1);
+        assert_eq!(b.check_items(&retyped).normalized_leaked_ids.len(), 1);
+        assert!(!a.check_overlap(&other).has_overlap());
+        assert!(!b.check_items(&other).has_leakage());
+    }
+}
+
+/// `{"tier": 0}` names the option "0". `defer fit` left such labels out, and wrote a policy that
+/// was right on the other questions only.
+#[test]
+fn a_number_is_a_label_of_a_choice() {
+    let dir = tmp("data_number_label");
+    let options = ["0", "1", "true"].map(String::from).to_vec();
+    let tier = BTreeMap::from([("tier".to_string(), Question::new_choice("Tier?", options))]);
+    let file = dir.join("rows.jsonl");
+    let rows = [
+        r#"{"text": "a", "label": 0}"#,
+        r#"{"text": "b", "ground_truth": {"tier": true}}"#,
+        r#"{"text": "c", "gt_tier": [0, 1]}"#,
+    ];
+    std::fs::write(&file, rows.join("\n")).unwrap();
+    let items = FileSource::new(&file).read_items_for(&tier).unwrap();
+    let labels: Vec<Value> = items.iter().map(|i| answer(i, "tier")).collect();
+    assert_eq!(labels, [json!("0"), json!("true"), json!(["0", "1"])]);
+}
+
+/// `--label-map dept=annotations.dept` left the label in the text that the model reads. A column
+/// that is called like a question may hold its answer too, so a warning names it.
+#[test]
+fn a_label_inside_another_field_leaves_the_input() {
+    let dir = tmp("data_nested_label");
+    let file = dir.join("rows.jsonl");
+    let row = r#"{"text": "Need 40 seats", "annotations": {"dept": "sales"}, "by": {"dept": "billing", "name": "Al"}, "vip": true}"#;
+    std::fs::write(&file, row).unwrap();
+    let import = |column: &str| {
+        let cfg = ImportConfig {
+            schema: Some(questions()),
+            label_map: BTreeMap::from([("dept".to_string(), column.to_string())]),
+            ..ImportConfig::default()
+        };
+        let source = ImportSource::File(file.clone());
+        let (items, report) = DatasetImporter::import(&cfg, &source, None).unwrap();
+        let warned = report
+            .warnings
+            .iter()
+            .any(|w| w.contains(r#"{"vip"} have the name of a question"#));
+        assert!(warned, "{:?}", report.warnings);
+        (
+            answer(&items[0], "dept"),
+            items[0].state_text().into_owned(),
+        )
+    };
+    let whole = r#"{"text":"Need 40 seats","by":{"dept":"billing","name":"Al"},"vip":true}"#;
+    assert_eq!(import("annotations.dept"), (json!("sales"), whole.into()));
+    let part =
+        r#"{"text":"Need 40 seats","annotations":{"dept":"sales"},"by":{"name":"Al"},"vip":true}"#;
+    assert_eq!(import("by.dept"), (json!("billing"), part.into()));
+
+    let out = lemmata(&[
+        "--backend",
+        "mock",
+        "classify",
+        "-f",
+        file.to_str().unwrap(),
+        "-s",
+        &schema_file(&dir),
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(r#"{"vip"} have the name of a question"#),
+        "{stderr}"
+    );
 }
 
 /// A Parquet cell with NaN or infinity becomes `null`. Its row is not lost.
@@ -493,6 +582,8 @@ fn clean_email_keeps_what_the_customer_wrote() {
         // Thanks at the start of a short mail is not a signature.
         "Hi team\nThanks for the quick fix yesterday\nBut the export still fails\nPlease look at it today",
         "Hello again,\nThanks\nThe export button is broken again",
+        // Nothing but a paragraph about legal words is the mail, not a notice below it.
+        "I got this email in error. It holds confidential data of another customer!",
     ];
     let lost: Vec<_> = mails
         .iter()
@@ -564,6 +655,21 @@ mod split {
             ),
             ("human".into(), Question::new_noul("Wants a person?")),
         ])
+    }
+
+    /// A mistyped `--group-col` spread the rows of 35 of 40 groups over several splits.
+    #[test]
+    fn a_group_column_that_no_row_has_is_an_error() {
+        let split = |column: &str| {
+            let config = SplitConfig {
+                group_col: Some(column.into()),
+                ..SplitConfig::default()
+            };
+            DatasetSplitter::split_items(&config, &items(20, 1, |_| 3), &schema(), None).map(drop)
+        };
+        split("group").unwrap();
+        let err = split("gruop").unwrap_err();
+        assert!(err.to_string().contains("gruop"), "{err:#}");
     }
 
     /// `groups` clusters of labelled items. The items of one cluster share their labels.

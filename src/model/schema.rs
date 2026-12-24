@@ -649,10 +649,7 @@ pub fn clean_email_body(body: &str, max_chars: usize) -> String {
     for line in &lines[..cut] {
         if line.trim().is_empty() {
             if !cur_para.is_empty() {
-                let p = cur_para.join("\n");
-                if !is_disclaimer(&p) {
-                    paragraphs.push(p);
-                }
+                paragraphs.push(cur_para.join("\n"));
                 cur_para.clear();
             }
         } else {
@@ -665,10 +662,11 @@ pub fn clean_email_body(body: &str, max_chars: usize) -> String {
         }
     }
     if !cur_para.is_empty() {
-        let p = cur_para.join("\n");
-        if !is_disclaimer(&p) {
-            paragraphs.push(p);
-        }
+        paragraphs.push(cur_para.join("\n"));
+    }
+    // A mail that is one legal paragraph is what its sender wrote, not a notice below it.
+    if !paragraphs.iter().all(|p| is_disclaimer(p)) {
+        paragraphs.retain(|p| !is_disclaimer(p));
     }
     let joined = paragraphs.join("\n\n");
     joined

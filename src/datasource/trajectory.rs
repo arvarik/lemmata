@@ -383,8 +383,8 @@ impl Turn {
 /// `steps` / `trajectory` array is all turn objects (role, content, tool calls, tool output,
 /// errors). The object's other fields come first, as `key: value` paragraphs.
 ///
-/// The text depends only on the content, not on key order: `dataset import` sorts object keys
-/// and a plain file read does not, and both must give the text a model was trained on.
+/// The text depends only on the content, not on key order: `dataset import` sorted object keys
+/// before v0.1.6, and a file from then must still give the text a model was trained on.
 pub fn serialize_state(
     state: &Value,
     format: TrajectoryFormat,
@@ -874,7 +874,7 @@ mod tests {
         );
     }
 
-    // `dataset import` sorts object keys and a plain file read does not: both must give one text.
+    // `dataset import` sorted object keys before v0.1.6: such a file must still give the same text.
     #[test]
     fn text_ignores_key_order_and_json_string_wrapping() {
         let state = openai();

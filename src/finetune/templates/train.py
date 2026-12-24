@@ -145,6 +145,16 @@ def sha256_u64_le(text: str) -> int:
     return struct.unpack("<Q", digest[:8])[0]
 
 
+def leakage_texts(row: dict[str, Any]) -> set[str]:
+    """The texts by which a leakage check knows a row, as `leakage_texts` in lemmata's
+    `src/engine/dataset.rs`: the row's own, and with sorted keys, as lemmata 0.1.5 split files."""
+    texts = {extract_state_text(row)}
+    if "state" in row:
+        ordered = json.loads(json.dumps(row["state"], sort_keys=True))
+        texts.add(extract_state_text({"state": ordered}))
+    return texts
+
+
 def compute_split_merkle_and_hashes(
     path: Path,
 ) -> tuple[int, str, str, set[int], set[int], list[dict[str, Any]]]:
@@ -162,12 +172,11 @@ def compute_split_merkle_and_hashes(
             obj = json.loads(stripped)
             if not isinstance(obj, dict):
                 raise ValueError(f"{path}:{line_no}: expected JSON object")
-            st_text = extract_state_text(obj)
-            norm_text = normalize_state_text(st_text)
-            exact_u64.add(sha256_u64_le(st_text))
-            if norm_text:
-                norm_u64.add(sha256_u64_le(norm_text))
-            row_state_digests.append(sha256_bytes(st_text.encode("utf-8")))
+            for text in leakage_texts(obj):
+                exact_u64.add(sha256_u64_le(text))
+                if norm_text := normalize_state_text(text):
+                    norm_u64.add(sha256_u64_le(norm_text))
+            row_state_digests.append(sha256_bytes(extract_state_text(obj).encode("utf-8")))
             rows.append(obj)
 
     row_state_digests.sort()
@@ -1108,8 +1117,9 @@ def run_dry_validate(bundle_dir: Path, artifacts_dir: Path | None, args: argpars
                     raise RuntimeError(f"Question '{qid}' rendered <2 options")
 
     if artifacts_dir is not None:
-        artifacts_dir.mkdir(parents=True, exist_ok=True)
-        write_trained_inputs_filter(artifacts_dir / TRAINED_INPUTS, all_exact, all_norm)
+        # Under another name: TRAINED_INPUTS tells `refuse_foreign_model` that a fine-tune, and not
+        # the user, wrote the model beside it.
+        write_trained_inputs_filter(artifacts_dir / DRY_RUN_INPUTS, all_exact, all_norm)
 
     print(
         json.dumps(
@@ -1132,6 +1142,7 @@ def run_dry_validate(bundle_dir: Path, artifacts_dir: Path | None, args: argpars
 # ---------------------------------------------------------------------------
 
 TRAINED_INPUTS = "trained_inputs.sha256.bin"
+DRY_RUN_INPUTS = "dry_run_inputs.sha256.bin"
 # Every model file an export can write. Beside another run's weights, an earlier adapter, head,
 # config, or calibration changes what inference loads, and nothing says so.
 EXPORTED_FILES = (
@@ -1171,6 +1182,16 @@ def clear_exported_model(artifacts_dir: Path) -> None:
             shutil.rmtree(path)
         else:
             path.unlink(missing_ok=True)
+
+
+def finished_run(artifacts_dir: Path) -> dict[str, Any] | None:
+    """The identity of the completed run whose export `artifacts_dir` holds. The manifest is the
+    export's last file, so a run that stopped half-way has none."""
+    try:
+        manifest = json.loads((artifacts_dir / "training_manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return manifest.get("trained_as") if manifest.get("status") == "completed" else None
 
 
 def tensors_to_save(state: dict[str, Any]) -> dict[str, Any]:
@@ -2419,6 +2440,11 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
         if args.on_checkpoint_cmd:
             subprocess.run(args.on_checkpoint_cmd, shell=True, check=False)
 
+    # A crash after training, such as while lemmata scored the model, resumes behind it.
+    if args.resume and finished_run(artifacts_dir) == identity:
+        print(f"Run {bundle['run_id']} is trained already: {artifacts_dir}", flush=True)
+        return 0
+
     # Optional `--resume` from `checkpoints/last`
     last_ckpt = checkpoints_dir / "last"
     resumed = args.resume and (last_ckpt / "trainer_state.pt").exists()
@@ -2700,6 +2726,7 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
         "manifest_version": MANIFEST_VERSION,
         "run_id": bundle["run_id"],
         "status": "completed",
+        "trained_as": identity,
         "created_by_lemmata_version": bundle.get("created_by_lemmata_version", "0.1.0"),
         "git_commit": bundle.get("git_commit"),
         "base_model": {
@@ -2947,6 +2974,10 @@ def self_test_resume() -> int:
             assert train_tiny(base, bundle, out, "--resume", *flags) == 0
             assert outcome(out) == whole, f"stopped at {stop_at}: {outcome(out)} is not {whole}"
             assert read_manifest(out)["environment"]["wall_time_secs"] > stopped_after > 0
+            # Once more, as after a crash behind the training: nothing is trained again.
+            done = read_manifest(out)
+            assert train_tiny(base, bundle, out, "--resume", *flags) == 0
+            assert (read_manifest(out), outcome(out)) == (done, whole)
 
         saved = root / "saved"
         state_path = saved / "checkpoints" / "last" / "trainer_state.pt"
@@ -2986,7 +3017,8 @@ def self_test_resume() -> int:
         assert outcome(saved) == whole
         assert read_manifest(saved)["environment"]["wall_time_secs"] > 1000.0
 
-        # A checkpoint of lemmata 0.1.5 does not name its run.
+        # A checkpoint of lemmata 0.1.5 does not name its run. The run behind it is not finished.
+        (saved / "artifacts" / "training_manifest.json").unlink()
         old_keys = ("epoch", "batch_idx", "global_step", "best_val_nll", "optimizer", "scheduler")
         old_keys += ("scaler", "py_rng", "torch_rng")
         torch.save({k: state[k] for k in old_keys}, state_path)

@@ -1453,7 +1453,7 @@ impl NliModel {
                     let m = mask.unsqueeze(2)?;
                     h.broadcast_mul(&m)?.sum(1)?.broadcast_div(&m.sum(1)?)?
                 } else {
-                    h.get_on_dim(1, 0)?
+                    h.get_on_dim(1, 0)?.contiguous()?
                 };
                 pooled
                     .apply(dense)?
