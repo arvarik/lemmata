@@ -66,7 +66,8 @@ pub struct SliceMetricEntry {
 pub struct ArenaSliceRow {
     pub checkpoint: String,
     pub slice_accuracies: BTreeMap<String, f64>,
-    pub overall_accuracy: f64,
+    /// `None` without a judged answer.
+    pub overall_accuracy: Option<f64>,
 }
 
 /// Extract the diagnostic slice label for a single `DataItem`.
@@ -251,7 +252,7 @@ pub fn compute_arena_slice_matrix_with_options(
         rows.push(ArenaSliceRow {
             checkpoint: ckpt.repo_id().to_string(),
             slice_accuracies: entries.into_iter().map(|e| (e.slice, e.accuracy)).collect(),
-            overall_accuracy: overall.accuracy.unwrap_or(0.0),
+            overall_accuracy: overall.accuracy,
         });
     }
 
@@ -267,18 +268,17 @@ pub fn print_arena_slice_matrix(slices: &[String], rows: &[ArenaSliceRow]) {
     }
     header.push(Cell::new("Overall").fg(Color::Green));
     table.set_header(header);
+    let percent = |accuracy: Option<f64>| {
+        let text = accuracy.map(|a| format!("{:.1}%", a * 100.0));
+        Cell::new(text.unwrap_or_else(|| "N/A".to_string()))
+    };
 
     for row in rows {
         let mut cells = vec![Cell::new(&row.checkpoint)];
         for s in slices {
-            let cell_str = row
-                .slice_accuracies
-                .get(s)
-                .map(|acc| format!("{:.1}%", acc * 100.0))
-                .unwrap_or_else(|| "N/A".to_string());
-            cells.push(Cell::new(cell_str));
+            cells.push(percent(row.slice_accuracies.get(s).copied()));
         }
-        cells.push(Cell::new(format!("{:.1}%", row.overall_accuracy * 100.0)));
+        cells.push(percent(row.overall_accuracy));
         table.add_row(cells);
     }
 

@@ -1,7 +1,7 @@
 use lemmata::datasource::{DataItem, FileSource};
 use lemmata::engine::slicing::{SliceBy, compute_arena_slice_matrix_with_options};
 use lemmata::engine::{ClassifierConfig, ExperimentRunner, LayaClassifier};
-use lemmata::model::{Checkpoint, ChunkStrategy, Downloader, Question, QuestionType};
+use lemmata::model::{Checkpoint, ChunkStrategy, Downloader, ModelSpec, Question, QuestionType};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -194,13 +194,14 @@ fn test_arena_and_slice_matrix_with_options() {
         Checkpoint::ModernBertZeroShot,
     ];
 
-    let arena = ExperimentRunner::run_arena_with_options(
+    let arena = ExperimentRunner::run_arena(
         &long_items,
         &questions,
-        &checkpoints,
+        &checkpoints.map(ModelSpec::from_checkpoint),
         3,
-        ChunkStrategy::HeadTail,
+        Some(ChunkStrategy::HeadTail),
         Some("This ticket is about {label} ({description})."),
+        None,
     )
     .unwrap();
     assert_eq!(arena.models.len(), 2);

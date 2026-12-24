@@ -50,7 +50,7 @@ pub fn handle_compare(args: CompareArgs) -> Result<()> {
         ),
         None => None,
     };
-    let (report, slice_matrix) = ExperimentRunner::run_arena_specs_with_slices(
+    let report = ExperimentRunner::run_arena(
         &items,
         &questions,
         &specs,
@@ -61,22 +61,11 @@ pub fn handle_compare(args: CompareArgs) -> Result<()> {
     )?;
 
     if args.json {
-        if let Some((slices, rows)) = &slice_matrix {
-            let mut val = serde_json::to_value(&report)?;
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert(
-                    "slice_matrix".into(),
-                    serde_json::json!({ "slices": slices, "rows": rows }),
-                );
-            }
-            println!("{}", serde_json::to_string_pretty(&val)?);
-        } else {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        }
+        println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         ExperimentRunner::print_arena_report(&report);
-        if let Some((slices, rows)) = &slice_matrix {
-            lemmata::engine::print_arena_slice_matrix(slices, rows);
+        if let Some(matrix) = &report.slice_matrix {
+            lemmata::engine::print_arena_slice_matrix(&matrix.slices, &matrix.rows);
         }
     }
     Ok(())

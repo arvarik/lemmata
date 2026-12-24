@@ -1,13 +1,14 @@
-//! `experiment` measures each model as `eval` does, and judges two of them as computed by hand.
+//! `experiment` and `compare` measure each model as `test` does, and judge the difference between
+//! two of them as computed by hand.
 
 use std::collections::BTreeMap;
 
 use lemmata::datasource::DataItem;
 use lemmata::engine::{
-    CalibrationMode, ClassifierConfig, EvalEngine, EvalOptions, LayaClassifier,
+    CalibrationMode, ClassifierConfig, EvalEngine, EvalOptions, ExperimentRunner, LayaClassifier,
     PairedExperimentConfig, PairedExperimentRunner,
 };
-use lemmata::model::{Checkpoint, DecisionResult, Question};
+use lemmata::model::{Checkpoint, DecisionResult, ModelSpec, Question};
 use serde_json::{Value, json};
 
 #[path = "common/served.rs"]
@@ -309,4 +310,118 @@ fn a_question_without_calibration_labels_keeps_its_temperature() {
     // `refund` is always right, so its fit goes to the lowest temperature, 0.5: ln(1 + e^-4).
     close(&nll("raw_comparison", "refund"), 0.3133);
     close(&nll("calibrated_comparison", "refund"), 0.0181);
+}
+
+/// The models of the arena tests, on the keyword mock. EuroBERT and NeoBERT read "no crash" as a
+/// crash, and the multilingual model does not.
+const MODELS: [Checkpoint; 3] = [
+    Checkpoint::Multilingual,
+    Checkpoint::EuroBert,
+    Checkpoint::NeoBert,
+];
+
+/// The models in `compare`'s report, as JSON. Each row is a text and the gold label of every
+/// question on it.
+fn arena(
+    questions: &BTreeMap<String, Question>,
+    rows: &[(&str, Value)],
+    families: &[Checkpoint],
+) -> Vec<Value> {
+    let item = |(i, (text, gold)): (usize, &(&str, Value))| {
+        let gold = questions.keys().map(|qid| (qid.clone(), gold.clone()));
+        DataItem::new(format!("i{i}"), json!({"text": text}), "test")
+            .with_ground_truth(gold.collect())
+    };
+    let items: Vec<DataItem> = rows.iter().enumerate().map(item).collect();
+    let specs: Vec<ModelSpec> = families
+        .iter()
+        .copied()
+        .map(ModelSpec::from_checkpoint)
+        .collect();
+    let report = ExperimentRunner::run_arena(&items, questions, &specs, 0, None, None, None);
+    report.unwrap().models.iter().map(|m| json!(m)).collect()
+}
+
+/// Score questions with these numbers of levels.
+fn rubrics(levels: &[usize]) -> BTreeMap<String, Question> {
+    let question = |&n: &usize| {
+        let levels = (0..n).map(|i| format!("step {i}")).collect();
+        (format!("q{n}"), Question::new_score("How severe?", levels))
+    };
+    levels.iter().map(question).collect()
+}
+
+/// McNemar's test counts the answers that the accuracy calls right. The gold label is the text of
+/// an option here, as `test` accepts it. An ECE does not apply to a score.
+#[test]
+fn compare_judges_an_answer_as_test_does() {
+    let topic: Question = serde_json::from_value(json!({
+        "type": "choice",
+        "instructions": "Which topic?",
+        "criteria": {"crash": "a defect", "praise": "a compliment"},
+    }))
+    .unwrap();
+    let rows = vec![("We saw no crash.", json!("praise: a compliment")); 6];
+    let models = arena(
+        &BTreeMap::from([("topic".to_string(), topic)]),
+        &rows,
+        &MODELS[..2],
+    );
+    assert_eq!(models[0]["accuracy"], 1.0);
+    assert_eq!(models[1]["accuracy"], 0.0);
+    // Only the first model is right, 6 times: (6 - 1)^2 / 6.
+    assert_eq!(models[1]["mcnemar_chi2"], 4.167);
+
+    let models = arena(&rubrics(&[5]), &[("We saw no crash.", json!(1))], &MODELS);
+    assert_eq!(models[0]["accuracy"], 1.0);
+    assert_eq!(models[0]["ece"], Value::Null);
+}
+
+/// The time to load the weights is a number of its own, as in `bench`, and not in the latency.
+#[test]
+fn compare_shows_the_load_of_the_weights_apart_from_the_latency() {
+    for model in arena(&rubrics(&[5]), &[("Fine.", json!(1))], &MODELS) {
+        assert!(model["cold_load_ms"].is_number(), "{model}");
+    }
+}
+
+/// On "no crash" the first model answers level 1, and on an outage the last level. The second
+/// model always answers the last level, so on each question the two agree on half of the items,
+/// which is what chance gives: kappa 0. The last level is 4 in one question and 2 in the other, so
+/// one kappa over the answers of both questions would be (0.5 - 0.25) / (1 - 0.25) = 0.3333.
+#[test]
+fn compare_averages_the_kappa_of_each_question() {
+    let mut rows = vec![("We saw no crash.", json!(1)); 2];
+    rows.extend(vec![("A critical outage.", json!(1)); 2]);
+    let models = arena(&rubrics(&[3, 5]), &rows, &MODELS[..2]);
+    assert_eq!(models[1]["agreement_with_ref"], 0.5);
+    assert_eq!(models[1]["cohens_kappa"], 0.0);
+    assert_eq!(models[0]["cohens_kappa"], 1.0);
+}
+
+/// 6 answers are right in the first model and wrong in each other model. The exact p-value is
+/// 2 * 0.5^6 = 0.03125. With two models to compare, the Holm correction doubles it. The chi-square
+/// of 4.167 is above its 5 % point, 3.841, in both cases.
+#[test]
+fn compare_corrects_the_test_for_the_number_of_models() {
+    let rows = vec![("We saw no crash.", json!(1)); 6];
+    let tested = |models: &[Checkpoint]| -> Vec<Value> {
+        let row = |m: &Value| {
+            let of = |key: &str| m[key].clone();
+            json!([
+                of("mcnemar_p"),
+                of("mcnemar_p_holm"),
+                of("significant_diff")
+            ])
+        };
+        arena(&rubrics(&[5]), &rows, models)
+            .iter()
+            .map(row)
+            .collect()
+    };
+    let reference = json!([null, null, false]);
+    let two = [reference.clone(), json!([0.03125, 0.03125, true])];
+    assert_eq!(tested(&MODELS[..2]), two);
+    let corrected = json!([0.03125, 0.0625, false]);
+    assert_eq!(tested(&MODELS), [reference, corrected.clone(), corrected]);
 }

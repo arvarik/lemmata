@@ -3016,7 +3016,9 @@ fn slice_rows(base: &Predictions, by: &SliceBy, pairs: &[Pair]) -> Vec<PairedSli
         .collect()
 }
 
-fn compute_mcnemar_over_records(iter: impl Iterator<Item = (bool, bool)>) -> McNemarStats {
+pub(crate) fn compute_mcnemar_over_records(
+    iter: impl Iterator<Item = (bool, bool)>,
+) -> McNemarStats {
     let (mut n11, mut n10, mut n01, mut n00) = (0usize, 0usize, 0usize, 0usize);
     for (b_ok, c_ok) in iter {
         match (b_ok, c_ok) {

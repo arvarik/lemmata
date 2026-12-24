@@ -214,6 +214,27 @@ pub fn resolve_ground_truth_for_question<'a>(
     }
 }
 
+/// Cohen's kappa of the labels that two raters gave to the same items: 1 when they always agree,
+/// and 0 when they agree as often as by chance.
+pub(crate) fn cohens_kappa(pairs: &[(String, String)]) -> f64 {
+    let n = pairs.len() as f64;
+    let (mut first, mut second) = (BTreeMap::new(), BTreeMap::new());
+    for (a, b) in pairs {
+        *first.entry(a).or_insert(0.0) += 1.0 / n;
+        *second.entry(b).or_insert(0.0) += 1.0 / n;
+    }
+    let observed = pairs.iter().filter(|(a, b)| a == b).count() as f64 / n;
+    let chance: f64 = first
+        .iter()
+        .map(|(label, share)| share * second.get(label).unwrap_or(&0.0))
+        .sum();
+    // Both gave one and the same label throughout.
+    if 1.0 - chance < 1e-9 {
+        return 1.0;
+    }
+    (observed - chance) / (1.0 - chance)
+}
+
 /// One sentence about the gold labels that the schema does not have. No metric counts their answers.
 /// `None` without any.
 pub fn label_warning(invalid: &[InvalidLabel]) -> Option<String> {

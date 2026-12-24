@@ -21,8 +21,8 @@
 //! # Metric Spec Table
 //!
 //! A loop that prints a metric and is not listed agrees with the definition. `test`, `test_slices`,
-//! `report`, `ensemble_served`, and the `climb` row of `ledger` score with `EvalEngine`, which
-//! follows every definition. So do the accuracy, ECE, and Brier of `compare`.
+//! `report`, `compare`, `ensemble_served`, and the `climb` row of `ledger` score with `EvalEngine`,
+//! which follows every definition.
 //!
 //! | Metric | Definition | Differs today |
 //! |---|---|---|
@@ -31,7 +31,7 @@
 //! | Score answer is right | `abs(score - y) < 0.5` | |
 //! | Label set is right | the selected set equals the true set | `teacher_audit`: two or more true labels are always wrong, because the teacher may give only one. One true label as text: `probe_refresh` compares only the first selected label |
 //! | A label that the question cannot read: no option, no level of a Score, neither yes nor no | left out of every metric, counted, and reported in one warning | No option: the answer is wrong for `probe_refresh` |
-//! | A rate without a decision to score | `None`: `null` in JSON, `N/A` in a table | `compare`: ECE 0.0, and an accuracy of 0.0 in the slice table |
+//! | A rate without a decision to score | `None`: `null` in JSON, `N/A` in a table | |
 //! | A gate or a baseline | fails without a judged answer, on its own metric when that is `None`, and on data with a label that a question cannot read. A baseline's metric that is `None` now does not count | |
 //! | ECE and ACE | one-label Choice and Noul decisions, by the probability of the answer without cost weights | |
 //! | NLL | every type, without cost weights, and with 5e-5 as the lowest p. A Score takes the level nearest to its label. A label set takes the mean over its labels | The fit of `calibrate`, as in `train.py`, has 1e-12 as the lowest p, because a higher one hides which temperature is better. Its report has 5e-5 |
@@ -42,14 +42,14 @@
 //! | Risk of an item | 1 minus the smallest of its answers' largest option probabilities. All its answers count, labelled or not | |
 //! | Macro-F1 | mean over the questions of every type | |
 //! | Score soft accuracy | `1 - min(abs(score - y) / max(levels - 1, 1), 1)` | |
+//! | Kappa of two models | one per question over all items, labelled or not, and their mean. 1 when both give one and the same label throughout | |
+//! | Two models differ (`compare`) | McNemar's exact p over the answers with a label, Holm-adjusted over the models that are compared with the first, is below 0.05 | |
 //! | Escalation rate | share of all answers, with or without a label. `None` when the model gives no act probability | |
 //!
 //! These have no agreed definition yet, and the loops disagree:
 //!
 //! - A label with spaces around it: `probe_refresh` calls the answer wrong. The command itself
 //!   trims the labels when it reads them.
-//! - Kappa: `compare` pools all questions and unlabelled items. `teacher_audit` gives one kappa per
-//!   question.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -87,6 +87,7 @@ const CONFIDENCE: f64 = 0.8;
 const VOLATILE: &[&str] = &[
     "avg_latency_ms",
     "calibrated_at",
+    "cold_load_ms",
     "created_at",
     "latency",
     "latency_ms",
@@ -258,15 +259,11 @@ fn report(c: &Case) -> Result<Value> {
 }
 
 fn compare(c: &Case) -> Result<Value> {
-    let (arena, slices) = ExperimentRunner::run_arena_specs_with_slices(
-        &c.items,
-        &c.questions,
-        &c.specs,
-        3,
-        None,
-        None,
-        Some(&SliceBy::AutoPrefix),
-    )?;
+    let by = SliceBy::AutoPrefix;
+    let (items, questions) = (&c.items, &c.questions);
+    let mut arena =
+        ExperimentRunner::run_arena(items, questions, &c.specs, 3, None, None, Some(&by))?;
+    let slices = arena.slice_matrix.take().map(|m| (m.slices, m.rows));
     Ok(json!({"arena": arena, "slices": slices}))
 }
 

@@ -8,7 +8,6 @@ pub mod conformal;
 pub mod consensus;
 pub mod dataset;
 pub mod eval;
-pub mod evaluator;
 pub mod experiment;
 pub mod explain;
 pub mod guide;
@@ -57,8 +56,9 @@ pub use eval::{
     Baseline, EvalEngine, EvalOptions, EvalReport, Evaluation, GateReport, Gates, Judged,
     Prediction, Predictions, QuestionJudge, check_gates, read_predictions, write_predictions,
 };
-pub use evaluator::{EvaluationMetrics, Evaluator};
-pub use experiment::{ArenaDisagreement, ExperimentRunner, ModelArenaEntry, ModelArenaReport};
+pub use experiment::{
+    ArenaDisagreement, ArenaSliceMatrix, ExperimentRunner, ModelArenaEntry, ModelArenaReport,
+};
 pub use explain::AttributionEngine;
 pub use guide::{
     SAMPLE_FILES, WorkflowRecipe, build_workflow_recipes, print_workflow_guide, write_sample_files,

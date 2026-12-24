@@ -1,114 +1,37 @@
+//! The model arena of `compare`: several models on the same items, each against the first one.
+
+use std::collections::{BTreeMap, BTreeSet};
+
 use anyhow::{Result, bail};
 use comfy_table::{Cell, Color, Table};
-use std::collections::BTreeMap;
+use serde_json::Value;
 
 use super::classifier::LayaClassifier;
-use super::evaluator::Evaluator;
+use super::eval::{EvalEngine, EvalOptions, number};
+use super::metrics::cohens_kappa;
+use super::paired_eval::{compute_mcnemar_over_records, holm_bonferroni};
+use super::slicing::{ArenaSliceRow, SliceBy};
+use crate::benchmark::{BenchMode, BenchmarkRunner};
 use crate::datasource::DataItem;
-use crate::model::{Checkpoint, ModelSpec, Question};
+use crate::model::{ChunkStrategy, ModelSpec, Question};
+
+/// A model differs from the reference when its adjusted p-value is below this.
+const ALPHA: f64 = 0.05;
 
 pub struct ExperimentRunner;
 
 impl ExperimentRunner {
-    /// Compare performance across System 1 model checkpoints.
-    pub fn compare_checkpoints(
-        items: &[DataItem],
-        questions: &BTreeMap<String, Question>,
-    ) -> Result<()> {
-        let report = Self::run_arena(
-            items,
-            questions,
-            &crate::model::native::runnable_checkpoints(),
-            5,
-        )?;
-        Self::print_arena_report(&report);
-        Ok(())
-    }
-
-    /// Head-to-Head Model Arena comparing 2+ System 1 checkpoints (agreement, Cohen's kappa, McNemar's chi2, ECE, speedup).
+    /// Score `items` with each model in `specs`, one in memory at a time, and compare each with
+    /// the first. `slice_by` adds each model's accuracy on the slices of the items.
     pub fn run_arena(
-        items: &[DataItem],
-        questions: &BTreeMap<String, Question>,
-        checkpoints: &[Checkpoint],
-        top_disagreements: usize,
-    ) -> Result<ModelArenaReport> {
-        Self::run_arena_with_options(
-            items,
-            questions,
-            checkpoints,
-            top_disagreements,
-            crate::model::ChunkStrategy::default(),
-            None,
-        )
-    }
-
-    /// Head-to-Head Model Arena with configurable chunking strategy and hypothesis template.
-    pub fn run_arena_with_options(
-        items: &[DataItem],
-        questions: &BTreeMap<String, Question>,
-        checkpoints: &[Checkpoint],
-        top_disagreements: usize,
-        chunk_strategy: crate::model::ChunkStrategy,
-        hypothesis_template: Option<&str>,
-    ) -> Result<ModelArenaReport> {
-        let (report, _) = Self::run_arena_with_slices(
-            items,
-            questions,
-            checkpoints,
-            top_disagreements,
-            chunk_strategy,
-            hypothesis_template,
-            None,
-        )?;
-        Ok(report)
-    }
-
-    /// Single-pass Head-to-Head Model Arena that optionally computes the Checkpoint × Slice accuracy
-    /// matrix from the exact same `classify_batch` results before releasing each checkpoint's weights.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    pub fn run_arena_with_slices(
-        items: &[DataItem],
-        questions: &BTreeMap<String, Question>,
-        checkpoints: &[Checkpoint],
-        top_disagreements: usize,
-        chunk_strategy: crate::model::ChunkStrategy,
-        hypothesis_template: Option<&str>,
-        slice_by: Option<&super::slicing::SliceBy>,
-    ) -> Result<(
-        ModelArenaReport,
-        Option<(Vec<String>, Vec<super::slicing::ArenaSliceRow>)>,
-    )> {
-        let specs: Vec<ModelSpec> = checkpoints
-            .iter()
-            .copied()
-            .map(ModelSpec::from_checkpoint)
-            .collect();
-        Self::run_arena_specs_with_slices(
-            items,
-            questions,
-            &specs,
-            top_disagreements,
-            Some(chunk_strategy),
-            hypothesis_template,
-            slice_by,
-        )
-    }
-
-    /// Single-pass Head-to-Head Model Arena over arbitrary [`ModelSpec`] targets (canonical slugs,
-    /// standalone local checkpoint directories, and `base+adapter` PEFT specs).
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    pub fn run_arena_specs_with_slices(
         items: &[DataItem],
         questions: &BTreeMap<String, Question>,
         specs: &[ModelSpec],
         top_disagreements: usize,
-        chunk_strategy: Option<crate::model::ChunkStrategy>,
+        chunk_strategy: Option<ChunkStrategy>,
         hypothesis_template: Option<&str>,
-        slice_by: Option<&super::slicing::SliceBy>,
-    ) -> Result<(
-        ModelArenaReport,
-        Option<(Vec<String>, Vec<super::slicing::ArenaSliceRow>)>,
-    )> {
+        slice_by: Option<&SliceBy>,
+    ) -> Result<ModelArenaReport> {
         if items.is_empty() {
             bail!("No items provided for Model Arena comparison");
         }
@@ -116,22 +39,13 @@ impl ExperimentRunner {
             bail!("At least one checkpoint is required for Model Arena");
         }
 
-        let mut model_preds: Vec<Vec<(String, String, bool, f64)>> = Vec::new(); // per model: (key, pred, is_correct, conf)
-        let mut raw_entries = Vec::new();
-        let has_any_ground_truth = items
-            .iter()
-            .any(|it| it.ground_truth.as_ref().is_some_and(|gt| !gt.is_empty()));
-        let mut slice_names_set = std::collections::BTreeSet::new();
-        if let Some(mode) = slice_by {
-            for item in items {
-                slice_names_set.insert(super::slicing::extract_item_slice(item, mode));
-            }
-        }
-        let mut slice_rows = Vec::new();
-
+        let options = EvalOptions {
+            bootstrap_samples: 0,
+            slice_by: slice_by.cloned(),
+            ..EvalOptions::default()
+        };
+        let mut runs = Vec::with_capacity(specs.len());
         for spec in specs {
-            let ckpt = spec.family;
-            let model_label = spec.display_model_id();
             let mut cls = LayaClassifier::with_model_spec(spec);
             if let Some(s) = chunk_strategy {
                 cls = cls.with_chunk_strategy(s);
@@ -139,208 +53,130 @@ impl ExperimentRunner {
             if let Some(tpl) = hypothesis_template {
                 cls = cls.with_hypothesis_template(tpl);
             }
-            let t0 = std::time::Instant::now();
-            let batch = cls.classify_batch(items, questions)?;
-            let avg_lat = (t0.elapsed().as_secs_f64() * 1000.0) / items.len().max(1) as f64;
-            let eval_metrics = Evaluator::new(LayaClassifier::new(cls.config().clone()))
-                .evaluate_with_results(items, questions, &batch)
-                .ok();
-            if let Some(mode) = slice_by {
-                let mut slice_accuracies = BTreeMap::new();
-                if let Ok(entries) = super::slicing::evaluate_slices_with_results(
-                    &cls, items, questions, &batch, mode,
-                ) {
-                    for e in entries {
-                        slice_accuracies.insert(e.slice, e.accuracy);
-                    }
-                }
-                slice_rows.push(super::slicing::ArenaSliceRow {
-                    checkpoint: model_label.clone(),
-                    slice_accuracies,
-                    overall_accuracy: eval_metrics.as_ref().map(|m| m.accuracy).unwrap_or(0.0),
-                });
-            }
+            // It answers one item before the clock starts, so the weights are loaded by then.
+            let timed = BenchmarkRunner::new(&cls)
+                .with_mode(BenchMode::Batched)
+                .with_warmup(0)
+                .run(items, questions, 1)?;
+            let engine = EvalEngine::new(&cls, options.clone());
+            let evaluation = engine.evaluate_results(items, questions, &timed.answers)?;
             // The arena runs one checkpoint at a time. Keeping all nine models loaded took 14.6 GB.
             crate::model::native::release_models();
-
-            let mut preds = Vec::new();
-            for (item, (_, res)) in items.iter().zip(batch.iter()) {
-                for (qid, q) in questions {
-                    let Some(ans) = res.answers.get(qid) else {
-                        continue;
-                    };
-                    let pred_str = if let Some(sel) = &ans.selected_labels {
-                        let mut sorted: Vec<String> =
-                            sel.iter().map(|s| s.trim().to_lowercase()).collect();
-                        sorted.sort();
-                        sorted.dedup();
-                        sorted.join(",")
-                    } else if let Some(c) = &ans.choice {
-                        c.to_lowercase()
-                    } else if let Some(s) = ans.score {
-                        format!("{:.0}", s.round())
-                    } else if let Some(n) = ans.noul {
-                        if n >= 0.5 { "true" } else { "false" }.to_string()
-                    } else {
-                        "unknown".to_string()
-                    };
-                    let is_correct = item
-                        .ground_truth
-                        .as_ref()
-                        .and_then(|gt| {
-                            super::metrics::resolve_ground_truth_for_question(
-                                Some(gt),
-                                qid,
-                                q,
-                                questions.len(),
-                            )
-                        })
-                        .is_some_and(|tv| match q.qtype {
-                            crate::model::QuestionType::Choice => {
-                                if let Some(target_set) =
-                                    super::metrics::extract_multi_label_targets(tv)
-                                {
-                                    super::metrics::predicted_label_set(ans) == target_set
-                                } else {
-                                    tv.as_str()
-                                        .is_some_and(|s| pred_str.eq_ignore_ascii_case(s.trim()))
-                                }
-                            }
-                            crate::model::QuestionType::Score => {
-                                super::metrics::parse_score_ground_truth(tv)
-                                    .zip(ans.score)
-                                    .is_some_and(|(t, s)| (s - t).abs() < 0.5)
-                            }
-                            crate::model::QuestionType::Noul => {
-                                super::metrics::parse_noul_ground_truth(tv)
-                                    .zip(ans.noul)
-                                    .is_some_and(|(t, p)| (p >= 0.5) == t)
-                            }
-                        });
-                    preds.push((
-                        format!("{}:{qid}", item.id),
-                        pred_str,
-                        is_correct,
-                        ans.confidence,
-                    ));
-                }
-            }
-            model_preds.push(preds);
-            raw_entries.push((ckpt, model_label, eval_metrics, avg_lat));
+            let latency_ms = 1000.0 / timed.throughput_items_per_sec;
+            runs.push((spec, evaluation, latency_ms, timed.cold_load_ms));
+        }
+        let (_, reference, reference_ms, _) = &runs[0];
+        if let Some(warning) = reference.report.label_warning() {
+            eprintln!("⚠️  {warning}");
         }
 
-        let ref_preds = &model_preds[0];
-        let ref_lat = raw_entries[0].3.max(1e-6);
-        let mut entries = Vec::with_capacity(specs.len());
-
-        for (idx, (ckpt, model_label, metrics, avg_lat)) in raw_entries.into_iter().enumerate() {
-            let cur_preds = &model_preds[idx];
-            let n = ref_preds.len().min(cur_preds.len()).max(1);
-            let mut agree = 0usize;
-            let mut ref_counts: BTreeMap<&str, usize> = BTreeMap::new();
-            let mut cur_counts: BTreeMap<&str, usize> = BTreeMap::new();
-            let mut b_ref_only = 0usize;
-            let mut c_cur_only = 0usize;
-
-            for ((_, p0, c0, _), (_, p1, c1, _)) in ref_preds.iter().zip(cur_preds.iter()) {
-                if p0 == p1 {
-                    agree += 1;
-                }
-                *ref_counts.entry(p0.as_str()).or_insert(0) += 1;
-                *cur_counts.entry(p1.as_str()).or_insert(0) += 1;
-                if *c0 && !*c1 {
-                    b_ref_only += 1;
-                } else if !*c0 && *c1 {
-                    c_cur_only += 1;
+        let mut models = Vec::with_capacity(runs.len());
+        for (i, (spec, evaluation, latency_ms, cold_load_ms)) in runs.iter().enumerate() {
+            // Both models' answers to each question, and whether they are right.
+            let mut said: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
+            let mut right = Vec::new();
+            let rows = reference.predictions.rows.iter();
+            for (a, b) in rows.zip(&evaluation.predictions.rows) {
+                for (qid, a) in &a.answers {
+                    let Some(b) = b.answers.get(qid) else {
+                        continue;
+                    };
+                    let pair = (label_text(&a.predicted), label_text(&b.predicted));
+                    said.entry(qid).or_default().push(pair);
+                    right.extend(a.correct.zip(b.correct));
                 }
             }
+            let answers: Vec<_> = said.values().flatten().collect();
+            let agreed = answers.iter().filter(|(a, b)| a == b).count();
+            let kappas: Vec<f64> = said.values().map(|pairs| cohens_kappa(pairs)).collect();
 
-            let p_o = agree as f64 / n as f64;
-            let p_e: f64 = ref_counts
-                .iter()
-                .map(|(k, &c_ref)| {
-                    let c_cur = cur_counts.get(k).copied().unwrap_or(0);
-                    (c_ref as f64 / n as f64) * (c_cur as f64 / n as f64)
-                })
-                .sum();
-            let kappa = if (1.0 - p_e).abs() < 1e-9 {
-                1.0
-            } else {
-                ((p_o - p_e) / (1.0 - p_e)).clamp(-1.0, 1.0)
-            };
-
-            let bc = b_ref_only + c_cur_only;
-            let mcnemar_chi2 = if bc > 0 {
-                let diff = ((b_ref_only as f64 - c_cur_only as f64).abs() - 1.0).max(0.0);
-                (diff * diff) / bc as f64
-            } else {
-                0.0
-            };
-
-            entries.push(ModelArenaEntry {
-                checkpoint: model_label,
-                backbone: ckpt.backbone().to_string(),
-                params: ckpt.param_count().to_string(),
-                accuracy: metrics.as_ref().map(|m| m.accuracy),
-                ece: metrics.as_ref().map(|m| m.ece),
-                brier_score: metrics.as_ref().map(|m| m.brier_score),
-                avg_latency_ms: (avg_lat * 1000.0).round() / 1000.0,
-                speedup_vs_ref: ((ref_lat / avg_lat.max(1e-6)) * 100.0).round() / 100.0,
-                agreement_with_ref: (p_o * 10000.0).round() / 10000.0,
-                cohens_kappa: (kappa * 10000.0).round() / 10000.0,
-                mcnemar_chi2: (mcnemar_chi2 * 1000.0).round() / 1000.0,
-                significant_diff: has_any_ground_truth && mcnemar_chi2 >= 3.841,
+            let mcnemar = compute_mcnemar_over_records(right.iter().copied());
+            let gap = mcnemar.n10_broken.abs_diff(mcnemar.n01_fixed) as f64;
+            let chi2 = (gap - 1.0).max(0.0).powi(2) / mcnemar.discordant_pairs.max(1) as f64;
+            let overall = &evaluation.report.overall;
+            models.push(ModelArenaEntry {
+                checkpoint: spec.display_model_id(),
+                backbone: spec.family.backbone().to_string(),
+                params: spec.family.param_count().to_string(),
+                accuracy: overall.accuracy.map(round4),
+                ece: overall.ece.map(round4),
+                brier_score: overall.brier_score.map(round4),
+                avg_latency_ms: round3(*latency_ms),
+                cold_load_ms: round3(*cold_load_ms),
+                speedup_vs_ref: (reference_ms / latency_ms.max(1e-6) * 100.0).round() / 100.0,
+                agreement_with_ref: (!answers.is_empty())
+                    .then(|| round4(agreed as f64 / answers.len() as f64)),
+                cohens_kappa: (!kappas.is_empty())
+                    .then(|| round4(kappas.iter().sum::<f64>() / kappas.len() as f64)),
+                mcnemar_chi2: round3(chi2),
+                mcnemar_p: (i > 0 && !right.is_empty()).then_some(mcnemar.p_exact),
+                mcnemar_p_holm: None,
+                significant_diff: false,
             });
+        }
+        // Each model is one more chance to find a difference in noise.
+        let tests: Vec<f64> = models.iter().filter_map(|m| m.mcnemar_p).collect();
+        let tested = models.iter_mut().filter(|m| m.mcnemar_p.is_some());
+        for (model, p) in tested.zip(holm_bonferroni(&tests)) {
+            model.mcnemar_p_holm = Some(p);
+            model.significant_diff = p < ALPHA;
         }
 
         let mut disagreements = Vec::new();
-        if model_preds.len() >= 2 && top_disagreements > 0 {
-            for (i, ref_p) in ref_preds.iter().enumerate() {
-                let first_pred = &ref_p.1;
-                let mut distinct = false;
-                let mut min_conf = ref_p.3;
-                let mut max_conf = ref_p.3;
-                let mut by_model = BTreeMap::new();
-                for (m_idx, spec) in specs.iter().enumerate() {
-                    if let Some((_, p, _, conf)) = model_preds[m_idx].get(i) {
-                        if p != first_pred {
-                            distinct = true;
-                        }
-                        min_conf = min_conf.min(*conf);
-                        max_conf = max_conf.max(*conf);
-                        by_model.insert(
-                            spec.display_model_id(),
-                            format!("{p} ({:.0}%)", conf * 100.0),
-                        );
-                    }
+        for (row, first) in reference.predictions.rows.iter().enumerate() {
+            for qid in first.answers.keys() {
+                let answers = runs.iter().filter_map(|(spec, evaluation, ..)| {
+                    let answer = evaluation.predictions.rows[row].answers.get(qid)?;
+                    let label = label_text(&answer.predicted);
+                    Some((spec.display_model_id(), label, answer.answer.confidence))
+                });
+                let answers: Vec<_> = answers.collect();
+                if answers.iter().all(|(_, label, _)| *label == answers[0].1) {
+                    continue;
                 }
-                if distinct {
-                    disagreements.push(ArenaDisagreement {
-                        item_question: ref_p.0.clone(),
-                        confidence_spread: ((max_conf - min_conf) * 10000.0).round() / 10000.0,
-                        predictions: by_model,
-                    });
-                }
+                let confidences = || answers.iter().map(|(.., confidence)| *confidence);
+                let highest = confidences().fold(f64::MIN, f64::max);
+                let lowest = confidences().fold(f64::MAX, f64::min);
+                let quote = |(model, label, confidence): (String, String, f64)| {
+                    (model, format!("{label} ({:.0}%)", confidence * 100.0))
+                };
+                disagreements.push(ArenaDisagreement {
+                    item_question: format!("{}:{qid}", first.id),
+                    confidence_spread: round4(highest - lowest),
+                    predictions: answers.into_iter().map(quote).collect(),
+                });
             }
-            disagreements.sort_by(|a, b| {
-                b.confidence_spread
-                    .partial_cmp(&a.confidence_spread)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            disagreements.truncate(top_disagreements);
         }
+        disagreements.sort_by(|a, b| b.confidence_spread.total_cmp(&a.confidence_spread));
+        disagreements.truncate(top_disagreements);
 
-        let slice_matrix = slice_by.map(|_| (slice_names_set.into_iter().collect(), slice_rows));
+        let slice_matrix = slice_by.map(|_| {
+            let rows = runs.iter().map(|(spec, evaluation, ..)| {
+                let slices = evaluation.report.slices.iter();
+                ArenaSliceRow {
+                    checkpoint: spec.display_model_id(),
+                    slice_accuracies: slices
+                        .filter_map(|s| Some((s.slice.clone(), round4(s.metrics.accuracy?))))
+                        .collect(),
+                    overall_accuracy: evaluation.report.overall.accuracy.map(round4),
+                }
+            });
+            let rows: Vec<ArenaSliceRow> = rows.collect();
+            let names = rows.iter().flat_map(|row| row.slice_accuracies.keys());
+            let slices: BTreeSet<String> = names.cloned().collect();
+            ArenaSliceMatrix {
+                slices: slices.into_iter().collect(),
+                rows,
+            }
+        });
 
-        Ok((
-            ModelArenaReport {
-                reference_model: specs[0].display_model_id(),
-                sample_count: items.len(),
-                models: entries,
-                top_disagreements: disagreements,
-            },
+        Ok(ModelArenaReport {
+            reference_model: specs[0].display_model_id(),
+            sample_count: items.len(),
+            models,
+            top_disagreements: disagreements,
             slice_matrix,
-        ))
+        })
     }
 
     pub fn print_arena_report(report: &ModelArenaReport) {
@@ -356,33 +192,23 @@ impl ExperimentRunner {
             Cell::new("ECE").fg(Color::Magenta),
             Cell::new("Agree %").fg(Color::White),
             Cell::new("Cohen's κ").fg(Color::White),
-            Cell::new("McNemar χ²").fg(Color::Yellow),
+            Cell::new("McNemar p (Holm)").fg(Color::Yellow),
             Cell::new("Latency (Speedup)").fg(Color::Yellow),
         ]);
 
         for m in &report.models {
-            let acc_s = m
-                .accuracy
-                .map(|a| format!("{:.2}%", a * 100.0))
-                .unwrap_or_else(|| "N/A".into());
-            let ece_s = m
-                .ece
-                .map(|e| format!("{:.4}", e))
-                .unwrap_or_else(|| "N/A".into());
-            let mcnemar_s = if m.accuracy.is_some() {
-                let sig = if m.significant_diff { "*" } else { "" };
-                format!("{:.2}{sig}", m.mcnemar_chi2)
-            } else {
-                "N/A".into()
+            let percent = |v: Option<f64>, digits: usize| {
+                v.map_or("N/A".to_string(), |v| format!("{:.digits$}%", v * 100.0))
             };
+            let sig = if m.significant_diff { "*" } else { "" };
             table.add_row(vec![
                 Cell::new(&m.checkpoint),
                 Cell::new(&m.backbone),
-                Cell::new(acc_s),
-                Cell::new(ece_s),
-                Cell::new(format!("{:.1}%", m.agreement_with_ref * 100.0)),
-                Cell::new(format!("{:.3}", m.cohens_kappa)),
-                Cell::new(mcnemar_s),
+                Cell::new(percent(m.accuracy, 2)),
+                Cell::new(number(m.ece)),
+                Cell::new(percent(m.agreement_with_ref, 1)),
+                Cell::new(number(m.cohens_kappa)),
+                Cell::new(format!("{}{sig}", number(m.mcnemar_p_holm))),
                 Cell::new(format!(
                     "{:.2} ms ({:.2}x)",
                     m.avg_latency_ms, m.speedup_vs_ref
@@ -413,6 +239,24 @@ impl ExperimentRunner {
     }
 }
 
+/// A predicted label, level, or truth value as text, and a set with commas between its labels.
+fn label_text(predicted: &Value) -> String {
+    match predicted {
+        Value::String(label) => label.clone(),
+        Value::Array(set) => set.iter().map(label_text).collect::<Vec<_>>().join(","),
+        value => value.to_string(),
+    }
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1e3).round() / 1e3
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 1e4).round() / 1e4
+}
+
+/// One model of the arena. A number that does not apply is `None` (`null`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ModelArenaEntry {
     pub checkpoint: String,
@@ -421,11 +265,27 @@ pub struct ModelArenaEntry {
     pub accuracy: Option<f64>,
     pub ece: Option<f64>,
     pub brier_score: Option<f64>,
+    /// The time for all items divided by their number, with the weights loaded.
     pub avg_latency_ms: f64,
+    /// The time to load the weights and to answer the first item, as in `bench`.
+    #[serde(default)]
+    pub cold_load_ms: f64,
     pub speedup_vs_ref: f64,
-    pub agreement_with_ref: f64,
-    pub cohens_kappa: f64,
+    /// Share of the answers that are the same as the reference's.
+    pub agreement_with_ref: Option<f64>,
+    /// Cohen's kappa with the reference for each question, averaged over the questions.
+    pub cohens_kappa: Option<f64>,
+    /// McNemar's statistic with the continuity correction. 0 without a judged answer.
     pub mcnemar_chi2: f64,
+    /// McNemar's exact p-value of the difference in accuracy. It takes the answers as independent,
+    /// which several answers about one item are not: `experiment` tests whole items. `None` for the
+    /// reference itself.
+    #[serde(default)]
+    pub mcnemar_p: Option<f64>,
+    /// `mcnemar_p`, Holm-adjusted over the models that are compared with the reference.
+    #[serde(default)]
+    pub mcnemar_p_holm: Option<f64>,
+    /// Whether `mcnemar_p_holm` is below 0.05.
     pub significant_diff: bool,
 }
 
@@ -436,10 +296,19 @@ pub struct ArenaDisagreement {
     pub predictions: BTreeMap<String, String>,
 }
 
+/// Each model's accuracy on each slice that has a judged answer.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ArenaSliceMatrix {
+    pub slices: Vec<String>,
+    pub rows: Vec<ArenaSliceRow>,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ModelArenaReport {
     pub reference_model: String,
     pub sample_count: usize,
     pub models: Vec<ModelArenaEntry>,
     pub top_disagreements: Vec<ArenaDisagreement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_matrix: Option<ArenaSliceMatrix>,
 }
