@@ -9,7 +9,7 @@ The first part of 0.2: one evaluation engine for the commands that score answers
 ### Added
 - **`test --min-macro-f1` and `--max-nll`**, two more CI gates. A gate on a metric that does not apply fails.
 - **`test --predictions-out` and `report --predictions-out`** write every answer with its label and probabilities, so that a later comparison does not run the model again.
-- **`ensemble --fit-weights`** fits on yes/no, score, and multi-label questions too, not only on single-label choice.
+- **`ensemble --fit-weights`** fits on yes/no, score, and multi-label questions too, not only on single-label choice. The lowest probability that counts is now 5e-5, so one confident mistake no longer decides the weights. That gives other weights on a schema with only choice questions too.
 
 ### Changed: numbers that differ from 0.1.6
 - **`test` and `report` print the same number for the same metric.** They had two scoring loops with other rules. The table at the top of `tests/eval_golden_test.rs` holds the definition of every metric.
@@ -18,6 +18,9 @@ The first part of 0.2: one evaluation engine for the commands that score answers
   - AURC gives equal confidences their average rank, so the order of the rows no longer changes it.
   - Macro-F1 is the mean over the questions of every type. NLL covers every type.
   - The Brier score of a yes/no question is 0 to 1, as documented. It was twice that.
+  - ECE leaves out score questions, whose level probabilities have no single right answer. A schema with only score questions has no ECE.
+  - `compare` follows the same rules, so its ECE and Brier columns change too.
+  - The ledger lines of 0.1.6 keep the old numbers. Start a new ledger before you compare NLL, macro-F1, or ECE between runs.
 - **`ood fit` and `ood score` read the embeddings of the frozen encoder.** They measured the distance on hashed words, and `--fpr 0.05` flagged 11 to 12 % of new support tickets that belong. One threshold for both signals now keeps the rate. A profile from an older version is refused, with the command that fits a new one.
 - **An ensemble answers yes at a probability of exactly 0.5**, as every other command does, and a tie goes to the first option of the schema. Its latency is the sum of its members' times in every path, because they run one after the other.
 
