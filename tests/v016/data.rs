@@ -3,11 +3,12 @@
 use super::{lemmata, tmp};
 use lemmata::datasource::{DataItem, DataSource, DirectorySource, FileSource};
 use lemmata::engine::{
-    CheckSeverity, DatasetVerifier, DatasetVerifyConfig, TrainedInputsFilter, read_dataset_items,
+    CheckSeverity, DatasetSplitter, DatasetVerifier, DatasetVerifyConfig, DeterministicRng,
+    SplitConfig, SplitRatios, TrainedInputsFilter, read_dataset_items,
 };
 use lemmata::model::{Question, clean_email_body};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 fn questions() -> BTreeMap<String, Question> {
@@ -538,5 +539,139 @@ fn verify_reads_noul_labels_like_the_metrics() {
             .any(|f| f.code == "MALFORMED_TARGET_VALUE");
         let readable = lemmata::engine::metrics::parse_noul_ground_truth(&value).is_some();
         assert_eq!(malformed, !readable, "{value}");
+    }
+}
+
+mod split {
+    use super::*;
+
+    const DEPTS: [&str; 4] = ["billing", "technical", "account", "sales"];
+
+    fn schema() -> BTreeMap<String, Question> {
+        let list = |names: &[&str]| names.iter().map(|s| s.to_string()).collect();
+        BTreeMap::from([
+            ("dept".into(), Question::new_choice("Team?", list(&DEPTS))),
+            (
+                "urgency".into(),
+                Question::new_score("Urgency?", list(&["low", "mid", "high"])),
+            ),
+            ("human".into(), Question::new_noul("Wants a person?")),
+        ])
+    }
+
+    /// `groups` clusters of labelled items. The items of one cluster share their labels.
+    fn items(groups: usize, seed: u64, size: impl Fn(usize) -> usize) -> Vec<DataItem> {
+        let mut rng = DeterministicRng::new(seed);
+        let mut out = Vec::new();
+        for g in 0..groups {
+            let gt = BTreeMap::from([
+                ("dept".to_string(), json!(DEPTS[g % 4])),
+                ("urgency".to_string(), json!(rng.gen_range(3))),
+                ("human".to_string(), json!(rng.gen_range(100) < 43)),
+            ]);
+            for i in 0..size(g) {
+                out.push(
+                    DataItem::new(format!("g{g}_{i}"), json!(format!("text {g} {i}")), "t")
+                        .with_ground_truth(gt.clone())
+                        .with_metadata(BTreeMap::from([("group".into(), json!(g))])),
+                );
+            }
+        }
+        out
+    }
+
+    /// Splits `items` and returns the largest `|count - ratio * total|` over every label, and over
+    /// the split sizes.
+    fn worst_error(
+        items: &[DataItem],
+        questions: &BTreeMap<String, Question>,
+        ratios: SplitRatios,
+        seed: u64,
+    ) -> (f64, f64, BTreeMap<String, Vec<DataItem>>) {
+        let config = SplitConfig {
+            ratios,
+            seed,
+            group_col: Some("group".into()),
+            dedup_sim: 0.0,
+            ..SplitConfig::default()
+        };
+        let splits = DatasetSplitter::split_items(&config, items, questions, None)
+            .unwrap()
+            .splits;
+        let count = |rows: &[DataItem], q: &str, v: &Value| {
+            rows.iter().filter(|i| answer(i, q) == *v).count() as f64
+        };
+        let (mut label, mut size) = (0.0_f64, 0.0_f64);
+        for (name, ratio) in [
+            ("train", ratios.train),
+            ("val", ratios.val),
+            ("cal", ratios.cal),
+            ("test", ratios.test),
+        ] {
+            let rows = &splits[name];
+            size = size.max((rows.len() as f64 - ratio * items.len() as f64).abs());
+            for q in questions.keys() {
+                let values: BTreeSet<String> =
+                    items.iter().map(|i| answer(i, q).to_string()).collect();
+                for v in values {
+                    let v: Value = serde_json::from_str(&v).unwrap();
+                    let want = ratio * count(items, q, &v);
+                    label = label.max((count(rows, q, &v) - want).abs());
+                }
+            }
+        }
+        (label, size, splits)
+    }
+
+    /// `dataset split` gave train 75 of 79 `billing` items when the schema had more questions.
+    #[test]
+    fn every_class_of_every_question_keeps_its_share() {
+        let uneven = SplitRatios {
+            train: 0.6,
+            val: 0.13,
+            cal: 0.13,
+            test: 0.14,
+        };
+        let single = BTreeMap::from([("dept".to_string(), schema()["dept"].clone())]);
+        for ratios in [SplitRatios::default(), uneven] {
+            for seed in [1, 7, 42, 1234] {
+                let rows = items(316, seed, |_| 1);
+                for (what, questions) in [("three questions", &schema()), ("one", &single)] {
+                    let (label, size, _) = worst_error(&rows, questions, ratios, seed);
+                    assert!(
+                        label <= 2.5,
+                        "{what}, seed {seed}: a class is off by {label}"
+                    );
+                    assert!(size <= 2.5, "{what}, seed {seed}: a split is off by {size}");
+                }
+            }
+        }
+    }
+
+    /// Duplicate clusters stay whole, and a cluster too large for a small split goes to train.
+    #[test]
+    fn duplicate_clusters_stay_whole_and_do_not_flood_a_small_split() {
+        for seed in [1, 7, 42, 1234] {
+            // One cluster of a tenth of the items, and clusters of 1 to 4.
+            let rows = items(120, seed, |g| if g == 5 { 33 } else { 1 + g % 4 });
+            let (label, size, splits) = worst_error(&rows, &schema(), SplitRatios::default(), seed);
+            let home: Vec<&str> = splits
+                .iter()
+                .filter(|(_, rows)| rows.iter().any(|i| i.id.starts_with("g5_")))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            assert_eq!(home, ["train"], "seed {seed}");
+            for (name, rows) in &splits {
+                for (other, others) in &splits {
+                    let group = |i: &DataItem| i.metadata["group"].to_string();
+                    let shared = rows
+                        .iter()
+                        .any(|a| others.iter().any(|b| group(a) == group(b)));
+                    assert!(name == other || !shared, "seed {seed}: {name} and {other}");
+                }
+            }
+            assert!(label <= 6.0, "seed {seed}: a class is off by {label}");
+            assert!(size <= 6.0, "seed {seed}: a split is off by {size}");
+        }
     }
 }

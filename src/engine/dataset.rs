@@ -2573,59 +2573,35 @@ impl DatasetSplitter {
             }
         }
 
-        let mut desired_stratum: Vec<Vec<f64>> = active_splits
-            .iter()
-            .map(|(_, r, _)| {
-                total_per_stratum
-                    .iter()
-                    .map(|&tot| *r * tot as f64)
-                    .collect()
-            })
-            .collect();
-
         let mut assigned_split: Vec<Option<usize>> = vec![None; groups.len()];
         let mut assigned_items = vec![0usize; num_splits];
         let mut assigned_stratum = vec![vec![0usize; num_strata]; num_splits];
 
-        // Iterative Rarest-Stratum-First Group Assignment
-        loop {
-            let mut rem_per_stratum = vec![0usize; num_strata];
-            for (g_idx, g) in groups.iter().enumerate() {
-                if assigned_split[g_idx].is_none() {
-                    for (&l, &c) in &g.counts {
-                        rem_per_stratum[l] += c;
-                    }
-                }
+        // Every labelled group with its rarest label. The largest clusters come first, while each
+        // split has room to make up for them, then the rarest labels, then the seeded hash order.
+        let mut order: Vec<(usize, usize)> = Vec::new();
+        for (gi, g) in groups.iter().enumerate() {
+            let labels = g.counts.keys().copied();
+            if let Some(rarest_l) = labels.min_by_key(|&l| (total_per_stratum[l], l)) {
+                order.push((gi, rarest_l));
             }
-            let Some((rarest_l, _)) = rem_per_stratum
-                .iter()
-                .copied()
-                .enumerate()
-                .filter(|&(_, rem)| rem > 0)
-                .min_by_key(|&(l, rem)| (rem, total_per_stratum[l], l))
-            else {
-                break;
-            };
-
-            let mut cand_groups: Vec<usize> = (0..groups.len())
-                .filter(|&gi| {
-                    assigned_split[gi].is_none() && groups[gi].counts.contains_key(&rarest_l)
-                })
-                .collect();
-            // Pack larger duplicate clusters first; tie-break by seeded hash
-            cand_groups.sort_by_key(|&gi| {
-                (
-                    std::cmp::Reverse(groups[gi].member_indices.len()),
-                    groups[gi].det_hash,
-                )
-            });
-
-            for gi in cand_groups {
-                if assigned_split[gi].is_some() {
-                    continue;
-                }
+        }
+        order.sort_by_key(|&(gi, l)| {
+            let size = groups[gi].member_indices.len();
+            (std::cmp::Reverse(size), total_per_stratum[l], l)
+        });
+        // The first pass places every group. The others take each one out and put it where it fits
+        // best among all the rest, which evens out what the large clusters left behind.
+        for _ in 0..3 {
+            for &(gi, rarest_l) in &order {
                 let g = &groups[gi];
                 let w = g.member_indices.len();
+                if let Some(s) = assigned_split[gi].take() {
+                    assigned_items[s] -= w;
+                    for (&l, &c) in &g.counts {
+                        assigned_stratum[s][l] -= c;
+                    }
+                }
 
                 // Rare-class train-first floor: never allow a class to land in eval with 0 in train!
                 let chosen_s = if assigned_stratum[train_split_idx][rarest_l] == 0 {
@@ -2635,27 +2611,26 @@ impl DatasetSplitter {
                 {
                     test_split_idx
                 } else {
+                    // The split where the group adds the least to the chi-square error,
+                    // `sum((got - want)^2 / want)` over its labels and its items. A plain sum of what a
+                    // split still wants lets train win on the other questions' labels long after it has
+                    // its share of this one. The square keeps a large cluster out of a small split.
+                    let growth = |s: usize| -> f64 {
+                        let grow = |add: usize, missing: f64, want: f64| {
+                            add as f64 * (add as f64 - 2.0 * missing) / want
+                        };
+                        let labels = g.counts.iter().map(|(&l, &c)| {
+                            let want = active_splits[s].1 * total_per_stratum[l] as f64;
+                            grow(c, want - assigned_stratum[s][l] as f64, want)
+                        });
+                        let missing = desired_items[s] - assigned_items[s] as f64;
+                        labels.sum::<f64>() + grow(w, missing, desired_items[s])
+                    };
                     (0..num_splits)
-                        .max_by(|&sa, &sb| {
-                            let score_split = |s: usize| -> f64 {
-                                let stratum_gain: f64 = g
-                                    .counts
-                                    .iter()
-                                    .map(|(&l, &c)| {
-                                        let denom = total_per_stratum[l].max(1) as f64;
-                                        (desired_stratum[s][l] / denom) * (c as f64)
-                                    })
-                                    .sum();
-                                let cap = desired_items[s].max(1.0);
-                                let overflow = ((assigned_items[s] + w) as f64 - desired_items[s])
-                                    .max(0.0)
-                                    / cap;
-                                let size_pull = (desired_items[s] - assigned_items[s] as f64) / cap;
-                                stratum_gain - 0.80 * overflow + 1e-3 * size_pull
-                            };
-                            score_split(sa)
-                                .total_cmp(&score_split(sb))
-                                .then_with(|| active_splits[sb].2.cmp(&active_splits[sa].2))
+                        .min_by(|&sa, &sb| {
+                            growth(sa)
+                                .total_cmp(&growth(sb))
+                                .then_with(|| active_splits[sa].2.cmp(&active_splits[sb].2))
                         })
                         .unwrap_or(train_split_idx)
                 };
@@ -2663,7 +2638,6 @@ impl DatasetSplitter {
                 assigned_split[gi] = Some(chosen_s);
                 assigned_items[chosen_s] += w;
                 for (&l, &c) in &g.counts {
-                    desired_stratum[chosen_s][l] -= c as f64;
                     assigned_stratum[chosen_s][l] += c;
                 }
             }
@@ -2760,8 +2734,9 @@ impl DatasetSplitter {
 
         let per_question_support = compute_per_question_support(&split_items_map, questions);
         let schema_digest = compute_schema_hash(questions);
+        // `chi2` names the way groups are assigned: change it when the same seed gives other files.
         let split_id_seed = format!(
-            "{source_item_set_digest}|{schema_digest}|{}|{:?}",
+            "{source_item_set_digest}|{schema_digest}|{}|{:?}|chi2",
             config.seed, ratios
         );
         let split_id = format!("sp_{}", &sha256_hex(split_id_seed.as_bytes())[..12]);
