@@ -2,11 +2,14 @@
 //! 5-layer zero-leakage provenance guard, fair post-hoc `cal`-split calibration, Lancaster
 //! McNemar mid-p & exact binomial tests, group-aware paired BCa/percentile bootstrap CIs,
 //! Phipson-Smyth sign-flip permutation tests, Holm-Bonferroni multiplicity correction,
-//! log-softmax NLL, top-label ECE & equal-mass ACE, AURC/E-AURC, conformal & deferral
-//! efficiency deltas, per-label F1 deltas, and 2x2 prediction flip matrices.
+//! conformal & deferral efficiency deltas, per-label F1 deltas, and 2x2 prediction flip matrices.
+//!
+//! The metrics are those of an [`EvalReport`](crate::engine::eval::EvalReport), measured on the
+//! same [`Predictions`].
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -17,18 +20,21 @@ use serde::{Deserialize, Serialize};
 use crate::datasource::DataItem;
 use crate::engine::ConsensusEngine;
 use crate::engine::cache::compute_schema_hash;
-use crate::engine::calibrate::{DEFAULT_MIN_BUCKET_SAMPLES, MAX_TEMPERATURE, MIN_TEMPERATURE};
-use crate::engine::cascade::{CascadeRouter, fit_samples};
+use crate::engine::calibrate::{
+    MAX_TEMPERATURE, MIN_TEMPERATURE, ValidationSample, compute_bucket_metrics,
+    golden_section_search,
+};
+use crate::engine::cascade::{defer_samples, fit_samples};
 use crate::engine::classifier::{ClassifierConfig, LayaClassifier};
+use crate::engine::conformal::{conformal_quantile, mass_before, prediction_set, ranked_options};
 use crate::engine::dataset::{
     DatasetManifest, DeterministicRng, TrainedInputsFilter, compute_item_set_digest,
     compute_state_merkle_sha256, file_sha256_hex,
 };
-use crate::engine::metrics::{
-    parse_noul_ground_truth, parse_score_ground_truth, resolve_ground_truth_for_question,
-};
-use crate::engine::probe::choice_labels;
-use crate::engine::slicing::{SliceBy, extract_item_slice};
+use crate::engine::eval::{InvalidLabel, Judged, JudgedAnswer, Predictions, QuestionJudge, number};
+use crate::engine::metrics::label_warning;
+use crate::engine::probe::probe_labels;
+use crate::engine::slicing::SliceBy;
 use crate::model::{DecisionAnswer, DecisionResult, ModelSpec, Question, QuestionType};
 
 /// Calibration comparison protocol for `PairedExperimentRunner`.
@@ -996,6 +1002,11 @@ fn round6(v: f64) -> f64 {
     (v * 1_000_000.0).round() / 1_000_000.0
 }
 
+/// A difference with its sign and 4 decimals, or `N/A`.
+fn signed(delta: Option<f64>) -> String {
+    delta.map_or("N/A".to_string(), |d| format!("{d:+.4}"))
+}
+
 // ============================================================================
 // Report Data Structures
 // ============================================================================
@@ -1071,8 +1082,12 @@ pub struct QuestionPairedReport {
     pub question_type: String,
     pub evaluated_samples: usize,
     pub accuracy: MetricDeltaCi,
-    pub nll: MetricDeltaCi,
-    pub brier: MetricDeltaCi,
+    /// `None` when no pair of answers has it: the gold label is a set, and an answer is not.
+    #[serde(default)]
+    pub nll: Option<MetricDeltaCi>,
+    /// On the scale of [`Judged::brier`], and `None` as in `nll`.
+    #[serde(default)]
+    pub brier: Option<MetricDeltaCi>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ece: Option<MetricDeltaCi>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1102,9 +1117,13 @@ pub struct PairedSliceRow {
     pub base_accuracy: f64,
     pub candidate_accuracy: f64,
     pub delta_accuracy: f64,
-    pub base_nll: f64,
-    pub candidate_nll: f64,
-    pub delta_nll: f64,
+    /// `None` when no pair of answers in the slice has an NLL.
+    #[serde(default)]
+    pub base_nll: Option<f64>,
+    #[serde(default)]
+    pub candidate_nll: Option<f64>,
+    #[serde(default)]
+    pub delta_nll: Option<f64>,
     pub fixed: usize,
     pub broken: usize,
 }
@@ -1113,17 +1132,20 @@ pub struct PairedSliceRow {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelectiveRiskSummary {
     pub alpha: f64,
-    pub base_conformal_q_hat: f64,
-    pub candidate_conformal_q_hat: f64,
-    pub base_conformal_coverage: f64,
-    pub candidate_conformal_coverage: f64,
-    pub conformal_set_size: MetricDeltaCi,
-    pub conformal_singleton_rate: MetricDeltaCi,
+    /// Mean quantile over the questions. The six conformal fields are `None` when no question has
+    /// one true label in both the calibration and the test data.
+    pub base_conformal_q_hat: Option<f64>,
+    pub candidate_conformal_q_hat: Option<f64>,
+    pub base_conformal_coverage: Option<f64>,
+    pub candidate_conformal_coverage: Option<f64>,
+    pub conformal_set_size: Option<MetricDeltaCi>,
+    pub conformal_singleton_rate: Option<MetricDeltaCi>,
     pub target_accuracy: f64,
     pub base_defer_threshold: Option<f64>,
     pub candidate_defer_threshold: Option<f64>,
-    pub base_defer_kept_accuracy: f64,
-    pub candidate_defer_kept_accuracy: f64,
+    /// `None` when the model defers every item.
+    pub base_defer_kept_accuracy: Option<f64>,
+    pub candidate_defer_kept_accuracy: Option<f64>,
     pub defer_coverage: MetricDeltaCi,
     pub base_defer_cost_per_1000: f64,
     pub candidate_defer_cost_per_1000: f64,
@@ -1140,10 +1162,18 @@ pub struct PairedComparisonSummary {
     pub evaluated_units: usize,
     pub total_decisions: usize,
     pub accuracy: MetricDeltaCi,
-    pub nll: MetricDeltaCi,
-    pub brier: MetricDeltaCi,
-    pub ece: MetricDeltaCi,
-    pub ace: MetricDeltaCi,
+    /// `None` when no pair of answers has it: the gold label is a set, and an answer is not.
+    #[serde(default)]
+    pub nll: Option<MetricDeltaCi>,
+    /// Mean of [`Judged::brier`], whose scale is 0 to 2 for a choice of one label and a score, and
+    /// 0 to 1 for a yes/no answer and a set. `None` as in `nll`.
+    #[serde(default)]
+    pub brier: Option<MetricDeltaCi>,
+    /// Over the choices of one label and the yes/no answers. `None` without any, and so is `ace`.
+    #[serde(default)]
+    pub ece: Option<MetricDeltaCi>,
+    #[serde(default)]
+    pub ace: Option<MetricDeltaCi>,
     pub aurc: MetricDeltaCi,
     pub e_aurc: MetricDeltaCi,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1165,6 +1195,9 @@ pub struct PairedComparisonSummary {
     pub slices: Vec<PairedSliceRow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub top_regressions: Vec<RegressionCase>,
+    /// The gold labels that the schema does not have. No metric counts their answers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invalid_labels: Vec<InvalidLabel>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub base_fitted_temperatures: BTreeMap<String, f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1229,37 +1262,6 @@ pub struct PairedExperimentReport {
     pub calibrated_comparison: Option<PairedComparisonSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latency: Option<PairedLatencyStats>,
-}
-
-// ============================================================================
-// Internal Per-Decision Observation & Post-Hoc Calibration Fitting
-// ============================================================================
-
-#[derive(Debug, Clone)]
-struct DecisionObs {
-    pred_label: String,
-    truth_label: String,
-    is_correct: bool,
-    /// Top-label winning probability (`p_win`) used for top-label ECE, ACE, and AURC.
-    p_win: f64,
-    /// True-class NLL from temperature-scaled logits (`log_softmax` or `softplus` BCE).
-    nll: f64,
-    brier: f64,
-    /// Renormalized discrete probability distribution (sorted descending for APS conformal).
-    sorted_probs_desc: Vec<(String, f64)>,
-    /// Multi-label binary `(tp, fp, fn)` per option when `multi_label` is active.
-    ml_counts: Option<(usize, usize, usize)>,
-    score_abs_err: Option<f64>,
-    score_rps: Option<f64>,
-}
-
-#[derive(Debug, Clone, Default)]
-struct FittedPostHocCalibration {
-    bucket_temperatures: BTreeMap<String, f64>,
-    /// Per-question symmetric APS quantile `\hat{q}_{1-\alpha}` on `cal`.
-    conformal_quantiles: BTreeMap<String, f64>,
-    /// Certified deferral risk threshold `\tau^*` on `cal` (`None` if uncertifiable).
-    defer_threshold: Option<f64>,
 }
 
 /// Pre-computed calibration split bundle: `(cal_items, base_cal_results, candidate_cal_results)`.
@@ -1327,108 +1329,33 @@ impl PairedExperimentRunner {
         let (base_raw_results, cand_raw_results, latency) =
             run_paired_inference_and_timing(config, base, candidate, test_items, questions)?;
 
-        let want_raw = matches!(
-            config.calibration_mode,
-            CalibrationMode::Raw | CalibrationMode::Both
-        ) || cal_items.is_none();
-        let want_cal = matches!(
-            config.calibration_mode,
-            CalibrationMode::Calibrated | CalibrationMode::Both
-        ) && cal_items.is_some_and(|c| !c.is_empty());
-
-        let raw_comp = if want_raw {
-            Some(evaluate_paired_decisions(
-                "raw",
-                config,
-                base.classifier.config(),
-                candidate.classifier.config(),
-                &base_raw_results,
-                &cand_raw_results,
-                test_items,
-                questions,
-                None,
-                None,
-            )?)
-        } else {
-            None
+        // 3. Each model's answers to the calibration items, with one model in memory at a time
+        let cal_items = cal_items.filter(|_| config.calibration_mode != CalibrationMode::Raw);
+        let scored = |p: &ExperimentParticipant, test: &[(String, DecisionResult)]| {
+            let answers = |items: &[DataItem], results: &[(String, DecisionResult)]| {
+                Predictions::from_results(&p.classifier, items, questions, results, None)
+            };
+            let cal = match cal_items {
+                Some(items) => {
+                    let results = p.classifier.classify_batch(items, questions)?;
+                    crate::model::native::release_models();
+                    Some(answers(items, &results)?)
+                }
+                None => None,
+            };
+            ScoredModel::new(config, &p.classifier, answers(test_items, test)?, cal)
         };
-
-        let cal_comp = if want_cal {
-            let cal_slice = cal_items.unwrap();
-            let base_cal_results = base.classifier.classify_batch(cal_slice, questions)?;
-            crate::model::native::release_models();
-            let cand_cal_results = candidate.classifier.classify_batch(cal_slice, questions)?;
-            crate::model::native::release_models();
-
-            let base_fit = fit_posthoc_on_cal(
-                base.classifier.config(),
-                &base.classifier,
-                cal_slice,
-                &base_cal_results,
-                questions,
-                config.alpha,
-                config.target_accuracy,
-                config.confidence,
-                config.system2_cost,
-            )?;
-            let cand_fit = fit_posthoc_on_cal(
-                candidate.classifier.config(),
-                &candidate.classifier,
-                cal_slice,
-                &cand_cal_results,
-                questions,
-                config.alpha,
-                config.target_accuracy,
-                config.confidence,
-                config.system2_cost,
-            )?;
-
-            let mut base_cal_cfg = base.classifier.config().clone();
-            base_cal_cfg.temperature = 1.0;
-            base_cal_cfg.temperature_by_options = base_fit.bucket_temperatures.clone();
-
-            let mut cand_cal_cfg = candidate.classifier.config().clone();
-            cand_cal_cfg.temperature = 1.0;
-            cand_cal_cfg.temperature_by_options = cand_fit.bucket_temperatures.clone();
-
-            Some(evaluate_paired_decisions(
-                "calibrated",
-                config,
-                &base_cal_cfg,
-                &cand_cal_cfg,
-                &base_raw_results,
-                &cand_raw_results,
-                test_items,
-                questions,
-                Some(&base_fit),
-                Some(&cand_fit),
-            )?)
-        } else {
-            None
-        };
-
-        let (active_regime, primary) = match (&cal_comp, &raw_comp) {
-            (Some(c), _) => ("calibrated".to_string(), c.clone()),
-            (None, Some(r)) => ("raw".to_string(), r.clone()),
-            (None, None) => bail!("No comparison regime executed"),
-        };
-
-        let (verdict, verdict_reasons) =
-            determine_verdict(config, raw_comp.as_ref(), cal_comp.as_ref(), &primary);
-
-        Ok(PairedExperimentReport {
-            created_at: crate::engine::metrics::format_utc_iso8601(),
-            base_label: base.label.clone(),
-            candidate_label: candidate.label.clone(),
-            active_regime,
-            verdict,
-            verdict_reasons,
+        pair_report(
+            config,
+            [&base.label, &candidate.label],
+            [
+                &scored(base, &base_raw_results)?,
+                &scored(candidate, &cand_raw_results)?,
+            ],
+            test_items,
             provenance,
-            primary,
-            raw_comparison: raw_comp,
-            calibrated_comparison: cal_comp,
-            latency: Some(latency),
-        })
+            Some(latency),
+        )
     }
 
     /// Evaluate pre-computed `(base_decisions, candidate_decisions)` directly (offline tests or
@@ -1456,103 +1383,26 @@ impl PairedExperimentRunner {
             config.allow_leakage,
         )?;
 
-        let want_raw = matches!(
-            config.calibration_mode,
-            CalibrationMode::Raw | CalibrationMode::Both
-        ) || cal_bundle.is_none();
-        let want_cal = matches!(
-            config.calibration_mode,
-            CalibrationMode::Calibrated | CalibrationMode::Both
-        ) && cal_bundle.is_some();
-
-        let raw_comp = if want_raw {
-            Some(evaluate_paired_decisions(
-                "raw",
-                config,
-                base_cfg,
-                candidate_cfg,
-                base_test_results,
-                candidate_test_results,
-                test_items,
-                questions,
-                None,
-                None,
-            )?)
-        } else {
-            None
-        };
-
-        let cal_comp =
-            if let (true, Some((cal_items, base_cal_res, cand_cal_res))) = (want_cal, cal_bundle) {
-                let base_cls = LayaClassifier::new(base_cfg.clone());
-                let cand_cls = LayaClassifier::new(candidate_cfg.clone());
-                let base_fit = fit_posthoc_on_cal(
-                    base_cfg,
-                    &base_cls,
-                    cal_items,
-                    base_cal_res,
-                    questions,
-                    config.alpha,
-                    config.target_accuracy,
-                    config.confidence,
-                    config.system2_cost,
-                )?;
-                let cand_fit = fit_posthoc_on_cal(
-                    candidate_cfg,
-                    &cand_cls,
-                    cal_items,
-                    cand_cal_res,
-                    questions,
-                    config.alpha,
-                    config.target_accuracy,
-                    config.confidence,
-                    config.system2_cost,
-                )?;
-                let mut b_cfg = base_cfg.clone();
-                b_cfg.temperature = 1.0;
-                b_cfg.temperature_by_options = base_fit.bucket_temperatures.clone();
-                let mut c_cfg = candidate_cfg.clone();
-                c_cfg.temperature = 1.0;
-                c_cfg.temperature_by_options = cand_fit.bucket_temperatures.clone();
-
-                Some(evaluate_paired_decisions(
-                    "calibrated",
-                    config,
-                    &b_cfg,
-                    &c_cfg,
-                    base_test_results,
-                    candidate_test_results,
-                    test_items,
-                    questions,
-                    Some(&base_fit),
-                    Some(&cand_fit),
-                )?)
-            } else {
-                None
+        let (cal_items, base_cal, cand_cal) = cal_bundle.unwrap_or_default();
+        let scored = |cfg: &ClassifierConfig, test, cal| {
+            let classifier = LayaClassifier::new(cfg.clone());
+            let answers = |items: &[DataItem], results: &[(String, DecisionResult)]| {
+                Predictions::from_results(&classifier, items, questions, results, None)
             };
-
-        let (active_regime, primary) = match (&cal_comp, &raw_comp) {
-            (Some(c), _) => ("calibrated".to_string(), c.clone()),
-            (None, Some(r)) => ("raw".to_string(), r.clone()),
-            (None, None) => bail!("No comparison regime executed"),
+            let (test, cal) = (answers(test_items, test)?, answers(cal_items, cal)?);
+            ScoredModel::new(config, &classifier, test, Some(cal))
         };
-
-        let (verdict, verdict_reasons) =
-            determine_verdict(config, raw_comp.as_ref(), cal_comp.as_ref(), &primary);
-
-        Ok(PairedExperimentReport {
-            created_at: crate::engine::metrics::format_utc_iso8601(),
-            base_label: base_label.into(),
-            candidate_label: candidate_label.into(),
-            active_regime,
-            verdict,
-            verdict_reasons,
+        pair_report(
+            config,
+            [&base_label.into(), &candidate_label.into()],
+            [
+                &scored(base_cfg, base_test_results, base_cal)?,
+                &scored(candidate_cfg, candidate_test_results, cand_cal)?,
+            ],
+            test_items,
             provenance,
-            primary,
-            raw_comparison: raw_comp,
-            calibrated_comparison: cal_comp,
-            latency: None,
-        })
+            None,
+        )
     }
 
     /// Render the paired experiment report as a rich ANSI terminal table.
@@ -1577,6 +1427,9 @@ impl PairedExperimentRunner {
             out.push_str(&format!("  • {reason}\n"));
         }
         for w in &report.provenance.warnings {
+            out.push_str(&format!("  ⚠️  {w}\n"));
+        }
+        if let Some(w) = label_warning(&p.invalid_labels) {
             out.push_str(&format!("  ⚠️  {w}\n"));
         }
 
@@ -1620,6 +1473,12 @@ impl PairedExperimentRunner {
             ]
         };
 
+        // A row that every report has. `None` says that no answer could be measured.
+        let fmt_or_na = |name: &str, m: &Option<MetricDeltaCi>| match m {
+            Some(m) => fmt_row(name, m, false),
+            None => [name, "N/A", "N/A", "N/A", "N/A"].map(Cell::new).to_vec(),
+        };
+
         summary_tbl.add_row(fmt_row("Accuracy", &p.accuracy, true));
         if let Some(mf1) = &p.macro_f1 {
             summary_tbl.add_row(fmt_row("Macro-F1", mf1, false));
@@ -1630,10 +1489,10 @@ impl PairedExperimentRunner {
         if let Some(mlf1) = &p.multi_label_f1 {
             summary_tbl.add_row(fmt_row("Multi-Label Micro-F1", mlf1, false));
         }
-        summary_tbl.add_row(fmt_row("NLL (Log-Softmax)", &p.nll, false));
-        summary_tbl.add_row(fmt_row("Top-Label ECE", &p.ece, false));
-        summary_tbl.add_row(fmt_row("Adaptive ECE (ACE)", &p.ace, false));
-        summary_tbl.add_row(fmt_row("Brier Score", &p.brier, false));
+        summary_tbl.add_row(fmt_or_na("NLL (Log-Softmax)", &p.nll));
+        summary_tbl.add_row(fmt_or_na("Top-Label ECE", &p.ece));
+        summary_tbl.add_row(fmt_or_na("Adaptive ECE (ACE)", &p.ace));
+        summary_tbl.add_row(fmt_or_na("Brier Score", &p.brier));
         summary_tbl.add_row(fmt_row("AURC", &p.aurc, false));
         summary_tbl.add_row(fmt_row("Excess-AURC", &p.e_aurc, false));
         if let Some(mae) = &p.score_mae {
@@ -1643,12 +1502,12 @@ impl PairedExperimentRunner {
             summary_tbl.add_row(fmt_row("Ordinal Score RPS", rps, false));
         }
         if let Some(sr) = &p.selective_risk {
-            summary_tbl.add_row(fmt_row("Conformal Set Size", &sr.conformal_set_size, false));
-            summary_tbl.add_row(fmt_row(
-                "Conformal Singleton %",
-                &sr.conformal_singleton_rate,
-                true,
-            ));
+            if let Some(size) = &sr.conformal_set_size {
+                summary_tbl.add_row(fmt_row("Conformal Set Size", size, false));
+            }
+            if let Some(rate) = &sr.conformal_singleton_rate {
+                summary_tbl.add_row(fmt_row("Conformal Singleton %", rate, true));
+            }
             summary_tbl.add_row(fmt_row("Defer System-1 Coverage", &sr.defer_coverage, true));
         }
         out.push('\n');
@@ -1672,13 +1531,13 @@ impl PairedExperimentRunner {
 
         for (qid, qr) in &p.questions {
             out.push_str(&format!(
-                "\n📋 Question `{qid}` ({}, n={}): ΔAcc={:+.2}% (McNemar mid-p={:.4}, Holm={:.4}) | ΔNLL={:+.4}\n",
+                "\n📋 Question `{qid}` ({}, n={}): ΔAcc={:+.2}% (McNemar mid-p={:.4}, Holm={:.4}) | ΔNLL={}\n",
                 qr.question_type,
                 qr.evaluated_samples,
                 qr.accuracy.delta * 100.0,
                 qr.mcnemar.p_mid,
                 qr.mcnemar.p_mid_holm.unwrap_or(qr.mcnemar.p_mid),
-                qr.nll.delta
+                signed(qr.nll.as_ref().map(|m| m.delta))
             ));
             if !qr.labels.is_empty() {
                 let mut l_tbl = Table::new();
@@ -1731,7 +1590,7 @@ impl PairedExperimentRunner {
                     format!("{:.1}%", s.base_accuracy * 100.0),
                     format!("{:.1}%", s.candidate_accuracy * 100.0),
                     format!("{:+.1}%", s.delta_accuracy * 100.0),
-                    format!("{:+.4}", s.delta_nll),
+                    signed(s.delta_nll),
                     format!("+{} / -{}", s.fixed, s.broken),
                 ]);
             }
@@ -1787,6 +1646,9 @@ impl PairedExperimentRunner {
         for reason in &report.verdict_reasons {
             md.push_str(&format!("- {}\n", reason));
         }
+        if let Some(w) = label_warning(&p.invalid_labels) {
+            md.push_str(&format!("- ⚠️ {w}\n"));
+        }
         md.push_str(
             "\n## Aggregate Paired Metrics\n\n| Metric | Base | Candidate | Delta [95% CI] | p_perm |\n|---|---:|---:|---:|---:|\n",
         );
@@ -1818,10 +1680,17 @@ impl PairedExperimentRunner {
         if let Some(mlf1) = &p.multi_label_f1 {
             add_md_row(&mut md, "Multi-Label Micro-F1", mlf1, false);
         }
-        add_md_row(&mut md, "NLL (Log-Softmax)", &p.nll, false);
-        add_md_row(&mut md, "Top-Label ECE", &p.ece, false);
-        add_md_row(&mut md, "Adaptive ECE (ACE)", &p.ace, false);
-        add_md_row(&mut md, "Brier Score", &p.brier, false);
+        for (name, m) in [
+            ("NLL (Log-Softmax)", &p.nll),
+            ("Top-Label ECE", &p.ece),
+            ("Adaptive ECE (ACE)", &p.ace),
+            ("Brier Score", &p.brier),
+        ] {
+            match m {
+                Some(m) => add_md_row(&mut md, name, m, false),
+                None => md.push_str(&format!("| {name} | N/A | N/A | N/A | N/A |\n")),
+            }
+        }
         add_md_row(&mut md, "AURC", &p.aurc, false);
         add_md_row(&mut md, "Excess-AURC", &p.e_aurc, false);
         if let Some(mae) = &p.score_mae {
@@ -1845,13 +1714,13 @@ impl PairedExperimentRunner {
 
         for (qid, qr) in &p.questions {
             md.push_str(&format!(
-                "\n### Question `{}` (`{}`)\n\nMcNemar mid-p = `{:.4}` (Holm-adjusted = `{:.4}`), ΔAcc = `{:+.2}%`, ΔNLL = `{:+.4}`\n",
+                "\n### Question `{}` (`{}`)\n\nMcNemar mid-p = `{:.4}` (Holm-adjusted = `{:.4}`), ΔAcc = `{:+.2}%`, ΔNLL = `{}`\n",
                 esc(qid),
                 qr.question_type,
                 qr.mcnemar.p_mid,
                 qr.mcnemar.p_mid_holm.unwrap_or(qr.mcnemar.p_mid),
                 qr.accuracy.delta * 100.0,
-                qr.nll.delta
+                signed(qr.nll.as_ref().map(|m| m.delta))
             ));
             if !qr.labels.is_empty() {
                 md.push_str(
@@ -2059,317 +1928,296 @@ fn run_paired_inference_and_timing(
     Ok((base_final, cand_final, latency))
 }
 
-/// Fit per-bucket post-hoc temperatures `T* \in [0.5, 5.0]`, symmetric APS conformal quantiles,
-/// and Learn-then-Test deferral threshold on `cal_items` using raw logits from `cal_results`.
-#[allow(clippy::too_many_arguments)]
-fn fit_posthoc_on_cal(
-    orig_cfg: &ClassifierConfig,
-    cls_helper: &LayaClassifier,
-    cal_items: &[DataItem],
-    cal_results: &[(String, DecisionResult)],
-    questions: &BTreeMap<String, Question>,
-    alpha: f64,
-    target_accuracy: f64,
-    confidence: f64,
-    system2_cost: f64,
-) -> Result<FittedPostHocCalibration> {
-    struct CalBucketSample {
-        logits: Vec<f64>,
-        target_idx: usize,
-    }
+// ============================================================================
+// One Model's Answers, As Served And At Fitted Temperatures
+// ============================================================================
 
-    let mut bucket_samples: BTreeMap<String, Vec<CalBucketSample>> = BTreeMap::new();
+/// What the calibration data gives one model.
+#[derive(Debug, Clone)]
+struct FittedPostHocCalibration {
+    /// Every bucket's temperature. A bucket with too few labels keeps the one it is served at.
+    bucket_temperatures: BTreeMap<String, f64>,
+    /// Per-question symmetric APS quantile `\hat{q}_{1-\alpha}` on `cal`.
+    conformal_quantiles: BTreeMap<String, f64>,
+    /// Certified deferral risk threshold `\tau^*` on `cal` (`None` if uncertifiable).
+    defer_threshold: Option<f64>,
+}
 
-    for (item, (_, dec)) in cal_items.iter().zip(cal_results.iter()) {
-        for (qid, q) in questions {
-            let Some(tv) = resolve_ground_truth_for_question(
-                item.ground_truth.as_ref(),
-                qid,
-                q,
-                questions.len(),
-            ) else {
-                continue;
-            };
-            let Some(ans) = dec.answers.get(qid) else {
-                continue;
-            };
-            // A probed question is served at its probe's temperature, never at its bucket's.
-            if (orig_cfg.multi_label && q.qtype == QuestionType::Choice)
-                || probe_temperature(orig_cfg, qid).is_some()
-            {
-                continue;
-            }
-            let raw_logits = extract_raw_logits_from_answer(ans, q);
-            if raw_logits.len() < 2 {
-                continue;
-            }
-            let Some(t_idx) = resolve_discrete_target_index(tv, q, raw_logits.len()) else {
-                continue;
-            };
-            let bkey = cls_helper.get_temperature_bucket(q.qtype, raw_logits.len());
-            bucket_samples
-                .entry(bkey)
-                .or_default()
-                .push(CalBucketSample {
-                    logits: raw_logits,
-                    target_idx: t_idx,
-                });
-        }
-    }
+/// One model's answers to the test items.
+struct ScoredModel {
+    test: Predictions,
+    /// The answers at the temperatures fitted on the calibration data, and the fit.
+    calibrated: Option<(Predictions, FittedPostHocCalibration)>,
+}
 
-    let mut fitted_temps = orig_cfg.temperature_by_options.clone();
-    for (bkey, samples) in &bucket_samples {
-        let bucket_qtype = if bkey.starts_with("score:") {
-            QuestionType::Score
-        } else if bkey.starts_with("noul:") {
-            QuestionType::Noul
-        } else {
-            QuestionType::Choice
+impl ScoredModel {
+    /// `cal` are the model's answers to the calibration items, if there are any.
+    fn new(
+        config: &PairedExperimentConfig,
+        classifier: &LayaClassifier,
+        test: Predictions,
+        cal: Option<Predictions>,
+    ) -> Result<Self> {
+        let calibrate = |cal: Predictions| {
+            let (bucket_temperatures, fitted) = fit_temperatures(classifier, &cal)?;
+            let cal = at_temperatures(cal, classifier, &fitted);
+            let fit = fit_on_cal(config, &cal, bucket_temperatures)?;
+            anyhow::Ok((at_temperatures(test.clone(), classifier, &fitted), fit))
         };
-        let prior_t = resolve_effective_temperature(orig_cfg, bkey, bucket_qtype);
-        let min_req = DEFAULT_MIN_BUCKET_SAMPLES.min(10); // allow fitting on compact cal splits >= 10 while staying regularized
-        if samples.len() < min_req {
-            fitted_temps.insert(bkey.clone(), prior_t);
-            continue;
-        }
-        let eval_t = |t: f64| -> (f64, f64) {
-            let mut nll_sum = 0.0;
-            let mut p_wins = Vec::with_capacity(samples.len());
-            let mut corrs = Vec::with_capacity(samples.len());
-            for s in samples {
-                let (probs, log_probs) = softmax_and_log_softmax(&s.logits, t);
-                nll_sum -= log_probs[s.target_idx];
-                let (pred_idx, &p_win) = probs
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .unwrap_or((0, &1.0));
-                p_wins.push(p_win);
-                corrs.push(pred_idx == s.target_idx);
-            }
-            let ece = compute_equal_width_ece(&p_wins, &corrs, 10);
-            (nll_sum / samples.len() as f64, ece)
-        };
-
-        let (_, prior_ece) = eval_t(prior_t);
-        let grid_n = 48usize;
-        let ln_lo = MIN_TEMPERATURE.ln();
-        let ln_hi = MAX_TEMPERATURE.ln();
-        let mut cands: Vec<f64> = (0..grid_n)
-            .map(|i| (ln_lo + (ln_hi - ln_lo) * (i as f64 / (grid_n - 1) as f64)).exp())
-            .collect();
-        cands.push(1.0);
-        cands.push(prior_t);
-        cands.sort_by(|a, b| a.total_cmp(b));
-
-        let mut best_idx = 0usize;
-        let mut best_nll = f64::INFINITY;
-        for (i, &t) in cands.iter().enumerate() {
-            let (nll, _) = eval_t(t);
-            if nll < best_nll {
-                best_nll = nll;
-                best_idx = i;
-            }
-        }
-        // Golden-section refinement around best grid candidate
-        let mut a = cands[best_idx.saturating_sub(1)];
-        let mut b = cands[(best_idx + 1).min(cands.len() - 1)];
-        let phi = (5.0_f64.sqrt() - 1.0) / 2.0;
-        for _ in 0..24 {
-            let c = b - phi * (b - a);
-            let d = a + phi * (b - a);
-            if eval_t(c).0 < eval_t(d).0 {
-                b = d;
-            } else {
-                a = c;
-            }
-        }
-        cands.push(0.5 * (a + b));
-
-        let mut chosen_t = prior_t;
-        let mut chosen_nll = eval_t(prior_t).0;
-        for t in cands {
-            let t_r = (t * 1000.0).round() / 1000.0;
-            let (nll, ece) = eval_t(t_r);
-            if nll < chosen_nll - 1e-6 && ece <= prior_ece + 0.03 {
-                chosen_nll = nll;
-                chosen_t = t_r;
-            }
-        }
-        fitted_temps.insert(bkey.clone(), chosen_t);
+        let calibrated = cal
+            .filter(|cal| config.calibration_mode != CalibrationMode::Raw && !cal.rows.is_empty())
+            .map(calibrate)
+            .transpose()?;
+        Ok(Self { test, calibrated })
     }
+}
 
-    let mut cal_cfg = orig_cfg.clone();
-    cal_cfg.temperature = 1.0;
-    cal_cfg.temperature_by_options = fitted_temps.clone();
-
-    // Fit symmetric APS conformal quantiles per question and CascadeRouter threshold on calibrated `cal`
-    let mut per_q_scores: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    let mut defer_samples: Vec<(f64, bool)> = Vec::new();
-
-    for (item, (_, dec)) in cal_items.iter().zip(cal_results.iter()) {
-        let mut all_q_correct = true;
-        let mut min_top_p = 1.0_f64;
-        let mut matched_any = false;
-
-        for (qid, q) in questions {
-            let Some(tv) = resolve_ground_truth_for_question(
-                item.ground_truth.as_ref(),
-                qid,
-                q,
-                questions.len(),
-            ) else {
-                continue;
-            };
-            let Some(ans) = dec.answers.get(qid) else {
-                continue;
-            };
-            if let Some(obs) = score_single_decision(ans, q, qid, tv, &cal_cfg, cls_helper) {
-                matched_any = true;
-                if !obs.is_correct {
-                    all_q_correct = false;
-                }
-                min_top_p = min_top_p.min(obs.p_win);
-                if let Some(s_xy) =
-                    aps_nonconformity_score(&obs.sorted_probs_desc, &obs.truth_label)
-                {
-                    per_q_scores.entry(qid.clone()).or_default().push(s_xy);
-                }
-            }
-        }
-        if matched_any {
-            let risk = ((1.0 - min_top_p).clamp(0.0, 1.0) * 1_000_000.0).round() / 1_000_000.0;
-            defer_samples.push((risk, all_q_correct));
-        }
-    }
-
-    let mut conformal_quantiles = BTreeMap::new();
-    for (qid, mut scores) in per_q_scores {
-        scores.sort_by(|a, b| a.total_cmp(b));
-        let n = scores.len();
-        let rank = (((n + 1) as f64 * (1.0 - alpha) - 1e-10).ceil().max(0.0)) as usize;
-        let q_hat = if rank == 0 {
-            0.0
-        } else if rank > n {
-            1.0
-        } else {
-            scores[rank - 1]
-        };
-        conformal_quantiles.insert(qid, q_hat);
-    }
-
-    let defer_threshold = if !defer_samples.is_empty() {
-        fit_samples(
-            &defer_samples,
-            target_accuracy,
-            confidence,
-            system2_cost,
-            orig_cfg.checkpoint.repo_id(),
-        )
-        .policy
-        .map(|p| p.threshold)
-    } else {
-        None
+/// The report on two scored models. `items` are the test items, for the quotes of the regressions.
+fn pair_report(
+    config: &PairedExperimentConfig,
+    [base_label, candidate_label]: [&str; 2],
+    [base, cand]: [&ScoredModel; 2],
+    items: &[DataItem],
+    provenance: ProvenanceAuditReport,
+    latency: Option<PairedLatencyStats>,
+) -> Result<PairedExperimentReport> {
+    let calibrated_comparison = match (&base.calibrated, &cand.calibrated) {
+        (Some((base, base_fit)), Some((cand, cand_fit))) => Some(evaluate_paired_decisions(
+            "calibrated",
+            config,
+            [base, cand],
+            Some([base_fit, cand_fit]),
+            items,
+        )?),
+        _ => None,
     };
-
-    // Ensure CascadeRouter symbol stays linked cleanly
-    let _ = CascadeRouter::risk;
-
-    Ok(FittedPostHocCalibration {
-        bucket_temperatures: fitted_temps,
-        conformal_quantiles,
-        defer_threshold,
+    let raw_comparison = match &calibrated_comparison {
+        Some(_) if config.calibration_mode == CalibrationMode::Calibrated => None,
+        _ => Some(evaluate_paired_decisions(
+            "raw",
+            config,
+            [&base.test, &cand.test],
+            None,
+            items,
+        )?),
+    };
+    let primary = calibrated_comparison.as_ref().or(raw_comparison.as_ref());
+    let primary = primary.context("No comparison regime executed")?.clone();
+    let (verdict, verdict_reasons) = determine_verdict(
+        config,
+        raw_comparison.as_ref(),
+        calibrated_comparison.as_ref(),
+        &primary,
+    );
+    Ok(PairedExperimentReport {
+        created_at: crate::engine::metrics::format_utc_iso8601(),
+        base_label: base_label.to_string(),
+        candidate_label: candidate_label.to_string(),
+        active_regime: primary.regime.clone(),
+        verdict,
+        verdict_reasons,
+        provenance,
+        primary,
+        raw_comparison,
+        calibrated_comparison,
+        latency,
     })
 }
 
-/// Strict prefix probability mass before `truth_label` in descending-sorted renormalized probabilities:
-/// `y \in C(x) \iff s(x, y) <= q_hat`, guaranteeing non-empty sets (`s(x, top1) == 0.0`) and 100%
-/// singleton efficiency whenever top-1 accuracy on `cal` exceeds `1 - alpha`.
-fn aps_nonconformity_score(sorted_probs_desc: &[(String, f64)], truth_label: &str) -> Option<f64> {
-    let mut prefix_mass = 0.0;
-    for (lbl, p) in sorted_probs_desc {
-        if lbl.eq_ignore_ascii_case(truth_label) {
-            return Some(prefix_mass);
-        }
-        prefix_mass += *p;
-    }
-    None
+/// The raw logits of a one-label answer, one per label.
+fn raw_logits<'a>(answer: &'a DecisionAnswer, labels: &[String]) -> Option<&'a [f64]> {
+    let logits = answer.logits.as_deref()?;
+    (answer.selected_labels.is_none() && logits.len() == labels.len()).then_some(logits)
 }
 
-fn aps_predict_set(sorted_probs_desc: &[(String, f64)], q_hat: f64) -> Vec<String> {
-    let mut set = Vec::new();
-    let mut prefix_mass = 0.0;
-    for (lbl, p) in sorted_probs_desc {
-        if prefix_mass <= q_hat + 1e-12 || set.is_empty() {
-            set.push(lbl.clone());
-            prefix_mass += *p;
+/// Fewest labels that a bucket's temperature is fitted on. `lemmata calibrate` asks for 30, because
+/// it saves the fit. This one only makes the comparison of two models fair.
+const MIN_BUCKET_SAMPLES: usize = 10;
+
+/// Fit a temperature `T* \in [0.5, 5.0]` per bucket on the labelled answers in `cal`. Returns every
+/// bucket's temperature, and those of the buckets with enough labels for a fit.
+fn fit_temperatures(
+    classifier: &LayaClassifier,
+    cal: &Predictions,
+) -> Result<(BTreeMap<String, f64>, BTreeMap<String, f64>)> {
+    let cfg = classifier.config();
+    let judges = cal.judges();
+    let mut buckets: BTreeMap<String, (QuestionType, Vec<ValidationSample>)> = BTreeMap::new();
+    for answer in cal.judged()?.0 {
+        let judge = &judges[answer.question_id];
+        // A probed question is served at its probe's temperature, never at its bucket's.
+        if answer.judged.multi_label || probe_temperature(cfg, answer.question_id).is_some() {
+            continue;
+        }
+        let Some(logits) = raw_logits(answer.answer, judge.labels()) else {
+            continue;
+        };
+        let bucket = classifier.get_temperature_bucket(judge.qtype(), logits.len());
+        let (_, samples) = buckets.entry(bucket).or_insert((judge.qtype(), Vec::new()));
+        samples.push(ValidationSample {
+            raw_logits: logits.to_vec(),
+            target_index: answer.judged.gold[0],
+            option_weights: vec![1.0; logits.len()],
+        });
+    }
+
+    let mut all = cfg.temperature_by_options.clone();
+    let mut fitted = BTreeMap::new();
+    for (bucket, (qtype, samples)) in buckets {
+        let served = resolve_effective_temperature(cfg, &bucket, qtype);
+        if samples.len() < MIN_BUCKET_SAMPLES {
+            all.insert(bucket, served);
         } else {
-            break;
+            let t = fit_temperature(&samples, served);
+            all.insert(bucket.clone(), t);
+            fitted.insert(bucket, t);
         }
     }
-    set
+    Ok((all, fitted))
 }
 
-fn extract_raw_logits_from_answer(ans: &DecisionAnswer, q: &Question) -> Vec<f64> {
-    if let Some(logits) = &ans.logits
-        && !logits.is_empty()
-    {
-        return logits.clone();
-    }
-    match q.qtype {
-        QuestionType::Choice => {
-            let keys = choice_labels(q);
-            keys.iter()
-                .map(|k| {
-                    ans.probabilities
-                        .iter()
-                        .find(|(pk, _)| pk.eq_ignore_ascii_case(k))
-                        .map(|(_, &v)| v.max(1e-9).ln())
-                        .unwrap_or(-20.0)
-                })
-                .collect()
-        }
-        QuestionType::Score => {
-            let k = q.render_options().len().max(2);
-            (0..k)
-                .map(|i| {
-                    ans.probabilities
-                        .get(&i.to_string())
-                        .copied()
-                        .unwrap_or(1.0 / k as f64)
-                        .max(1e-9)
-                        .ln()
-                })
-                .collect()
-        }
-        QuestionType::Noul => {
-            let p_true = ans.noul.unwrap_or(0.5).clamp(1e-6, 1.0 - 1e-6);
-            vec![(1.0 - p_true).ln(), p_true.ln()]
+/// The temperature with the lowest NLL, among those with an ECE at most 0.03 above the ECE at
+/// `prior`.
+fn fit_temperature(samples: &[ValidationSample], prior: f64) -> f64 {
+    let nll_and_ece = |t: f64| {
+        let (ece, nll, _) = compute_bucket_metrics(samples, t, BINS);
+        (nll, ece)
+    };
+    let grid_n = 48usize;
+    let ln_lo = MIN_TEMPERATURE.ln();
+    let ln_hi = MAX_TEMPERATURE.ln();
+    let mut grid: Vec<f64> = (0..grid_n)
+        .map(|i| (ln_lo + (ln_hi - ln_lo) * (i as f64 / (grid_n - 1) as f64)).exp())
+        .collect();
+    grid.extend([1.0, prior]);
+    grid.sort_by(f64::total_cmp);
+    let losses: Vec<f64> = grid.iter().map(|&t| nll_and_ece(t).0).collect();
+    let best = (0..grid.len()).fold(0, |b, i| if losses[i] < losses[b] { i } else { b });
+    let low = grid[best.saturating_sub(1)];
+    let high = grid[(best + 1).min(grid.len() - 1)];
+    let (refined, _, _) = golden_section_search(|t| nll_and_ece(t).0, low, high, 1e-5, 24);
+    grid.push(refined);
+
+    let (mut chosen, (mut lowest, prior_ece)) = (prior, nll_and_ece(prior));
+    for t in grid {
+        let t = (t * 1000.0).round() / 1000.0;
+        let (nll, ece) = nll_and_ece(t);
+        if nll < lowest - 1e-6 && ece <= prior_ece + 0.03 {
+            (chosen, lowest) = (t, nll);
         }
     }
+    chosen
 }
 
-fn resolve_discrete_target_index(
-    tv: &serde_json::Value,
-    q: &Question,
-    num_opts: usize,
-) -> Option<usize> {
-    match q.qtype {
-        QuestionType::Choice => {
-            let s = tv.as_str()?.trim();
-            let keys = choice_labels(q);
-            keys.iter().position(|k| k.eq_ignore_ascii_case(s))
+/// `predictions` as `classifier` would answer with the bucket temperatures in `fitted`. An answer
+/// that they do not serve stays as it is: a probe's, a label set, and one without logits.
+fn at_temperatures(
+    mut predictions: Predictions,
+    classifier: &LayaClassifier,
+    fitted: &BTreeMap<String, f64>,
+) -> Predictions {
+    let cfg = classifier.config();
+    let questions = predictions.header.questions.clone();
+    for (qid, question) in &questions {
+        let labels = probe_labels(question);
+        let bucket = classifier.get_temperature_bucket(question.qtype, labels.len());
+        let Some(&t) = fitted.get(&bucket) else {
+            continue;
+        };
+        if probe_temperature(cfg, qid).is_some() {
+            continue;
         }
-        QuestionType::Score => {
-            let idx = parse_score_ground_truth(tv)?.round() as isize;
-            if idx < 0 || idx as usize >= num_opts {
-                None
-            } else {
-                Some(idx as usize)
+        for row in &mut predictions.rows {
+            if let Some(answer) = row.answers.get_mut(qid).map(|p| &mut p.answer)
+                && let Some(logits) = raw_logits(answer, &labels)
+            {
+                *answer = answer_at(answer, softmax(logits, t), qid, &labels, cfg);
             }
         }
-        QuestionType::Noul => parse_noul_ground_truth(tv).map(usize::from),
     }
+    predictions
+}
+
+/// `answer` with the option probabilities `probs`, read off them as [`LayaClassifier`] does.
+/// `confidence` and `act_probability` keep their old values, because no metric here uses them.
+// ponytail: a second copy of these rules, after `LayaClassifier::finish`. Make them one function in
+// the classifier when either changes.
+fn answer_at(
+    answer: &DecisionAnswer,
+    mut probs: Vec<f64>,
+    qid: &str,
+    labels: &[String],
+    cfg: &ClassifierConfig,
+) -> DecisionAnswer {
+    let weight = |key: &str| cfg.cost_weights.get(key).copied();
+    let mut answer = answer.clone();
+    match answer.qtype {
+        QuestionType::Choice => {
+            let weighted = |i: usize| {
+                let w = weight(&labels[i].to_lowercase()).or_else(|| weight(&labels[i]));
+                probs[i] * w.unwrap_or(1.0)
+            };
+            let better = |b, i| if weighted(i) > weighted(b) { i } else { b };
+            answer.choice = Some(labels[(0..probs.len()).fold(0, better)].clone());
+        }
+        QuestionType::Score => {
+            let level = probs.iter().enumerate().map(|(i, p)| i as f64 * p).sum();
+            answer.score = Some(round4(level));
+        }
+        QuestionType::Noul => {
+            let yes = probs[1] * weight("true").or_else(|| weight(qid)).unwrap_or(1.0);
+            let no = probs[0] * weight("false").unwrap_or(1.0);
+            let p = yes / (yes + no).max(1e-12);
+            probs = vec![1.0 - p, p];
+            answer.noul = Some(round4(p));
+        }
+    }
+    let probs = probs.into_iter().map(round4);
+    answer.probabilities = labels.iter().cloned().zip(probs).collect();
+    answer
+}
+
+fn softmax(logits: &[f64], t: f64) -> Vec<f64> {
+    let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let e: Vec<f64> = logits
+        .iter()
+        .map(|z| ((z - max) / t.max(0.01)).exp())
+        .collect();
+    let sum: f64 = e.iter().sum();
+    e.into_iter().map(|e| e / sum).collect()
+}
+
+/// The conformal quantiles and the deferral threshold of a model with the answers `cal`.
+fn fit_on_cal(
+    config: &PairedExperimentConfig,
+    cal: &Predictions,
+    bucket_temperatures: BTreeMap<String, f64>,
+) -> Result<FittedPostHocCalibration> {
+    let judges = cal.judges();
+    let (judged, _) = cal.judged()?;
+    let mut scores: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    for answer in judged.iter().filter(|a| !a.judged.multi_label) {
+        let ranked = ranked_options(&judges[answer.question_id], answer.answer);
+        let score = mass_before(&ranked, answer.judged.gold[0]);
+        let of_question = scores.entry(answer.question_id.to_string());
+        of_question.or_default().push(score);
+    }
+    let samples = defer_samples(cal, &judged).into_iter().flatten();
+    let deferral = fit_samples(
+        &samples.collect::<Vec<_>>(),
+        config.target_accuracy,
+        config.confidence,
+        config.system2_cost,
+        &cal.header.model,
+    );
+    Ok(FittedPostHocCalibration {
+        bucket_temperatures,
+        conformal_quantiles: scores
+            .into_iter()
+            .map(|(qid, scores)| (qid, conformal_quantile(scores, config.alpha)))
+            .collect(),
+        defer_threshold: deferral.policy.map(|p| p.threshold),
+    })
 }
 
 /// The temperature of the probe that answers `qid`, if one does.
@@ -2406,1440 +2254,776 @@ fn resolve_effective_temperature(
     }
 }
 
-fn softmax_and_log_softmax(raw_logits: &[f64], temp: f64) -> (Vec<f64>, Vec<f64>) {
-    let t = temp.max(0.01);
-    let scaled: Vec<f64> = raw_logits.iter().map(|&z| z / t).collect();
-    let max_z = scaled.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let sum_exp: f64 = scaled.iter().map(|&z| (z - max_z).exp()).sum();
-    let lse = max_z + sum_exp.max(1e-30).ln();
-    let log_probs: Vec<f64> = scaled.iter().map(|&z| z - lse).collect();
-    let probs: Vec<f64> = log_probs.iter().map(|&lp| lp.exp()).collect();
-    (probs, log_probs)
-}
-
-fn score_single_decision(
-    ans: &DecisionAnswer,
-    q: &Question,
-    qid: &str,
-    tv: &serde_json::Value,
-    cfg: &ClassifierConfig,
-    cls_helper: &LayaClassifier,
-) -> Option<DecisionObs> {
-    let raw_logits = extract_raw_logits_from_answer(ans, q);
-    let k = raw_logits.len().max(2);
-    let bkey = cls_helper.get_temperature_bucket(q.qtype, k);
-    let temp = probe_temperature(cfg, qid)
-        .unwrap_or_else(|| resolve_effective_temperature(cfg, &bkey, q.qtype));
-
-    match q.qtype {
-        QuestionType::Choice => {
-            let keys = choice_labels(q);
-            if keys.len() != raw_logits.len() || keys.is_empty() {
-                return None;
-            }
-            if cfg.multi_label || tv.is_array() {
-                let mut truth_set: BTreeMap<usize, bool> = BTreeMap::new();
-                match tv {
-                    serde_json::Value::Array(arr) => {
-                        for elem in arr {
-                            if let Some(s) = elem.as_str()
-                                && let Some(pos) =
-                                    keys.iter().position(|k| k.eq_ignore_ascii_case(s.trim()))
-                            {
-                                truth_set.insert(pos, true);
-                            }
-                        }
-                    }
-                    serde_json::Value::String(s) => {
-                        let pos = keys.iter().position(|k| k.eq_ignore_ascii_case(s.trim()))?;
-                        truth_set.insert(pos, true);
-                    }
-                    _ => return None,
-                }
-
-                let t = temp.max(0.01);
-                let mut bce_sum = 0.0;
-                let mut brier_sum = 0.0;
-                let mut pred_indices = Vec::new();
-                let mut best_idx = 0usize;
-                let mut best_sig = -1.0_f64;
-                let mut sigs = Vec::with_capacity(keys.len());
-
-                for (i, &z_raw) in raw_logits.iter().enumerate() {
-                    let z = z_raw / t;
-                    let sig = 1.0 / (1.0 + (-z).exp());
-                    sigs.push(sig);
-                    let y = if truth_set.contains_key(&i) { 1.0 } else { 0.0 };
-                    // Numerically stable softplus BCE: max(z, 0) - z*y + ln(1 + exp(-|z|))
-                    bce_sum += z.max(0.0) - z * y + ((-z.abs()).exp()).ln_1p();
-                    brier_sum += (sig - y).powi(2);
-                    if sig >= cfg.multi_label_threshold {
-                        pred_indices.push(i);
-                    }
-                    if sig > best_sig {
-                        best_sig = sig;
-                        best_idx = i;
-                    }
-                }
-                if pred_indices.is_empty() {
-                    pred_indices.push(best_idx);
-                }
-                let pred_set: HashSet<usize> = pred_indices.iter().copied().collect();
-                let mut tp = 0usize;
-                let mut fp = 0usize;
-                let mut fneg = 0usize;
-                for i in 0..keys.len() {
-                    match (pred_set.contains(&i), truth_set.contains_key(&i)) {
-                        (true, true) => tp += 1,
-                        (true, false) => fp += 1,
-                        (false, true) => fneg += 1,
-                        (false, false) => {}
-                    }
-                }
-                let is_correct = fp == 0 && fneg == 0;
-                let mut pred_names: Vec<String> = pred_indices
-                    .iter()
-                    .map(|&i| keys[i].to_lowercase())
-                    .collect();
-                pred_names.sort();
-                let mut truth_names: Vec<String> =
-                    truth_set.keys().map(|&i| keys[i].to_lowercase()).collect();
-                truth_names.sort();
-
-                let sum_sig: f64 = sigs.iter().sum::<f64>().max(1e-12);
-                let mut sorted_desc: Vec<(String, f64)> = keys
-                    .iter()
-                    .zip(sigs.iter())
-                    .map(|(k_name, &s)| (k_name.to_lowercase(), s / sum_sig))
-                    .collect();
-                sorted_desc.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-                Some(DecisionObs {
-                    pred_label: pred_names.join(";"),
-                    truth_label: truth_names.join(";"),
-                    is_correct,
-                    p_win: best_sig.clamp(0.0, 1.0),
-                    nll: bce_sum / keys.len() as f64,
-                    brier: brier_sum / keys.len() as f64,
-                    sorted_probs_desc: sorted_desc,
-                    ml_counts: Some((tp, fp, fneg)),
-                    score_abs_err: None,
-                    score_rps: None,
-                })
-            } else {
-                let target_s = tv.as_str()?.trim();
-                let target_idx = keys.iter().position(|k| k.eq_ignore_ascii_case(target_s))?;
-                let (probs, log_probs) = softmax_and_log_softmax(&raw_logits, temp);
-
-                let mut best_idx = 0usize;
-                let mut best_weighted = f64::NEG_INFINITY;
-                for (i, (&p, key)) in probs.iter().zip(keys.iter()).enumerate() {
-                    let w = cfg
-                        .cost_weights
-                        .get(&key.to_lowercase())
-                        .or_else(|| cfg.cost_weights.get(key))
-                        .copied()
-                        .unwrap_or(1.0);
-                    if p * w > best_weighted {
-                        best_weighted = p * w;
-                        best_idx = i;
-                    }
-                }
-                let p_win = probs[best_idx];
-                let nll = -log_probs[target_idx];
-                let brier: f64 = probs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &p)| (p - if i == target_idx { 1.0 } else { 0.0 }).powi(2))
-                    .sum();
-
-                let mut sorted_desc: Vec<(String, f64)> = keys
-                    .iter()
-                    .zip(probs.iter())
-                    .map(|(k_name, &p)| (k_name.to_lowercase(), p))
-                    .collect();
-                sorted_desc.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-                Some(DecisionObs {
-                    pred_label: keys[best_idx].to_lowercase(),
-                    truth_label: keys[target_idx].to_lowercase(),
-                    is_correct: best_idx == target_idx,
-                    p_win,
-                    nll,
-                    brier,
-                    sorted_probs_desc: sorted_desc,
-                    ml_counts: None,
-                    score_abs_err: None,
-                    score_rps: None,
-                })
-            }
-        }
-        QuestionType::Score => {
-            let target_num = parse_score_ground_truth(tv)?;
-            let num_levels = raw_logits.len();
-            let target_idx =
-                (target_num.round() as isize).clamp(0, num_levels as isize - 1) as usize;
-            let (probs, log_probs) = softmax_and_log_softmax(&raw_logits, temp);
-            let pred_score: f64 = probs.iter().enumerate().map(|(i, &p)| i as f64 * p).sum();
-            let abs_err = (pred_score - target_num).abs();
-            let is_correct = abs_err < 0.5;
-
-            // Soft linear-interpolated cross-entropy if target_num is fractional, exact discrete NLL otherwise
-            let lo_idx = (target_num.floor() as isize).clamp(0, num_levels as isize - 1) as usize;
-            let hi_idx = (target_num.ceil() as isize).clamp(0, num_levels as isize - 1) as usize;
-            let frac = (target_num - lo_idx as f64).clamp(0.0, 1.0);
-            let nll = -((1.0 - frac) * log_probs[lo_idx] + frac * log_probs[hi_idx]);
-
-            let brier: f64 = probs
-                .iter()
-                .enumerate()
-                .map(|(i, &p)| (p - if i == target_idx { 1.0 } else { 0.0 }).powi(2))
-                .sum();
-
-            // Ordinal Ranked Probability Score (RPS)
-            let mut cum_p = 0.0;
-            let mut rps_sum = 0.0;
-            for (level, &prob_l) in probs.iter().enumerate().take(num_levels.saturating_sub(1)) {
-                cum_p += prob_l;
-                let cum_y = if target_num <= level as f64 + 1e-9 {
-                    1.0
-                } else {
-                    0.0
-                };
-                rps_sum += (cum_p - cum_y).powi(2);
-            }
-            let rps = rps_sum / (num_levels.saturating_sub(1).max(1) as f64);
-
-            let mut sorted_desc: Vec<(String, f64)> = probs
-                .iter()
-                .enumerate()
-                .map(|(i, &p)| (i.to_string(), p))
-                .collect();
-            sorted_desc.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let pred_idx = (pred_score.round() as isize).clamp(0, num_levels as isize - 1) as usize;
-            let p_win = probs.get(pred_idx).copied().unwrap_or(1.0);
-
-            Some(DecisionObs {
-                pred_label: format!("{}", pred_score.round() as i64),
-                truth_label: format!("{}", target_idx),
-                is_correct,
-                p_win,
-                nll,
-                brier,
-                sorted_probs_desc: sorted_desc,
-                ml_counts: None,
-                score_abs_err: Some(abs_err),
-                score_rps: Some(rps),
-            })
-        }
-        QuestionType::Noul => {
-            let target_bool = parse_noul_ground_truth(tv)?;
-
-            let (probs, log_probs) = softmax_and_log_softmax(&raw_logits, temp);
-            let raw_p_true = probs.get(1).copied().unwrap_or(0.5);
-            let w_true = cfg
-                .cost_weights
-                .get("true")
-                .or_else(|| cfg.cost_weights.get(qid))
-                .copied()
-                .unwrap_or(1.0);
-            let w_false = cfg.cost_weights.get("false").copied().unwrap_or(1.0);
-            let has_cost = (w_true - 1.0).abs() > 1e-9 || (w_false - 1.0).abs() > 1e-9;
-
-            let (p_true, nll) = if has_cost {
-                let denom = (w_true * raw_p_true + w_false * (1.0 - raw_p_true)).max(1e-12);
-                let pt = (w_true * raw_p_true / denom).clamp(1e-12, 1.0 - 1e-12);
-                let loss = if target_bool {
-                    -pt.ln()
-                } else {
-                    -(1.0 - pt).ln()
-                };
-                (pt, loss)
-            } else {
-                let loss = -log_probs[usize::from(target_bool)];
-                (raw_p_true, loss)
-            };
-
-            let pred_bool = p_true >= 0.5;
-            let p_win = if pred_bool { p_true } else { 1.0 - p_true };
-            let y_f = if target_bool { 1.0 } else { 0.0 };
-            let brier = 2.0 * (p_true - y_f).powi(2);
-
-            let mut sorted_desc = vec![
-                ("false".to_string(), 1.0 - p_true),
-                ("true".to_string(), p_true),
-            ];
-            sorted_desc.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-            Some(DecisionObs {
-                pred_label: pred_bool.to_string(),
-                truth_label: target_bool.to_string(),
-                is_correct: pred_bool == target_bool,
-                p_win,
-                nll,
-                brier,
-                sorted_probs_desc: sorted_desc,
-                ml_counts: None,
-                score_abs_err: None,
-                score_rps: None,
-            })
-        }
-    }
-}
-
 // ============================================================================
-// Calibration & Selective Metrics Helpers
+// Paired Metrics Over Resampled Units
 // ============================================================================
 
-fn compute_equal_width_ece(p_wins: &[f64], correctness: &[bool], bins: usize) -> f64 {
-    if p_wins.is_empty() || p_wins.len() != correctness.len() {
-        return 0.0;
-    }
-    let n = p_wins.len() as f64;
-    let mut counts = vec![0usize; bins];
-    let mut corr_sums = vec![0usize; bins];
-    let mut conf_sums = vec![0.0; bins];
+/// Bins of the ECE and the ACE, as in [`Metrics`](crate::engine::eval::Metrics).
+const BINS: usize = 10;
 
-    for (&p, &c) in p_wins.iter().zip(correctness.iter()) {
-        let b = ((p.clamp(0.0, 1.0) * bins as f64).floor() as usize).min(bins - 1);
-        counts[b] += 1;
-        conf_sums[b] += p;
-        if c {
-            corr_sums[b] += 1;
-        }
-    }
+/// Up to this many units, an interval gets the leave-one-out estimates that BCa needs.
+const MAX_JACKKNIFE_UNITS: usize = 2000;
 
-    let mut ece = 0.0;
-    for b in 0..bins {
-        if counts[b] > 0 {
-            let acc = corr_sums[b] as f64 / counts[b] as f64;
-            let avg_p = conf_sums[b] as f64 / counts[b] as f64;
-            ece += (counts[b] as f64 / n) * (acc - avg_p).abs();
-        }
-    }
-    ece
+/// One question of one item, answered by both models and judged against its gold label.
+struct Pair<'a> {
+    base: JudgedAnswer<'a>,
+    cand: JudgedAnswer<'a>,
 }
 
-/// Equal-mass Adaptive ECE (ACE): partitions sorted winning probabilities into equal-count bins
-/// so overconfident fine-tuned models clustering near `0.99` do not leave 9 of 10 bins empty.
-fn compute_equal_mass_ace(p_wins: &[f64], correctness: &[bool], max_bins: usize) -> f64 {
-    let n = p_wins.len();
-    if n == 0 || n != correctness.len() {
-        return 0.0;
+impl<'a> Pair<'a> {
+    fn sides(&self) -> [&JudgedAnswer<'a>; 2] {
+        [&self.base, &self.cand]
     }
-    let b = max_bins.min(n).max(1);
-    let mut pairs: Vec<(f64, bool)> = p_wins
-        .iter()
-        .copied()
-        .zip(correctness.iter().copied())
-        .collect();
-    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let base_sz = n / b;
-    let rem = n % b;
-    let mut start = 0usize;
-    let mut ace = 0.0;
-    for bin_idx in 0..b {
-        let sz = base_sz + usize::from(bin_idx < rem);
-        if sz == 0 {
-            continue;
-        }
-        let slice = &pairs[start..start + sz];
-        let conf_mean = slice.iter().map(|(p, _)| *p).sum::<f64>() / sz as f64;
-        let acc_mean = slice.iter().filter(|(_, c)| *c).count() as f64 / sz as f64;
-        ace += (sz as f64 / n as f64) * (acc_mean - conf_mean).abs();
-        start += sz;
+    /// `value` of both answers, when both have one.
+    fn both(&self, value: impl Fn(&JudgedAnswer) -> Option<f64>) -> Option<[f64; 2]> {
+        Some([value(&self.base)?, value(&self.cand)?])
     }
-    ace
+
+    fn is_set(&self) -> bool {
+        self.sides().iter().any(|a| a.judged.multi_label)
+    }
 }
 
-/// Returns `(aurc, excess_aurc)` where `excess_aurc` subtracts the exact finite-sample discrete
-/// oracle risk-coverage area (`>= 0.0` for all `N >= 1`).
-fn compute_aurc_and_eaurc(p_wins: &[f64], correctness: &[bool]) -> (f64, f64) {
-    let n = p_wins.len();
-    if n == 0 || n != correctness.len() {
-        return (0.0, 0.0);
-    }
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| p_wins[b].total_cmp(&p_wins[a]).then_with(|| a.cmp(&b)));
-
-    let mut corr_running = 0usize;
-    let mut risk_sum = 0.0;
-    for (rank_idx, &i) in order.iter().enumerate() {
-        if correctness[i] {
-            corr_running += 1;
-        }
-        let acc_k = corr_running as f64 / (rank_idx + 1) as f64;
-        risk_sum += 1.0 - acc_k;
-    }
-    let aurc = risk_sum / n as f64;
-
-    // Exact finite-sample oracle ranks all `total_corr` correct items ahead of errors
-    let total_corr = corr_running;
-    let mut oracle_risk_sum = 0.0;
-    for k in (total_corr + 1)..=n {
-        oracle_risk_sum += (k - total_corr) as f64 / k as f64;
-    }
-    let oracle_aurc = oracle_risk_sum / n as f64;
-    (aurc, (aurc - oracle_aurc).max(0.0))
+/// Intervals and p-values of paired metrics. The bootstrap draws whole units, and the permutation
+/// test swaps the two models' answers to whole units. The metrics are those of
+/// [`Metrics`](crate::engine::eval::Metrics).
+///
+/// A metric here is a function of how often each unit counts and which units are swapped. It gives
+/// the base's and the candidate's value, or `None` without an answer to measure.
+struct Resampler<'a> {
+    config: &'a PairedExperimentConfig,
+    /// The unit of each row: its leakage group, else the item alone.
+    unit_of: Vec<usize>,
+    units: usize,
 }
 
-fn macro_and_weighted_f1_from_pairs(pairs: &[(String, String)]) -> (Option<f64>, Option<f64>) {
-    if pairs.is_empty() {
-        return (None, None);
-    }
-    let mut counts: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::new();
-    for (t, p) in pairs {
-        counts.entry(t.as_str()).or_default().0 += 1;
-        counts.entry(p.as_str()).or_default().1 += 1;
-        if t == p {
-            counts.entry(t.as_str()).or_default().2 += 1;
-        }
-    }
-    let mut f1_sum = 0.0;
-    let mut weighted_sum = 0.0;
-    let mut present_classes = 0usize;
-    let mut total_support = 0usize;
-    for &(sup, pred, tp) in counts.values() {
-        if sup == 0 {
-            continue;
-        }
-        present_classes += 1;
-        total_support += sup;
-        let denom = sup + pred;
-        let f1 = if denom > 0 {
-            (2 * tp) as f64 / denom as f64
-        } else {
-            0.0
-        };
-        f1_sum += f1;
-        weighted_sum += f1 * sup as f64;
-    }
-    if present_classes == 0 || total_support == 0 {
-        return (None, None);
-    }
-    (
-        Some(f1_sum / present_classes as f64),
-        Some(weighted_sum / total_support as f64),
-    )
-}
+impl Resampler<'_> {
+    /// `carriers` are the units of the answers that `metric` covers.
+    fn compare(
+        &self,
+        salt: u64,
+        higher_is_better: bool,
+        carriers: impl Iterator<Item = usize>,
+        metric: impl Fn(&[u32], &[bool]) -> Option<[f64; 2]>,
+    ) -> Option<MetricDeltaCi> {
+        let config = self.config;
+        let once = vec![1; self.units];
+        let mut swapped = vec![false; self.units];
+        let [base, candidate] = metric(&once, &swapped)?;
+        let delta = candidate - base;
+        let (ci_low, ci_high, ci_method) =
+            self.interval(config.seed ^ salt, config.bootstrap_samples, true, &metric)?;
 
-// ============================================================================
-// Core Paired Statistical Evaluation Engine
-// ============================================================================
-
-#[derive(Clone)]
-struct PairedDecisionRecord {
-    item_idx: usize,
-    qid: String,
-    qtype: QuestionType,
-    base: DecisionObs,
-    cand: DecisionObs,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn evaluate_paired_decisions(
-    regime: &str,
-    config: &PairedExperimentConfig,
-    base_cfg: &ClassifierConfig,
-    cand_cfg: &ClassifierConfig,
-    base_results: &[(String, DecisionResult)],
-    cand_results: &[(String, DecisionResult)],
-    test_items: &[DataItem],
-    questions: &BTreeMap<String, Question>,
-    base_cal: Option<&FittedPostHocCalibration>,
-    cand_cal: Option<&FittedPostHocCalibration>,
-) -> Result<PairedComparisonSummary> {
-    if base_results.len() != test_items.len() || cand_results.len() != test_items.len() {
-        bail!(
-            "Mismatched result lengths in paired evaluation (items={}, base={}, candidate={})",
-            test_items.len(),
-            base_results.len(),
-            cand_results.len()
-        );
-    }
-
-    let base_helper = LayaClassifier::new(base_cfg.clone());
-    let cand_helper = LayaClassifier::new(cand_cfg.clone());
-
-    let mut records: Vec<PairedDecisionRecord> = Vec::new();
-    let mut item_all_correct: Vec<Option<(bool, bool)>> = vec![None; test_items.len()];
-    let mut item_min_p_win: Vec<Option<(f64, f64)>> = vec![None; test_items.len()];
-
-    for (item_idx, item) in test_items.iter().enumerate() {
-        let (_, base_dec) = &base_results[item_idx];
-        let (_, cand_dec) = &cand_results[item_idx];
-        let mut all_b = true;
-        let mut all_c = true;
-        let mut min_pb = 1.0_f64;
-        let mut min_pc = 1.0_f64;
-        let mut any_q = false;
-
-        for (qid, q) in questions {
-            let Some(tv) = resolve_ground_truth_for_question(
-                item.ground_truth.as_ref(),
-                qid,
-                q,
-                questions.len(),
-            ) else {
-                continue;
-            };
-            let (Some(b_ans), Some(c_ans)) = (base_dec.answers.get(qid), cand_dec.answers.get(qid))
-            else {
-                continue;
-            };
-            let (Some(b_obs), Some(c_obs)) = (
-                score_single_decision(b_ans, q, qid, tv, base_cfg, &base_helper),
-                score_single_decision(c_ans, q, qid, tv, cand_cfg, &cand_helper),
-            ) else {
-                continue;
-            };
-            any_q = true;
-            if !b_obs.is_correct {
-                all_b = false;
-            }
-            if !c_obs.is_correct {
-                all_c = false;
-            }
-            min_pb = min_pb.min(b_obs.p_win);
-            min_pc = min_pc.min(c_obs.p_win);
-            records.push(PairedDecisionRecord {
-                item_idx,
-                qid: qid.clone(),
-                qtype: q.qtype,
-                base: b_obs,
-                cand: c_obs,
-            });
-        }
-        if any_q {
-            item_all_correct[item_idx] = Some((all_b, all_c));
-            item_min_p_win[item_idx] = Some((min_pb, min_pc));
-        }
-    }
-
-    if records.is_empty() {
-        bail!("No labeled ground-truth decisions matched between test dataset and schema");
-    }
-
-    // Group test items into atomic resampling units (honoring `leakage_group_id` if present)
-    let mut group_key_to_unit: BTreeMap<String, usize> = BTreeMap::new();
-    let mut unit_items: Vec<Vec<usize>> = Vec::new();
-    let mut item_to_unit = vec![0usize; test_items.len()];
-    for (idx, item) in test_items.iter().enumerate() {
-        let gkey = item
-            .metadata
-            .get("leakage_group_id")
-            .and_then(|v| v.as_str())
-            .map(|s| format!("g:{s}"))
-            .unwrap_or_else(|| format!("i:{idx}"));
-        let u_idx = if let Some(&u) = group_key_to_unit.get(&gkey) {
-            u
-        } else {
-            let next = unit_items.len();
-            group_key_to_unit.insert(gkey, next);
-            unit_items.push(Vec::new());
-            next
-        };
-        unit_items[u_idx].push(idx);
-        item_to_unit[idx] = u_idx;
-    }
-    let num_units = unit_items.len();
-
-    let mut unit_records: Vec<Vec<usize>> = vec![Vec::new(); num_units];
-    for (rec_idx, rec) in records.iter().enumerate() {
-        unit_records[item_to_unit[rec.item_idx]].push(rec_idx);
-    }
-
-    type UnitMetricFn<'a> = &'a dyn Fn(&[usize], Option<&[bool]>) -> Option<(f64, f64)>;
-
-    // Helper: paired bootstrap CI + sign-flip permutation p-value over arbitrary unit-indexed metric
-    let eval_stat_pair = |seed_salt: u64,
-                          higher_is_better: bool,
-                          compute_pair: UnitMetricFn<'_>|
-     -> Option<MetricDeltaCi> {
-        let all_units: Vec<usize> = (0..num_units).collect();
-        let (base_obs, cand_obs) = compute_pair(&all_units, None)?;
-        let delta_obs = cand_obs - base_obs;
-
-        let b_iters = config.bootstrap_samples;
-        let mut rng = DeterministicRng::new(config.seed ^ seed_salt);
-        let mut boot_deltas = Vec::with_capacity(b_iters);
-        let mut sampled_units = vec![0usize; num_units];
-        for _ in 0..b_iters {
-            for slot in &mut sampled_units {
-                *slot = rng.gen_range(num_units);
-            }
-            if let Some((b_v, c_v)) = compute_pair(&sampled_units, None) {
-                boot_deltas.push(c_v - b_v);
-            }
-        }
-        boot_deltas.sort_by(|a, b| a.total_cmp(b));
-
-        // Jackknife LOO for BCa when num_units <= 500 (bounded to keep complex non-additive metrics fast)
-        let jack_vec = if (4..=500).contains(&num_units) && b_iters > 0 {
-            let mut j_vals = Vec::with_capacity(num_units);
-            let mut loo_units = Vec::with_capacity(num_units - 1);
-            for omit in 0..num_units {
-                loo_units.clear();
-                for u in 0..num_units {
-                    if u != omit {
-                        loo_units.push(u);
-                    }
-                }
-                if let Some((b_v, c_v)) = compute_pair(&loo_units, None) {
-                    j_vals.push(c_v - b_v);
-                }
-            }
-            (j_vals.len() == num_units).then_some(j_vals)
-        } else {
-            None
-        };
-
-        let (ci_lo, ci_hi, ci_method) = compute_bootstrap_ci(
-            delta_obs,
-            &boot_deltas,
-            jack_vec.as_deref(),
-            config.confidence,
-        );
-
-        let r_perms = config.permutations;
-        let p_perm = if r_perms == 0 || delta_obs.abs() < 1e-12 {
+        let p_perm = if config.permutations == 0 || delta.abs() < 1e-12 {
             1.0
         } else {
-            let mut perm_rng =
-                DeterministicRng::new(config.seed ^ seed_salt ^ 0x5045_524D_5445_5354);
-            let mut flips = vec![false; num_units];
+            let mut rng = DeterministicRng::new(config.seed ^ salt ^ 0x5045_524D_5445_5354);
             let mut extreme = 0usize;
-            for _ in 0..r_perms {
-                for fl in &mut flips {
-                    *fl = (perm_rng.next_u64() & 1) == 1;
-                }
-                if let Some((pb, pc)) = compute_pair(&all_units, Some(&flips))
-                    && (pc - pb).abs() >= delta_obs.abs() - 1e-12
-                {
-                    extreme += 1;
-                }
+            for _ in 0..config.permutations {
+                swapped.fill_with(|| rng.next_u64() & 1 == 1);
+                let as_large = |[b, c]: [f64; 2]| (c - b).abs() >= delta.abs() - 1e-12;
+                extreme += usize::from(metric(&once, &swapped).is_some_and(as_large));
             }
-            (1.0 + extreme as f64) / (r_perms as f64 + 1.0)
+            (1.0 + extreme as f64) / (config.permutations as f64 + 1.0)
         };
 
         Some(MetricDeltaCi {
-            base: round4(base_obs),
-            candidate: round4(cand_obs),
-            delta: round4(delta_obs),
-            ci_low: round4(ci_lo),
-            ci_high: round4(ci_hi),
+            base: round4(base),
+            candidate: round4(candidate),
+            delta: round4(delta),
+            ci_low: round4(ci_low),
+            ci_high: round4(ci_high),
             ci_method: ci_method.to_string(),
             p_perm: round6(p_perm),
             higher_is_better,
-            units: (0..num_units)
-                .filter(|&u| compute_pair(&[u], None).is_some())
-                .count(),
+            units: carriers.collect::<HashSet<_>>().len(),
         })
-    };
+    }
 
-    // Fast additive per-unit metric evaluator (exact O(U) BCa jackknife + O(U) bootstrap/permutation!)
-    let eval_additive_metric =
-        |seed_salt: u64,
-         higher_is_better: bool,
-         rec_filter: &dyn Fn(&PairedDecisionRecord) -> Option<(f64, f64)>|
-         -> Option<MetricDeltaCi> {
-            let mut unit_sums = vec![(0.0_f64, 0.0_f64, 0usize); num_units];
-            let mut tot_b = 0.0;
-            let mut tot_c = 0.0;
-            let mut tot_n = 0usize;
-            for rec in &records {
-                if let Some((bv, cv)) = rec_filter(rec) {
-                    let u = item_to_unit[rec.item_idx];
-                    unit_sums[u].0 += bv;
-                    unit_sums[u].1 += cv;
-                    unit_sums[u].2 += 1;
-                    tot_b += bv;
-                    tot_c += cv;
-                    tot_n += 1;
-                }
+    /// The bootstrap interval of the difference of `metric`, and its method.
+    fn interval(
+        &self,
+        seed: u64,
+        samples: usize,
+        bca: bool,
+        metric: impl Fn(&[u32], &[bool]) -> Option<[f64; 2]>,
+    ) -> Option<(f64, f64, &'static str)> {
+        let units = self.units;
+        let unswapped = vec![false; units];
+        let delta = |times: &[u32]| metric(times, &unswapped).map(|[b, c]| c - b);
+        let mut times = vec![1; units];
+        let observed = delta(&times)?;
+        let mut jackknife = Vec::new();
+        if bca && samples > 0 && (4..=MAX_JACKKNIFE_UNITS).contains(&units) {
+            for unit in 0..units {
+                times[unit] = 0;
+                jackknife.extend(delta(&times));
+                times[unit] = 1;
             }
-            if tot_n == 0 {
-                return None;
+        }
+        let mut rng = DeterministicRng::new(seed);
+        let mut resampled = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            times.fill(0);
+            for _ in 0..units {
+                times[rng.gen_range(units)] += 1;
             }
-            let base_obs = tot_b / tot_n as f64;
-            let cand_obs = tot_c / tot_n as f64;
-            let delta_obs = cand_obs - base_obs;
-
-            let b_iters = config.bootstrap_samples;
-            let mut rng = DeterministicRng::new(config.seed ^ seed_salt);
-            let mut boot_deltas = Vec::with_capacity(b_iters);
-            for _ in 0..b_iters {
-                let mut sb = 0.0;
-                let mut sc = 0.0;
-                let mut sn = 0usize;
-                for _ in 0..num_units {
-                    let u = rng.gen_range(num_units);
-                    sb += unit_sums[u].0;
-                    sc += unit_sums[u].1;
-                    sn += unit_sums[u].2;
-                }
-                if sn > 0 {
-                    boot_deltas.push((sc - sb) / sn as f64);
-                }
-            }
-            boot_deltas.sort_by(|a, b| a.total_cmp(b));
-
-            // Exact O(U) leave-one-unit-out jackknife for BCa when num_units <= 2000!
-            let jack_vec = if (4..=2000).contains(&num_units) && b_iters > 0 {
-                let mut jv = Vec::with_capacity(num_units);
-                for &(ub, uc, un) in unit_sums.iter().take(num_units) {
-                    let rem_n = tot_n.saturating_sub(un);
-                    if rem_n > 0 {
-                        let lb = (tot_b - ub) / rem_n as f64;
-                        let lc = (tot_c - uc) / rem_n as f64;
-                        jv.push(lc - lb);
-                    }
-                }
-                (jv.len() == num_units).then_some(jv)
-            } else {
-                None
-            };
-
-            let (ci_lo, ci_hi, ci_method) = compute_bootstrap_ci(
-                delta_obs,
-                &boot_deltas,
-                jack_vec.as_deref(),
-                config.confidence,
-            );
-
-            let r_perms = config.permutations;
-            let p_perm = if r_perms == 0 || delta_obs.abs() < 1e-12 {
-                1.0
-            } else {
-                let mut perm_rng =
-                    DeterministicRng::new(config.seed ^ seed_salt ^ 0x5045_524D_5445_5354);
-                let mut extreme = 0usize;
-                for _ in 0..r_perms {
-                    let mut diff_sum = 0.0;
-                    for &(ub, uc, un) in &unit_sums {
-                        if un == 0 {
-                            continue;
-                        }
-                        let sign = if (perm_rng.next_u64() & 1) == 1 {
-                            -1.0
-                        } else {
-                            1.0
-                        };
-                        diff_sum += sign * (uc - ub);
-                    }
-                    let perm_delta = diff_sum / tot_n as f64;
-                    if perm_delta.abs() >= delta_obs.abs() - 1e-12 {
-                        extreme += 1;
-                    }
-                }
-                (1.0 + extreme as f64) / (r_perms as f64 + 1.0)
-            };
-
-            Some(MetricDeltaCi {
-                base: round4(base_obs),
-                candidate: round4(cand_obs),
-                delta: round4(delta_obs),
-                ci_low: round4(ci_lo),
-                ci_high: round4(ci_hi),
-                ci_method: ci_method.to_string(),
-                p_perm: round6(p_perm),
-                higher_is_better,
-                units: unit_sums.iter().filter(|u| u.2 > 0).count(),
-            })
-        };
-
-    // 1. Overall Additive Metrics (Accuracy, NLL, Brier, Score MAE, Score RPS)
-    let accuracy = eval_additive_metric(0x0101, true, &|r| {
-        Some((
-            if r.base.is_correct { 1.0 } else { 0.0 },
-            if r.cand.is_correct { 1.0 } else { 0.0 },
+            resampled.extend(delta(&times));
+        }
+        resampled.sort_by(f64::total_cmp);
+        Some(compute_bootstrap_ci(
+            observed,
+            &resampled,
+            (jackknife.len() == units).then_some(&jackknife),
+            self.config.confidence,
         ))
-    })
-    .unwrap();
-    let nll = eval_additive_metric(0x0102, false, &|r| Some((r.base.nll, r.cand.nll))).unwrap();
-    let brier =
-        eval_additive_metric(0x0103, false, &|r| Some((r.base.brier, r.cand.brier))).unwrap();
-    let score_mae = eval_additive_metric(0x0104, false, &|r| {
-        r.base.score_abs_err.zip(r.cand.score_abs_err)
-    });
-    let score_rps =
-        eval_additive_metric(0x0105, false, &|r| r.base.score_rps.zip(r.cand.score_rps));
+    }
 
-    // 2. Non-additive Calibration & Selective Classification Metrics (ECE, ACE, AURC, E-AURC)
-    // Exclude continuous `Score` expected-value predictions from top-label ECE/ACE when Choice/Noul exist, matching #10 High #1
-    let has_discrete_cls = records
-        .iter()
-        .any(|r| r.qtype != QuestionType::Score && r.base.ml_counts.is_none());
-
-    let collect_pwin_corr = |units: &[usize],
-                             flips: Option<&[bool]>,
-                             discrete_only: bool|
-     -> (Vec<f64>, Vec<bool>, Vec<f64>, Vec<bool>) {
-        let mut bp = Vec::new();
-        let mut bc = Vec::new();
-        let mut cp = Vec::new();
-        let mut cc = Vec::new();
-        for &u in units {
-            let swapped = flips.is_some_and(|fl| fl[u]);
-            for &ri in &unit_records[u] {
-                let rec = &records[ri];
-                if discrete_only
-                    && (rec.qtype == QuestionType::Score || rec.base.ml_counts.is_some())
-                {
-                    continue;
-                }
-                let (b_o, c_o) = if swapped {
-                    (&rec.cand, &rec.base)
-                } else {
-                    (&rec.base, &rec.cand)
-                };
-                bp.push(b_o.p_win);
-                bc.push(b_o.is_correct);
-                cp.push(c_o.p_win);
-                cc.push(c_o.is_correct);
-            }
+    /// The mean of `values`, each with its row.
+    fn mean(
+        &self,
+        salt: u64,
+        higher_is_better: bool,
+        values: impl Iterator<Item = (usize, [f64; 2])>,
+    ) -> Option<MetricDeltaCi> {
+        let mut sums = vec![(0u32, [0.0; 2]); self.units];
+        for (row, [base, cand]) in values {
+            let (n, sum) = &mut sums[self.unit_of[row]];
+            *n += 1;
+            sum[0] += base;
+            sum[1] += cand;
         }
-        (bp, bc, cp, cc)
-    };
-
-    let ece = eval_stat_pair(0x0201, false, &|units, flips| {
-        let (bp, bc, cp, cc) = collect_pwin_corr(units, flips, has_discrete_cls);
-        (!bp.is_empty()).then(|| {
-            (
-                compute_equal_width_ece(&bp, &bc, 10),
-                compute_equal_width_ece(&cp, &cc, 10),
-            )
-        })
-    })
-    .unwrap();
-
-    let ace = eval_stat_pair(0x0202, false, &|units, flips| {
-        let (bp, bc, cp, cc) = collect_pwin_corr(units, flips, has_discrete_cls);
-        (!bp.is_empty()).then(|| {
-            (
-                compute_equal_mass_ace(&bp, &bc, 10),
-                compute_equal_mass_ace(&cp, &cc, 10),
-            )
-        })
-    })
-    .unwrap();
-
-    let aurc = eval_stat_pair(0x0203, false, &|units, flips| {
-        let (bp, bc, cp, cc) = collect_pwin_corr(units, flips, false);
-        (!bp.is_empty()).then(|| {
-            (
-                compute_aurc_and_eaurc(&bp, &bc).0,
-                compute_aurc_and_eaurc(&cp, &cc).0,
-            )
-        })
-    })
-    .unwrap();
-
-    let e_aurc = eval_stat_pair(0x0204, false, &|units, flips| {
-        let (bp, bc, cp, cc) = collect_pwin_corr(units, flips, false);
-        (!bp.is_empty()).then(|| {
-            (
-                compute_aurc_and_eaurc(&bp, &bc).1,
-                compute_aurc_and_eaurc(&cp, &cc).1,
-            )
-        })
-    })
-    .unwrap();
-
-    // 3. Aggregate Macro-F1 / Weighted-F1 (averaged across single-label Choice questions) & Multi-Label Micro-F1
-    let choice_qids: Vec<String> = questions
-        .iter()
-        .filter(|(_, q)| q.qtype == QuestionType::Choice)
-        .map(|(qid, _)| qid.clone())
-        .collect();
-
-    let has_single_choice = records
-        .iter()
-        .any(|r| r.qtype == QuestionType::Choice && r.base.ml_counts.is_none());
-    let has_multi_label = records.iter().any(|r| r.base.ml_counts.is_some());
-
-    let (macro_f1, weighted_f1) = if has_single_choice {
-        let compute_f1s =
-            |units: &[usize], flips: Option<&[bool]>, weighted: bool| -> Option<(f64, f64)> {
-                let mut b_per_q: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
-                let mut c_per_q: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
-                for &u in units {
-                    let swapped = flips.is_some_and(|fl| fl[u]);
-                    for &ri in &unit_records[u] {
-                        let rec = &records[ri];
-                        if rec.qtype != QuestionType::Choice || rec.base.ml_counts.is_some() {
-                            continue;
-                        }
-                        let (bo, co) = if swapped {
-                            (&rec.cand, &rec.base)
-                        } else {
-                            (&rec.base, &rec.cand)
-                        };
-                        b_per_q
-                            .entry(rec.qid.as_str())
-                            .or_default()
-                            .push((bo.truth_label.clone(), bo.pred_label.clone()));
-                        c_per_q
-                            .entry(rec.qid.as_str())
-                            .or_default()
-                            .push((co.truth_label.clone(), co.pred_label.clone()));
-                    }
-                }
-                let mut b_sum = 0.0;
-                let mut c_sum = 0.0;
-                let mut q_cnt = 0usize;
-                for qid in &choice_qids {
-                    if let (Some(bp), Some(cp)) =
-                        (b_per_q.get(qid.as_str()), c_per_q.get(qid.as_str()))
-                    {
-                        let (bm, bw) = macro_and_weighted_f1_from_pairs(bp);
-                        let (cm, cw) = macro_and_weighted_f1_from_pairs(cp);
-                        let bv = if weighted { bw } else { bm };
-                        let cv = if weighted { cw } else { cm };
-                        if let (Some(b_val), Some(c_val)) = (bv, cv) {
-                            b_sum += b_val;
-                            c_sum += c_val;
-                            q_cnt += 1;
-                        }
-                    }
-                }
-                (q_cnt > 0).then(|| (b_sum / q_cnt as f64, c_sum / q_cnt as f64))
-            };
-        (
-            eval_stat_pair(0x0301, true, &|u, fl| compute_f1s(u, fl, false)),
-            eval_stat_pair(0x0302, true, &|u, fl| compute_f1s(u, fl, true)),
-        )
-    } else {
-        (None, None)
-    };
-
-    let multi_label_f1 = if has_multi_label {
-        eval_stat_pair(0x0303, true, &|units, flips| {
-            let (mut b_tp, mut b_fp, mut b_fn) = (0usize, 0usize, 0usize);
-            let (mut c_tp, mut c_fp, mut c_fn) = (0usize, 0usize, 0usize);
-            let mut any = false;
-            for &u in units {
-                let swapped = flips.is_some_and(|fl| fl[u]);
-                for &ri in &unit_records[u] {
-                    let rec = &records[ri];
-                    let (Some(bm), Some(cm)) = (rec.base.ml_counts, rec.cand.ml_counts) else {
-                        continue;
-                    };
-                    any = true;
-                    let ((tp0, fp0, fn0), (tp1, fp1, fn1)) =
-                        if swapped { (cm, bm) } else { (bm, cm) };
-                    b_tp += tp0;
-                    b_fp += fp0;
-                    b_fn += fn0;
-                    c_tp += tp1;
-                    c_fp += fp1;
-                    c_fn += fn1;
+        let carriers = (0..self.units).filter(|&unit| sums[unit].0 > 0);
+        self.compare(salt, higher_is_better, carriers, |times, swapped| {
+            let (mut n, mut total) = (0, [0.0; 2]);
+            for (((count, sum), &times), &swapped) in sums.iter().zip(times).zip(swapped) {
+                n += times * count;
+                for (side, sum) in sum.iter().enumerate() {
+                    total[side ^ usize::from(swapped)] += f64::from(times) * sum;
                 }
             }
-            if !any {
+            (n > 0).then(|| total.map(|sum| sum / f64::from(n)))
+        })
+    }
+
+    /// The mean of `value` over the pairs in which both answers have it.
+    fn mean_of(
+        &self,
+        salt: u64,
+        higher_is_better: bool,
+        pairs: &[&Pair],
+        value: impl Fn(&JudgedAnswer) -> Option<f64>,
+    ) -> Option<MetricDeltaCi> {
+        let values = pairs
+            .iter()
+            .filter_map(|p| Some((p.base.row, p.both(&value)?)));
+        self.mean(salt, higher_is_better, values)
+    }
+
+    fn ece(&self, salt: u64, pairs: &[&Pair]) -> Option<MetricDeltaCi> {
+        let bin_and_gap = |a: &JudgedAnswer| {
+            let p = a.judged.confidence;
+            let bin = (1..BINS).filter(|b| p >= *b as f64 / BINS as f64).count();
+            (bin, p - f64::from(a.judged.correct))
+        };
+        let answers: Vec<(usize, [(usize, f64); 2])> = with_calibration(pairs)
+            .map(|p| (self.unit_of[p.base.row], p.sides().map(bin_and_gap)))
+            .collect();
+        let carriers = answers.iter().map(|(unit, _)| *unit);
+        self.compare(salt, false, carriers, |times, swapped| {
+            let (mut n, mut gaps) = (0, [[0.0; BINS]; 2]);
+            for (unit, sides) in &answers {
+                n += times[*unit];
+                for (side, (bin, gap)) in sides.iter().enumerate() {
+                    gaps[side ^ usize::from(swapped[*unit])][*bin] += f64::from(times[*unit]) * gap;
+                }
+            }
+            let ece = |gaps: [f64; BINS]| gaps.map(f64::abs).iter().sum::<f64>() / f64::from(n);
+            (n > 0).then(|| gaps.map(ece))
+        })
+    }
+
+    fn ace(&self, salt: u64, pairs: &[&Pair]) -> Option<MetricDeltaCi> {
+        let ranked = self.ranked(with_calibration(pairs), |j| j.confidence);
+        let carriers = ranked.iter().map(|a| a.unit);
+        self.compare(salt, false, carriers, |times, swapped| {
+            // Both models answer the same questions, so either gives the number of answers.
+            let base = ranked.iter().filter(|a| a.side == 0);
+            let n: usize = base.map(|a| times[a.unit] as usize).sum();
+            if n == 0 {
                 return None;
             }
-            let bf1 = if 2 * b_tp + b_fp + b_fn > 0 {
-                (2 * b_tp) as f64 / (2 * b_tp + b_fp + b_fn) as f64
-            } else {
-                1.0
+            let bins = BINS.min(n);
+            // The first bins take the answers that are left over.
+            let size = |bin: usize| match bin < bins {
+                true => n / bins + usize::from(bin < n % bins),
+                false => 0,
             };
-            let cf1 = if 2 * c_tp + c_fp + c_fn > 0 {
-                (2 * c_tp) as f64 / (2 * c_tp + c_fp + c_fn) as f64
-            } else {
-                1.0
-            };
-            Some((bf1, cf1))
+            // Per model: the bin that fills up, its free places, its gap, and the sum of the others.
+            let mut sides = [(0, size(0), 0.0f64, 0.0f64); 2];
+            for (p, counts) in runs(&ranked, times, swapped).rev() {
+                for ((bin, free, gap, sum), [count, right]) in sides.iter_mut().zip(counts) {
+                    let mut left = count as usize;
+                    while left > 0 && *free > 0 {
+                        let taken = left.min(*free);
+                        *gap += taken as f64 * (p - f64::from(right) / f64::from(count));
+                        *free -= taken;
+                        left -= taken;
+                        if *free == 0 {
+                            *sum += gap.abs();
+                            (*bin, *gap) = (*bin + 1, 0.0);
+                            *free = size(*bin);
+                        }
+                    }
+                }
+            }
+            Some(sides.map(|(.., sum)| sum / n as f64))
         })
-    } else {
-        None
+    }
+
+    /// The area under the risk-coverage curve, or with `excess`, its distance from the area of a
+    /// perfect ranking of the same answers.
+    fn aurc(&self, salt: u64, pairs: &[&Pair], excess: bool) -> Option<MetricDeltaCi> {
+        let ranked = self.ranked(pairs.iter().copied(), |j| j.top_probability);
+        let carriers = ranked.iter().map(|a| a.unit);
+        self.compare(salt, false, carriers, |times, swapped| {
+            // Per model: the answers so far, the wrong ones, and the sum of the risks.
+            let mut sides = [(0u32, 0.0f64, 0.0f64); 2];
+            for (_, counts) in runs(&ranked, times, swapped) {
+                for ((n, wrong, risks), [count, right]) in sides.iter_mut().zip(counts) {
+                    // Answers with the same probability have no order, so they share their risk.
+                    let share = f64::from(count - right) / f64::from(count.max(1));
+                    for _ in 0..count {
+                        *n += 1;
+                        *wrong += share;
+                        *risks += *wrong / f64::from(*n);
+                    }
+                }
+            }
+            let area = |(n, wrong, risks): (u32, f64, f64)| {
+                if !excess {
+                    return risks / f64::from(n);
+                }
+                let right = n - wrong.round() as u32;
+                let perfect: f64 = (right + 1..=n)
+                    .map(|k| f64::from(k - right) / f64::from(k))
+                    .sum();
+                ((risks - perfect) / f64::from(n)).max(0.0)
+            };
+            (sides[0].0 > 0).then(|| sides.map(area))
+        })
+    }
+
+    /// Both models' answers in one list, the highest probability first, so that no resample sorts.
+    fn ranked<'p, 'a: 'p>(
+        &self,
+        pairs: impl Iterator<Item = &'p Pair<'a>>,
+        by: fn(&Judged) -> f64,
+    ) -> Vec<RankedAnswer> {
+        let mut ranked = Vec::new();
+        for pair in pairs {
+            for (side, a) in pair.sides().into_iter().enumerate() {
+                ranked.push(RankedAnswer {
+                    probability: by(&a.judged),
+                    unit: self.unit_of[a.row],
+                    side,
+                    correct: a.judged.correct,
+                });
+            }
+        }
+        ranked.sort_by(|a, b| b.probability.total_cmp(&a.probability));
+        ranked
+    }
+
+    /// F1 averaged over the labels that occur, or weighted by how often they do, and then over the
+    /// questions. `counts` come from [`Self::label_counts`], and `questions` holds the label range
+    /// of each question.
+    fn label_f1(
+        &self,
+        salt: u64,
+        counts: &[LabelCounts],
+        questions: &[Range<usize>],
+        weighted: bool,
+    ) -> Option<MetricDeltaCi> {
+        let end = questions.iter().map(|labels| labels.end).max()?;
+        let carriers = counts.iter().map(|c| c.unit);
+        self.compare(salt, true, carriers, |times, swapped| {
+            let mut total = vec![[[0; 3]; 2]; end];
+            for c in counts {
+                c.add_to(&mut total[c.label], times, swapped);
+            }
+            let (mut n, mut sum) = (0, [0.0; 2]);
+            for labels in questions {
+                let (mut weights, mut f1s) = (0, [0.0; 2]);
+                for sides in &total[labels.clone()] {
+                    // Both models have the same gold labels.
+                    let support = sides[0][0];
+                    let weight = if weighted { support } else { support.min(1) };
+                    weights += weight;
+                    for (sum, counts) in f1s.iter_mut().zip(sides) {
+                        *sum += f64::from(weight) * f1(*counts).unwrap_or(0.0);
+                    }
+                }
+                if weights > 0 {
+                    n += 1;
+                    for (sum, f1s) in sum.iter_mut().zip(f1s) {
+                        *sum += f1s / f64::from(weights);
+                    }
+                }
+            }
+            (n > 0).then(|| sum.map(|sum| sum / f64::from(n)))
+        })
+    }
+
+    /// F1 over all the label decisions in `counts`.
+    fn micro_f1(&self, salt: u64, counts: &[LabelCounts]) -> Option<MetricDeltaCi> {
+        let carriers = counts.iter().map(|c| c.unit);
+        self.compare(salt, true, carriers, |times, swapped| {
+            let mut total = [[0; 3]; 2];
+            for c in counts {
+                c.add_to(&mut total, times, swapped);
+            }
+            Some([f1(total[0])?, f1(total[1])?])
+        })
+    }
+
+    /// How often each label occurs in each unit of `pairs`. `labels` numbers the labels of all the
+    /// questions one after the other.
+    fn label_counts<'p, 'a: 'p>(
+        &self,
+        pairs: impl Iterator<Item = &'p Pair<'a>>,
+        labels: &BTreeMap<&str, Range<usize>>,
+    ) -> Vec<LabelCounts> {
+        let mut counts: BTreeMap<(usize, usize), [[u32; 3]; 2]> = BTreeMap::new();
+        for pair in pairs {
+            let first = labels[pair.base.question_id].start;
+            for (side, a) in pair.sides().into_iter().enumerate() {
+                let (gold, predicted) = (&a.judged.gold, &a.judged.predicted);
+                let mut add = |label: &usize, what: usize| {
+                    let key = (self.unit_of[a.row], first + label);
+                    counts.entry(key).or_default()[side][what] += 1;
+                };
+                gold.iter().for_each(|label| add(label, 0));
+                predicted.iter().for_each(|label| add(label, 1));
+                let matching = gold.iter().filter(|label| predicted.contains(label));
+                matching.for_each(|label| add(label, 2));
+            }
+        }
+        let of = |((unit, label), sides)| LabelCounts { unit, label, sides };
+        counts.into_iter().map(of).collect()
+    }
+}
+
+/// The pairs that ECE and ACE cover.
+fn with_calibration<'p, 'a: 'p>(pairs: &'p [&'p Pair<'a>]) -> impl Iterator<Item = &'p Pair<'a>> {
+    let covered = |p: &&Pair| p.sides().iter().all(|a| a.judged.has_calibration());
+    pairs.iter().copied().filter(covered)
+}
+
+struct RankedAnswer {
+    probability: f64,
+    unit: usize,
+    /// 0 for the base, 1 for the candidate.
+    side: usize,
+    correct: bool,
+}
+
+/// Each probability in `ranked`, and per model how many answers have it and how many of them are
+/// right.
+fn runs<'r>(
+    ranked: &'r [RankedAnswer],
+    times: &'r [u32],
+    swapped: &'r [bool],
+) -> impl DoubleEndedIterator<Item = (f64, [[u32; 2]; 2])> {
+    let same = |a: &RankedAnswer, b: &RankedAnswer| a.probability == b.probability;
+    ranked.chunk_by(same).map(move |run| {
+        let mut counts = [[0; 2]; 2];
+        for a in run {
+            let [count, right] = &mut counts[a.side ^ usize::from(swapped[a.unit])];
+            *count += times[a.unit];
+            *right += times[a.unit] * u32::from(a.correct);
+        }
+        (run[0].probability, counts)
+    })
+}
+
+/// How often one label occurs in one unit: per model its gold, predicted, and matching labels.
+struct LabelCounts {
+    unit: usize,
+    label: usize,
+    sides: [[u32; 3]; 2],
+}
+
+impl LabelCounts {
+    fn add_to(&self, total: &mut [[u32; 3]; 2], times: &[u32], swapped: &[bool]) {
+        for (side, counts) in self.sides.iter().enumerate() {
+            let total = &mut total[side ^ usize::from(swapped[self.unit])];
+            for (sum, n) in total.iter_mut().zip(counts) {
+                *sum += times[self.unit] * n;
+            }
+        }
+    }
+}
+
+/// `None` without a gold or a predicted label.
+fn f1([gold, predicted, matching]: [u32; 3]) -> Option<f64> {
+    let labels = gold + predicted;
+    (labels > 0).then(|| f64::from(2 * matching) / f64::from(labels))
+}
+
+/// Ranked probability score of a `score` answer against the label's level: the mean squared error
+/// of the cumulative level probabilities, 0 to 1.
+fn ranked_probability_score(answer: &JudgedAnswer) -> Option<f64> {
+    answer.judged.score_error?;
+    let gold = answer.judged.gold[0];
+    let cuts = answer.answer.probabilities.len().saturating_sub(1);
+    let (mut cumulative, mut sum) = (0.0, 0.0);
+    for level in 0..cuts {
+        cumulative += answer.answer.probabilities.get(&level.to_string())?;
+        sum += (cumulative - f64::from(gold <= level)).powi(2);
+    }
+    Some(sum / cuts.max(1) as f64)
+}
+
+// ============================================================================
+// The Comparison Of Two Models
+// ============================================================================
+
+/// Compare the candidate's answers with the base's under one regime. `fits` are the two models'
+/// fits when the answers are the calibrated ones.
+fn evaluate_paired_decisions(
+    regime: &str,
+    config: &PairedExperimentConfig,
+    [base, cand]: [&Predictions; 2],
+    fits: Option<[&FittedPostHocCalibration; 2]>,
+    items: &[DataItem],
+) -> Result<PairedComparisonSummary> {
+    base.ensure_comparable(cand)?;
+    let judges = base.judges();
+    let (base_judged, invalid_labels) = base.judged()?;
+    let (cand_judged, _) = cand.judged()?;
+    let deferral = fits.map(|fits| {
+        let samples = [
+            defer_samples(base, &base_judged),
+            defer_samples(cand, &cand_judged),
+        ];
+        (fits, samples)
+    });
+    let mut cand_judged: HashMap<(usize, &str), JudgedAnswer> = cand_judged
+        .into_iter()
+        .map(|a| ((a.row, a.question_id), a))
+        .collect();
+    let pairs: Vec<Pair> = base_judged
+        .into_iter()
+        .filter_map(|base| {
+            let cand = cand_judged.remove(&(base.row, base.question_id))?;
+            Some(Pair { base, cand })
+        })
+        .collect();
+    if pairs.is_empty() {
+        let why = label_warning(&invalid_labels).map_or(String::new(), |w| format!(": {w}"));
+        bail!("No labeled ground-truth decisions matched between test dataset and schema{why}");
+    }
+    let all: Vec<&Pair> = pairs.iter().collect();
+
+    let mut unit_ids: HashMap<&str, usize> = HashMap::new();
+    let unit_of: Vec<usize> = base
+        .rows
+        .iter()
+        .map(|row| {
+            let next = unit_ids.len();
+            *unit_ids.entry(&row.cluster).or_insert(next)
+        })
+        .collect();
+    let resampler = Resampler {
+        config,
+        unit_of,
+        units: unit_ids.len(),
     };
 
-    // 4. Overall & Item-Level Exact-Match McNemar Tests
-    let overall_mcnemar = compute_mcnemar_over_records(
-        records
-            .iter()
-            .map(|r| (r.base.is_correct, r.cand.is_correct)),
-    );
-    let item_exact_match_mcnemar =
-        compute_mcnemar_over_records(item_all_correct.iter().filter_map(|&x| x));
-
-    // 5. Selective Risk: Conformal Set Size / Singleton Rate & Deferral Coverage (when `cal` was fitted)
-    let selective_risk = if let (Some(bf), Some(cf)) = (base_cal, cand_cal) {
-        let mut b_cov_hits = 0usize;
-        let mut c_cov_hits = 0usize;
-        let mut cov_total = 0usize;
-        type ConformalRecPair = ((f64, f64), (f64, f64));
-        let mut per_rec_conformal: Vec<Option<ConformalRecPair>> =
-            Vec::with_capacity(records.len());
-
-        for rec in &records {
-            if let (Some(&bq), Some(&cq)) = (
-                bf.conformal_quantiles.get(&rec.qid),
-                cf.conformal_quantiles.get(&rec.qid),
-            ) && rec.base.ml_counts.is_none()
-            {
-                let b_set = aps_predict_set(&rec.base.sorted_probs_desc, bq);
-                let c_set = aps_predict_set(&rec.cand.sorted_probs_desc, cq);
-                cov_total += 1;
-                if b_set
-                    .iter()
-                    .any(|s| s.eq_ignore_ascii_case(&rec.base.truth_label))
-                {
-                    b_cov_hits += 1;
-                }
-                if c_set
-                    .iter()
-                    .any(|s| s.eq_ignore_ascii_case(&rec.cand.truth_label))
-                {
-                    c_cov_hits += 1;
-                }
-                per_rec_conformal.push(Some((
-                    (b_set.len() as f64, c_set.len() as f64),
-                    (
-                        if b_set.len() == 1 { 1.0 } else { 0.0 },
-                        if c_set.len() == 1 { 1.0 } else { 0.0 },
-                    ),
-                )));
-            } else {
-                per_rec_conformal.push(None);
-            }
-        }
-
-        let set_size_ci = eval_stat_pair(0x0401, false, &|units, flips| {
-            let (mut sb, mut sc, mut cnt) = (0.0, 0.0, 0usize);
-            for &u in units {
-                let swapped = flips.is_some_and(|fl| fl[u]);
-                for &ri in &unit_records[u] {
-                    if let Some(((bsz, csz), _)) = per_rec_conformal[ri] {
-                        let (x, y) = if swapped { (csz, bsz) } else { (bsz, csz) };
-                        sb += x;
-                        sc += y;
-                        cnt += 1;
-                    }
-                }
-            }
-            (cnt > 0).then(|| (sb / cnt as f64, sc / cnt as f64))
-        });
-
-        let singleton_ci = eval_stat_pair(0x0402, true, &|units, flips| {
-            let (mut sb, mut sc, mut cnt) = (0.0, 0.0, 0usize);
-            for &u in units {
-                let swapped = flips.is_some_and(|fl| fl[u]);
-                for &ri in &unit_records[u] {
-                    if let Some((_, (bsg, csg))) = per_rec_conformal[ri] {
-                        let (x, y) = if swapped { (csg, bsg) } else { (bsg, csg) };
-                        sb += x;
-                        sc += y;
-                        cnt += 1;
-                    }
-                }
-            }
-            (cnt > 0).then(|| (sb / cnt as f64, sc / cnt as f64))
-        });
-
-        // Deferral coverage & test kept accuracy
-        let b_tau = bf.defer_threshold;
-        let c_tau = cf.defer_threshold;
-        let mut item_defer_kept: Vec<Option<(bool, bool, bool, bool)>> =
-            vec![None; test_items.len()];
-        let (mut b_kept_n, mut b_kept_ok) = (0usize, 0usize);
-        let (mut c_kept_n, mut c_kept_ok) = (0usize, 0usize);
-
-        for idx in 0..test_items.len() {
-            if let (Some((all_b, all_c)), Some((min_pb, min_pc))) =
-                (item_all_correct[idx], item_min_p_win[idx])
-            {
-                let b_risk = ((1.0 - min_pb).clamp(0.0, 1.0) * 1_000_000.0).round() / 1_000_000.0;
-                let c_risk = ((1.0 - min_pc).clamp(0.0, 1.0) * 1_000_000.0).round() / 1_000_000.0;
-                let bk = b_tau.is_some_and(|t| b_risk <= t);
-                let ck = c_tau.is_some_and(|t| c_risk <= t);
-                if bk {
-                    b_kept_n += 1;
-                    if all_b {
-                        b_kept_ok += 1;
-                    }
-                }
-                if ck {
-                    c_kept_n += 1;
-                    if all_c {
-                        c_kept_ok += 1;
-                    }
-                }
-                item_defer_kept[idx] = Some((bk, ck, all_b, all_c));
-            }
-        }
-
-        let defer_cov_ci = eval_stat_pair(0x0403, true, &|units, flips| {
-            let (mut bk_sum, mut ck_sum, mut tot) = (0.0, 0.0, 0usize);
-            for &u in units {
-                let swapped = flips.is_some_and(|fl| fl[u]);
-                for &it_idx in &unit_items[u] {
-                    if let Some((bk, ck, _, _)) = item_defer_kept[it_idx] {
-                        let b_val = if bk { 1.0 } else { 0.0 };
-                        let c_val = if ck { 1.0 } else { 0.0 };
-                        let (x, y) = if swapped {
-                            (c_val, b_val)
-                        } else {
-                            (b_val, c_val)
-                        };
-                        bk_sum += x;
-                        ck_sum += y;
-                        tot += 1;
-                    }
-                }
-            }
-            (tot > 0).then(|| (bk_sum / tot as f64, ck_sum / tot as f64))
-        });
-
-        if let (Some(ss_ci), Some(sg_ci), Some(dc_ci)) = (set_size_ci, singleton_ci, defer_cov_ci) {
-            let avg_bq = if bf.conformal_quantiles.is_empty() {
-                1.0
-            } else {
-                bf.conformal_quantiles.values().sum::<f64>() / bf.conformal_quantiles.len() as f64
-            };
-            let avg_cq = if cf.conformal_quantiles.is_empty() {
-                1.0
-            } else {
-                cf.conformal_quantiles.values().sum::<f64>() / cf.conformal_quantiles.len() as f64
-            };
-            Some(SelectiveRiskSummary {
-                alpha: config.alpha,
-                base_conformal_q_hat: round4(avg_bq),
-                candidate_conformal_q_hat: round4(avg_cq),
-                base_conformal_coverage: round4(b_cov_hits as f64 / cov_total.max(1) as f64),
-                candidate_conformal_coverage: round4(c_cov_hits as f64 / cov_total.max(1) as f64),
-                conformal_set_size: ss_ci,
-                conformal_singleton_rate: sg_ci,
-                target_accuracy: config.target_accuracy,
-                base_defer_threshold: b_tau,
-                candidate_defer_threshold: c_tau,
-                base_defer_kept_accuracy: if b_kept_n > 0 {
-                    round4(b_kept_ok as f64 / b_kept_n as f64)
-                } else {
-                    0.0
-                },
-                candidate_defer_kept_accuracy: if c_kept_n > 0 {
-                    round4(c_kept_ok as f64 / c_kept_n as f64)
-                } else {
-                    0.0
-                },
-                base_defer_cost_per_1000: round4((1.0 - dc_ci.base) * 1000.0 * config.system2_cost),
-                candidate_defer_cost_per_1000: round4(
-                    (1.0 - dc_ci.candidate) * 1000.0 * config.system2_cost,
-                ),
-                defer_coverage: dc_ci,
-            })
-        } else {
-            None
-        }
-    } else {
-        None
+    let mut end = 0;
+    let labels: BTreeMap<&str, Range<usize>> = judges
+        .iter()
+        .map(|(qid, judge)| {
+            let start = end;
+            end += judge.labels().len();
+            (*qid, start..end)
+        })
+        .collect();
+    let label_counts = |pairs: &[&Pair]| {
+        let sets = pairs.iter().copied().filter(|p| p.is_set());
+        (
+            resampler.label_counts(pairs.iter().copied(), &labels),
+            resampler.label_counts(sets, &labels),
+        )
     };
+    let every_question: Vec<Range<usize>> = labels.values().cloned().collect();
 
-    // 6. Per-Question Paired Reports + Holm-Bonferroni Multiplicity Adjustment
-    let mut q_reports_vec: Vec<(String, QuestionPairedReport)> = Vec::new();
-    for (q_idx, (qid, q)) in questions.iter().enumerate() {
-        let q_rec_indices: Vec<usize> = records
+    let correct = |a: &JudgedAnswer| Some(f64::from(a.judged.correct));
+    let nll = |a: &JudgedAnswer| a.judged.nll;
+    let brier = |a: &JudgedAnswer| a.judged.brier;
+    let score_error = |a: &JudgedAnswer| a.judged.score_error;
+    let covers_all = "this metric covers every pair, and there is one";
+
+    let mut questions: BTreeMap<String, QuestionPairedReport> = BTreeMap::new();
+    for (q_idx, (qid, judge)) in judges.iter().enumerate() {
+        let pairs: Vec<&Pair> = pairs
             .iter()
-            .enumerate()
-            .filter_map(|(ri, r)| (r.qid == *qid).then_some(ri))
+            .filter(|p| p.base.question_id == *qid)
             .collect();
-        if q_rec_indices.is_empty() {
+        if pairs.is_empty() {
             continue;
         }
-        let salt_base = 0x1000 + (q_idx as u64) * 0x100;
-
-        let q_acc = eval_additive_metric(salt_base + 1, true, &|r| {
-            (r.qid == *qid).then_some((
-                if r.base.is_correct { 1.0 } else { 0.0 },
-                if r.cand.is_correct { 1.0 } else { 0.0 },
-            ))
-        })
-        .unwrap();
-        let q_nll = eval_additive_metric(salt_base + 2, false, &|r| {
-            (r.qid == *qid).then_some((r.base.nll, r.cand.nll))
-        })
-        .unwrap();
-        let q_brier = eval_additive_metric(salt_base + 3, false, &|r| {
-            (r.qid == *qid).then_some((r.base.brier, r.cand.brier))
-        })
-        .unwrap();
-
-        let q_ece = (q.qtype != QuestionType::Score)
-            .then(|| {
-                eval_stat_pair(salt_base + 4, false, &|units, flips| {
-                    let mut bp = Vec::new();
-                    let mut bc = Vec::new();
-                    let mut cp = Vec::new();
-                    let mut cc = Vec::new();
-                    for &u in units {
-                        let swapped = flips.is_some_and(|fl| fl[u]);
-                        for &ri in &unit_records[u] {
-                            let rec = &records[ri];
-                            if rec.qid != *qid {
-                                continue;
-                            }
-                            let (bo, co) = if swapped {
-                                (&rec.cand, &rec.base)
-                            } else {
-                                (&rec.base, &rec.cand)
-                            };
-                            bp.push(bo.p_win);
-                            bc.push(bo.is_correct);
-                            cp.push(co.p_win);
-                            cc.push(co.is_correct);
-                        }
-                    }
-                    (!bp.is_empty()).then(|| {
-                        (
-                            compute_equal_width_ece(&bp, &bc, 10),
-                            compute_equal_width_ece(&cp, &cc, 10),
-                        )
-                    })
-                })
-            })
-            .flatten();
-
-        let q_mae = eval_additive_metric(salt_base + 5, false, &|r| {
-            (r.qid == *qid)
-                .then_some(r.base.score_abs_err.zip(r.cand.score_abs_err))
-                .flatten()
-        });
-        let q_rps = eval_additive_metric(salt_base + 6, false, &|r| {
-            (r.qid == *qid)
-                .then_some(r.base.score_rps.zip(r.cand.score_rps))
-                .flatten()
-        });
-
-        let is_q_ml = q_rec_indices
-            .iter()
-            .any(|&ri| records[ri].base.ml_counts.is_some());
-
-        let (q_mf1, q_wf1, q_ml_f1, label_rows) = if q.qtype == QuestionType::Choice && !is_q_ml {
-            let mf1 = eval_stat_pair(salt_base + 7, true, &|units, flips| {
-                let (bp, cp) = collect_q_pairs(units, flips, &unit_records, &records, qid);
-                let bm = macro_and_weighted_f1_from_pairs(&bp).0?;
-                let cm = macro_and_weighted_f1_from_pairs(&cp).0?;
-                Some((bm, cm))
-            });
-            let wf1 = eval_stat_pair(salt_base + 8, true, &|units, flips| {
-                let (bp, cp) = collect_q_pairs(units, flips, &unit_records, &records, qid);
-                let bw = macro_and_weighted_f1_from_pairs(&bp).1?;
-                let cw = macro_and_weighted_f1_from_pairs(&cp).1?;
-                Some((bw, cw))
-            });
-            let l_rows = compute_per_label_deltas(
-                q,
-                qid,
-                &q_rec_indices,
-                &records,
-                &unit_records,
-                num_units,
-                config,
-                salt_base + 20,
-            );
-            (mf1, wf1, None, l_rows)
-        } else if is_q_ml {
-            let mlf1 = eval_stat_pair(salt_base + 9, true, &|units, flips| {
-                let (mut b_tp, mut b_fp, mut b_fn) = (0usize, 0usize, 0usize);
-                let (mut c_tp, mut c_fp, mut c_fn) = (0usize, 0usize, 0usize);
-                let mut any = false;
-                for &u in units {
-                    let swapped = flips.is_some_and(|fl| fl[u]);
-                    for &ri in &unit_records[u] {
-                        let rec = &records[ri];
-                        if rec.qid != *qid {
-                            continue;
-                        }
-                        if let (Some(bm), Some(cm)) = (rec.base.ml_counts, rec.cand.ml_counts) {
-                            any = true;
-                            let ((tp0, fp0, fn0), (tp1, fp1, fn1)) =
-                                if swapped { (cm, bm) } else { (bm, cm) };
-                            b_tp += tp0;
-                            b_fp += fp0;
-                            b_fn += fn0;
-                            c_tp += tp1;
-                            c_fp += fp1;
-                            c_fn += fn1;
-                        }
-                    }
-                }
-                if !any {
-                    return None;
-                }
-                let bf1 = (2 * b_tp) as f64 / (2 * b_tp + b_fp + b_fn).max(1) as f64;
-                let cf1 = (2 * c_tp) as f64 / (2 * c_tp + c_fp + c_fn).max(1) as f64;
-                Some((bf1, cf1))
-            });
-            (None, None, mlf1, Vec::new())
-        } else {
-            (None, None, None, Vec::new())
-        };
-
-        let q_mcnemar = compute_mcnemar_over_records(
-            q_rec_indices
-                .iter()
-                .map(|&ri| (records[ri].base.is_correct, records[ri].cand.is_correct)),
-        );
-
-        let top_transitions = compute_flip_transitions(&q_rec_indices, &records, 8);
-
-        q_reports_vec.push((
-            qid.clone(),
-            QuestionPairedReport {
-                question_id: qid.clone(),
-                question_type: match q.qtype {
-                    QuestionType::Choice => "choice",
-                    QuestionType::Score => "score",
-                    QuestionType::Noul => "noul",
-                }
-                .to_string(),
-                evaluated_samples: q_rec_indices.len(),
-                accuracy: q_acc,
-                nll: q_nll,
-                brier: q_brier,
-                ece: q_ece,
-                macro_f1: q_mf1,
-                weighted_f1: q_wf1,
-                multi_label_f1: q_ml_f1,
-                score_mae: q_mae,
-                score_rps: q_rps,
-                p_perm_nll_holm: None,
-                mcnemar: q_mcnemar,
-                labels: label_rows,
-                top_transitions,
+        let salt = 0x1000 + (q_idx as u64) * 0x100;
+        let (counts, set_counts) = label_counts(&pairs);
+        let own = std::slice::from_ref(&labels[qid]);
+        let one_label = judge.qtype() == QuestionType::Choice && !pairs.iter().any(|p| p.is_set());
+        let report = QuestionPairedReport {
+            question_id: qid.to_string(),
+            question_type: match judge.qtype() {
+                QuestionType::Choice => "choice",
+                QuestionType::Score => "score",
+                QuestionType::Noul => "noul",
+            }
+            .to_string(),
+            evaluated_samples: pairs.len(),
+            accuracy: resampler
+                .mean_of(salt + 1, true, &pairs, correct)
+                .expect(covers_all),
+            nll: resampler.mean_of(salt + 2, false, &pairs, nll),
+            brier: resampler.mean_of(salt + 3, false, &pairs, brier),
+            ece: resampler.ece(salt + 4, &pairs),
+            macro_f1: resampler.label_f1(salt + 7, &counts, own, false),
+            weighted_f1: resampler.label_f1(salt + 8, &counts, own, true),
+            multi_label_f1: resampler.micro_f1(salt + 9, &set_counts),
+            score_mae: resampler.mean_of(salt + 5, false, &pairs, score_error),
+            score_rps: resampler.mean_of(salt + 6, false, &pairs, ranked_probability_score),
+            p_perm_nll_holm: None,
+            mcnemar: mcnemar(&pairs),
+            labels: match one_label {
+                true => label_deltas(&resampler, judge, &own[0], &counts, &pairs, salt + 20),
+                false => Vec::new(),
             },
-        ));
+            top_transitions: flip_transitions(judge, &pairs, 8),
+        };
+        questions.insert(qid.to_string(), report);
+    }
+    // Holm-Bonferroni step-down multiplicity correction across questions
+    let p_mid: Vec<f64> = questions.values().map(|q| q.mcnemar.p_mid).collect();
+    for (question, p) in questions.values_mut().zip(holm_bonferroni(&p_mid)) {
+        question.mcnemar.p_mid_holm = Some(p);
+    }
+    let with_nll = |q: &&mut QuestionPairedReport| q.nll.is_some();
+    let p_nll: Vec<f64> = questions
+        .values()
+        .filter_map(|q| Some(q.nll.as_ref()?.p_perm))
+        .collect();
+    let measured = questions.values_mut().filter(with_nll);
+    for (question, p) in measured.zip(holm_bonferroni(&p_nll)) {
+        question.p_perm_nll_holm = Some(p);
     }
 
-    // Apply Holm-Bonferroni step-down multiplicity correction across questions
-    let raw_mids: Vec<f64> = q_reports_vec.iter().map(|(_, r)| r.mcnemar.p_mid).collect();
-    let raw_nll_ps: Vec<f64> = q_reports_vec.iter().map(|(_, r)| r.nll.p_perm).collect();
-    let adj_mids = holm_bonferroni(&raw_mids);
-    let adj_nlls = holm_bonferroni(&raw_nll_ps);
-    for (idx, (_, qr)) in q_reports_vec.iter_mut().enumerate() {
-        qr.mcnemar.p_mid_holm = Some(adj_mids[idx]);
-        qr.p_perm_nll_holm = Some(adj_nlls[idx]);
-    }
-    let questions_map: BTreeMap<String, QuestionPairedReport> = q_reports_vec.into_iter().collect();
-
-    #[derive(Default)]
-    struct SliceAcc {
-        cnt: usize,
-        bc: usize,
-        cc: usize,
-        bn: f64,
-        cn: f64,
-        fixed: usize,
-        broken: usize,
+    let mut right_items: BTreeMap<usize, (bool, bool)> = BTreeMap::new();
+    for p in &pairs {
+        let (base, cand) = right_items.entry(p.base.row).or_insert((true, true));
+        *base &= p.base.judged.correct;
+        *cand &= p.cand.judged.correct;
     }
 
-    // 7. Diagnostic Slice Breakdown (`--slice-by`, honoring `item.metadata` first!)
-    let slices = if let Some(slice_mode) = &config.slice_by {
-        let mut by_slice: BTreeMap<String, SliceAcc> = BTreeMap::new();
-        for rec in &records {
-            let item = &test_items[rec.item_idx];
-            let s_label = resolve_slice_with_metadata(item, slice_mode);
-            let entry = by_slice.entry(s_label).or_default();
-            entry.cnt += 1;
-            if rec.base.is_correct {
-                entry.bc += 1;
-            }
-            if rec.cand.is_correct {
-                entry.cc += 1;
-            }
-            entry.bn += rec.base.nll;
-            entry.cn += rec.cand.nll;
-            if !rec.base.is_correct && rec.cand.is_correct {
-                entry.fixed += 1;
-            } else if rec.base.is_correct && !rec.cand.is_correct {
-                entry.broken += 1;
-            }
-        }
-        by_slice
-            .into_iter()
-            .map(|(slice, a)| {
-                let n_f = a.cnt.max(1) as f64;
-                let ba = a.bc as f64 / n_f;
-                let ca = a.cc as f64 / n_f;
-                let bnll = a.bn / n_f;
-                let cnll = a.cn / n_f;
-                PairedSliceRow {
-                    slice,
-                    samples: a.cnt,
-                    base_accuracy: round4(ba),
-                    candidate_accuracy: round4(ca),
-                    delta_accuracy: round4(ca - ba),
-                    base_nll: round4(bnll),
-                    candidate_nll: round4(cnll),
-                    delta_nll: round4(cnll - bnll),
-                    fixed: a.fixed,
-                    broken: a.broken,
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    // 8. Top High-Confidence Regressions (`Base ✓ -> Candidate ✗`, sorted by candidate p_win desc)
-    let mut regressions: Vec<RegressionCase> = records
+    let mut regressions: Vec<&Pair> = pairs
         .iter()
-        .filter(|r| r.base.is_correct && !r.cand.is_correct)
-        .map(|r| {
-            let item = &test_items[r.item_idx];
-            RegressionCase {
-                item_id: item.id.clone(),
-                question_id: r.qid.clone(),
-                snippet: item.preview_text(64),
-                truth: r.base.truth_label.clone(),
-                base_pred: r.base.pred_label.clone(),
-                base_prob: round4(r.base.p_win),
-                candidate_pred: r.cand.pred_label.clone(),
-                candidate_prob: round4(r.cand.p_win),
-            }
-        })
+        .filter(|p| p.base.judged.correct && !p.cand.judged.correct)
         .collect();
     regressions.sort_by(|a, b| {
-        b.candidate_prob
-            .total_cmp(&a.candidate_prob)
-            .then_with(|| a.item_id.cmp(&b.item_id))
+        let probability = |p: &Pair| p.cand.judged.confidence;
+        let id = |p: &Pair| &base.rows[p.base.row].id;
+        probability(b)
+            .total_cmp(&probability(a))
+            .then_with(|| id(a).cmp(id(b)))
     });
     regressions.truncate(config.top_regressions);
 
+    let temperatures = |side: usize| {
+        fits.map(|fits| fits[side].bucket_temperatures.clone())
+            .unwrap_or_default()
+    };
+    let accuracy = resampler
+        .mean_of(0x0101, true, &all, correct)
+        .expect(covers_all);
+    let (counts, set_counts) = label_counts(&all);
     Ok(PairedComparisonSummary {
         regime: regime.to_string(),
-        total_items: test_items.len(),
-        total_groups: num_units,
-        evaluated_units: unit_records.iter().filter(|r| !r.is_empty()).count(),
-        total_decisions: records.len(),
+        total_items: base.rows.len(),
+        total_groups: resampler.units,
+        evaluated_units: accuracy.units,
+        total_decisions: pairs.len(),
         accuracy,
-        nll,
-        brier,
-        ece,
-        ace,
-        aurc,
-        e_aurc,
-        macro_f1,
-        weighted_f1,
-        multi_label_f1,
-        score_mae,
-        score_rps,
-        overall_mcnemar,
-        item_exact_match_mcnemar,
-        selective_risk,
-        questions: questions_map,
-        slices,
-        top_regressions: regressions,
-        base_fitted_temperatures: base_cal
-            .map(|c| c.bucket_temperatures.clone())
-            .unwrap_or_default(),
-        candidate_fitted_temperatures: cand_cal
-            .map(|c| c.bucket_temperatures.clone())
-            .unwrap_or_default(),
+        nll: resampler.mean_of(0x0102, false, &all, nll),
+        brier: resampler.mean_of(0x0103, false, &all, brier),
+        ece: resampler.ece(0x0201, &all),
+        ace: resampler.ace(0x0202, &all),
+        aurc: resampler.aurc(0x0203, &all, false).expect(covers_all),
+        e_aurc: resampler.aurc(0x0204, &all, true).expect(covers_all),
+        macro_f1: resampler.label_f1(0x0301, &counts, &every_question, false),
+        weighted_f1: resampler.label_f1(0x0302, &counts, &every_question, true),
+        multi_label_f1: resampler.micro_f1(0x0303, &set_counts),
+        score_mae: resampler.mean_of(0x0104, false, &all, score_error),
+        score_rps: resampler.mean_of(0x0105, false, &all, ranked_probability_score),
+        overall_mcnemar: mcnemar(&all),
+        item_exact_match_mcnemar: compute_mcnemar_over_records(right_items.into_values()),
+        selective_risk: deferral
+            .and_then(|(fits, samples)| selective_risk(&resampler, fits, samples, &judges, &pairs)),
+        questions,
+        slices: match &config.slice_by {
+            Some(by) => slice_rows(base, by, &pairs),
+            None => Vec::new(),
+        },
+        top_regressions: regressions
+            .into_iter()
+            .map(|p| {
+                let judge = &judges[p.base.question_id];
+                let item = items.get(p.base.row);
+                RegressionCase {
+                    item_id: base.rows[p.base.row].id.clone(),
+                    question_id: p.base.question_id.to_string(),
+                    snippet: item.map(|i| i.preview_text(64)).unwrap_or_default(),
+                    truth: label_names(judge, &p.base.judged.gold),
+                    base_pred: label_names(judge, &p.base.judged.predicted),
+                    base_prob: round4(p.base.judged.confidence),
+                    candidate_pred: label_names(judge, &p.cand.judged.predicted),
+                    candidate_prob: round4(p.cand.judged.confidence),
+                }
+            })
+            .collect(),
+        invalid_labels,
+        base_fitted_temperatures: temperatures(0),
+        candidate_fitted_temperatures: temperatures(1),
     })
+}
+
+/// The labels at these indices, a set with `;` between them.
+fn label_names(judge: &QuestionJudge, labels: &[usize]) -> String {
+    let names: Vec<&str> = labels.iter().map(|&i| judge.labels()[i].as_str()).collect();
+    names.join(";")
+}
+
+fn mcnemar(pairs: &[&Pair]) -> McNemarStats {
+    let right = |p: &&Pair| (p.base.judged.correct, p.cand.judged.correct);
+    compute_mcnemar_over_records(pairs.iter().map(right))
+}
+
+/// Conformal sets of the questions with one true label, and deferral, on the test items with the
+/// quantiles and thresholds in `fits`. `samples` are each model's [`defer_samples`].
+fn selective_risk(
+    resampler: &Resampler,
+    fits: [&FittedPostHocCalibration; 2],
+    samples: [Vec<Option<(f64, bool)>>; 2],
+    judges: &BTreeMap<&str, QuestionJudge>,
+    pairs: &[Pair],
+) -> Option<SelectiveRiskSummary> {
+    let config = resampler.config;
+    // Row, and per model the size of the set and whether it has the label.
+    let sets: Vec<(usize, [(usize, bool); 2])> = pairs
+        .iter()
+        .filter(|p| !p.is_set())
+        .filter_map(|p| {
+            let judge = &judges[p.base.question_id];
+            let set = |fit: &FittedPostHocCalibration, a: &JudgedAnswer| {
+                let quantile = *fit.conformal_quantiles.get(a.question_id)?;
+                let set = prediction_set(&ranked_options(judge, a.answer), quantile);
+                Some((set.len(), set.contains(&a.judged.gold[0])))
+            };
+            let sides = [set(fits[0], &p.base)?, set(fits[1], &p.cand)?];
+            Some((p.base.row, sides))
+        })
+        .collect();
+    let of = |value: fn((usize, bool)) -> f64| {
+        sets.iter()
+            .map(move |(row, sides)| (*row, sides.map(value)))
+    };
+    let share = |part: usize, whole: usize| (whole > 0).then(|| round4(part as f64 / whole as f64));
+    let coverage = |side: usize| {
+        let covered = sets.iter().filter(|(_, sides)| sides[side].1).count();
+        share(covered, sets.len())
+    };
+    let mean_quantile = |side: usize| {
+        let quantiles = &fits[side].conformal_quantiles;
+        let sum: f64 = quantiles.values().sum();
+        (!quantiles.is_empty()).then(|| round4(sum / quantiles.len() as f64))
+    };
+
+    let is_kept = |side: usize, risk: f64| fits[side].defer_threshold.is_some_and(|t| risk <= t);
+    let rows = samples[0].iter().zip(&samples[1]).enumerate();
+    let kept = rows.filter_map(|(row, (base, cand))| {
+        let kept = [is_kept(0, (*base)?.0), is_kept(1, (*cand)?.0)];
+        Some((row, kept.map(f64::from)))
+    });
+    let defer_coverage = resampler.mean(0x0403, true, kept)?;
+    let kept_accuracy = |side: usize| {
+        let kept = samples[side]
+            .iter()
+            .flatten()
+            .filter(|s| is_kept(side, s.0));
+        share(kept.clone().filter(|s| s.1).count(), kept.count())
+    };
+    let cost = |coverage: f64| round4((1.0 - coverage) * 1000.0 * config.system2_cost);
+    Some(SelectiveRiskSummary {
+        alpha: config.alpha,
+        base_conformal_q_hat: mean_quantile(0),
+        candidate_conformal_q_hat: mean_quantile(1),
+        base_conformal_coverage: coverage(0),
+        candidate_conformal_coverage: coverage(1),
+        conformal_set_size: resampler.mean(0x0401, false, of(|(size, _)| size as f64)),
+        conformal_singleton_rate: resampler.mean(0x0402, true, of(|(n, _)| f64::from(n == 1))),
+        target_accuracy: config.target_accuracy,
+        base_defer_threshold: fits[0].defer_threshold,
+        candidate_defer_threshold: fits[1].defer_threshold,
+        base_defer_kept_accuracy: kept_accuracy(0),
+        candidate_defer_kept_accuracy: kept_accuracy(1),
+        base_defer_cost_per_1000: cost(defer_coverage.base),
+        candidate_defer_cost_per_1000: cost(defer_coverage.candidate),
+        defer_coverage,
+    })
+}
+
+/// The accuracy and the NLL of each slice (`--slice-by`).
+fn slice_rows(base: &Predictions, by: &SliceBy, pairs: &[Pair]) -> Vec<PairedSliceRow> {
+    let mut by_slice: BTreeMap<&str, Vec<&Pair>> = BTreeMap::new();
+    for p in pairs {
+        let slice = base.rows[p.base.row].slice(by);
+        by_slice.entry(slice).or_default().push(p);
+    }
+    by_slice
+        .into_iter()
+        .map(|(slice, pairs)| {
+            let flips = mcnemar(&pairs);
+            let share = |right: usize| right as f64 / pairs.len() as f64;
+            let base_accuracy = share(flips.n11_both_correct + flips.n10_broken);
+            let candidate_accuracy = share(flips.n11_both_correct + flips.n01_fixed);
+            let nll: Vec<[f64; 2]> = pairs
+                .iter()
+                .filter_map(|p| p.both(|a| a.judged.nll))
+                .collect();
+            let mean_nll = |side: usize| {
+                let sum: f64 = nll.iter().map(|sides| sides[side]).sum();
+                (!nll.is_empty()).then(|| sum / nll.len() as f64)
+            };
+            let (base_nll, candidate_nll) = (mean_nll(0), mean_nll(1));
+            PairedSliceRow {
+                slice: slice.to_string(),
+                samples: pairs.len(),
+                base_accuracy: round4(base_accuracy),
+                candidate_accuracy: round4(candidate_accuracy),
+                delta_accuracy: round4(candidate_accuracy - base_accuracy),
+                base_nll: base_nll.map(round4),
+                candidate_nll: candidate_nll.map(round4),
+                delta_nll: base_nll.zip(candidate_nll).map(|(b, c)| round4(c - b)),
+                fixed: flips.n01_fixed,
+                broken: flips.n10_broken,
+            }
+        })
+        .collect()
 }
 
 fn compute_mcnemar_over_records(iter: impl Iterator<Item = (bool, bool)>) -> McNemarStats {
@@ -3855,202 +3039,88 @@ fn compute_mcnemar_over_records(iter: impl Iterator<Item = (bool, bool)>) -> McN
     mcnemar_test(n11, n10, n01, n00)
 }
 
-type LabelPairVec = Vec<(String, String)>;
-
-fn collect_q_pairs<T: HasQidObs>(
-    units: &[usize],
-    flips: Option<&[bool]>,
-    unit_records: &[Vec<usize>],
-    records: &[T],
-    qid: &str,
-) -> (LabelPairVec, LabelPairVec) {
-    let mut bp = Vec::new();
-    let mut cp = Vec::new();
-    for &u in units {
-        let swapped = flips.is_some_and(|fl| fl[u]);
-        for &ri in &unit_records[u] {
-            let rec = &records[ri];
-            if rec.qid_str() != qid {
-                continue;
-            }
-            let (bo, co) = if swapped {
-                (rec.cand_obs(), rec.base_obs())
-            } else {
-                (rec.base_obs(), rec.cand_obs())
-            };
-            bp.push((bo.truth_label.clone(), bo.pred_label.clone()));
-            cp.push((co.truth_label.clone(), co.pred_label.clone()));
-        }
-    }
-    (bp, cp)
-}
-
-trait HasQidObs {
-    fn qid_str(&self) -> &str;
-    fn base_obs(&self) -> &DecisionObs;
-    fn cand_obs(&self) -> &DecisionObs;
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compute_per_label_deltas<T: HasQidObs>(
-    q: &Question,
-    qid: &str,
-    q_rec_indices: &[usize],
-    records: &[T],
-    unit_records: &[Vec<usize>],
-    num_units: usize,
-    config: &PairedExperimentConfig,
-    seed_salt: u64,
+/// The F1 of each label of a one-label `Choice` question that the data or a model gives. `labels`
+/// is the question's range in `counts`.
+fn label_deltas(
+    resampler: &Resampler,
+    judge: &QuestionJudge,
+    labels: &Range<usize>,
+    counts: &[LabelCounts],
+    pairs: &[&Pair],
+    salt: u64,
 ) -> Vec<LabelDeltaRow> {
-    let mut label_order: Vec<String> = choice_labels(q)
-        .into_iter()
-        .map(|s| s.to_lowercase())
-        .collect();
-    for &ri in q_rec_indices {
-        let rec = &records[ri];
-        for lbl in [
-            &rec.base_obs().truth_label,
-            &rec.base_obs().pred_label,
-            &rec.cand_obs().pred_label,
-        ] {
-            if !lbl.is_empty() && !label_order.contains(lbl) {
-                label_order.push(lbl.clone());
+    let config = resampler.config;
+    let (once, unswapped) = (vec![1; resampler.units], vec![false; resampler.units]);
+    let mut rows = Vec::new();
+    for (i, label) in judge.labels().iter().enumerate() {
+        let own: Vec<&LabelCounts> = counts
+            .iter()
+            .filter(|c| c.label == labels.start + i)
+            .collect();
+        let totals = |times: &[u32], swapped: &[bool]| {
+            let mut total = [[0; 3]; 2];
+            for c in &own {
+                c.add_to(&mut total, times, swapped);
             }
-        }
-    }
-
-    // Precompute per-unit `(sup, b_pred, b_tp, c_pred, c_tp)` for each label so bootstrap is O(U)!
-    let mut rows = Vec::with_capacity(label_order.len());
-    for (l_idx, lbl) in label_order.iter().enumerate() {
-        let mut unit_counts = vec![(0usize, 0usize, 0usize, 0usize, 0usize); num_units];
-        let mut tot_sup = 0usize;
-        let mut tot_bp = 0usize;
-        let mut tot_btp = 0usize;
-        let mut tot_cp = 0usize;
-        let mut tot_ctp = 0usize;
-        let mut fixed_count = 0usize;
-        let mut broken_count = 0usize;
-
-        for (u, u_recs) in unit_records.iter().enumerate() {
-            for &ri in u_recs {
-                let rec = &records[ri];
-                if rec.qid_str() != qid {
-                    continue;
-                }
-                let bo = rec.base_obs();
-                let co = rec.cand_obs();
-                let is_true = bo.truth_label == *lbl;
-                let b_p = bo.pred_label == *lbl;
-                let c_p = co.pred_label == *lbl;
-                if is_true {
-                    unit_counts[u].0 += 1;
-                    tot_sup += 1;
-                    if !b_p && c_p {
-                        fixed_count += 1;
-                    } else if b_p && !c_p {
-                        broken_count += 1;
-                    }
-                }
-                if b_p {
-                    unit_counts[u].1 += 1;
-                    tot_bp += 1;
-                    if is_true {
-                        unit_counts[u].2 += 1;
-                        tot_btp += 1;
-                    }
-                }
-                if c_p {
-                    unit_counts[u].3 += 1;
-                    tot_cp += 1;
-                    if is_true {
-                        unit_counts[u].4 += 1;
-                        tot_ctp += 1;
-                    }
-                }
-            }
-        }
-
-        if tot_sup == 0 && tot_bp == 0 && tot_cp == 0 {
-            continue;
-        }
-
-        let calc_f1 = |sup: usize, pred: usize, tp: usize| -> f64 {
-            if sup + pred > 0 {
-                (2 * tp) as f64 / (sup + pred) as f64
-            } else {
-                0.0
-            }
+            total
         };
-        let base_f1 = calc_f1(tot_sup, tot_bp, tot_btp);
-        let cand_f1 = calc_f1(tot_sup, tot_cp, tot_ctp);
-        let obs_delta = cand_f1 - base_f1;
-
-        let b_iters = config.bootstrap_samples.min(1000);
-        let mut rng = DeterministicRng::new(config.seed ^ seed_salt ^ (l_idx as u64));
-        let mut boot = Vec::with_capacity(b_iters);
-        for _ in 0..b_iters {
-            let (mut s, mut bp, mut btp, mut cp, mut ctp) = (0, 0, 0, 0, 0);
-            for _ in 0..num_units {
-                let u = rng.gen_range(num_units);
-                let c = unit_counts[u];
-                s += c.0;
-                bp += c.1;
-                btp += c.2;
-                cp += c.3;
-                ctp += c.4;
-            }
-            if s > 0 || bp > 0 || cp > 0 {
-                boot.push(calc_f1(s, cp, ctp) - calc_f1(s, bp, btp));
-            }
-        }
-        boot.sort_by(|a, b| a.total_cmp(b));
-        let (ci_lo, ci_hi, _) = compute_bootstrap_ci(obs_delta, &boot, None, config.confidence);
-
+        // A model that never gives a label that occurs has an F1 of 0 for it.
+        let f1s = |times: &[u32], swapped: &[bool]| match totals(times, swapped).map(f1) {
+            [None, None] => None,
+            sides => Some(sides.map(|f1| f1.unwrap_or(0.0))),
+        };
+        let Some([base, cand]) = f1s(&once, &unswapped) else {
+            continue;
+        };
+        let interval = resampler.interval(
+            config.seed ^ salt ^ (i as u64),
+            config.bootstrap_samples.min(1000),
+            false,
+            f1s,
+        );
+        let (ci_low, ci_high, _) = interval.unwrap_or((cand - base, cand - base, "point"));
+        let flips = |to_right: bool| {
+            let is_flip = |p: &&&Pair| {
+                p.base.judged.gold == [i]
+                    && p.base.judged.correct != to_right
+                    && p.cand.judged.correct == to_right
+            };
+            pairs.iter().filter(is_flip).count()
+        };
         rows.push(LabelDeltaRow {
-            label: lbl.clone(),
-            support: tot_sup,
-            base_f1: round4(base_f1),
-            candidate_f1: round4(cand_f1),
-            delta_f1: round4(obs_delta),
-            ci_low: round4(ci_lo),
-            ci_high: round4(ci_hi),
-            fixed_count,
-            broken_count,
+            label: label.clone(),
+            support: totals(&once, &unswapped)[0][0] as usize,
+            base_f1: round4(base),
+            candidate_f1: round4(cand),
+            delta_f1: round4(cand - base),
+            ci_low: round4(ci_low),
+            ci_high: round4(ci_high),
+            fixed_count: flips(true),
+            broken_count: flips(false),
         });
     }
     rows
 }
 
-fn compute_flip_transitions<T: HasQidObs>(
-    q_rec_indices: &[usize],
-    records: &[T],
-    top_k: usize,
-) -> Vec<FlipTransition> {
-    let mut counts: BTreeMap<(String, String, String), (usize, FlipKind)> = BTreeMap::new();
-    for &ri in q_rec_indices {
-        let bo = records[ri].base_obs();
-        let co = records[ri].cand_obs();
-        if bo.pred_label == co.pred_label {
+fn flip_transitions(judge: &QuestionJudge, pairs: &[&Pair], top_k: usize) -> Vec<FlipTransition> {
+    let mut counts: BTreeMap<[String; 3], (usize, FlipKind)> = BTreeMap::new();
+    for p in pairs {
+        let (base, cand) = (&p.base.judged, &p.cand.judged);
+        if base.predicted == cand.predicted {
             continue;
         }
-        let kind = match (bo.is_correct, co.is_correct) {
+        let kind = match (base.correct, cand.correct) {
             (false, true) => FlipKind::Fixed,
             (true, false) => FlipKind::Broken,
             _ => FlipKind::ShiftedError,
         };
-        let entry = counts
-            .entry((
-                bo.truth_label.clone(),
-                bo.pred_label.clone(),
-                co.pred_label.clone(),
-            ))
-            .or_insert((0, kind));
-        entry.0 += 1;
+        let names = [&base.gold, &base.predicted, &cand.predicted].map(|l| label_names(judge, l));
+        counts.entry(names).or_insert((0, kind)).0 += 1;
     }
     let mut list: Vec<FlipTransition> = counts
         .into_iter()
         .map(
-            |((truth, base_pred, candidate_pred), (count, kind))| FlipTransition {
+            |([truth, base_pred, candidate_pred], (count, kind))| FlipTransition {
                 truth,
                 base_pred,
                 candidate_pred,
@@ -4062,20 +3132,6 @@ fn compute_flip_transitions<T: HasQidObs>(
     list.sort_by_key(|t| std::cmp::Reverse(t.count));
     list.truncate(top_k);
     list
-}
-
-fn resolve_slice_with_metadata(item: &DataItem, mode: &SliceBy) -> String {
-    if let SliceBy::Field(key) = mode
-        && let Some(val) = item.metadata.get(key)
-    {
-        match val {
-            serde_json::Value::String(s) if !s.trim().is_empty() => return s.trim().to_string(),
-            serde_json::Value::Bool(b) => return b.to_string(),
-            serde_json::Value::Number(n) => return n.to_string(),
-            _ => {}
-        }
-    }
-    extract_item_slice(item, mode)
 }
 
 /// A metric that the verdict tests. Its p-value comes from a test over whole units, and is
@@ -4107,10 +3163,11 @@ impl TestedMetric<'_> {
     }
 }
 
-/// The metrics that decide the verdict: NLL first, then those that say whether the answers got
-/// better. The decisions of one item are correlated, and so are the items of one leakage group. A
-/// test that counts them as independent finds significance in noise, so each test here moves whole
-/// units.
+const NLL: &str = "NLL";
+
+/// The metrics that decide the verdict: NLL, and those that say whether the answers got better.
+/// The decisions of one item are correlated, and so are the items of one leakage group. A test that
+/// counts them as independent finds significance in noise, so each test here moves whole units.
 fn tested_metrics(s: &PairedComparisonSummary) -> Vec<TestedMetric<'_>> {
     // With one decision per unit, McNemar's test is a test over units, and an exact one.
     let accuracy_p = if s.total_decisions == s.evaluated_units {
@@ -4118,11 +3175,9 @@ fn tested_metrics(s: &PairedComparisonSummary) -> Vec<TestedMetric<'_>> {
     } else {
         s.accuracy.p_perm
     };
-    let mut tested = vec![
-        ("NLL", &s.nll, s.nll.p_perm),
-        ("Accuracy", &s.accuracy, accuracy_p),
-    ];
+    let mut tested = vec![("Accuracy", &s.accuracy, accuracy_p)];
     let optional = [
+        (NLL, &s.nll),
         ("Macro-F1", &s.macro_f1),
         ("Multi-Label Micro-F1", &s.multi_label_f1),
         ("Score MAE", &s.score_mae),
@@ -4148,13 +3203,14 @@ fn determine_verdict(
 ) -> (ExperimentVerdict, Vec<String>) {
     let alpha = config.alpha;
     let tested = tested_metrics(primary);
-    let (nll, quality) = (&tested[0], &tested[1..]);
+    let nll = tested.iter().find(|t| t.name == NLL);
+    let quality = || tested.iter().filter(|t| t.name != NLL);
     let (units, unit_name) = (primary.evaluated_units, primary.unit_name());
     let powered = units >= config.min_promote_units;
     // The floor holds for each metric alone: 3 of 100 items may carry the only score.
     let enough = |m: &MetricDeltaCi| m.units >= config.min_promote_units;
     let acc_delta = primary.accuracy.delta;
-    let ece = &primary.ece;
+    let ece = primary.ece.as_ref();
 
     // Regressions first. A test over units is valid at every N: with 5 units its p-value cannot go
     // below 0.03, so a small one is proof however few there are, and hiding it would pass a worse
@@ -4170,18 +3226,22 @@ fn determine_verdict(
         let (gain, low, _) = t.gain();
         enough(t.m) && gain > 0.0 && low > 0.0 && t.p < alpha
     };
-    let mut reasons: Vec<String> = quality
-        .iter()
+    let mut reasons: Vec<String> = quality()
         .filter(|t| worse(t))
         .map(|t| format!("{} got worse", t.describe()))
         .collect();
     // A model that answers better may be less calibrated: that is for calibration to fix.
-    if worse(nll) && nll.m.ci_low > 0.02 && acc_delta <= 0.0 {
+    if let Some(nll) = nll
+        && worse(nll)
+        && nll.m.ci_low > 0.02
+        && acc_delta <= 0.0
+    {
         reasons.push(format!("{} got worse", nll.describe()));
     }
     // Better answers with worse confidence are for calibration to fix, unless it was tried.
-    let calibrate_first = cal.is_none() && quality.iter().any(better);
-    if enough(ece)
+    let calibrate_first = cal.is_none() && quality().any(better);
+    if let Some(ece) = ece
+        && enough(ece)
         && ece.delta > 0.05
         && ece.ci_low > 0.0
         && ece.ci_method != "point"
@@ -4198,22 +3258,22 @@ fn determine_verdict(
 
     if !powered {
         reasons.push(format!(
-            "insufficient statistical power (N={units} {unit_name}, and a promotion needs at least {}): ΔAcc={:+.2}%, ΔNLL={:+.4}. Score more labelled test data",
+            "insufficient statistical power (N={units} {unit_name}, and a promotion needs at least {}): ΔAcc={:+.2}%, ΔNLL={}. Score more labelled test data",
             config.min_promote_units,
             acc_delta * 100.0,
-            primary.nll.delta
+            signed(nll.map(|t| t.m.delta))
         ));
         return (ExperimentVerdict::Inconclusive, reasons);
     }
 
-    reasons.extend(quality.iter().filter(|t| better(t)).map(|t| t.describe()));
+    reasons.extend(quality().filter(|t| better(t)).map(|t| t.describe()));
     let quality_gain = !reasons.is_empty();
-    let calibration_gain = better(nll) && acc_delta >= 0.0;
-    if calibration_gain {
-        reasons.push(nll.describe());
-    }
+    let calibration_gain = nll.filter(|t| better(t) && acc_delta >= 0.0);
+    reasons.extend(calibration_gain.map(|t| t.describe()));
 
-    if quality_gain || (calibration_gain && config.allow_calibration_only_promote) {
+    // Without an answer that ECE covers, there is no confidence to calibrate.
+    let ece_delta = ece.map_or(0.0, |m| m.delta);
+    if quality_gain || (calibration_gain.is_some() && config.allow_calibration_only_promote) {
         if units < MIN_PROMOTE_UNITS {
             reasons.push(format!(
                 "WARNING: this rests on {units} {unit_name}. The floor was lowered from {MIN_PROMOTE_UNITS} to {}, and so few can mislead",
@@ -4222,19 +3282,28 @@ fn determine_verdict(
         }
         // Raw fine-tuning overconfidence that the calibration split cured
         if let (Some(r), Some(c)) = (raw, cal) {
-            let raw_inflated = r.ece.delta > 0.02
-                || r.nll.delta > 0.02
-                || (r.ece.candidate > 0.08 && (r.ece.candidate - c.ece.candidate) >= 0.025)
-                || (r.nll.candidate - c.nll.candidate) >= 0.10;
-            if raw_inflated && c.ece.delta <= 0.02 && c.nll.delta <= 0.01 {
+            let delta = |m: &Option<MetricDeltaCi>| m.as_ref().map_or(0.0, |m| m.delta);
+            let after = |m: &Option<MetricDeltaCi>| m.as_ref().map(|m| m.candidate);
+            let (raw_ece, cal_ece) = (after(&r.ece), after(&c.ece));
+            let (raw_nll, cal_nll) = (after(&r.nll), after(&c.nll));
+            let drop =
+                |raw: Option<f64>, cal: Option<f64>| raw.zip(cal).map_or(0.0, |(r, c)| r - c);
+            let raw_inflated = delta(&r.ece) > 0.02
+                || delta(&r.nll) > 0.02
+                || (raw_ece > Some(0.08) && drop(raw_ece, cal_ece) >= 0.025)
+                || drop(raw_nll, cal_nll) >= 0.10;
+            if raw_inflated && delta(&c.ece) <= 0.02 && delta(&c.nll) <= 0.01 {
                 reasons.push(format!(
-                    "Serve it calibrated: post-hoc calibration resolves the raw candidate's overconfidence (ECE {:.4} -> {:.4}, NLL {:.4} -> {:.4})",
-                    r.ece.candidate, c.ece.candidate, r.nll.candidate, c.nll.candidate
+                    "Serve it calibrated: post-hoc calibration resolves the raw candidate's overconfidence (ECE {} -> {}, NLL {} -> {})",
+                    number(raw_ece),
+                    number(cal_ece),
+                    number(raw_nll),
+                    number(cal_nll)
                 ));
                 return (ExperimentVerdict::PromoteWithCalibration, reasons);
             }
         }
-        if ece.delta <= 0.02 {
+        if ece_delta <= 0.02 {
             return (ExperimentVerdict::Promote, reasons);
         }
         if quality_gain {
@@ -4243,15 +3312,12 @@ fn determine_verdict(
             } else {
                 "supply `--cal-data` (`lemmata calibrate`) before promotion"
             };
-            reasons.push(format!(
-                "Top-label ECE degraded by {:+.4}; {next}",
-                ece.delta
-            ));
+            reasons.push(format!("Top-label ECE degraded by {ece_delta:+.4}; {next}"));
             return (ExperimentVerdict::PromoteWithCalibration, reasons);
         }
     }
 
-    if calibration_gain {
+    if calibration_gain.is_some() {
         reasons.push(
             "only the calibration improved: no significant gain in accuracy, F1, or score error (`--allow-calibration-only-promote` accepts this when ECE is no worse)"
                 .to_string(),
@@ -4277,16 +3343,4 @@ fn determine_verdict(
         ));
     }
     (ExperimentVerdict::Inconclusive, reasons)
-}
-
-impl HasQidObs for PairedDecisionRecord {
-    fn qid_str(&self) -> &str {
-        &self.qid
-    }
-    fn base_obs(&self) -> &DecisionObs {
-        &self.base
-    }
-    fn cand_obs(&self) -> &DecisionObs {
-        &self.cand
-    }
 }

@@ -1549,8 +1549,8 @@ pub fn finalize(
     rec.metrics = LedgerMetrics {
         accuracy: Some(p.accuracy.candidate),
         macro_f1: p.macro_f1.as_ref().map(|m| m.candidate),
-        nll: Some(p.nll.candidate),
-        ece: Some(p.ece.candidate),
+        nll: p.nll.as_ref().map(|m| m.candidate),
+        ece: p.ece.as_ref().map(|m| m.candidate),
         aurc: Some(p.aurc.candidate),
         p50_ms: lat.map(|l| l.candidate_p50_ms),
         p95_ms: lat.map(|l| l.candidate_p95_ms),

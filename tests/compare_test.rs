@@ -1,0 +1,312 @@
+//! `experiment` measures each model as `eval` does, and judges two of them as computed by hand.
+
+use std::collections::BTreeMap;
+
+use lemmata::datasource::DataItem;
+use lemmata::engine::{
+    CalibrationMode, ClassifierConfig, EvalEngine, EvalOptions, LayaClassifier,
+    PairedExperimentConfig, PairedExperimentRunner,
+};
+use lemmata::model::{Checkpoint, DecisionResult, Question};
+use serde_json::{Value, json};
+
+#[path = "common/served.rs"]
+mod served;
+use served::serve;
+
+type Results = Vec<(String, DecisionResult)>;
+/// An item's gold labels and one model's raw logits, both in question order.
+type Row = (Vec<Value>, Vec<Vec<f64>>);
+
+/// A model that serves at temperature 1 with these cost weights.
+fn model(cost_weights: &[(&str, f64)]) -> ClassifierConfig {
+    let mut cfg = ClassifierConfig::with_checkpoint(Checkpoint::Multilingual);
+    cfg.temperature = 1.0;
+    cfg.temperature_by_options.clear();
+    cfg.cost_weights = cost_weights
+        .iter()
+        .map(|(l, w)| (l.to_string(), *w))
+        .collect();
+    cfg
+}
+
+fn names<const N: usize>(labels: [&str; N]) -> Vec<String> {
+    labels.map(String::from).to_vec()
+}
+
+fn items(questions: &BTreeMap<String, Question>, rows: &[Row]) -> Vec<DataItem> {
+    let item = |(i, (gold, _)): (usize, &Row)| {
+        let gold = questions.keys().cloned().zip(gold.iter().cloned());
+        DataItem::new(
+            format!("i{i}"),
+            json!({"text": format!("item {i}")}),
+            "test",
+        )
+        .with_ground_truth(gold.collect())
+    };
+    rows.iter().enumerate().map(item).collect()
+}
+
+/// What `cfg` answers for the logits in `rows`, at its own temperature.
+fn answers(
+    cfg: &ClassifierConfig,
+    questions: &BTreeMap<String, Question>,
+    rows: &[Row],
+) -> Results {
+    let result = |(i, (_, logits)): (usize, &Row)| {
+        let answers = questions.iter().zip(logits);
+        let result = DecisionResult {
+            model: "m".into(),
+            answers: answers
+                .map(|((qid, q), z)| (qid.clone(), serve(cfg, qid, q, z, cfg.temperature)))
+                .collect(),
+            input_tokens: 0,
+            latency_ms: 0.0,
+        };
+        (format!("i{i}"), result)
+    };
+    rows.iter().enumerate().map(result).collect()
+}
+
+/// The paired report as JSON. With `cal`, those rows calibrate both models.
+fn paired(
+    config: &PairedExperimentConfig,
+    cfg: &ClassifierConfig,
+    questions: &BTreeMap<String, Question>,
+    [base, cand]: [&[Row]; 2],
+    cal: Option<&[Row]>,
+) -> Value {
+    let test_items = items(questions, base);
+    let cal = cal.map(|rows| (items(questions, rows), answers(cfg, questions, rows)));
+    let report = PairedExperimentRunner::evaluate_precomputed_pair(
+        config,
+        "base",
+        "candidate",
+        cfg,
+        cfg,
+        &answers(cfg, questions, base),
+        &answers(cfg, questions, cand),
+        &test_items,
+        cal.as_ref()
+            .map(|(i, r)| (i.as_slice(), r.as_slice(), r.as_slice())),
+        questions,
+    );
+    json!(report.unwrap())
+}
+
+fn raw(bootstrap_samples: usize, permutations: usize) -> PairedExperimentConfig {
+    PairedExperimentConfig {
+        calibration_mode: CalibrationMode::Raw,
+        bootstrap_samples,
+        permutations,
+        ..Default::default()
+    }
+}
+
+#[track_caller]
+fn close(got: &Value, want: f64) {
+    let got = got
+        .as_f64()
+        .unwrap_or_else(|| panic!("got {got}, want {want}"));
+    // Both reports round to 4 decimals.
+    assert!((got - want).abs() < 1.01e-4, "got {got}, want {want}");
+}
+
+/// For each model, the paired metrics are those of `eval` on the same answers: with cost weights,
+/// with label sets, and with many equal probabilities.
+#[test]
+fn the_paired_metrics_are_those_of_the_eval_report() {
+    let questions = BTreeMap::from([
+        (
+            "dept".to_string(),
+            Question::new_choice("Which team?", names(["billing", "technical", "sales"])),
+        ),
+        ("refund".to_string(), Question::new_noul("A refund?")),
+        (
+            "urgency".to_string(),
+            Question::new_score("How urgent?", names(["low", "normal", "high", "critical"])),
+        ),
+    ]);
+    // Few logit values, so that many answers have the same probability.
+    let mut state = 7u64;
+    let mut draw = |n: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize % n
+    };
+    let mut rows = |sets: bool, gold: Option<&[Row]>| -> Vec<Row> {
+        let mut row = |i: usize| {
+            let dept = json!(["billing", "technical", "sales"][draw(3)]);
+            let labels = match gold {
+                Some(rows) => rows[i].0.clone(),
+                // One label, a set of two, and none.
+                None if sets => {
+                    let sets = [json!([dept]), json!(["sales", "billing"]), json!([])];
+                    vec![sets[draw(3)].clone(), json!(draw(2) == 1), json!(draw(4))]
+                }
+                None => vec![dept, json!(draw(2) == 1), json!(draw(4))],
+            };
+            let mut logits = |n: usize| (0..n).map(|_| draw(4) as f64 - 1.5).collect();
+            (labels, vec![logits(3), logits(2), logits(4)])
+        };
+        (0..40).map(&mut row).collect()
+    };
+
+    let mut multi_label = model(&[]);
+    multi_label.multi_label = true;
+    for (what, cfg) in [
+        ("plain", model(&[])),
+        ("cost weights", model(&[("true", 3.0), ("sales", 2.0)])),
+        ("label sets", multi_label),
+    ] {
+        let base = rows(cfg.multi_label, None);
+        let cand = rows(cfg.multi_label, Some(&base));
+        let report = paired(&raw(0, 0), &cfg, &questions, [&base, &cand], None);
+        let classifier = LayaClassifier::new(cfg.clone());
+        for (side, rows) in [("base", &base), ("candidate", &cand)] {
+            let own = EvalEngine::new(&classifier, EvalOptions::default())
+                .evaluate_results(
+                    &items(&questions, rows),
+                    &questions,
+                    &answers(&cfg, &questions, rows),
+                )
+                .unwrap()
+                .report;
+            let compare = |place: &str, paired: &Value, metrics: Value| {
+                for (paired_name, name) in [
+                    ("accuracy", "accuracy"),
+                    ("nll", "nll"),
+                    ("brier", "brier_score"),
+                    ("ece", "ece"),
+                    ("ace", "ace"),
+                    ("aurc", "aurc"),
+                    ("e_aurc", "excess_aurc"),
+                    ("macro_f1", "macro_f1"),
+                    ("weighted_f1", "weighted_f1"),
+                    ("multi_label_f1", "micro_f1"),
+                    ("score_mae", "score_mae"),
+                ] {
+                    // A question's report has no ACE and no AURC.
+                    let Some(metric) = paired.get(paired_name) else {
+                        let left_out = place != "all" || metrics[name].is_null();
+                        assert!(left_out, "{what}, {place}: no {paired_name}");
+                        continue;
+                    };
+                    match metrics[name].as_f64() {
+                        None => {
+                            assert!(metric.is_null(), "{what}, {place}: {paired_name} {metric}")
+                        }
+                        Some(want) => {
+                            let got = metric[side].as_f64();
+                            assert!(
+                                got.is_some_and(|got| (got - want).abs() < 1.01e-4),
+                                "{what}, {side}, {place}: {paired_name} is {got:?}, eval has {want}"
+                            );
+                        }
+                    }
+                }
+            };
+            compare("all", &report["primary"], json!(own.overall));
+            for (qid, question) in &own.questions {
+                compare(
+                    qid,
+                    &report["primary"]["questions"][qid],
+                    json!(question.metrics),
+                );
+            }
+        }
+    }
+}
+
+/// Cost weights move the answer that is served, not what the model believes. With a weight of 3 for
+/// `true`, a probability of 0.5 is served as 3 * 0.5 / (3 * 0.5 + 0.5) = 0.75. The gold label is
+/// `false`, so the NLL is -ln 0.5 = 0.6931, and the Brier score 0.5^2 = 0.25.
+#[test]
+fn nll_and_brier_leave_the_cost_weights_out() {
+    let questions = BTreeMap::from([("refund".to_string(), Question::new_noul("A refund?"))]);
+    let rows = vec![(vec![json!(false)], vec![vec![0.0, 0.0]]); 3];
+    let cfg = model(&[("true", 3.0)]);
+    assert_eq!(
+        answers(&cfg, &questions, &rows)[0].1.answers["refund"].noul,
+        Some(0.75)
+    );
+    let report = paired(&raw(0, 0), &cfg, &questions, [&rows, &rows], None);
+    close(&report["primary"]["nll"]["base"], 0.6931);
+    close(&report["primary"]["brier"]["base"], 0.25);
+    close(&report["primary"]["accuracy"]["base"], 0.0);
+}
+
+/// Four answers with one probability, two of them right, in any order. Every coverage has a risk of
+/// 0.5, so the AURC is 0.5. A perfect ranking has the risks 0, 0, 1/3, and 1/2, whose mean is
+/// 0.2083, so the excess is 0.2917.
+#[test]
+fn equal_probabilities_have_no_order_in_the_aurc() {
+    let questions = BTreeMap::from([("refund".to_string(), Question::new_noul("A refund?"))]);
+    for right in [
+        [true, true, false, false],
+        [false, false, true, true],
+        [false, true, true, false],
+    ] {
+        let rows: Vec<Row> = right
+            .iter()
+            .map(|&right| (vec![json!(right)], vec![vec![0.0, 1.0]]))
+            .collect();
+        let report = paired(&raw(0, 0), &model(&[]), &questions, [&rows, &rows], None);
+        close(&report["primary"]["aurc"]["base"], 0.5);
+        close(&report["primary"]["e_aurc"]["base"], 0.2917);
+    }
+}
+
+/// A schema with only scores has no ECE. That is no reason to hold a better model back: the base is
+/// a level off on each of 30 items, and the candidate is right on all.
+#[test]
+fn a_better_model_without_an_ece_is_promoted() {
+    let levels = names(["low", "normal", "high"]);
+    let questions = BTreeMap::from([("urgency".to_string(), Question::new_score("How?", levels))]);
+    let rows = |z: [f64; 3]| vec![(vec![json!(2)], vec![z.to_vec()]); 30];
+    let (base, cand) = (rows([0.0, 9.0, 0.0]), rows([0.0, 0.0, 9.0]));
+    let report = paired(
+        &raw(200, 500),
+        &model(&[]),
+        &questions,
+        [&base, &cand],
+        None,
+    );
+    assert_eq!(report["primary"]["ece"], Value::Null);
+    assert_eq!(report["primary"]["ace"], Value::Null);
+    assert_eq!(
+        report["verdict"], "PROMOTE",
+        "{}",
+        report["verdict_reasons"]
+    );
+}
+
+/// The calibration data labels only `refund`. `dept` has nothing to fit a temperature on, so it
+/// keeps the 2 that it is served at: the logits 0 and 2 give -ln(1 / (1 + e^-1)) = 0.3133, and at 1
+/// they would give 0.1269.
+#[test]
+fn a_question_without_calibration_labels_keeps_its_temperature() {
+    let questions = BTreeMap::from([
+        (
+            "dept".to_string(),
+            Question::new_choice("Which team?", names(["billing", "sales"])),
+        ),
+        ("refund".to_string(), Question::new_noul("A refund?")),
+    ]);
+    let mut cfg = model(&[]);
+    cfg.temperature = 2.0;
+    let rows = |dept: Value| vec![(vec![dept, json!(true)], vec![vec![0.0, 2.0]; 2]); 12];
+    let (test, cal) = (rows(json!("sales")), rows(Value::Null));
+    let config = PairedExperimentConfig {
+        calibration_mode: CalibrationMode::Both,
+        ..raw(0, 0)
+    };
+    let report = paired(&config, &cfg, &questions, [&test, &test], Some(&cal));
+    let nll = |regime: &str, qid: &str| report[regime]["questions"][qid]["nll"]["base"].clone();
+    close(&nll("raw_comparison", "dept"), 0.3133);
+    close(&nll("calibrated_comparison", "dept"), 0.3133);
+    // `refund` is always right, so its fit goes to the lowest temperature, 0.5: ln(1 + e^-4).
+    close(&nll("raw_comparison", "refund"), 0.3133);
+    close(&nll("calibrated_comparison", "refund"), 0.0181);
+}

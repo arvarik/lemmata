@@ -29,16 +29,17 @@
 //! | Noul answer | true when `p >= 0.5` | `calibrate` takes false on a tie |
 //! | Two options with equal probability | the first option of the schema wins | |
 //! | Score answer is right | `abs(score - y) < 0.5` | `calibrate` takes the most likely level |
-//! | Label set is right | the selected set equals the true set | `teacher_audit`: two or more true labels are always wrong, because the teacher may give only one. `experiment`: ignores a true label that is no option. One true label as text: `probe_refresh` compares only the first selected label |
-//! | A label that the question cannot read: no option, no level of a Score, neither yes nor no | left out of every metric, counted, and reported in one warning | No option: the answer is wrong for `probe_refresh`. Above the last level: `calibrate` takes the last level, and so does `experiment` for NLL and Brier |
+//! | Label set is right | the selected set equals the true set | `teacher_audit`: two or more true labels are always wrong, because the teacher may give only one. One true label as text: `probe_refresh` compares only the first selected label |
+//! | A label that the question cannot read: no option, no level of a Score, neither yes nor no | left out of every metric, counted, and reported in one warning | No option: the answer is wrong for `probe_refresh`. Above the last level: `calibrate` takes the last level |
 //! | A rate without a decision to score | `None`: `null` in JSON, `N/A` in a table | `compare`: ECE 0.0, and an accuracy of 0.0 in the slice table |
-//! | ECE and ACE | one-label Choice and Noul decisions, by the probability of the answer without cost weights | `experiment` takes Scores and label sets when there is no other decision |
-//! | NLL | every type, without cost weights, and with 5e-5 as the lowest p. A Score takes the level nearest to its label. A label set takes the mean over its labels | `experiment`: no lowest p, and the weighted Noul probability. `calibrate`: 1e-12 as the lowest p, and it weights the rows |
+//! | ECE and ACE | one-label Choice and Noul decisions, by the probability of the answer without cost weights | |
+//! | NLL | every type, without cost weights, and with 5e-5 as the lowest p. A Score takes the level nearest to its label. A label set takes the mean over its labels | `calibrate`: 1e-12 as the lowest p, and it weights the rows |
 //! | Brier, one label and Score | sum over the options of `(p - y)^2`, 0 to 2 | |
-//! | Brier, Noul | `(p - y)^2`, 0 to 1 | `experiment`, `calibrate`: `2(p - y)^2` |
+//! | Brier, Noul | `(p - y)^2`, 0 to 1 | `calibrate`: `2(p - y)^2` |
 //! | Brier, label set | mean over the labels of `(p - y)^2`, 0 to 1 | |
-//! | AURC | mean risk over all coverages, by the largest option probability, overall and per question. Equal confidences share their average rank | `experiment`: equal confidences keep the input order, and the confidence is the probability of the answer, which is not the largest for some Scores or with cost weights |
-//! | Macro-F1 | mean over the questions of every type | `experiment` takes only Choice questions without label sets |
+//! | AURC | mean risk over all coverages, by the largest option probability, overall and per question. Equal confidences share their average rank | |
+//! | Risk of an item | 1 minus the smallest of its answers' largest option probabilities. All its answers count, labelled or not | |
+//! | Macro-F1 | mean over the questions of every type | |
 //! | Score soft accuracy | `1 - min(abs(score - y) / max(levels - 1, 1), 1)` | |
 //! | Escalation rate | share of all answers, with or without a label. `None` when the model gives no act probability | |
 //!
@@ -48,9 +49,6 @@
 //!   trims the labels when it reads them.
 //! - Kappa: `compare` pools all questions and unlabelled items. `teacher_audit` gives one kappa per
 //!   question.
-//! - Risk of an item: 1 minus the smallest confidence of its answers. `defer` takes all answers and
-//!   the largest option probability. `experiment` takes the labelled answers and the probability of
-//!   the answer.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

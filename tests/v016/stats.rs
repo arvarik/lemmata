@@ -11,6 +11,10 @@ use lemmata::engine::{
 use lemmata::model::{Checkpoint, DecisionAnswer, DecisionResult, Question, QuestionType};
 use serde_json::{Value, json};
 
+#[path = "../common/served.rs"]
+mod served;
+use served::serve;
+
 /// One labelled item: for each question, in question order, its label, the base's raw logits, and
 /// the candidate's. Items with the same `group` are one leakage group.
 struct Row {
@@ -57,21 +61,6 @@ fn result(answers: BTreeMap<String, DecisionAnswer>) -> DecisionResult {
     }
 }
 
-fn answer(q: &Question, logits: &[f64]) -> DecisionAnswer {
-    DecisionAnswer {
-        qtype: q.qtype,
-        choice: None,
-        selected_labels: None,
-        score: None,
-        noul: None,
-        confidence: 0.0,
-        probabilities: BTreeMap::new(),
-        act_probability: None,
-        logits: Some(logits.to_vec()),
-        evidence: None,
-    }
-}
-
 /// The default gate, with fewer resamples.
 fn gate() -> PairedExperimentConfig {
     PairedExperimentConfig {
@@ -91,13 +80,19 @@ fn paired(
     calibrated: bool,
 ) -> PairedExperimentReport {
     let (mut items, mut base, mut cand) = (Vec::new(), Vec::new(), Vec::new());
+    let answer = |qid: &str, q: &Question, logits: &[f64]| {
+        let probe = model.probe.as_ref().and_then(|b| b.probes.get(qid));
+        let bucket = model.temperature_by_options.get("noul:2").copied();
+        let t = probe.map(|p| p.temperature).or(bucket);
+        serve(model, qid, q, logits, t.unwrap_or(model.temperature))
+    };
     for (i, row) in rows.iter().enumerate() {
         let id = format!("i{i}");
         let (mut truth, mut b, mut c) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         for ((qid, q), (label, base_z, cand_z)) in questions.iter().zip(&row.cells) {
             truth.insert(qid.clone(), label.clone());
-            b.insert(qid.clone(), answer(q, base_z));
-            c.insert(qid.clone(), answer(q, cand_z));
+            b.insert(qid.clone(), answer(qid, q, base_z));
+            c.insert(qid.clone(), answer(qid, q, cand_z));
         }
         let mut item = DataItem::new(id.clone(), json!({"text": format!("item {i}")}), "test")
             .with_ground_truth(truth);
@@ -245,8 +240,8 @@ fn correlated_decisions_do_not_add_evidence() {
 }
 
 /// A regression needs proof when there are few items, and proof is possible. With every item
-/// broken, McNemar's mid-p is 2^-n, and Holm doubles it (accuracy and NLL are tested):
-/// 2 items give 0.5, 5 give 0.0625, and 6 give 0.03125, the first below 0.05.
+/// broken, McNemar's mid-p is 2^-n, and Holm takes it times 3 (accuracy, NLL, and Macro-F1 are
+/// tested): 2 items give 0.75, 5 give 0.094, and 6 give 0.047, the first below 0.05.
 #[test]
 fn a_regression_on_few_items_needs_an_exact_test() {
     for (n, expected) in [
@@ -328,7 +323,8 @@ fn a_better_model_with_worse_confidence_is_to_be_calibrated() {
         })
         .collect();
     let report = paired(gate(), &model(), &nouls(1), &rows, false);
-    let (why, ece) = (report.verdict_reasons.join("; "), &report.primary.ece);
+    let why = report.verdict_reasons.join("; ");
+    let ece = report.primary.ece.as_ref().unwrap();
     assert!(ece.delta > 0.05 && ece.ci_low > 0.0, "{ece:?}");
     assert_eq!(
         report.verdict,
@@ -369,7 +365,7 @@ fn a_worse_ece_is_a_regression_only_with_an_interval_clear_of_zero() {
         };
         let r = paired(cfg, &model(), &nouls(1), &rows, false);
         (
-            r.primary.ece.clone(),
+            r.primary.ece.clone().unwrap(),
             r.verdict,
             r.verdict_reasons.join("; "),
         )
@@ -409,6 +405,8 @@ fn multi_label_f1_decides_in_both_directions() {
     let questions = BTreeMap::from([("q".to_string(), Question::new_choice("Which?", options))]);
     // A label is picked at sigmoid(z) >= 0.40, that is at z >= -0.405.
     let (one, two) = (vec![2.0, -0.5, -0.5], vec![2.0, -0.3, -0.7]);
+    let mut model = model();
+    model.multi_label = true;
     for (base, cand, expected) in [
         (&one, &two, ExperimentVerdict::Promote),
         (&two, &one, ExperimentVerdict::Regressed),
@@ -419,7 +417,7 @@ fn multi_label_f1_decides_in_both_directions() {
                 group: None,
             })
             .collect();
-        let r = paired(gate(), &model(), &questions, &rows, false);
+        let r = paired(gate(), &model, &questions, &rows, false);
         let why = r.verdict_reasons.join("; ");
         assert_eq!(r.verdict, expected, "{why}");
         // The Markdown report shows the number that its verdict rests on.
@@ -510,7 +508,8 @@ fn promote_with_calibration_needs_a_quality_gain() {
     let r = paired(gate(), &model(), &nouls(1), &rows, true);
     let why = r.verdict_reasons.join("; ");
     assert_eq!(r.primary.accuracy.delta, 0.0);
-    assert!(r.primary.nll.ci_high < 0.0, "{:?}", r.primary.nll);
+    let nll = r.primary.nll.unwrap();
+    assert!(nll.ci_high < 0.0, "{nll:?}");
     assert_eq!(r.verdict, ExperimentVerdict::Inconclusive, "{why}");
     assert!(why.contains("only the calibration improved"), "{why}");
 }
@@ -570,7 +569,7 @@ fn paired_eval_serves_each_question_at_its_own_temperature() {
         .collect();
     let p = paired(gate(), &cfg, &nouls(2), &rows, false).primary;
     for qid in ["q0", "q1"] {
-        let nll = p.questions[qid].nll.base;
+        let nll = p.questions[qid].nll.as_ref().unwrap().base;
         assert!((nll - 0.3133).abs() < 1e-3, "{qid}: {nll}");
     }
 }
@@ -588,7 +587,7 @@ fn a_probed_question_stays_out_of_the_temperature_fit() {
     let t = p.base_fitted_temperatures["noul:2"];
     assert!((t - 2.731).abs() < 0.01, "{t}");
     // The probe keeps its own temperature after the fit: ln(1 + e^(-3/2)) = 0.2014.
-    let nll = p.questions["q0"].nll.base;
+    let nll = p.questions["q0"].nll.as_ref().unwrap().base;
     assert!((nll - 0.2014).abs() < 1e-3, "{nll}");
 }
 
@@ -742,7 +741,7 @@ fn ensemble_weights_come_only_from_labels_that_are_options() {
     let member = |p: f64| {
         let ans = DecisionAnswer {
             probabilities: BTreeMap::from([("a".into(), p), ("b".into(), 1.0 - p)]),
-            ..answer(&q, &[])
+            ..serve(&model(), "q", &q, &[0.0, 0.0], 1.0)
         };
         let one = result(BTreeMap::from([("q".to_string(), ans)]));
         vec![("i0".to_string(), one.clone()), ("i1".to_string(), one)]
