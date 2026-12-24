@@ -420,6 +420,32 @@ fn a_promotion_is_corrected_for_the_number_of_candidates() {
     assert_eq!(worse.verdict, ExperimentVerdict::Regressed);
 }
 
+/// Row i of the one model is paired with row i of the other, so an answer that belongs to another
+/// item must stop the run.
+#[test]
+fn answers_in_another_order_than_the_items_are_refused() {
+    let questions = BTreeMap::from([("refund".to_string(), Question::new_noul("A refund?"))]);
+    let rows: Vec<Row> = vec![(vec![json!(true)], vec![vec![0.0, 1.0]]); 2];
+    let cfg = model(&[]);
+    let base = answers(&cfg, &questions, &rows);
+    let mut cand = base.clone();
+    cand.reverse();
+    let error = PairedExperimentRunner::evaluate_precomputed_pair(
+        &raw(50, 50),
+        "base",
+        "candidate",
+        &cfg,
+        &cfg,
+        &base,
+        &cand,
+        &items(&questions, &rows),
+        None,
+        &questions,
+    );
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("in item order"), "{error}");
+}
+
 /// The gold score, 1.4, lies between two levels. Both 1.0 and 0.8 are level 1, but only 1.0 is
 /// within 0.5 of it.
 #[test]
