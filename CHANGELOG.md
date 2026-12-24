@@ -22,6 +22,11 @@ The first part of 0.2: one evaluation engine for the commands that score answers
   - A gold label that the schema does not have is left out of the metrics, and a warning names it. It counted as a wrong answer. **With a gate or a `--baseline`, such a label fails `test`.**
   - `compare` follows the same rules, so its ECE and Brier columns change too.
   - The ledger lines of 0.1.6 keep the old numbers. Start a new ledger before you compare NLL, macro-F1, or ECE between runs.
+- **`experiment`, `defer`, `conformal`, and `calibrate` measure as `test` does.** Each had its own scoring loop, so the points above now hold for them too: Brier, AURC, macro-F1, and an ECE of `null` for scores and label sets.
+  - **A verdict of `experiment` can change.** Macro-F1 now counts yes/no and score questions, so it is one of the verdict's tests for these schemas too, and the correction for several tests is stricter.
+  - A gold label that the schema does not have is left out. It counted as wrong, which made a coverage or a certified accuracy look worse than it is. A label in a list of one, `["billing"]`, counts.
+  - `defer fit` gives the accuracy of a threshold that keeps no item as `null`, not 0.
+  - `calibrate --loss ece` fits scores and label sets on their NLL, because they have no ECE. Cost weights no longer weight its rows.
 - **`compare` judges the difference between two models more strictly.**
   - `significant_diff` and the `*` in the table follow McNemar's exact p-value, with a Holm correction over the models that are compared with the first one. The chi-square approximation called 6 answers against 0 significant, however many models there were. The JSON has the new fields `mcnemar_p` and `mcnemar_p_holm`, and keeps `mcnemar_chi2`. The table shows the corrected p-value in place of the chi-square.
   - The test counts an answer as right by the same rule as the accuracy.
