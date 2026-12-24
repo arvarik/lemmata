@@ -1064,11 +1064,24 @@ fn gates_and_their_table_agree() {
 }
 
 #[test]
-fn markdown_keeps_odd_labels_in_their_cells() {
+fn csv_and_markdown_keep_odd_labels_in_their_cells() {
     let odd = "x|y, \"z\"";
     let q = Question::new_choice("Pick.", vec![odd.to_string(), "b".to_string()]);
     let a = choice(&[(odd, 0.7), ("b", 0.3)]);
     let report = evaluate(&q, &[(json!(odd), a.clone()), (json!("b"), a)]).report;
+
+    let text = report.to_csv().unwrap();
+    let mut csv = csv::Reader::from_reader(text.as_bytes());
+    let records: Vec<csv::StringRecord> = csv.records().map(|r| r.unwrap()).collect();
+    let find = |scope: &str, label: &str, metric: &str| {
+        let mut found = records
+            .iter()
+            .filter(|r| &r[0] == scope && &r[2] == label && &r[3] == metric);
+        found.next().unwrap()[4].to_string()
+    };
+    assert_eq!(find("overall", "", "accuracy"), "0.5");
+    assert_eq!(find("overall", "", "score_mae"), "", "not 0");
+    assert_eq!(find("label", odd, "precision"), "0.5");
 
     let markdown = report.to_markdown();
     assert!(markdown.contains("## Labels of q"), "{markdown}");
