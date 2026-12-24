@@ -3,9 +3,9 @@ use lemmata::datasource::{DataItem, DataSource, MemorySource};
 use lemmata::engine::{
     AttestationEngine, AttributionEngine, CalibratedAgentConfig, CalibrationLoss, CalibrationTuner,
     CascadeConfig, CascadeRouter, ClassifierConfig, ConformalEngine, ConsensusEngine,
-    ConsensusStatus, DecisionCache, Evaluator, GuardAction, GuardrailEngine, GuardrailPolicy,
-    HierarchicalRouter, LayaClassifier, OodDetector, PolicyRule, SchemaKnapsackOptimizer,
-    SchemaSynthesizer, StatsEngine, SystemStatsReport, SystemTier,
+    ConsensusStatus, DecisionCache, Evaluator, GuardAction, HierarchicalRouter, LayaClassifier,
+    OodDetector, SchemaKnapsackOptimizer, SchemaSynthesizer, StatsEngine, SystemStatsReport,
+    SystemTier,
 };
 use lemmata::model::{Checkpoint, HierarchicalSchema, Question, QuestionType, inspect_safetensors};
 use lemmata::resolve_data_source_filtered;
@@ -214,85 +214,6 @@ fn test_safetensors_inspector_on_local_weights() {
         assert!(rep.is_laya_compatible);
         assert!(rep.has_act_head);
     }
-}
-
-#[test]
-fn test_guardrail_policy_engine() {
-    let policy = GuardrailPolicy {
-        name: "test_policy".into(),
-        version: "1.0".into(),
-        default_action: GuardAction::Allow,
-        rules: vec![
-            PolicyRule {
-                id: "RULE_BILLING_URGENT".into(),
-                description: Some("Escalate urgent billing inquiries".into()),
-                condition: "dept.choice == \"billing\" AND urgency.score >= 0.5".into(),
-                action: GuardAction::Escalate,
-                target: Some("finance_team".into()),
-                reason: Some("Urgent billing issue".into()),
-            },
-            PolicyRule {
-                id: "RULE_OOD".into(),
-                description: Some("Block highly uncertain inputs".into()),
-                condition: "act_probability > 0.95".into(),
-                action: GuardAction::Block,
-                target: None,
-                reason: Some("Uncertainty threshold exceeded".into()),
-            },
-        ],
-    };
-
-    let mut questions = BTreeMap::new();
-    questions.insert(
-        "dept".into(),
-        Question::new_choice("Triage", vec!["billing".into(), "technical".into()]),
-    );
-    questions.insert(
-        "urgency".into(),
-        Question::new_score("Rate", vec!["low".into(), "high".into()]),
-    );
-
-    let item = DataItem::new(
-        "item_urgent_bill",
-        serde_json::json!({ "text": "Immediate urgent invoice payment billing refund required today" }),
-        "test",
-    );
-
-    let classifier = LayaClassifier::with_checkpoint(Checkpoint::English);
-    let decision = classifier.classify(&item.state, &questions).unwrap();
-    let engine = GuardrailEngine::new(policy);
-    let record = engine.evaluate(&item, &decision);
-
-    assert_eq!(record.item_id, "item_urgent_bill");
-    assert_eq!(record.final_action, GuardAction::Escalate);
-    assert_eq!(record.matched_rule.as_deref(), Some("RULE_BILLING_URGENT"));
-    assert_eq!(record.target.as_deref(), Some("finance_team"));
-
-    // Verify parenthesized clause in schema/policy.json (RULE_VIP_CHURN_ESCALATION)
-    let schema_policy = GuardrailPolicy::from_file(Path::new("schema/policy.json")).unwrap();
-    let schema_questions =
-        lemmata::load_questions_from_file(Path::new("schema/questions.json")).unwrap();
-    let schema_engine = GuardrailEngine::new(schema_policy);
-    let mut churn_dec = classifier.classify(&item.state, &schema_questions).unwrap();
-    for ans in churn_dec.answers.values_mut() {
-        ans.act_probability = Some(0.10);
-        ans.confidence = 0.90;
-    }
-    if let Some(dept) = churn_dec.answers.get_mut("department") {
-        dept.choice = Some("billing".into());
-    }
-    if let Some(churn) = churn_dec.answers.get_mut("churn_risk") {
-        churn.noul = Some(0.10);
-    }
-    if let Some(urg) = churn_dec.answers.get_mut("urgency") {
-        urg.score = Some(2.0);
-    }
-    let churn_rec = schema_engine.evaluate(&item, &churn_dec);
-    assert_eq!(
-        churn_rec.matched_rule.as_deref(),
-        Some("RULE_VIP_CHURN_ESCALATION")
-    );
-    assert_eq!(churn_rec.final_action, GuardAction::Escalate);
 }
 
 #[test]

@@ -3,9 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use crate::datasource::DataItem;
+use crate::engine::attest::GuardAction;
 use crate::engine::classifier::LayaClassifier;
 use crate::engine::features::vectorize_text;
-use crate::engine::guardrail::GuardAction;
 use crate::engine::metrics::resolve_ground_truth_for_question;
 use crate::model::{DecisionResult, ModelSpec, Question};
 

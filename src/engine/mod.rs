@@ -11,7 +11,6 @@ pub mod evaluator;
 pub mod experiment;
 pub mod explain;
 pub mod features;
-pub mod guardrail;
 pub mod guide;
 pub mod hierarchical;
 pub mod ledger;
@@ -26,8 +25,8 @@ pub mod stats;
 pub mod synthesis;
 
 pub use attest::{
-    AttestationEngine, AttestationVerificationReport, DecisionReceipt, RECEIPT_VERSION,
-    model_provenance_id, schema_digest,
+    AttestationEngine, AttestationVerificationReport, DecisionReceipt, GuardAction,
+    RECEIPT_VERSION, model_provenance_id, schema_digest,
 };
 pub use cache::{
     CacheFileSummary, CacheStats, DecisionCache, cache_dir, cache_summary, clear_cache,
@@ -59,7 +58,6 @@ pub use dataset::{
 pub use evaluator::{BaselineComparison, Evaluator};
 pub use experiment::{ArenaDisagreement, ExperimentRunner, ModelArenaEntry, ModelArenaReport};
 pub use explain::AttributionEngine;
-pub use guardrail::{AuditRecord, GuardAction, GuardrailEngine, GuardrailPolicy, PolicyRule};
 pub use guide::{
     SAMPLE_FILES, WorkflowRecipe, build_workflow_recipes, print_workflow_guide, write_sample_files,
 };
