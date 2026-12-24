@@ -5,6 +5,7 @@
 //! weight-decomposed updates into base weights in `F32` at load time, adding zero runtime
 //! latency overhead during inference.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
@@ -1702,8 +1703,7 @@ pub fn merge_adapter_to_dir(
 
     // Include any new tensors introduced solely in `modules_to_save` (e.g. a newly added head).
     for (target_name, raw_key) in &peft.overrides {
-        let full_name = format!("{prefix}{target_name}");
-        if !merged.contains_key(&full_name) {
+        if let Entry::Vacant(slot) = merged.entry(format!("{prefix}{target_name}")) {
             let out_dtype = if force_f32 {
                 DType::F32
             } else {
@@ -1713,8 +1713,7 @@ pub fn merge_adapter_to_dir(
                     .map(|d| parse_safetensors_dtype(d))
                     .unwrap_or(DType::F32)
             };
-            let t = peft.get_unchecked(target_name, out_dtype, &dev)?;
-            merged.insert(full_name, t);
+            slot.insert(peft.get_unchecked(target_name, out_dtype, &dev)?);
         }
     }
 
