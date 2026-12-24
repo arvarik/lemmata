@@ -1057,6 +1057,9 @@ fn install(family: &Family) -> Result<PathBuf> {
     let dir = workers_dir()?.join(&sha256_hex(script.as_bytes())[..12]);
     let path = dir.join(format!("worker_{}.py", family.name));
     write_script(&path, script.as_bytes())?;
+    // `uv` starts in that folder, and CI jobs give this one relative to their project.
+    let cache = std::env::var_os("UV_CACHE_DIR").filter(|cache| !cache.is_empty());
+    let cache = cache.map(std::path::absolute).transpose()?;
     let uv = |args: &[&str]| {
         let mut cmd = Command::new("uv");
         cmd.env_clear().current_dir(&dir).stdin(Stdio::null());
@@ -1065,6 +1068,7 @@ fn install(family: &Family) -> Result<PathBuf> {
                 cmd.env(name, value);
             }
         }
+        cmd.envs(cache.as_ref().map(|cache| ("UV_CACHE_DIR", cache)));
         cmd.args(args).arg("--script").arg(&path);
         cmd
     };

@@ -401,8 +401,10 @@ pub struct HierarchicalSchema {
 impl HierarchicalSchema {
     /// Load a hierarchical schema from a JSON file.
     pub fn load_from_file<P: AsRef<std::path::Path>>(path: P) -> anyhow::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
+        let path = path.as_ref();
+        let content = crate::engine::primitives::schema_text(path)?;
         Self::from_json_str(&content)
+            .map_err(|e| crate::engine::primitives::unsupported(path).unwrap_or(e))
     }
 
     /// Parse a hierarchical schema from a JSON string (supports single schema or map wrapper).

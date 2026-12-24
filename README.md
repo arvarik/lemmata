@@ -19,6 +19,8 @@
 2. **`score`**: Predicts an ordinal rubric value (e.g. 0 to 4).
 3. **`noul`**: Outputs calibrated confidence for boolean assertions (true/false).
 
+Fine-tuning adds three more types: `rank` orders candidates, `span` finds parts of a text or turns of an agent run, and `extract` fills a record. See [Rankings, spans, and records](#rankings-spans-and-records-rank-span-extract).
+
 ### Laya Model Family Checkpoints
 
 | Checkpoint | Backbone Encoder | Parameters | Context Window | Head Budget | Best For |
@@ -771,6 +773,44 @@ lemmata finetune run -c hf:answerdotai/ModernBERT-base --split-dir splits --sche
 lemmata classify -c runs/long/artifacts --trajectory-format turns --file runs.jsonl --schema schema/outcome.json --format json
 lemmata ensemble -c deberta-v3,runs/long/artifacts --file runs.jsonl --schema schema/outcome.json --trajectory-format turns
 ```
+
+#### Rankings, spans, and records (`rank`, `span`, `extract`)
+
+These three question types need a model that you fine-tune with `--direct-head`. They can stand in one schema with `choice`, `score`, and `noul` questions:
+
+```json
+{
+  "best_tool": {"type": "rank", "instructions": "Rank the tools by how well they fit the request",
+                "candidates_field": "candidates", "top_k": 5},
+  "names": {"type": "span", "instructions": "Find the names", "unit": "token", "labels": ["person", "place"]},
+  "root_cause": {"type": "span", "instructions": "Find the turn where the failure began", "unit": "turn", "labels": ["cause"]},
+  "invoice": {"type": "extract", "fields": {
+    "invoice_id": {"kind": "span", "pattern": "^INV-[0-9]+$"},
+    "amount": {"kind": "span", "value_type": "number"},
+    "currency": {"kind": "enum", "options": ["USD", "EUR", "GBP"]},
+    "is_duplicate": {"kind": "bool"}}}
+}
+```
+
+| Type | Label in `ground_truth` | Metrics |
+|---|---|---|
+| `rank` orders the candidates in `metadata.<candidates_field>`: a list of `{"id": "mail", "text": "Send mail"}` objects, or of strings | The right id (`"mail"`), a list with the best first (`["mail", "web"]`), or a grade per id (`{"mail": 2, "web": 1}`) | `ndcg@k` and `recall@k` with k = 1, 3, 5, and 10, `mrr`, `map` |
+| `span` with the unit `token` finds parts of the text | `[{"start": 14, "end": 42, "label": "person"}]`, or `[]` for none | `exact_f1`, `exact_precision`, `exact_recall`, `char_overlap_f1` |
+| `span` with the unit `turn` finds turns of an agent run (`--trajectory-format`) | `[{"turn_id": "T07", "label": "cause"}]`, or `[]` for none | `turn_f1`, `turn_precision`, `turn_recall` |
+| `extract` fills a record | A value for each field: `{"invoice_id": "INV-7", "amount": 12.5}`. A field that is `null` or left out is not in the text | `exact_match.<field>`, `full_record_match`, `null_f1` |
+
+```bash
+lemmata finetune run -c modernbert-nli --direct-head --train train.jsonl --val val.jsonl \
+  --schema schema.json --out runs/invoices
+lemmata eval -c modernbert-nli --adapter runs/invoices/artifacts --file test.jsonl --schema schema.json
+```
+
+- `start` and `end` are UTF-8 byte offsets in the text of your file, for labels and for answers. The model reads this text as it is. A state with several fields counts as compact JSON. With `--trajectory-format` or `--preprocessor`, the offsets count in the text that these make.
+- `dataset import`, `dataset split`, and `dataset doctor --fix` write cleaned text (line ends, invisible characters), and move the offsets with it. If a label does not fit the cleaned text, they stop and name the row.
+- A `span` field of `extract` takes the first place where the value stands on its own, so not the 12 in 12.50. To name another place, give `{"start": 14, "end": 42}` as the value. In an answer, a text that fails `pattern` or `value_type` is `null`.
+- Candidates with equal scores count in their worst order, and `left_out` counts the items in which every order is right.
+- The JSON answers say what the model did not read, in `cut_candidates`, `unread_spans`, and `unread_turns`.
+- `schema validate`, `dataset import`, `dataset split`, `finetune`, `models push`, `classify`, and `eval` read these types. Every other command, such as `compare`, `climb`, or `dataset doctor`, stops and names the question. For these commands, keep the other questions in a schema file of their own.
 
 #### Decision models of 4B to 27B parameters
 

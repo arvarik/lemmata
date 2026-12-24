@@ -279,7 +279,14 @@ fn a_full_fine_tune_is_scored_from_its_own_weights() {
         let spec = spec.unwrap();
         assert_eq!(logits(&spec, "w8 w9", &options), want);
         // `test` and `experiment` run this guard first.
-        guard_eval_against_training_leakage(&spec, None, &[], &BTreeMap::new(), false).unwrap();
+        guard_eval_against_training_leakage(
+            &spec,
+            None,
+            &[],
+            &BTreeMap::<String, ()>::new(),
+            false,
+        )
+        .unwrap();
     }
     let err = ModelSpec::resolve("multilingual", Some(&artifacts)).unwrap_err();
     assert!(err.to_string().contains("trained on"), "{err:#}");
@@ -336,7 +343,14 @@ fn a_merged_model_passes_verification_and_keeps_its_whole_manifest() {
         for (got, want) in logits(&spec, "w8 w9", &options).iter().zip(&want) {
             assert!((got - want).abs() < 1e-5, "{got} != {want}");
         }
-        guard_eval_against_training_leakage(&spec, None, &[], &BTreeMap::new(), false).unwrap();
+        guard_eval_against_training_leakage(
+            &spec,
+            None,
+            &[],
+            &BTreeMap::<String, ()>::new(),
+            false,
+        )
+        .unwrap();
     }
 
     // Writing into the base or the adapter would destroy it, even with --force.

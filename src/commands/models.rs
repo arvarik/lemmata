@@ -13,13 +13,14 @@ use lemmata::cli::{
     ModelsImportArgs, ModelsInfoArgs, ModelsPushArgs, ModelsSearchArgs,
 };
 use lemmata::engine::dataset::sha256_hex;
+use lemmata::engine::primitives::{Entry, Schema, is_primitive};
 use lemmata::finetune::external::{Trainer, trainer_for};
 use lemmata::model::adapter::{AdapterConfig, needs_task_head};
 use lemmata::model::direct::{HEAD_CONFIG, is_direct_classifier};
 use lemmata::model::downloader::{download, refuse_other_model, refuse_shards};
 use lemmata::model::hub::{self, Content, Hub, Plan, PlanFile, SourceRecord, Upload};
 use lemmata::model::{
-    Checkpoint, Downloader, HeadParadigm, HfCli, HfRepo, ModelSpec, Question, TrainingManifest,
+    Checkpoint, Downloader, HeadParadigm, HfCli, HfRepo, ModelSpec, TrainingManifest,
     detect_checkpoint_family, home, inspect_model_directory, inspect_safetensors, is_base_encoder,
     scan_registered_models, worker,
 };
@@ -1184,8 +1185,14 @@ fn support(
         Ok(_) if head == Some(HeadParadigm::DirectClassifier) => Ok(format!(
             "Only with the questions of its fine-tune: {}",
             manifest.map_or_else(String::new, |m| {
-                let ids: Vec<&str> = m.schema.questions.keys().map(String::as_str).collect();
-                ids.join(", ")
+                let name = |(id, q): (&String, &Value)| match q["type"].as_str() {
+                    Some(kind) if is_primitive(q) => {
+                        format!("{id} ({kind}, only in `classify` and `eval`)")
+                    }
+                    _ => id.clone(),
+                };
+                let names: Vec<String> = m.schema.questions.iter().map(name).collect();
+                names.join(", ")
             })
         )),
         Ok(_) => Ok(String::new()),
@@ -1300,6 +1307,12 @@ fn push_model(args: &ModelsPushArgs, json: bool) -> Result<()> {
         schema_path: schema.clone(),
         base_dir: None,
     })?;
+    if let (Some(path), Some(false)) = (&schema, report.schema_verified) {
+        bail!(
+            "{} is not the schema that this model was trained on. Pass the one of its run, such as <run>/bundle/schema.json",
+            path.display()
+        );
+    }
     if !report.valid {
         bail!(
             "{} is not a complete model, so nothing was sent:\n  - {}",
@@ -1309,11 +1322,7 @@ fn push_model(args: &ModelsPushArgs, json: bool) -> Result<()> {
     }
 
     let questions = match &schema {
-        Some(path) if report.schema_verified == Some(false) => bail!(
-            "{} is not the schema that this model was trained on. Pass the one of its run, such as <run>/bundle/schema.json",
-            path.display()
-        ),
-        Some(path) => lemmata::load_questions_from_file(path)?,
+        Some(path) => Schema::load(path)?.entries,
         None => BTreeMap::new(),
     };
 
@@ -1542,7 +1551,7 @@ fn model_card(
     repo: &HfRepo,
     m: &TrainingManifest,
     files: &[PlanFile],
-    questions: &BTreeMap<String, Question>,
+    questions: &BTreeMap<String, Entry>,
 ) -> String {
     let has = |name: &str| files.iter().any(|f| f.name == name);
     let base = &m.base_model;
@@ -1569,19 +1578,33 @@ fn model_card(
         card += "\n## Questions\n\n| Question | Type | Options |\n|---|---|---|\n";
         // The manifest has the type of each question, and how many options it has.
         for (id, known) in &m.schema.questions {
-            let options = match questions.get(id) {
-                Some(question) => question.render_options().join("; "),
-                None => known["num_options"].to_string(),
-            };
             let kind = known["type"].as_str().unwrap_or("-");
+            let options = match questions.get(id) {
+                Some(Entry::Plain(question)) => question.render_options().join("; "),
+                // Their number is that of the outputs of their heads.
+                _ if is_primitive(known) => "-".to_string(),
+                _ => known["num_options"].to_string(),
+            };
             card += &format!("| {} | {kind} | {} |\n", cell(id), cell(&options));
         }
     }
     let metric = |stage: &str, name: &str| m.results.get(stage)?[name].as_f64();
-    let rows: Vec<(&str, f64, f64)> = ["accuracy", "macro_f1", "nll", "ece"]
-        .into_iter()
-        .filter_map(|n| Some((n, metric("val_pre_train", n)?, metric("val_best_raw", n)?)))
-        .collect();
+    // `nll` in the manifest is the training loss, with its smoothing and weights.
+    let rows: Vec<(&str, f64, f64)> = [
+        ("accuracy", "accuracy"),
+        ("macro_f1", "macro_f1"),
+        ("nll", "true_nll"),
+        ("ece", "ece"),
+    ]
+    .into_iter()
+    .filter_map(|(n, key)| {
+        Some((
+            n,
+            metric("val_pre_train", key)?,
+            metric("val_best_raw", key)?,
+        ))
+    })
+    .collect();
     if !rows.is_empty() {
         card += "\n## Validation split, before temperature scaling\n\n| Metric | Base | Fine-tuned |\n|---|---|---|\n";
         for (name, before, after) in rows {

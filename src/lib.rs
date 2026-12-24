@@ -26,7 +26,7 @@ use model::{HierarchicalSchema, Question, QuestionType};
 /// }
 /// A taxonomy file gives one question per node ([`HierarchicalSchema::node_questions`]).
 pub fn load_questions_from_file(path: &Path) -> Result<BTreeMap<String, Question>> {
-    let text = std::fs::read_to_string(path)
+    let text = engine::primitives::schema_text(path)
         .with_context(|| format!("Failed to open questions schema file: {}", path.display()))?;
     match serde_json::from_str(&text) {
         Ok(questions) => {
@@ -38,12 +38,17 @@ pub fn load_questions_from_file(path: &Path) -> Result<BTreeMap<String, Question
             }
             Ok(questions)
         }
-        Err(e) => match HierarchicalSchema::from_json_str(&text) {
-            Ok(taxonomy) => taxonomy.node_questions(),
-            Err(_) => {
-                Err(e).with_context(|| format!("Malformed questions schema in: {}", path.display()))
+        Err(e) => {
+            // First, because a taxonomy with a `coarse` question can have any other field.
+            if let Some(refusal) = engine::primitives::unsupported(path) {
+                return Err(refusal);
             }
-        },
+            match HierarchicalSchema::from_json_str(&text) {
+                Ok(taxonomy) => taxonomy.node_questions(),
+                Err(_) => Err(e)
+                    .with_context(|| format!("Malformed questions schema in: {}", path.display())),
+            }
+        }
     }
 }
 

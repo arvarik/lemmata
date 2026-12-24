@@ -74,6 +74,12 @@ impl Reservation {
         self.state != ReservationState::Settled
     }
 
+    /// Whether its instance may still run: nothing closed it, and its time limit is not over.
+    pub fn may_run(&self) -> bool {
+        let from = self.launched_at.unwrap_or(self.created_at);
+        self.is_open() && now_secs() < from + BOOT_SECS + self.max_secs
+    }
+
     /// What this launch holds of its budget: the cost once it is known, else the reservation.
     fn committed_usd(&self) -> f64 {
         self.spent_usd.unwrap_or(self.reserved_usd)

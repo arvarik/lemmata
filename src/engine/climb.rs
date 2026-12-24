@@ -35,15 +35,17 @@ use crate::engine::paired_eval::{
 use crate::engine::slicing::{SliceBy, SliceMetricEntry, print_slice_report};
 use crate::finetune::{CudaBackend, RunOutcome};
 use crate::model::{Checkpoint, ModelSpec, Question};
-use crate::provider::DispatchOpts;
+use crate::provider::{
+    BUDGET_LEDGER_FILE, BudgetLedger, DispatchOpts, LAUNCHED_FILE, job_that_may_run,
+};
 
 mod bench;
 mod remote;
 
 use bench::{Bench, LEAKS, SETTINGS, as_scored, changed, max_len_of, show_max_len};
 pub use bench::{ClimbDiff, ConfidentError};
-use remote::Rented;
 pub use remote::{Prune, Remote};
+use remote::{Rented, open_launch, paid_for_model};
 
 /// The plan format `climb init` writes.
 pub const PLAN_VERSION: u32 = 1;
@@ -929,19 +931,38 @@ fn lock(plan: &ClimbPlan) -> Result<File> {
     }
 }
 
+/// Whose machines a climb rents. `remote_job.json` does not say it.
+// ponytail: aws is the only provider. A second one has to write its name into that file.
+const RENTED_FROM: &str = "aws";
+
 /// Refuse to train a run here while the machine that an earlier climb rented for it may still run:
 /// the run would be paid twice.
 fn refuse_rented(plan: &ClimbPlan, run_id: &str) -> Result<()> {
-    let file = run_dir(plan, run_id).join("remote_job.json");
-    let job = read_json(&file);
-    if job.is_null() || job["stopped"] == true || finished(plan, run_id).is_some() {
+    let dir = run_dir(plan, run_id);
+    if finished(plan, run_id).is_some() {
         return Ok(());
     }
-    let id = job["job_id"].as_str().unwrap_or("unknown");
-    bail!(
-        "An earlier climb gave {run_id} to a rented machine, as job {id}. It may still train there, and cost money. Pass --provider again to go on with it. To train here, run `lemmata provider aws kill {id}`, and delete {}.",
-        file.display()
-    )
+    if let Some(id) = job_that_may_run(&dir, RENTED_FROM)? {
+        bail!(
+            "An earlier climb gave {run_id} to a rented machine, as job {id}. It may still train there, and cost money. Pass --provider again to go on with it. To train here, run `lemmata provider {RENTED_FROM} kill {id}`, and delete {}.",
+            dir.join(LAUNCHED_FILE).display()
+        );
+    }
+    if let Some(id) = open_launch(plan, run_id)? {
+        bail!(
+            "An earlier climb asked for a machine for {run_id}, as job {id}, and nothing says that it is off. It may still run, and cost money. To train here, run `lemmata provider {RENTED_FROM} kill {id}` first."
+        );
+    }
+    Ok(())
+}
+
+/// What `--budget-usd` covers, in the budget ledger: every climb with this run ledger. An edited
+/// plan has other run ids, and no new budget. The budget ledger moves with this directory, so the
+/// path is the plan's own, without its `./`.
+fn budget_scope(plan: &ClimbPlan) -> String {
+    let path = plan.ledger.components();
+    let path = path.filter(|c| matches!(c, Component::Normal(_)));
+    ledger::content_id("climb", &path.collect::<PathBuf>())
 }
 
 /// A candidate that a stage runs.
@@ -997,12 +1018,6 @@ fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<
             );
         }
     }
-    // What `--budget-usd` covers, in the budget ledger: every climb with this run ledger. An edited
-    // plan has other run ids, and no new budget. The budget ledger moves with this directory, so
-    // the path is the plan's own, without its `./`.
-    let ledger_path = plan.ledger.components();
-    let ledger_path = ledger_path.filter(|c| matches!(c, Component::Normal(_)));
-    let scope = ledger::content_id("climb", &ledger_path.collect::<PathBuf>());
     let started = Instant::now();
     let mut previous: Vec<String> = Vec::new();
     for stage in &plan.stages {
@@ -1091,14 +1106,12 @@ fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<
                             cand.id
                         )));
                     }
-                    // The budget ledger has what the rented machines cost, also those of a climb that
-                    // was killed. What this host trained is only here.
-                    let mut here = records.clone();
-                    here.retain(|r| r.config["jobs"].is_null());
+                    // The provider adds what the budget ledger has.
+                    let here = spent_here(&records);
                     let limits = DispatchOpts {
                         max_hours: opts.max_hours.map(|h| h - elapsed),
-                        budget_usd: opts.budget_usd.map(|usd| (usd - spent(&here)).max(0.0)),
-                        budget_scope: scope.clone(),
+                        budget_usd: opts.budget_usd.map(|usd| (usd - here).max(0.0)),
+                        budget_scope: budget_scope(plan),
                         ..remote.dispatch.clone()
                     };
                     rented = Some(remote.train(b, opts, stage, &runs, &limits, failed)?);
@@ -1109,7 +1122,7 @@ fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<
                     // Its record, or what was printed about it, says why.
                     continue;
                 }
-            } else if let Some(why) = stop_reason(b, opts, cand, &records, done, started) {
+            } else if let Some(why) = stop_reason(b, opts, run, &records, done, started)? {
                 return Ok(ClimbOutcome::Stopped(why));
             }
             println!("\n==> {}: {}", stage.name, cand.id);
@@ -1118,12 +1131,28 @@ fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<
                     "ℹ️  Its training was interrupted before. Without --resume it starts again from the first step."
                 );
             }
-            // The part of them that earlier attempts were billed for. A climb that was killed left no
-            // record of its last attempt.
-            let held = done.min(earlier_attempts(&records, run_id).map(wall_secs).sum());
+            // The part of them that earlier attempts on this host were billed for. A climb that was
+            // killed left no record of its last attempt.
+            let here = earlier_attempts(&records, run_id).filter(|r| r.config["jobs"].is_null());
+            let held = done.min(here.map(wall_secs).sum());
             let attempt = Instant::now();
-            let (trained, paid) = model.map(|m| (m.outcome, m.paid)).unzip();
-            let paid = paid.flatten();
+            let (trained, paid) = match model {
+                Some(m) => (Some(m.outcome), m.paid),
+                // A climb that rented machines was killed before it could score this model.
+                None if opts.resume && finished(plan, run_id).is_some() => {
+                    let budget = BudgetLedger::new(BUDGET_LEDGER_FILE);
+                    (None, paid_for_model(plan, &budget, RENTED_FROM, run_id)?)
+                }
+                // This host trains it now, so its model is not that of the last launch.
+                None => {
+                    let launch = run_dir(plan, run_id).join(LAUNCHED_FILE);
+                    if launch.exists() {
+                        std::fs::remove_file(&launch)
+                            .with_context(|| format!("Cannot delete {}", launch.display()))?;
+                    }
+                    (None, None)
+                }
+            };
             let mut rec = match run_candidate(b, opts, run, &stage.name, trained) {
                 Ok(ControlFlow::Continue(mut rec)) => {
                     let usd = paid.as_ref().map(|p| p.usd);
@@ -1312,45 +1341,55 @@ fn varied(parent: &Candidate, stage: &Stage) -> Vec<Candidate> {
     out
 }
 
-/// Why `cand` must not start: its estimated training cost would take the spend past
+/// Why `run` must not start: its estimated training cost would take the spend past
 /// `--budget-usd`, or its estimated time would run past `--max-hours`. `held` are the seconds in
-/// the checkpoint `cand` resumes from.
+/// the checkpoint that it resumes from.
 fn stop_reason(
     b: &Bench,
     opts: &RunOptions,
-    cand: &Candidate,
+    run: &Due,
     records: &[LedgerRecord],
     held: f64,
     started: Instant,
-) -> Option<String> {
-    let est_secs = cand.finetune.as_ref().map_or(0.0, |m| {
+) -> Result<Option<String>> {
+    // A model that is there only needs its score.
+    let is_trained = opts.resume && finished(&b.plan, &run.run_id).is_some();
+    let to_train = run.cand.finetune.as_ref().filter(|_| !is_trained);
+    let est_secs = to_train.map_or(0.0, |m| {
         let whole = estimate_secs(m, records, opts.smoke_test);
         // What the checkpoint holds is already spent. Past the estimate, nothing says how much
         // is left, so a whole one stands for it.
         if held < whole { whole - held } else { whole }
     });
     if let Some(budget) = opts.budget_usd {
-        let spent = spent(records);
+        // The budget ledger also has the machines of a climb that was killed before it could write a
+        // record. A read makes its lock file, so a climb that never rented one does not look.
+        let rented = match Path::new(BUDGET_LEDGER_FILE).exists() {
+            true => BudgetLedger::new(BUDGET_LEDGER_FILE).committed_usd(&budget_scope(&b.plan))?,
+            false => 0.0,
+        };
+        let spent = spent(records).max(spent_here(records) + rented);
         let est = ledger::training_cost_usd(est_secs, &b.plan.rates);
         if spent + est > budget {
-            return Some(format!(
-                "Stopped before {}: ${spent:.4} spent + ${est:.4} estimated would pass --budget-usd {budget}.",
-                cand.id
-            ));
+            let or_reserved = if rented > 0.0 { " or reserved" } else { "" };
+            return Ok(Some(format!(
+                "Stopped before {}: ${spent:.4} spent{or_reserved} + ${est:.4} estimated would pass --budget-usd {budget}.",
+                run.cand.id
+            )));
         }
     }
     if let Some(hours) = opts.max_hours {
         let elapsed = started.elapsed().as_secs_f64();
         if elapsed + est_secs > hours * 3600.0 {
-            return Some(format!(
+            return Ok(Some(format!(
                 "Stopped before {}: {:.2} h elapsed + {:.2} h estimated would pass --max-hours {hours}.",
-                cand.id,
+                run.cand.id,
                 elapsed / 3600.0,
                 est_secs / 3600.0
-            ));
+            )));
         }
     }
-    None
+    Ok(None)
 }
 
 /// What the fine-tunes of every climb with this ledger cost, with the GPU time of their failed and
@@ -1360,6 +1399,13 @@ fn spent(records: &[LedgerRecord]) -> f64 {
         .filter(|r| r.kind.starts_with("climb") || r.config["stage"].is_string())
         .filter_map(|r| r.training.as_ref())
         .fold(0.0, |total, t| total + t.estimated_train_cost_usd)
+}
+
+/// The part of [`spent`] that this host trained. The budget ledger has the rest.
+fn spent_here(records: &[LedgerRecord]) -> f64 {
+    let mut here = records.to_vec();
+    here.retain(|r| r.config["jobs"].is_null());
+    spent(&here)
 }
 
 /// Seconds a fine-tune will train: the longest fine-tune like it in the ledger (same checkpoint,

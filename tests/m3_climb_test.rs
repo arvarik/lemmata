@@ -480,6 +480,23 @@ fn new_weights_at_an_eval_path_are_scored_again() {
     let test = "splits/test.jsonl";
     let finalize = ["climb", "finalize", "--test", test, "--run", &old];
     refused(&run(&dir, &finalize), &["changed since"]);
+
+    // So are other weights of the members of an ensemble file.
+    let fit = "ensemble --fit-weights splits/cal.jsonl -c english,multilingual -s schema.json \
+               --export-ensemble both.json --no-ledger";
+    ok(&run(&dir, &fit.split_whitespace().collect::<Vec<_>>()));
+    let stages = json!([{"name": "b", "candidates": [eval("both", "both.json")]}]);
+    plan(&dir, json!({"ledger": "runs/both.jsonl"}), stages);
+    let runs = |weights: [f64; 2]| {
+        let mut both: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("both.json")).unwrap()).unwrap();
+        both["weights"] = json!(weights);
+        std::fs::write(dir.join("both.json"), both.to_string()).unwrap();
+        ok(&run(&dir, &["climb", "run", "--resume"]));
+        lines(&dir.join("runs/both.jsonl")).len()
+    };
+    assert_eq!([runs([0.9, 0.1]), runs([0.9, 0.1])], [1, 1]);
+    assert_eq!([runs([0.1, 0.9]), runs([0.1, 0.9])], [2, 2]);
 }
 
 /// New weights of a stock checkpoint make other models of it and of its fine-tunes. The record of a
@@ -552,6 +569,7 @@ fn a_stock_model_is_asked_for_sets_when_the_gold_labels_are_sets() {
         (2, [28, 28]),
         (14, [16, 16]),
         (15, [15, 15]),
+        (16, [14, 16]),
         (28, [2, 28]),
     ];
     for (single, right) in cases {
@@ -586,10 +604,13 @@ fn a_stock_model_is_asked_for_sets_when_the_gold_labels_are_sets() {
         let is_right = |accuracy: &Value, right: i32| {
             (accuracy.as_f64().unwrap() - f64::from(right) / 30.0).abs() < 1e-4
         };
-        let runs = ledger(&dir);
-        for (r, right) in runs.iter().zip(right) {
+        let scored = |ledger: &str, line: usize, right: i32| {
+            let r: Value = serde_json::from_str(&lines(&dir.join(ledger))[line]).unwrap();
             assert!(is_right(&r["metrics"]["accuracy"], right), "{r}");
-        }
+        };
+        scored("runs/ledger.jsonl", 0, right[0]);
+        scored("runs/ledger.jsonl", 1, right[1]);
+        let runs = ledger(&dir);
         let [run_id, stock] = [id(&runs[0]), id(&runs[1])];
         let diff = ["climb", "diff", stock, run_id, "--format", "json"];
         let test = "climb finalize --force --test splits/test.jsonl --format json";
@@ -618,6 +639,10 @@ fn a_stock_model_is_asked_for_sets_when_the_gold_labels_are_sets() {
         if !sets {
             // An answer of one label has a micro-F1 only on the rows of sets. So a plan that uses it
             // asks for sets, and scores the stock model again. The first run keeps its form.
+            let bound = json!({"constraints": ["micro_f1>=0.1"], "ledger": "runs/bound.jsonl"});
+            plan(&dir, bound, stages.clone());
+            ok(&run(&dir, &["climb", "run"]));
+            scored("runs/bound.jsonl", 1, right[0]);
             plan(&dir, json!({"objective": "micro_f1"}), stages);
             let out = ok(&run(&dir, &["climb", "run", "--resume"]));
             assert!(closing(&out).contains("statistically tied"), "{out}");
@@ -632,7 +657,7 @@ fn a_stock_model_is_asked_for_sets_when_the_gold_labels_are_sets() {
             is_as_ranked(&finalize, "/primary/accuracy");
         }
 
-        // An ensemble file cannot ask a model for sets.
+        // An ensemble file cannot ask a model for sets. A fine-tune for one label serves one.
         let one_label = trained_on(&dir, "one_label", "train");
         let candidates = [eval("stock", "eurobert"), eval("one", &one_label)];
         let stages = json!([{"name": "b", "candidates": candidates},
@@ -640,6 +665,7 @@ fn a_stock_model_is_asked_for_sets_when_the_gold_labels_are_sets() {
         plan(&dir, json!({"ledger": "runs/stock.jsonl"}), stages);
         let out = ok(&run(&dir, &["climb", "run"]));
         assert_eq!(out.contains("no ensemble to pool"), sets, "{out}");
+        scored("runs/stock.jsonl", 1, single);
 
         let init = "climb init --split-dir splits --schema schema.json --out new.json --candidate";
         let mut init: Vec<&str> = init.split(' ').collect();
@@ -786,7 +812,8 @@ fn a_run_that_answered_other_questions_is_not_ranked() {
     let stages = json!([{"name": "baselines", "candidates": [eval("en", "english")]}]);
     plan(&dir, json!({}), stages.clone());
     ok(&run(&dir, &["climb", "run"]));
-    let mut fewer = json!(lemmata::load_questions_from_file(&dir.join("schema.json")).unwrap());
+    let all = json!(lemmata::load_questions_from_file(&dir.join("schema.json")).unwrap());
+    let mut fewer = all.clone();
     fewer.as_object_mut().unwrap().remove("urgency");
     std::fs::write(dir.join("schema.json"), fewer.to_string()).unwrap();
     let out = ok(&run(&dir, &["climb", "run"]));
@@ -795,6 +822,17 @@ fn a_run_that_answered_other_questions_is_not_ranked() {
     assert_eq!(records.len(), 2);
     let ids = [id(&records[0]), id(&records[1])];
     refused(&run(&dir, &["climb", "diff", ids[0], ids[1]]), &["urgency"]);
+
+    // Nor does it count among the models that the held-out rows judged.
+    let stages = json!([{"name": "b", "candidates": [
+        eval("en", "english"), eval("mu", "multilingual")]}]);
+    let held_out = json!({"confirm_fraction": 0.5, "ledger": "runs/held_out.jsonl"});
+    plan(&dir, held_out, stages);
+    for questions in [all, fewer] {
+        std::fs::write(dir.join("schema.json"), questions.to_string()).unwrap();
+        let out = ok(&run(&dir, &["climb", "run"]));
+        assert!(closing(&out).contains("for 2 trials"), "{out}");
+    }
 }
 
 /// A run that an older lemmata scored without the plan's objective has no rank, and climb says so.
@@ -1650,8 +1688,13 @@ mod rented {
     /// A plan's paths are relative, so the test `name` runs again in a process of its own, in a
     /// working directory made for it. `true` is that process.
     fn in_own_directory(name: &str) -> bool {
+        printed(name).is_none()
+    }
+
+    /// The same, with what that process prints. `None` is that process.
+    fn printed(name: &str) -> Option<String> {
         if std::env::var_os("LEMMATA_TEST_CHILD").is_some() {
-            return true;
+            return None;
         }
         let dir = workdir(name);
         let out = Command::new(std::env::current_exe().unwrap())
@@ -1664,7 +1707,7 @@ mod rented {
             .output()
             .unwrap();
         assert!(ok(&out).contains("1 passed"), "{}", text(&out));
-        false
+        Some(text(&out))
     }
 
     /// What a job says at one poll: its state, the reason, and its events.
@@ -1681,6 +1724,8 @@ mod rented {
         launched: Vec<(String, Vec<String>)>,
         /// The most jobs that ran at the same time.
         most: usize,
+        /// Whether the account refuses to stop a machine.
+        cannot_stop: bool,
     }
 
     /// A machine costs 1 USD, and up to 4 before that is known.
@@ -1778,6 +1823,7 @@ mod rented {
             Ok(())
         }
         fn cancel(&self, h: &JobHandle) -> Result<()> {
+            anyhow::ensure!(!self.world.borrow().cannot_stop, "no permission");
             for (id, (_, end)) in &mut self.world.borrow_mut().jobs {
                 if *id == h.job_id {
                     end.get_or_insert((JobState::Interrupted, Some("stopped"), vec![]));
@@ -1918,6 +1964,7 @@ mod rented {
         world.borrow_mut().plays = BTreeMap::from([
             ("spot", ends(JobState::Interrupted, "spot")),
             ("warm", ends(JobState::Failed, "train_error")),
+            ("then_warm", ends(JobState::Failed, "train_error")),
         ]);
         // Spot takes the first machine, the second one trains the model, and the climb is killed
         // before it can write a record.
@@ -1928,14 +1975,88 @@ mod rented {
         assert_eq!(world.borrow().launched.len(), 2, "nothing trains twice");
         assert_eq!(spent(), (2.0, 2.0));
 
-        // The training fails on a machine that stays up, and the next climb trains it again.
+        // The training fails on a machine that stays on for some minutes, and the next climb trains
+        // it again. The budget holds the most that a machine can cost until it is off, and the
+        // record has what the job cost.
         plan(dir, json!({}), one("warm"));
         let warm = || climb(&world, |o, d, _| (o.resume, d.keep_warm) = (true, true));
         assert!(warm().is_err());
-        assert_eq!(spent(), (6.0, 6.0));
+        assert_eq!(spent(), (2.0 + 4.0, 2.0 + 1.0));
         warm().unwrap();
         assert_eq!(world.borrow().launched.len(), 4);
-        assert_eq!(spent(), (10.0, 10.0));
+        assert_eq!(spent(), (2.0 + 8.0, 2.0 + 2.0));
+
+        // Only the second machine stays on.
+        plan(dir, json!({}), one("then_warm"));
+        assert!(climb(&world, |_, _, _| ()).is_err());
+        warm().unwrap();
+        assert_eq!(spent(), (10.0 + 1.0 + 4.0, 4.0 + 1.0 + 1.0));
+    }
+
+    /// This host scores a model that a rented machine trained, for a climb that was killed before it
+    /// could. The model keeps its price, and a budget on this host counts it.
+    #[test]
+    fn a_rented_model_keeps_its_price_on_this_host() {
+        if !in_own_directory("a_rented_model_keeps_its_price_on_this_host") {
+            return;
+        }
+        let (dir, world) = (Path::new("."), Rc::new(RefCell::new(World::default())));
+        fake_uv(dir);
+        plan(dir, json!({}), one("a"));
+        climb(&world, |_, _, _| ()).unwrap();
+        std::fs::remove_file("runs/ledger.jsonl").unwrap();
+        let here = |budget_usd| {
+            climb::run(&RunOptions {
+                resume: true,
+                budget_usd: Some(budget_usd),
+                ..options()
+            })
+        };
+        let ClimbOutcome::Stopped(why) = here(0.9).unwrap() else {
+            panic!("the machine cost 1 USD")
+        };
+        assert!(why.contains("$1.0000 spent or reserved"), "{why}");
+        assert!(ledger(dir).is_empty());
+        assert!(matches!(here(1.5).unwrap(), ClimbOutcome::Done));
+        let scored = &of_kind(dir, "finetune")[0];
+        assert_eq!((usd(scored), spent()), (1.0, (1.0, 1.0)));
+        assert_eq!(scored["config"]["jobs"], json!(["job-0"]));
+        // Its record and the budget ledger both have the machine, which counts once.
+        let both = json!([{"name": "b", "candidates": [eurobert("a"), eurobert("b")]}]);
+        plan(dir, json!({}), both);
+        assert!(matches!(here(1.5).unwrap(), ClimbOutcome::Done));
+    }
+
+    /// The training fails on a rented machine, and then this host trains the run, for a climb that is
+    /// killed before the score. Both are billed.
+    #[test]
+    fn a_model_of_this_host_is_billed_beside_the_machines_that_failed() {
+        if !in_own_directory("a_model_of_this_host_is_billed_beside_the_machines_that_failed") {
+            return;
+        }
+        let (dir, world) = (Path::new("."), Rc::new(RefCell::new(World::default())));
+        fake_uv(dir);
+        std::fs::write("bin/wall", "7200").unwrap();
+        plan(dir, json!({}), one("a"));
+        let fails = [vec![(JobState::Failed, Some("train_error"), vec![])]];
+        world.borrow_mut().plays = BTreeMap::from([("a", fails.into())]);
+        assert!(climb(&world, |_, _, _| ()).is_err());
+        let here = |budget_usd| {
+            climb::run(&RunOptions {
+                resume: true,
+                budget_usd,
+                gpu_hourly_usd: Some(1.0),
+                ..options()
+            })
+        };
+        here(None).unwrap();
+        // As a climb leaves it that is killed before the score.
+        let failed = format!("{}\n", ledger(dir)[0]);
+        std::fs::write("runs/ledger.jsonl", failed).unwrap();
+        here(None).unwrap();
+        let scored = &of_kind(dir, "finetune")[0];
+        assert_eq!((usd(scored), spent()), (2.0, (1.0, 1.0 + 2.0)));
+        assert!(scored["config"]["jobs"].is_null(), "{scored}");
     }
 
     /// An edit of the plan makes new runs, and no new budget.
@@ -1994,9 +2115,28 @@ mod rented {
             let e = here(resume).err().unwrap().to_string();
             assert!(e.contains("provider aws kill job-0"), "{e}");
         }
-        assert!(ledger(dir).is_empty() && !Path::new("bin/calls").exists());
-        // It was stopped by hand.
+        // It may be any job.
+        std::fs::write(&file, "{\"job_id\": ").unwrap();
+        let e = here(true).err().unwrap().to_string();
+        assert!(e.contains("cannot be read"), "{e}");
+        // A climb that was killed during the launch left only its reservation.
         std::fs::remove_file(&file).unwrap();
+        let launched_at = |secs: u64| {
+            let budget = "runs/.budget_reservations.json";
+            let mut all: Value = serde_json::from_slice(&std::fs::read(budget).unwrap()).unwrap();
+            let launch = &mut all["reservations"][0];
+            launch["state"] = json!("launching");
+            launch["created_at"] = json!(secs);
+            std::fs::write(budget, all.to_string()).unwrap();
+        };
+        launched_at(UNIX_EPOCH.elapsed().unwrap().as_secs());
+        let e = here(true).err().unwrap().to_string();
+        assert!(e.contains("provider aws kill job-0"), "{e}");
+        assert!(ledger(dir).is_empty() && !Path::new("bin/calls").exists());
+        launched_at(0);
+        // Its time limit is over, so the machine is off.
+        job["launched_at"] = json!(0);
+        std::fs::write(&file, job.to_string()).unwrap();
         here(true).unwrap();
         assert_eq!(lines(Path::new("bin/calls")).len(), 1);
     }
@@ -2008,13 +2148,8 @@ mod rented {
         ]
     }
 
-    /// A trial that falls behind ends early. Its cost counts, and so does its look at val.
-    #[test]
-    fn a_trial_that_falls_behind_is_given_up() {
-        if !in_own_directory("a_trial_that_falls_behind_is_given_up") {
-            return;
-        }
-        let (dir, world) = (Path::new("."), Rc::new(RefCell::new(World::default())));
+    /// Plays the trials `good` and `bad`, and returns the rule that gives `bad` up.
+    fn falls_behind(dir: &Path, world: &Rc<RefCell<World>>) -> Option<Prune> {
         let running = |events| (JobState::Running, None, events);
         world.borrow_mut().plays = BTreeMap::from([
             (
@@ -2038,18 +2173,46 @@ mod rented {
                 .into(),
             ),
         ]);
+        let candidates = [eurobert("good"), eurobert("bad")];
         plan(
             dir,
             json!({}),
-            json!([{"name": "b", "candidates": [eurobert("good"), eurobert("bad")]}]),
+            json!([{"name": "b", "candidates": candidates}]),
         );
-        let rule = |p: &mut Option<Prune>| {
-            *p = Some(Prune {
-                after_epoch: 1.0,
-                margin: 0.1,
-            })
-        };
-        climb(&world, |_, _, p| rule(p)).unwrap();
+        Some(Prune {
+            after_epoch: 1.0,
+            margin: 0.1,
+        })
+    }
+
+    /// A machine that climb cannot stop costs money, so climb says so, also for a trial that it gave
+    /// up and for one that completed.
+    #[test]
+    fn a_machine_that_cannot_be_stopped_is_named() {
+        if let Some(out) = printed("a_machine_that_cannot_be_stopped_is_named") {
+            let named = out
+                .lines()
+                .filter(|l| l.contains("Its instance may still run"));
+            let of = |id: &str| named.clone().any(|l| l.contains(&format!("{id}: ")));
+            assert!(of("good") && of("bad"), "{out}");
+            return;
+        }
+        let (dir, world) = (Path::new("."), Rc::new(RefCell::new(World::default())));
+        world.borrow_mut().cannot_stop = true;
+        let rule = falls_behind(dir, &world);
+        climb(&world, |_, _, p| *p = rule).unwrap();
+    }
+
+    /// A trial that falls behind ends early. Its cost counts, and so does its look at val.
+    #[test]
+    fn a_trial_that_falls_behind_is_given_up() {
+        if !in_own_directory("a_trial_that_falls_behind_is_given_up") {
+            return;
+        }
+        let (dir, world) = (Path::new("."), Rc::new(RefCell::new(World::default())));
+        let rule = falls_behind(dir, &world);
+        let running = |events| (JobState::Running, None, events);
+        climb(&world, |_, _, p| *p = rule).unwrap();
         let pruned = &of_kind(dir, "climb_pruned")[0];
         let why = pruned["config"]["pruned"].as_str().unwrap();
         assert!(why.contains("70.0%") && why.contains("90.0%"), "{why}");
@@ -2060,10 +2223,9 @@ mod rented {
         assert_eq!(spent(), (2.0, 2.0));
 
         // It stays given up, until a climb without the rule trains it to the end.
-        let resume = |o: &mut RunOptions| o.resume = true;
-        climb(&world, |o, _, p| (resume(o), rule(p)).0).unwrap();
+        climb(&world, |o, _, p| (o.resume, *p) = (true, rule)).unwrap();
         assert_eq!(world.borrow().launched.len(), 2);
-        climb(&world, |o, _, _| resume(o)).unwrap();
+        climb(&world, |o, _, _| o.resume = true).unwrap();
         let from = vec!["job-1".to_string()];
         assert_eq!(world.borrow().launched[2], ("bad".into(), from));
         assert_eq!(of_kind(dir, "finetune").len(), 2);
@@ -2088,13 +2250,13 @@ mod rented {
         let mut seeds = one("s");
         seeds[0]["seeds"] = json!([1, 2]);
         plan(dir, json!({}), seeds);
-        climb(&world, |_, _, p| rule(p)).unwrap();
+        climb(&world, |_, _, p| *p = rule).unwrap();
         assert_eq!(of_kind(dir, "finetune").len(), 4);
         assert_eq!(of_kind(dir, "climb_pruned").len(), 1, "the one from before");
 
         // The training does not measure this objective.
         plan(dir, json!({"objective": "aurc"}), json!([]));
-        let e = climb(&world, |_, _, p| rule(p)).err().unwrap();
+        let e = climb(&world, |_, _, p| *p = rule).err().unwrap();
         assert!(e.to_string().contains("objective is aurc"), "{e}");
     }
 

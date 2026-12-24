@@ -791,6 +791,27 @@ fn a_test_split_never_gets_near_a_trainer() {
     }
 }
 
+/// A run of another trainer has no heads for these questions, so `classify` could not use it.
+#[test]
+fn no_external_trainer_takes_a_span_question() {
+    let dir = run_directory("span", tdecision_config(), 9_000_000_000);
+    let schema = json!({"who": {"type": "span", "instructions": "Who?", "unit": "token",
+                                "labels": ["person"]}});
+    write(&dir.join("schema.json"), schema.to_string());
+    for (split, text) in [("train", "Ask Ann"), ("val", "Ask Bob")] {
+        let span = json!({"start": 4, "end": 7, "label": "person"});
+        let row = json!({"text": text, "ground_truth": {"who": [span]}});
+        write(&dir.join(format!("splits/{split}.jsonl")), row.to_string());
+    }
+    for ext in [ExternalOptions::default(), with_command("true")] {
+        let error = refusal(&options(&dir, TDECISION), &ext);
+        assert!(
+            error.contains("'who'") && error.contains("the type span"),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn a_models_own_code_runs_only_after_an_opt_in() {
     let mut config = tdecision_config();
@@ -1021,8 +1042,13 @@ fn a_run_with_axolotl_ends_as_a_verified_artifact() {
     let events = json_lines(&dir.join("run/artifacts/events.jsonl"));
     assert!(events.last().unwrap()["gpu_name"].is_null(), "{events:?}");
 
+    // The project of another person can come with the folder where the script puts what it runs.
+    let base = dir.join("run/external/base_model");
+    std::fs::create_dir_all(&base).unwrap();
+    write(&base.join("config.json"), "{}");
     let (ok, text) = run(&dir, &[]);
     assert!(ok, "{text}");
+    assert!(base.is_symlink(), "it trained on the planted base: {text}");
     assert!(text.contains("weights_verified: true"), "{text}");
     assert!(
         text.contains("⚠️  Axolotl trains with plain cross-entropy"),
@@ -1052,8 +1078,10 @@ fn a_run_with_axolotl_ends_as_a_verified_artifact() {
     let env = read(&dir.join("env"));
     assert!(!env.contains("hf_1") && !env.contains("aws_1"), "{env}");
     assert!(env.contains("HF_HUB_OFFLINE=1"), "{env}");
-    // It imports nothing from the bundle, which can come from the project of another person.
+    // It imports nothing from the bundle, which can come from the project of another person, and it
+    // loads no .env from there.
     assert!(env.contains("PYTHONSAFEPATH=1\n"), "{env}");
+    assert!(env.contains("PYTHON_DOTENV_DISABLED=1\n"), "{env}");
 
     // The best checkpoint is the result, and not the last step.
     let artifacts = dir.join("run/artifacts");
@@ -1219,6 +1247,8 @@ echo '{"method": "lora"}' > $out/step_00000001/stage.json
         "{calls}"
     );
     assert!(read(&dir.join("env")).contains("PYTHONSAFEPATH=1\n"));
+    // `uv` looks for a workspace in the folders above the trainer's code. The nearest file counts.
+    assert_eq!(read(&host.join("external/pyproject.toml")), "");
 
     std::fs::remove_dir(dir.join("run/artifacts")).unwrap();
     std::fs::rename(host.join("artifacts"), dir.join("run/artifacts")).unwrap();

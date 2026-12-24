@@ -480,7 +480,8 @@ if sys.argv[1] == "parent":
     sys.exit(subprocess.call([sys.executable, __file__, "worker"]))
 signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
 print(os.getpid(), flush=True)
-time.sleep(60)
+for _ in range(600):  # Python can miss a signal just before a sleep, and then sees it after the sleep
+    time.sleep(0.1)
 """
 
 

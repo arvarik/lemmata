@@ -4,6 +4,7 @@ use anyhow::{Result, bail};
 
 use lemmata::cli::{EvalArgs, ReportFormat};
 use lemmata::engine::eval::Metrics;
+use lemmata::engine::primitives::Schema;
 use lemmata::engine::{
     Baseline, EvalEngine, EvalOptions, EvalReport, GateReport, Gates, LayaClassifier, SliceBy,
     StatsEngine, SystemStatsReport, check_gates, write_predictions,
@@ -35,6 +36,9 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
     keep_inputs(&outputs, &inputs)?;
     // `--save-baseline` can replace the file of `--baseline`, but the other outputs cannot.
     keep_inputs(&outputs[..3], &[("--baseline", args.baseline.as_deref())])?;
+    if let Some(schema) = Schema::open(args.schema.as_deref())? {
+        return super::primitives::eval(&args, &schema);
+    }
     let slice_by = args.slice_by.as_deref().map(str::parse::<SliceBy>);
     let slice_by = slice_by.transpose().map_err(anyhow::Error::msg)?;
     let baseline = args.baseline.as_deref().map(Baseline::read).transpose()?;

@@ -18,6 +18,7 @@ pub mod metrics;
 pub mod model_calibration;
 pub mod ood;
 pub mod paired_eval;
+pub mod primitives;
 pub mod probe;
 pub mod slicing;
 pub mod stats;

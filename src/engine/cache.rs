@@ -16,7 +16,7 @@ use crate::datasource::DataItem;
 use crate::engine::attest::to_hex;
 use crate::engine::classifier::LayaClassifier;
 use crate::model::remote::RemoteSpec;
-use crate::model::{Checkpoint, DecisionResult, Question};
+use crate::model::{Checkpoint, DecisionResult};
 
 /// Lookups and insertions in one run.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -463,7 +463,7 @@ fn files_in(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// A SHA-256 over the full question schema, stable across runs and Rust versions.
-pub fn compute_schema_hash(questions: &BTreeMap<String, Question>) -> String {
+pub fn compute_schema_hash<Q: Serialize>(questions: &BTreeMap<String, Q>) -> String {
     to_hex(&Sha256::digest(
         serde_json::to_vec(questions).unwrap_or_default(),
     ))

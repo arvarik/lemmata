@@ -330,6 +330,9 @@ pub fn prepare_external(opts: &PrepareOptions, ext: &ExternalOptions) -> Result<
         total_steps: None,
         logging_steps: None,
     };
+    let questions = crate::load_questions_from_file(&bundle.join("schema.json")).context(
+        "Only train.py trains rank, span, and extract questions, and this base has another trainer",
+    )?;
     if trainer == Trainer::Custom {
         // These are defaults of `base_spec`'s family, and your command has its own.
         manifest.method["target_modules"] = json!([]);
@@ -338,7 +341,6 @@ pub fn prepare_external(opts: &PrepareOptions, ext: &ExternalOptions) -> Result<
         manifest.hyperparameters["lr_head"] = json!(opts.lr_head);
     } else {
         std::fs::create_dir_all(&rows_dir)?;
-        let questions = crate::load_questions_from_file(&bundle.join("schema.json"))?;
         let tokenizer = load_tokenizer(&base_dir.join("tokenizer.json"))?;
         let tdecision = match trainer {
             Trainer::Axolotl => Some(TDecision::load(
@@ -1266,6 +1268,13 @@ command -v uv >/dev/null ||
 
 # The base at its pinned commit. Its Python files come only with --trust-remote-code.
 say "downloading $repo at $revision"
+# Another person's project can come with this folder, and what is in it would run. An earlier start
+# made it too, and nothing in it is needed again: uv and Hugging Face keep the downloads.
+if [ -e "$run/external" ] || [ -L "$run/external" ]; then
+    old=$run/external.$(date +%s)
+    mv "$run/external" "$old"
+    say "moved the old $run/external to $old. Nothing uses it there, so you can delete it."
+fi
 mkdir -p "$run/external" "$run/checkpoints"
 set -- --include '*.safetensors' --include '*.json' --include '*.jinja' --include '*.txt' \
     --include '*.model'
@@ -1302,8 +1311,9 @@ axolotl)
         "axolotl==$version" torch==2.13.0 torchvision==0.28.0
     export PATH="$VIRTUAL_ENV/bin:$PATH" AXOLOTL_DO_NOT_TRACK=1 DO_NOT_TRACK=1
     # It starts `python -m`, which imports from the current folder first. That is this bundle, and
-    # a json.py in it can come from the project of another person.
-    export PYTHONSAFEPATH=1
+    # a json.py in it can come from the project of another person. So can a .env in a folder above
+    # the environment, which Axolotl loads: with your keys, or with a PYTHONPATH.
+    export PYTHONSAFEPATH=1 PYTHON_DOTENV_DISABLED=1
     axolotl train external/config.yaml --launcher torchrun -- --standalone --nproc_per_node="$gpus"
     # Its own export holds the last step. The checkpoint that stays has the lowest loss on val.
     set -- "$out"/checkpoint-*
@@ -1317,6 +1327,8 @@ print(json.dumps(state))' "$out/trainer_state.json" >"$run/artifacts/trainer_sta
 nemo_automodel)
     say "installing NVIDIA NeMo AutoModel at $version"
     code=$run/external/automodel
+    # The nearest one counts, so no pyproject.toml above takes this project into its uv workspace.
+    : >"$run/external/pyproject.toml"
     git init -q "$code"
     git -C "$code" fetch -q --depth 1 https://github.com/NVIDIA-NeMo/Automodel "$version"
     git -C "$code" checkout -q --detach "$version"

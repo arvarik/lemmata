@@ -4,9 +4,10 @@ use anyhow::{Result, bail};
 
 use lemmata::cli::{DatasetArgs, DatasetCommands};
 use lemmata::datasource::trajectory::item_transform;
+use lemmata::engine::primitives::Schema;
 use lemmata::engine::{
     DatasetImporter, DatasetSplitter, DatasetVerifier, DatasetVerifyConfig, DedupAction,
-    ImportConfig, ImportSource, SplitConfig, SplitRatios, parse_key_val_pairs,
+    ImportConfig, ImportSource, SplitConfig, SplitRatios, compute_schema_hash, parse_key_val_pairs,
     parse_value_map_specs,
 };
 use lemmata::load_questions_from_file;
@@ -59,7 +60,7 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
             };
 
             let schema = match &imp.schema {
-                Some(p) => Some(load_questions_from_file(p)?),
+                Some(p) => Some(Schema::load(p)?.label_ids(true)),
                 None => None,
             };
             let cfg = ImportConfig {
@@ -97,7 +98,8 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
             Ok(())
         }
         DatasetCommands::Split(sp) => {
-            let questions = load_questions_from_file(&sp.schema)?;
+            let schema = Schema::load(&sp.schema)?;
+            let questions = schema.label_ids(true);
             let ratios = if sp.no_cal && sp.ratios.trim() == "0.70,0.10,0.10,0.10" {
                 SplitRatios::three_way_no_cal()
             } else {
@@ -119,7 +121,14 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
                 dedup_action,
                 strict: sp.strict,
             };
-            let manifest = DatasetSplitter::split_to_dir(&cfg, &sp.file, &questions, &sp.out_dir)?;
+            let mut manifest =
+                DatasetSplitter::split_to_dir(&cfg, &sp.file, &questions, &sp.out_dir)?;
+            if schema.first_primitive().is_some() {
+                // The splitter saw only the ids of these questions.
+                manifest.schema_digest = compute_schema_hash(&schema.entries);
+                let path = sp.out_dir.join("dataset_manifest.json");
+                std::fs::write(path, serde_json::to_string_pretty(&manifest)?)?;
+            }
             if sp.json {
                 println!("{}", serde_json::to_string_pretty(&manifest)?);
             } else {

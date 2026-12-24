@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use lemmata::engine::cache::compute_schema_hash;
 use lemmata::engine::dataset::sha256_hex;
+use lemmata::engine::primitives::Schema;
 use lemmata::engine::save_checkpoint_calibration_at;
 use lemmata::model::{Checkpoint, TRAINING_MANIFEST_VERSION};
 use serde_json::{Value, json};
@@ -411,7 +412,8 @@ fn write_all(dir: &Path, files: &BTreeMap<&'static str, Vec<u8>>) {
 /// The questions of the fine-tune. One option looks like a path.
 fn schema() -> Value {
     json!({"refund": {"type": "choice", "instructions": "Where to?",
-                      "criteria": {"/billing/refund": null, "a|b": "both"}}})
+                      "criteria": {"/billing/refund": null, "a|b": "both"}},
+           "tool": {"type": "rank", "instructions": "Which tool?", "candidates_field": "tools"}})
 }
 
 /// An adapter as train.py leaves it. PEFT writes the base's local path into two of its files.
@@ -420,12 +422,15 @@ fn fine_tune(dir: &Path) -> Vec<u8> {
     let weights = safetensors("base_model.model.x.lora_A.weight", &[75_000]);
     let calibration = json!({"checkpoint": LOCAL, "temperature": 1.5}).to_string();
     let base = Checkpoint::ModernBertNli;
+    let run_schema = dir.with_extension("schema.json");
+    write(&run_schema, schema().to_string());
     let manifest = json!({
         "manifest_version": TRAINING_MANIFEST_VERSION, "run_id": "ft_v1", "status": "completed",
         "base_model": {"checkpoint_slug": base.short_name(), "repo_id": base.repo_id(),
                        "hf_revision": COMMIT, "max_len": 256},
-        "schema": {"schema_sha256": compute_schema_hash(&serde_json::from_value(schema()).unwrap()),
-                   "questions": {"refund": {"type": "choice", "num_options": 2}}},
+        "schema": {"schema_sha256": compute_schema_hash(&Schema::load(&run_schema).unwrap().entries),
+                   "questions": {"refund": {"type": "choice", "num_options": 2},
+                                 "tool": {"type": "rank", "num_options": 1}}},
         "dataset_provenance": {"train": {"rows": 120}},
         "method": {"mode": "lora"},
         "hyperparameters": {"python": "/home/someone/venv/bin/python"},
@@ -595,6 +600,7 @@ fn a_push_creates_a_private_repo_and_sends_the_model_without_local_paths() {
             &format!("base_model: {base}\n"),
             "library_name: peft\n",
             "| refund | choice | /billing/refund; a\\|b: both |",
+            "| tool | rank | - |",
             "| accuracy | 0.5000 | 0.7500 |",
             "lemmata models download hf:org/new",
         ] {
@@ -911,7 +917,7 @@ fn inspect_shows_what_a_model_is_and_which_commands_take_it() {
         (&tune["run_id"], &tune["rank"]),
         (&json!("ft_v1"), &json!(4))
     );
-    assert_eq!(tune["questions"], json!(["refund"]));
+    assert_eq!(tune["questions"], json!(["refund", "tool"]));
     assert_eq!(works(&model), [true, false, true, true]);
 
     // lemmata does not know this one, so it shows what is in the files, and no guesses.

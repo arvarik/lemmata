@@ -7,6 +7,7 @@ use lemmata::cli::{
     SchemaArgs, SchemaCommands, SchemaInferArgs, SchemaOptimizeArgs, SchemaValidateArgs,
 };
 use lemmata::engine::hierarchical::is_taxonomy;
+use lemmata::engine::primitives::Schema;
 use lemmata::engine::{SchemaKnapsackOptimizer, SchemaSynthesizer};
 use lemmata::load_questions_from_file;
 use lemmata::teacher::{draft::write_questions, label::Teacher};
@@ -23,7 +24,7 @@ pub fn handle_schema(args: SchemaArgs) -> Result<()> {
 
 fn handle_schema_validate(val_args: SchemaValidateArgs) -> Result<()> {
     let checkpoint = parse_checkpoint(&val_args.checkpoint)?;
-    let questions = load_questions_from_file(&val_args.schema)?;
+    let schema = Schema::load(&val_args.schema)?;
     let head_budget = checkpoint.head_budget();
 
     println!(
@@ -36,7 +37,10 @@ fn handle_schema_validate(val_args: SchemaValidateArgs) -> Result<()> {
     let mut all_valid = true;
     let mut total_warnings = 0;
 
-    for (qid, q) in &questions {
+    for (qid, q) in &schema.heads {
+        println!("  ✅ Question '{qid}' (type: {}): valid", q.kind());
+    }
+    for (qid, q) in &schema.questions {
         match q.validate(qid, head_budget) {
             Ok(warnings) => {
                 println!(

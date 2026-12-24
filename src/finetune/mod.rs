@@ -26,6 +26,7 @@ use crate::engine::metrics::{
     is_ground_truth_for, parse_noul_ground_truth, parse_score_ground_truth,
     resolve_ground_truth_for_question,
 };
+use crate::engine::primitives::{Schema, reader_question};
 use crate::engine::{TrainedInputsFilter, cache_dir, compute_schema_hash, sha256_hex};
 use crate::model::adapter::{
     SplitProvenance, allow_base_mismatch, refuse_stale_artifact, trained_inputs_filter,
@@ -865,7 +866,7 @@ pub struct TrainingSetup {
     /// Trains direct-classifier heads.
     direct: bool,
     defaults: ParadigmPeftDefaults,
-    questions: BTreeMap<String, Question>,
+    schema: Schema,
     max_len: usize,
     head_budget: usize,
     class_weights: serde_json::Value,
@@ -910,13 +911,15 @@ pub fn check_training_setup(opts: &PrepareOptions) -> Result<TrainingSetup> {
         bail!("--batch-size and --grad-accum must be >= 1");
     }
 
-    let questions = crate::load_questions_from_file(&opts.schema_path)?;
-    if questions.is_empty() {
+    let schema = Schema::load(&opts.schema_path)?;
+    if schema.entries.is_empty() {
         bail!(
             "Schema {} contains no questions",
             opts.schema_path.display()
         );
     }
+    let weighted = opts.focal_gamma > 0.0 || opts.class_weights != "none";
+    let mut warnings = schema.check_training(direct, opts.rdrop_alpha, weighted)?;
 
     let position_limit = position_limit(&base_dir);
     let max_len = match opts.max_len {
@@ -971,7 +974,7 @@ pub fn check_training_setup(opts: &PrepareOptions) -> Result<TrainingSetup> {
             opts.grad_checkpointing
         );
     }
-    let class_weights = parse_class_weights(&opts.class_weights, &questions)?;
+    let class_weights = parse_class_weights(&opts.class_weights, &schema.questions)?;
     for (flag, v) in [
         ("--distill-alpha", opts.distill_alpha),
         ("--teacher-weight", opts.teacher_weight),
@@ -986,8 +989,7 @@ pub fn check_training_setup(opts: &PrepareOptions) -> Result<TrainingSetup> {
         bail!("--distill-temp must be > 0, not {}", opts.distill_temp);
     }
 
-    let mut warnings = Vec::new();
-    for (qid, q) in &questions {
+    for (qid, q) in &schema.questions {
         match q.validate(qid, head_budget) {
             Ok(w) => warnings.extend(w),
             Err(e) => bail!("Schema validation failed: {e}"),
@@ -999,7 +1001,7 @@ pub fn check_training_setup(opts: &PrepareOptions) -> Result<TrainingSetup> {
         base_dir,
         direct,
         defaults,
-        questions,
+        schema,
         max_len,
         head_budget,
         class_weights,
@@ -1051,12 +1053,13 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         base_dir,
         direct,
         defaults,
-        questions,
+        schema,
         max_len,
         head_budget,
         class_weights,
         mut warnings,
     } = check_training_setup(opts)?;
+    let questions = &schema.questions;
     // The commit that these files came from, and their folder in the repo, so that a GPU host
     // downloads the same ones.
     let (hf_revision, local_subdir) = pinned_source(&base_dir, &repo_id).unzip();
@@ -1145,8 +1148,9 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
     }
 
     let mut read = |path: &Path| -> Result<Vec<DataItem>> {
-        let mut items = read_split(path, &questions)?;
-        if let Some(left_out) = canonical_labels(&mut items, &questions, opts.multi_label) {
+        let mut items = read_split(path, &schema.label_ids(false))?;
+        schema.name_labels(&mut items);
+        if let Some(left_out) = canonical_labels(&mut items, questions, opts.multi_label) {
             warnings.push(format!("{}: {left_out}", path.display()));
         }
         Ok(items)
@@ -1161,7 +1165,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
     if val_items.is_empty() {
         bail!("Validation split {} is empty", val_src.display());
     }
-    check_teacher_fields(&train_items, &questions, opts.multi_label)?;
+    check_teacher_fields(&train_items, questions, opts.multi_label)?;
     refuse_teacher_rows(&val_src, &val_items)?;
     if let (Some(path), Some(items)) = (&cal_src, &cal_items) {
         refuse_teacher_rows(path, items)?;
@@ -1180,7 +1184,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
                         questions.len(),
                     )
                     .is_some_and(|label| is_ground_truth_for(q.qtype, label))
-                })
+                }) || schema.is_labeled(it)
             })
             .count()
     };
@@ -1222,10 +1226,11 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
     };
     let mut teacher = teacher_rows(&train_items);
     let transformed = item_transform().is_active();
-    let train_items = prepare_file_items(&train_src, train_items)?;
-    let val_items = prepare_file_items(&val_src, val_items)?;
+    let final_rows = |path, items| schema.training_rows(prepare_file_items(path, items)?);
+    let train_items = final_rows(&train_src, train_items)?;
+    let val_items = final_rows(&val_src, val_items)?;
     let cal_items = match &cal_src {
-        Some(path) => cal_items.map(|c| prepare_file_items(path, c)).transpose()?,
+        Some(path) => cal_items.map(|c| final_rows(path, c)).transpose()?,
         None => None,
     };
     if transformed {
@@ -1276,7 +1281,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
             }
             Ok(())
         };
-        let test_items = FileSource::new(ts).read_items_for(&questions)?;
+        let test_items = FileSource::new(ts).read_items_for(&schema.label_ids(false))?;
         refuse_teacher_rows(ts, &test_items)?;
         check(&test_items)?;
         if transformed {
@@ -1305,7 +1310,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
 
     let mut train_items = train_items;
     let depths = &opts.taxonomy_depth_weights;
-    crate::engine::hierarchical::weigh_labels(&mut train_items, &questions, depths)?;
+    crate::engine::hierarchical::weigh_labels(&mut train_items, questions, depths)?;
     let train_dst = data_dir.join("train.jsonl");
     write_canonical_jsonl(&train_items, &train_dst)?;
     splits_map.insert(
@@ -1351,18 +1356,19 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
 
     // Write canonical schema.json
     let schema_dst = bundle_dir.join("schema.json");
-    std::fs::write(&schema_dst, serde_json::to_string_pretty(&questions)?)?;
-    let schema_sha256 = compute_schema_hash(&questions);
+    std::fs::write(&schema_dst, serde_json::to_string_pretty(&schema.entries)?)?;
+    let schema_sha256 = compute_schema_hash(&schema.entries);
+    schema.write_heads(&bundle_dir)?;
 
-    let questions_summary: BTreeMap<String, serde_json::Value> = questions
+    let questions_summary: BTreeMap<String, serde_json::Value> = schema
+        .entries
         .iter()
         .map(|(qid, q)| {
-            let opts_rendered = q.render_options();
             (
                 qid.clone(),
                 serde_json::json!({
-                    "type": q.qtype,
-                    "num_options": opts_rendered.len(),
+                    "type": q.kind(),
+                    "num_options": q.outputs(),
                 }),
             )
         })
@@ -1739,10 +1745,9 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
 
     // Layer 3: Schema SHA-256 Check
     let schema_verified = if let Some(sp) = &opts.schema_path {
-        let questions = crate::load_questions_from_file(sp)?;
-        let cur_sha = compute_schema_hash(&questions);
+        let cur_sha = compute_schema_hash(&Schema::load(sp)?.entries);
         if !manifest.schema.schema_sha256.is_empty() && cur_sha != manifest.schema.schema_sha256 {
-            warnings.push(format!(
+            errors.push(format!(
                 "Schema digest ({}) differs from training schema digest ({})",
                 short_digest(&cur_sha, 12),
                 short_digest(&manifest.schema.schema_sha256, 12)
@@ -1780,9 +1785,10 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
         // train.py hashed the served text, so hash the test rows the same way. The ids of the
         // questions it was trained on tell their label columns from the inputs.
         let trained = &manifest.schema.questions;
+        let kind = |q: &serde_json::Value| q["type"].as_str().unwrap_or_default().to_string();
         let questions = trained
-            .keys()
-            .map(|id| (id.clone(), Question::new_choice("", vec![])));
+            .iter()
+            .map(|(id, q)| (id.clone(), reader_question(&kind(q))));
         let rows = FileSource::new(test_path).read_items_for(&questions.collect())?;
         let test_items = prepare_file_items(test_path, rows)?;
         let test_merkle = compute_state_merkle(&test_items);
@@ -1893,7 +1899,7 @@ pub fn guard_eval_against_training_leakage(
     spec: &ModelSpec,
     test_file: Option<&Path>,
     test_items: &[DataItem],
-    questions: &BTreeMap<String, Question>,
+    questions: &BTreeMap<String, impl Serialize>,
     allow_leakage: bool,
 ) -> Result<Option<ArtifactVerificationReport>> {
     let active_dir = spec.active_config_dir();
@@ -2547,7 +2553,8 @@ pub(crate) fn verify_run(prep: &PrepareOptions) -> Result<RunOutcome> {
         artifact_dir: artifacts.clone(),
         split_dir: prep.split_dir.clone(),
         test_file: prep.forbid_test_file.clone(),
-        schema_path: Some(prep.schema_path.clone()),
+        // The schema that was trained on. Yours can be another one by now.
+        schema_path: Some(prep.out_dir.join("bundle/schema.json")),
         base_dir: base.join("model.safetensors").exists().then_some(base),
     })?;
     print!("{}", format_verification_table(&report));

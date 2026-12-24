@@ -445,6 +445,11 @@ fn trajectory_of(state: &Value) -> Option<(Cow<'_, Map<String, Value>>, &'static
     are_turns(turns).then_some((obj, key))
 }
 
+/// Whether `--trajectory-format` changes the text of `state`.
+pub(crate) fn is_trajectory(state: &Value) -> bool {
+    trajectory_of(state).is_some()
+}
+
 /// Whether each element is a turn, and one of them is that of an agent.
 fn are_turns(list: &[Value]) -> bool {
     let has = |t: &Value, fields: &[&str]| {

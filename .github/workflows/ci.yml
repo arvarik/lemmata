@@ -65,6 +65,11 @@ jobs:
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@v2
 
+      # For the test that no file above a script decides what uv runs. It skips without uv.
+      - name: Install uv
+        if: runner.os == 'Linux'
+        uses: astral-sh/setup-uv@v10.4.2
+
       - name: Run unit & integration tests
         run: cargo test --workspace --all-targets --locked --config 'profile.dev.package."*".opt-level=0'
 

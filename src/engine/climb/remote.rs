@@ -3,14 +3,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
+use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 use super::{
-    Bench, ClimbOutcome, Due, RunOptions, Stage, earlier_attempts, estimate_secs, failed_step,
-    finished, record_spend, run_dir, training_args,
+    Bench, ClimbOutcome, ClimbPlan, Due, RunOptions, Stage, budget_scope, earlier_attempts,
+    estimate_secs, failed_step, finished, record_spend, run_dir, training_args,
 };
 use crate::cli::RemoteArgs;
 use crate::engine::ledger::{self, LedgerRecord, LedgerTraining, Metric};
@@ -18,7 +19,8 @@ use crate::finetune::{self, CudaBackend, RunOutcome};
 use crate::provider::spec::{RemoteRun, remote_run};
 use crate::provider::watch::{Watch, explain};
 use crate::provider::{
-    BudgetLedger, ComputeProvider, DispatchOpts, JobState, RunRequest, Stop, run_jobs,
+    BUDGET_LEDGER_FILE, BudgetLedger, ComputeProvider, DispatchOpts, JobOutcome, JobState,
+    LAUNCHED_FILE, RunRequest, Stop, run_jobs,
 };
 use crate::ui::progress::{Dashboard, Event, EventKind, EventTail};
 
@@ -81,6 +83,86 @@ impl Paid {
             estimated_train_cost_usd: self.usd,
         }
     }
+}
+
+/// What all launches of a run cost, by the budget ledger. It also has those of a climb that was
+/// killed before it could write a record. One whose machine still runs counts with the most that it
+/// can cost, unless its job reported its end in `now`: then --keep-warm leaves the machine on for
+/// some minutes, and the job's cost is known.
+fn paid(
+    plan: &ClimbPlan,
+    budget: &BudgetLedger,
+    provider: &'static str,
+    run_id: &str,
+    secs: f64,
+    now: Option<&JobOutcome>,
+) -> Result<Paid> {
+    let (name, scope) = (job_name(run_id), budget_scope(plan));
+    let now = now.filter(|end| end.state != JobState::Lost);
+    // The part of the jobs in `now` that no settled launch has.
+    let mut on = now.map_or(0.0, |end| end.cost_usd);
+    let (mut jobs, mut usd, mut is_on) = (Vec::new(), 0.0, false);
+    for l in budget.reservations()?.iter().filter(|l| l.scope == scope) {
+        let share = l.spent_usd.unwrap_or(l.reserved_usd) / l.job_ids.len() as f64;
+        for (_, id) in l.names.iter().zip(&l.job_ids).filter(|(n, _)| *n == name) {
+            match now.is_some_and(|end| end.job_ids.contains(id)) {
+                true if l.is_open() => is_on = true,
+                ended_now => {
+                    usd += share;
+                    on -= if ended_now { share } else { 0.0 };
+                }
+            }
+            jobs.push(id.clone());
+        }
+    }
+    if is_on {
+        usd += on.max(0.0);
+    }
+    Ok(Paid {
+        provider,
+        jobs,
+        usd,
+        secs,
+    })
+}
+
+/// The job of a launch of `run_id` that may still run, by the budget ledger. A climb that was killed
+/// during the launch left nothing else.
+pub(super) fn open_launch(plan: &ClimbPlan, run_id: &str) -> Result<Option<String>> {
+    // A read makes the lock file, so a climb that never rented a machine does not look.
+    if !Path::new(BUDGET_LEDGER_FILE).exists() {
+        return Ok(None);
+    }
+    let (name, scope) = (job_name(run_id), budget_scope(plan));
+    let all = BudgetLedger::new(BUDGET_LEDGER_FILE).reservations()?;
+    let open = all.iter().filter(|l| l.scope == scope && l.may_run());
+    let mut jobs = open.flat_map(|l| l.names.iter().zip(&l.job_ids));
+    Ok(jobs.find(|(n, _)| **n == name).map(|(_, id)| id.clone()))
+}
+
+/// What was paid for a model that is there. `None` when this host trained it: `run_jobs` keeps the
+/// last launch beside the artifacts, and a climb deletes that file when this host trains the run.
+pub(super) fn paid_for_model(
+    plan: &ClimbPlan,
+    budget: &BudgetLedger,
+    provider: &'static str,
+    run_id: &str,
+) -> Result<Option<Paid>> {
+    let last = run_dir(plan, run_id).join(LAUNCHED_FILE);
+    let Some(manifest) = finished(plan, run_id).filter(|_| last.exists()) else {
+        return Ok(None);
+    };
+    let secs = manifest["environment"]["wall_time_secs"].as_f64();
+    let paid = paid(
+        plan,
+        budget,
+        provider,
+        run_id,
+        secs.unwrap_or_default(),
+        None,
+    )?;
+    // A budget ledger that does not know the launch says nothing about its cost.
+    Ok(Some(paid).filter(|p| !p.jobs.is_empty()))
 }
 
 impl Remote {
@@ -205,56 +287,37 @@ impl Remote {
             watch.finish(&ends);
         }
 
-        // The budget ledger has every launch, also that of a climb which was killed before it could
-        // write a record. One whose machine still runs counts with the most that it can cost.
-        let launches = self.budget.reservations()?;
-        let paid = |run: &Due, secs: f64| {
-            let name = job_name(&run.run_id);
-            let (mut jobs, mut usd) = (Vec::new(), 0.0);
-            for l in launches.iter().filter(|l| l.scope == limits.budget_scope) {
-                let cost = l.spent_usd.unwrap_or(l.reserved_usd);
-                for (_, id) in l.names.iter().zip(&l.job_ids).filter(|(n, _)| **n == name) {
-                    jobs.push(id.clone());
-                    usd += cost / l.job_ids.len() as f64;
-                }
-            }
-            Paid {
-                provider: self.provider.name(),
-                jobs,
-                usd,
-                secs,
-            }
-        };
         let mut rented = Rented::default();
+        let (budget, provider) = (&self.budget, self.provider.name());
         for (run, outcome) in fetched {
-            // `run_jobs` keeps the last launch beside the artifacts. This host trained one without.
-            let last = run_dir(&b.plan, &run.run_id).join("remote_job.json");
-            let secs = finished(&b.plan, &run.run_id)
-                .and_then(|m| m["environment"]["wall_time_secs"].as_f64())
-                .unwrap_or_default();
-            let paid = last.exists().then(|| paid(run, secs));
+            let paid = paid_for_model(&b.plan, budget, provider, &run.run_id)?;
             let model = Model { outcome, paid };
             rented.models.insert(run.run_id.clone(), model);
         }
         for ((run, job), end) in jobs.iter().zip(&ends) {
-            let paid = paid(run, end.uptime_secs as f64);
+            let secs = end.uptime_secs as f64;
+            let paid = paid(&b.plan, budget, provider, &run.run_id, secs, Some(end))?;
             if end.state == JobState::Completed {
+                // The model is there, but its machine could not be stopped.
+                if let Some(why) = &end.error {
+                    eprintln!("⚠️  {}: {}", run.cand.id, why.trim());
+                }
                 let (outcome, paid) = (job.outcome(end), Some(paid));
                 let model = Model { outcome, paid };
                 rented.models.insert(run.run_id.clone(), model);
                 continue;
             }
             let id = &run.cand.id;
-            let why = end.error.as_deref().map_or("no reason is known", explain);
+            let ended = end.error.as_deref().map_or("no reason is known", explain);
             let mut config = json!({"stage": stage.name, "candidate": run.cand});
             let kind = match (given_up.get(&end.name), end.state) {
                 (Some(why), _) => {
-                    println!("✂️  {id}: given up. {why}");
+                    println!("✂️  {id}: given up. {why}. {ended}");
                     config["pruned"] = json!(why);
                     "climb_pruned"
                 }
                 (None, JobState::Interrupted | JobState::Refused) => {
-                    println!("⏸  {id}: {why}");
+                    println!("⏸  {id}: {ended}");
                     rented.stop.get_or_insert_with(|| match (over, end.state) {
                         (true, _) => ClimbOutcome::Stopped(format!(
                             "Stopped the machines of {}: --max-hours {} are over.",
@@ -262,7 +325,7 @@ impl Remote {
                             opts.max_hours.unwrap_or_default()
                         )),
                         (_, JobState::Refused) => {
-                            ClimbOutcome::Stopped(format!("Stopped before {id}. {why}"))
+                            ClimbOutcome::Stopped(format!("Stopped before {id}. {ended}"))
                         }
                         _ => ClimbOutcome::Interrupted {
                             checkpoints: "the provider's bucket".into(),

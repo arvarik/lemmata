@@ -49,6 +49,7 @@ os.environ["PYTHONSAFEPATH"] = "1"
 
 import argparse
 import atexit
+import bisect
 import contextlib
 import ctypes
 import hashlib
@@ -268,6 +269,8 @@ def render_options(q: dict[str, Any]) -> list[str]:
         f_str = pair[0] if pair[0] else "no, the statement does not hold"
         t_str = pair[1] if pair[1] else "yes, the statement holds"
         return [f"false: {f_str}", f"true: {t_str}"]
+    if qtype in PRIMITIVES:
+        return primitive_options(q)
     raise ValueError(f"Unsupported question type: {qtype}")
 
 
@@ -1082,6 +1085,116 @@ def fit_temperature_buckets(
 
 
 # ---------------------------------------------------------------------------
+# Rank and Span Heads (parity with `src/engine/primitives/`, and with `rank` and `tokens` in
+# `src/model/direct.rs`; an `extract` question is made of span, choice, and noul heads)
+# ---------------------------------------------------------------------------
+
+PRIMITIVES = ("rank", "span")
+
+
+def load_heads(bundle_dir: Path) -> dict[str, Any]:
+    """The question of each head to train. `finetune prepare` writes `heads.json` when a question of
+    the schema is a rank, span, or extract question. Else each question has one head."""
+    path = bundle_dir / "heads.json"
+    path = path if path.exists() else bundle_dir / "schema.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def primitive_options(q: dict[str, Any]) -> list[str]:
+    """What each output of a rank or span head is for, as `Primitive::head` names them."""
+    if q["type"] == "rank":
+        return ["relevance"]
+    if q["unit"] == "turn":
+        return list(q["labels"])
+    return ["O", *(f"{tag}-{label}" for label in q["labels"] for tag in "BI")]
+
+
+def byte_offsets(text: str, offsets: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Offsets in characters of `text` as offsets in its UTF-8 bytes, which labels and Rust use."""
+    if text.isascii():
+        return offsets
+    at = [0]
+    for c in text:
+        at.append(at[-1] + len(c.encode("utf-8")))
+    return [(at[start], at[end]) for start, end in offsets]
+
+
+def span_example(
+    q: dict[str, Any],
+    marks: list[dict[str, Any]],
+    turns: list[dict[str, Any]],
+    offsets: list[tuple[int, int]],
+    cuts: list[list[int]],
+) -> tuple[dict[str, Any], int]:
+    """What a span head reads and learns of one text, and how many marks it does not learn in full:
+    no window reads them, or the next mark takes a token of theirs. `offsets` are the bytes of the
+    text's tokens, and `cuts` the tokens in each window. A mark or a turn has the tokens that share
+    a byte with it. `places` has a (window, position, token) for each reading of a token, and
+    `members` a (token, turn) for each token of a turn."""
+    read = sorted({i for cut in cuts for i in cut})
+    nth = {i: n for n, i in enumerate(read)}
+    places = [(w, at, nth[i]) for w, cut in enumerate(cuts) for at, i in enumerate(cut, 1)]
+    starts, ends = [offsets[i][0] for i in read], [offsets[i][1] for i in read]
+    labels = q["labels"]
+
+    def inside(start: int, end: int) -> list[int]:
+        near = range(bisect.bisect_right(ends, start), bisect.bisect_left(starts, end))
+        return [n for n in near if starts[n] < ends[n]]
+
+    if q["unit"] == "turn":
+        own = {turn["id"]: inside(*turn["char_span"]) for turn in turns}
+        ids = [turn for turn, tokens in own.items() if tokens]
+        wanted = {(m["turn_id"], m["label"]) for m in marks}
+        members = [(n, t) for t, turn in enumerate(ids) for n in own[turn]]
+        target = [[float((turn, label) in wanted) for label in labels] for turn in ids]
+        lost = sum(turn not in ids for turn, _ in wanted)
+        return {"places": places, "members": members, "target": target}, lost
+    target, lost = [0] * len(read), 0
+    for m in marks:
+        tokens = inside(m["start"], m["end"])
+        lost += not tokens or target[tokens[0]] > 0
+        begin = 2 * labels.index(m["label"]) + 1
+        for n in tokens:
+            # An inside tag needs the token before it: Rust starts anew where no window read.
+            goes_on = n > tokens[0] and read[n - 1] == read[n] - 1
+            target[n] = begin + goes_on
+    return {"places": places, "members": [], "target": target}, lost
+
+
+def primitive_logits(head: Any, hidden: Any, pooled: Any, ex: dict[str, Any]) -> Any:
+    """A rank example's logit for each candidate, or a span example's logits for each token or turn,
+    in one row. `hidden` and `pooled` are the states of the example's own windows."""
+    if ex["qtype"] == "rank":  # a candidate keeps its highest logit over the windows of the state
+        return head(pooled).float().view(-1, len(ex["target"])).max(dim=0).values
+    import torch
+
+    def means(rows: Any, group: Any) -> Any:
+        n = torch.bincount(group)
+        return rows.new_zeros(len(n), rows.size(1)).index_add(0, group, rows) / n.unsqueeze(1)
+
+    window, position, token = torch.tensor(ex["places"], device=hidden.device).T
+    z = means(head(hidden[window, position]).float(), token)
+    if ex["members"]:
+        token, turn = torch.tensor(ex["members"], device=hidden.device).T
+        z = means(z[token], turn)
+    return z.flatten()
+
+
+def primitive_loss(logits: Any, ex: dict[str, Any]) -> Any:
+    """Cross-entropy over the candidates against their grades, or over the tags of each token. The
+    labels of a turn are independent, so they take binary cross-entropy."""
+    import torch
+    import torch.nn.functional as F
+
+    target = torch.tensor(ex["target"], device=logits.device)
+    if ex["qtype"] == "rank":
+        return F.cross_entropy(logits, target)
+    if ex["members"]:
+        return F.binary_cross_entropy_with_logits(logits, target.flatten())
+    return F.cross_entropy(logits.view(len(target), -1), target)
+
+
+# ---------------------------------------------------------------------------
 # Validation Metrics (as `evaluator.rs`, `stats.rs`, and the run ledger count them)
 # ---------------------------------------------------------------------------
 
@@ -1109,12 +1222,14 @@ def calibration_samples(logits: list[float], ex: dict[str, Any]) -> list[tuple[l
 
 
 def validation_metrics(
-    scored: list[tuple[list[float], dict[str, Any]]],
-) -> tuple[dict[str, float], dict[str, list[tuple[list[float], int]]]]:
+    scored: list[tuple[list[float], dict[str, Any]]], parts: Any = ()
+) -> tuple[dict[str, float | None], dict[str, list[tuple[list[float], int]]]]:
     """Metrics of (raw option logits, example) pairs, and their calibration samples per
     temperature bucket. `true_nll` is plain cross-entropy (multi-label: the mean over the labels),
     without the smoothing and extra terms of the training loss. Macro-F1 averages the labels that
-    occur in a question, then the questions. A multi-label answer is right when its set is."""
+    occur in a question, then the questions. A multi-label answer is right when its set is. Rank and
+    span heads, and `parts` (the choice and noul heads of extract questions), do not count, because
+    `eval` has other metrics for their questions."""
 
     def mean(values: list[float]) -> float:
         return sum(values) / max(len(values), 1)
@@ -1123,14 +1238,20 @@ def validation_metrics(
         return 2.0 * tp / (2 * tp + fp + fn)
 
     buckets: dict[str, list[tuple[list[float], int]]] = {}
+    counted: list[tuple[list[float], int]] = []
     counts: dict[str, list[list[int]]] = {}  # question -> [tp, fp, fn] per option
     nlls: list[float] = []
     right: list[bool] = []
     multi_right: list[bool] = []
     multi_counts = [0, 0, 0]
     for logits, ex in scored:
+        if ex.get("qtype") in PRIMITIVES:
+            continue
         samples = calibration_samples(logits, ex)
         buckets.setdefault(ex["bucket"], []).extend(samples)
+        if ex["qid"] in parts:
+            continue
+        counted += samples
         nlls.append(compute_bucket_metrics(samples, 1.0)[1])
         multi_label = ex["target_kind"] == "multi_label"
         truth = {i for i, y in enumerate(ex["target"]) if y} if multi_label else {int(ex["target"])}
@@ -1148,11 +1269,13 @@ def validation_metrics(
         "true_nll": mean(nlls),
         "accuracy": mean(right),
         "macro_f1": mean([mean(f1s) for f1s in per_question if f1s]),
-        "ece": compute_bucket_metrics([s for v in buckets.values() for s in v], 1.0)[0],
+        "ece": compute_bucket_metrics(counted, 1.0)[0],
     }
     if multi_right:
         metrics |= {"micro_f1": f1(*multi_counts), "exact_match": mean(multi_right)}
-    return {k: round(v, 6) for k, v in metrics.items()}, buckets
+    if not right:  # nothing to count is no score of 0
+        metrics = dict.fromkeys(metrics)
+    return {k: v if v is None else round(v, 6) for k, v in metrics.items()}, buckets
 
 
 # ---------------------------------------------------------------------------
@@ -1260,9 +1383,8 @@ def resolve_settings(
 
 def run_dry_validate(bundle_dir: Path, artifacts_dir: Path | None, args: argparse.Namespace) -> int:
     manifest_path = bundle_dir / "bundle_manifest.json"
-    schema_path = bundle_dir / "schema.json"
     bundle = json.loads(manifest_path.read_text(encoding="utf-8"))
-    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    schema = load_heads(bundle_dir)
     resolve_settings(bundle, schema, args)
 
     schema_sha = sha256_bytes(
@@ -1289,7 +1411,7 @@ def run_dry_validate(bundle_dir: Path, artifacts_dir: Path | None, args: argpars
             for qid, q in schema.items():
                 opts = render_options(q)
                 _ = resolve_ground_truth(row, qid, len(schema))
-                if len(opts) < 2:
+                if len(opts) < 2 and q["type"] not in PRIMITIVES:
                     raise RuntimeError(f"Question '{qid}' rendered <2 options")
 
     if artifacts_dir is not None:
@@ -1434,7 +1556,8 @@ def position_limit(model_dir: Path) -> int | None:
     cfg = json.loads(
         (enc_cfg if enc_cfg.exists() else model_dir / "config.json").read_text(encoding="utf-8")
     )
-    unused = cfg.get("pad_token_id", 1) + 1 if cfg.get("model_type") in ("roberta", "xlm-roberta") else 0
+    pad = cfg.get("pad_token_id")
+    unused = (1 if pad is None else pad) + 1 if cfg.get("model_type") in ("roberta", "xlm-roberta") else 0
     return next(
         (
             int(cfg[k]) - unused
@@ -1793,6 +1916,11 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
         AutoTokenizer,
     )
 
+    try:
+        from transformers.initialization import no_init_weights
+    except ImportError:  # it is not in the documented API, and without it the start is only slower
+        no_init_weights = contextlib.nullcontext
+
     events.started = time.monotonic()  # `wall_time_secs` never counted the imports
     bundle_dir = Path(args.bundle_dir).resolve()
     artifacts_dir = Path(args.artifacts_dir).resolve()
@@ -1802,9 +1930,8 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
     checkpoints_dir.mkdir(parents=True, exist_ok=True)
 
     bundle = json.loads((bundle_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
-    schema: dict[str, Any] = json.loads(
-        (bundle_dir / "schema.json").read_text(encoding="utf-8")
-    )
+    schema = load_heads(bundle_dir)
+    parts = schema.keys() - json.loads((bundle_dir / "schema.json").read_text(encoding="utf-8"))
     settings = resolve_settings(bundle, schema, args)
     events_path = Path(args.events_file) if args.events_file else artifacts_dir / "events.jsonl"
     last_ckpt = checkpoints_dir / "last"
@@ -1897,6 +2024,9 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
     device, precision, use_scaler = hw.device, hw.precision, hw.use_scaler
     torch.backends.cuda.matmul.allow_tf32 = precision == "bf16"
     torch.backends.cudnn.allow_tf32 = precision == "bf16"
+    # In evaluation without autocast, the fast path of nn.TransformerEncoderLayer reads the weights of
+    # its linear layers directly, so it leaves their LoRA out.
+    torch.backends.mha.set_fastpath_enabled(False)
     gpu_fields = gpu_meter(device)
 
     def autocast() -> Any:
@@ -1943,7 +2073,9 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
             if hasattr(enc_cfg, "_attn_implementation"):
                 enc_cfg._attn_implementation = "sdpa"
             self.config = enc_cfg
-            self.encoder = AutoModel.from_config(enc_cfg, trust_remote_code=False)
+            # The checkpoint sets every weight below. Random ones first would take up to minutes.
+            with no_init_weights():
+                self.encoder = AutoModel.from_config(enc_cfg, trust_remote_code=False)
             d = enc_cfg.hidden_size
             head_layers = int(agent_cfg["head_layers"])
             self.type_emb = nn.Embedding(3, d)
@@ -2013,10 +2145,13 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
         def get_input_embeddings(self) -> nn.Module:
             return self.encoder.get_input_embeddings()
 
-        def pooled(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+        def states(
+            self, input_ids: torch.Tensor, attention_mask: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            """The last hidden states, and their mean over the real tokens of each sequence."""
             h = self.encoder(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
             m = attention_mask.unsqueeze(-1).to(h.dtype)
-            return (h * m).sum(1) / m.sum(1)
+            return h, (h * m).sum(1) / m.sum(1)
 
     tok_dir = (
         base_dir / "tokenizer"
@@ -2318,6 +2453,81 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
         ]
         return seqs, markers, QTYPE_INDEX[qtype]
 
+    def primitive_examples(split: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The examples of the rank and span heads. `Schema::training_rows` wrote their labels: a
+        grade for each candidate, or the marks with their offsets."""
+        compiled: list[dict[str, Any]] = []
+        lost, cut, alone, half = 0, 0, 0, (max_seq_len - 3) // 2
+        for row_idx, row in enumerate(rows):
+            text = extract_state_text(row)
+            for q_index, (qid, q) in enumerate(schema.items()):
+                label = resolve_ground_truth(row, qid, len(schema))
+                if q["type"] not in PRIMITIVES or label is None or not text.strip():
+                    continue
+                key = row_idx
+                if q["type"] == "rank":
+                    key += len(rows) * (q_index + 1)  # its windows have the candidates, too
+                    listed = row_metadata(row)[q["candidates_field"]]
+                    if len(listed) < 2:  # its loss is always 0
+                        alone += 1
+                        continue
+                    ends = [encode_bare(c["text"]) for c in listed]
+                    cut += sum(len(c) > half for c in ends)
+                    ends = [c[:half] for c in ends]
+                    room = state_room(qid, max(map(len, ends)) + 3)
+                    cuts = state_windows(encode_bare(text), room, chunk_strategy, max_windows)
+                    grades = [float(label[c["id"]]) for c in listed]
+                    ex = {
+                        "windows": [
+                            [frame_first, *w, frame_last, *c, frame_last] for w in cuts for c in ends
+                        ],
+                        "target": [g / sum(grades) for g in grades],
+                    }
+                else:
+                    enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+                    offsets = byte_offsets(text, enc["offset_mapping"])
+                    room = state_room(qid, 2)
+                    cuts = state_windows(list(range(len(offsets))), room, chunk_strategy, max_windows)
+                    ex, n = span_example(q, label, row.get("evidence_units") or [], offsets, cuts)
+                    lost += n
+                    if not ex["target"]:
+                        continue
+                    ids = enc["input_ids"]
+                    ex["windows"] = [[frame_first, *(ids[i] for i in cut), frame_last] for cut in cuts]
+                compiled.append(
+                    {
+                        "paradigm": paradigm,
+                        "qid": qid,
+                        "q_index": q_index,
+                        "row": key,
+                        "n_windows": len(ex["windows"]),
+                        "qtype": q["type"],
+                        "approx_len": sum(map(len, ex["windows"])),
+                        "weight": sample_weight(row, qid, distill["teacher_weight"]),
+                        **ex,
+                    }
+                )
+        if lost:
+            print(
+                f"[warn] {split}: {lost} labelled span(s) are not learned in full, because no window reads "
+                "them, or because the next one has a token of theirs. For long texts, raise --max-len or "
+                "--max-windows, or use --chunk-strategy sliding-window.",
+                file=sys.stderr,
+            )
+        if alone:
+            print(
+                f"[warn] {split}: left out {alone} label(s) of a rank question with only one candidate, "
+                "because they have no order to learn",
+                file=sys.stderr,
+            )
+        if cut:
+            print(
+                f"[warn] {split}: the model reads only the first {half} tokens of {cut} candidate text(s). "
+                "Shorten them, or raise --max-len.",
+                file=sys.stderr,
+            )
+        return compiled
+
     def build_examples(split: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         compiled: list[dict[str, Any]] = []
         unread: list[str] = []
@@ -2333,6 +2543,8 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
                     )
                 ]
             for q_index, (qid, q) in enumerate(schema.items()):
+                if q["type"] in PRIMITIVES:  # `primitive_examples`
+                    continue
                 raw_gt = resolve_ground_truth(row, qid, len(schema))
                 options = render_options(q)
                 parsed = parse_target_for_question(raw_gt, q, options, multi_label_flag)
@@ -2479,7 +2691,8 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
                 f"question, first {unread[0]}",
                 file=sys.stderr,
             )
-        return compiled
+        # The examples of a row stay together, because they share its pass.
+        return sorted(compiled + primitive_examples(split, rows), key=lambda ex: ex.get("row", 0))
 
     train_examples = build_examples("train", split_rows["train"])
     # Validation and calibration read gold labels only.
@@ -2489,7 +2702,8 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
     cal_examples = build_examples("cal", [r for r in cal_rows if not is_teacher_row(r)])
     class_weights = settings["class_weights"]
     if class_weights == "auto":  # from the whole train split, never val/cal/test
-        class_weights = auto_class_weights(train_examples)
+        plain = [ex for ex in train_examples if ex["qtype"] not in PRIMITIVES]
+        class_weights = auto_class_weights(plain)
 
     if args.smoke_test:
         train_examples = train_examples[:16]
@@ -2522,6 +2736,8 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
 
     def compute_example_loss(logits: torch.Tensor, ex: dict[str, Any]) -> torch.Tensor:
         qtype = ex["qtype"]
+        if qtype in PRIMITIVES:
+            return primitive_loss(logits, ex)
         tk = ex["target_kind"]
         if tk == "multi_label":
             tgt = torch.tensor(ex["target"], dtype=torch.float32, device=logits.device)
@@ -2561,7 +2777,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
         """The task loss times the target's class weight and the focal factor (1 - p_t)**gamma.
         Validation NLL stays unweighted. Multi-label weights are BCE positive-class weights."""
         weights = class_weights.get(ex["qid"]) if class_weights else None
-        if weights is None and focal_gamma <= 0.0:
+        if ex["qtype"] in PRIMITIVES or (weights is None and focal_gamma <= 0.0):
             return compute_example_loss(logits, ex)
         z = logits.float()
         if ex["target_kind"] == "multi_label":
@@ -2649,10 +2865,14 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
                 if ex["row"] not in first_window:
                     first_window[ex["row"]] = len(seqs)
                     seqs.extend(ex["windows"])
-            pooled = model.pooled(*padded(seqs))
+            hidden, pooled = model.states(*padded(seqs))
             out: list[torch.Tensor] = []
             for ex in batch:
                 at = first_window[ex["row"]]
+                if ex["qtype"] in PRIMITIVES:
+                    own = slice(at, at + ex["n_windows"])
+                    out.append(primitive_logits(model.heads[ex["q_index"]], hidden[own], pooled[own], ex))
+                    continue
                 z = model.heads[ex["q_index"]](pooled[at : at + ex["n_windows"]]).float()
                 # Multi-label (choice) windows pool by elementwise max, as direct.rs does.
                 multi = multi_label_flag and ex["qtype"] == "choice"
@@ -2808,7 +3028,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
         unweighted training loss of the task."""
         model.eval()
         losses, scored = fit_memory(lambda: score_examples(examples))
-        metrics, buckets = validation_metrics(scored)
+        metrics, buckets = validation_metrics(scored, parts)
         return {"nll": round(sum(losses) / max(len(losses), 1), 6), **metrics}, buckets
 
     def length_grouped_batches(
@@ -3844,6 +4064,8 @@ def self_test_stale_cleanup() -> int:
 
 def self_test_batches() -> int:
     """Every batch counts by its size, and every labelled question trains or says why not."""
+    import torch
+    from peft import LoraConfig, get_peft_model
 
     def question(options: int) -> dict[str, Any]:
         criteria = {f"w{i}": "w1 w2 w3 w4" for i in range(options)}
@@ -3893,6 +4115,15 @@ def self_test_batches() -> int:
         assert manifest["base_model"]["head_max_len"] == 9 * 7 + 16, manifest["base_model"]
         assert "'team'" in log and "22 training examples" in log, log
 
+        # Evaluation in that run had the LoRA of the decision head, as training has it. The model of
+        # that run cannot show it: torch has its fast path only for an even number of heads.
+        config = LoraConfig(target_modules=["linear1", "linear2"], init_lora_weights=False)
+        layer = torch.nn.TransformerEncoderLayer(8, 2, 16, dropout=0.0, batch_first=True, norm_first=True)
+        model, x = get_peft_model(layer, config), torch.randn(1, 3, 8)
+        with torch.no_grad():
+            trained, evaluated = model.train()(x), model.eval()(x)
+        assert torch.allclose(trained, evaluated, atol=1e-5), (trained, evaluated)
+
         # Forty options do not fit in its 128 tokens at all.
         schema = {"team": question(2), "topic": question(40)}
         write_tiny_bundle(root / "too_wide" / "bundle", "laya_joint_decision", schema=schema)
@@ -3916,6 +4147,126 @@ def self_test_batches() -> int:
             got = parse_target_for_question(raw, scale, render_options(scale))
             assert got == (None if level is None else ("score", level)), (raw, got)
     print("Batch self-test OK: loss means, gradient weights, multi-label metrics, and left-out labels")
+    return 0
+
+
+def write_tiny_heads(
+    bundle: Path, heads: dict[str, Any], splits: dict[str, list[dict[str, Any]]], **hyper: Any
+) -> None:
+    """`write_tiny_bundle` with these heads and rows, for rank, span, and extract questions."""
+    write_tiny_bundle(bundle, "direct_classifier", **hyper)
+    (bundle / "heads.json").write_text(json.dumps(heads), encoding="utf-8")
+    path = bundle / "bundle_manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    for name, split in manifest["splits"].items():
+        data = bundle / split["rel_path"]
+        data.write_text("".join(json.dumps(row) + "\n" for row in splits[name]), encoding="utf-8")
+        split["file_sha256"] = sha256_file(data)
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def self_test_primitives() -> int:
+    """Rank and span heads read the right tokens and learn beside a choice question. The Rust test
+    `tests/primitives_parity_test.rs` compares their logits."""
+    import torch
+    from torch.nn.modules import module as hooks
+
+    assert byte_offsets("é🙂a", [(0, 1), (1, 2), (2, 3)]) == [(0, 2), (2, 6), (6, 7)]
+    # Six tokens of two bytes. No window reads the token 3.
+    offsets = [(i, i + 2) for i in range(0, 12, 2)]
+    cuts = [[0, 1, 2], [4, 5]]
+    q = {"type": "span", "unit": "token", "labels": ["a", "b"]}
+    marks = [{"start": s, "end": e, "label": x} for s, e, x in [(1, 3, "a"), (4, 11, "b"), (6, 8, "a")]]
+    ex, lost = span_example(q, marks, [], offsets, cuts)
+    assert primitive_options(q) == ["O", "B-a", "I-a", "B-b", "I-b"]
+    assert ex["target"] == [1, 2, 3, 3, 4], ex  # the tag after the gap begins a span again
+    assert ex["places"] == [(0, 1, 0), (0, 2, 1), (0, 3, 2), (1, 1, 3), (1, 2, 4)] and lost == 1, (ex, lost)
+    marks = [{"start": 2, "end": 3, "label": "a"}, {"start": 3, "end": 4, "label": "b"}]
+    ex, lost = span_example(q, marks, [], offsets, cuts)
+    assert ex["target"] == [0, 3, 0, 0, 0] and lost == 1, (ex, lost)  # both are in the token 1
+    turns = [{"id": f"T{i}", "char_span": span} for i, span in enumerate([(0, 3), (3, 6), (6, 8), (8, 12)])]
+    marks = [{"turn_id": "T1", "label": "b"}, {"turn_id": "T2", "label": "a"}]
+    ex, lost = span_example({**q, "unit": "turn"}, marks, turns, offsets, cuts)
+    assert ex["members"] == [(0, 0), (1, 0), (1, 1), (2, 1), (3, 2), (4, 2)], ex
+    assert ex["target"] == [[0, 0], [0, 1], [0, 0]] and lost == 1, (ex, lost)
+    # Two windows. The better one counts for a candidate, and the mean of both for a token.
+    states = torch.tensor([[[9.0], [1.0], [2.0]], [[9.0], [5.0], [7.0]]])
+    ex = {"qtype": "rank", "target": [1.0, 0.0]}
+    pooled = torch.tensor([[1.0], [4.0], [3.0], [2.0]])
+    assert primitive_logits(torch.nn.Identity(), None, pooled, ex).tolist() == [3.0, 4.0]
+    ex = {"qtype": "span", "places": [(0, 1, 0), (0, 2, 1), (1, 1, 1), (1, 2, 2)], "members": []}
+    assert primitive_logits(torch.nn.Identity(), states, None, ex).tolist() == [1.0, 3.5, 7.0]
+    ex["members"] = [(0, 0), (1, 1), (2, 1)]
+    assert primitive_logits(torch.nn.Identity(), states, None, ex).tolist() == [1.0, 5.25]
+    # The field of a record is right, and the user's own question is wrong. Only the second one counts.
+    ex = {"qid": "own", "bucket": "choice:2", "target_kind": "index", "target": 1}
+    scored = [([2.0, 0.0], ex), ([2.0, 0.0], {**ex, "qid": "bill.paid", "target": 0}), ([2.0, 0.0], {"qtype": "rank"})]
+    metrics, buckets = validation_metrics(scored, {"bill.paid"})
+    assert metrics["accuracy"] == 0.0 and len(buckets["choice:2"]) == 2, (metrics, buckets)
+    assert set(validation_metrics(scored[1:], {"bill.paid"})[0].values()) == {None}
+
+    def row(i: int) -> dict[str, Any]:
+        parts = [f"w{10 + i % 7}", "money", "support bugs", f"w{20 + i % 5}"]
+        parts = parts[i % 4 :] + parts[: i % 4]
+        text = "é " + " ".join(parts)
+
+        def at(part: str) -> list[int]:
+            start = text.encode("utf-8").index(part.encode("utf-8"))
+            return [start, start + len(part.encode("utf-8"))]
+
+        turns = [{"id": t, "char_span": at(" ".join(own))} for t, own in (("T1", parts[:2]), ("T2", parts[2:]))]
+        cause = next(t["id"] for t in turns if t["char_span"][0] <= at("money")[0] < t["char_span"][1])
+        spans = [dict(zip(("start", "end", "label"), [*at(x), x[:5]])) for x in ("money", "support bugs")]
+        listed = [{"id": "a", "text": "billing"}, {"id": "b", "text": "w9 " * 99}, {"id": "c", "text": "money w5"}]
+        return {
+            "state": text,
+            "evidence_units": turns,
+            "metadata": {"tools": listed},
+            "ground_truth": {
+                "cause": [{"turn_id": cause, "label": "cause"}],
+                "parts": sorted(spans, key=lambda m: m["start"]),
+                "team": "billing" if i % 4 in (0, 3) else "support",
+                "tool": {"a": 2.0, "b": 0.0, "c": 1.0},
+            },
+        }
+
+    heads = {
+        "cause": {"type": "span", "instructions": "Cause", "unit": "turn", "labels": ["cause"]},
+        "parts": {"type": "span", "instructions": "Parts", "unit": "token", "labels": ["money", "suppo"]},
+        "team": {"type": "choice", "instructions": "Team", "criteria": {"billing": None, "support": None}},
+        "tool": {"type": "rank", "instructions": "Tool", "candidates_field": "tools"},
+    }
+    rows = [row(i) for i in range(44)]
+    alone = {**rows[0], "metadata": {"tools": [{"id": "a", "text": "w9"}]}, "ground_truth": {"tool": {"a": 1.0}}}
+    splits = {"train": rows[:28], "val": [*rows[28:36], alone], "cal": rows[36:]}
+    read: set[tuple[int, ...]] = set()
+
+    def note(module: Any, inputs: Any) -> None:
+        if isinstance(module, torch.nn.Embedding):
+            read.update(tuple(filter(None, ids)) for ids in inputs[0].tolist())
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        write_tiny_base(root / "base", "nli_cross_encoder")
+        for name, asked in (("mixed", heads), ("rank", {"tool": heads["tool"]})):
+            write_tiny_heads(root / name / "bundle", asked, splits, epochs=12, grad_accum=1)
+            handle, log = hooks.register_module_forward_pre_hook(note), io.StringIO()
+            try:
+                with contextlib.redirect_stderr(log):
+                    assert train_tiny(root / "base", root / name / "bundle", root / name, "--patience", "99") == 0
+            finally:
+                handle.remove()
+            assert "val: left out 1 label(s) of a rank question" in log.getvalue(), log.getvalue()
+            before, best = (read_manifest(root / name)["results"][k] for k in ("val_pre_train", "val_best_raw"))
+            # The loss of a rank head cannot go below the entropy of its grades, here 0.64.
+            assert best["nll"] < min(0.8 * before["nll"], 0.7), (name, before, best)
+            assert (best["accuracy"] or 0.0) > 0.9 or name == "rank", (name, before, best)
+            assert {k for k, v in best.items() if v is not None} == ({"nll"} if name == "rank" else set(best)), best
+        # [CLS] é w10 money support bugs w23 [SEP] candidate [SEP], and a candidate gets half the room.
+        state = (2, 1, 19, 6, 7, 8, 32, 3)
+        for candidate in ((5,), (18,) * 62, (6, 14)):
+            assert (*state, *candidate, 3) in read, (candidate, sorted(read, key=len)[-3:])
+    print("Rank and span self-test OK: byte offsets, tags, turns, and a run with a head of each kind")
     return 0
 
 
@@ -4354,6 +4705,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Check on tiny CPU runs how batches, gradients, and labels count, then exit",
     )
     p.add_argument(
+        "--self-test-primitives",
+        action="store_true",
+        help="Check what rank and span heads read and learn, also on tiny CPU runs, then exit",
+    )
+    p.add_argument(
         "--self-test-taxonomy",
         action="store_true",
         help="Check on tiny CPU runs that a label of a taxonomy counts by the weight of its node, then exit",
@@ -4428,6 +4784,8 @@ def main() -> int:
         self_tests.append(self_test_stale_cleanup)
     if args.self_test_batches:
         self_tests.append(self_test_batches)
+    if args.self_test_primitives:
+        self_tests.append(self_test_primitives)
     if args.self_test_taxonomy:
         self_tests.append(self_test_taxonomy)
     if args.self_test_recovery:
