@@ -424,9 +424,8 @@ impl<'a> Groups<'a> {
             .filter(|a| a.judged.has_calibration())
             .collect();
 
-        let clusters = self.counts_by_cluster(answers);
-        let mut all = Counts::new(&self.labels);
-        clusters.iter().for_each(|c| all.add(c));
+        let clusters = self.clusters_of(answers);
+        let all = self.sum(&clusters, 0..clusters.each.len());
         let [accuracy, macro_f1, weighted_f1, nll] = all.metrics(&self.labels);
         let [accuracy_ci95, macro_f1_ci95, weighted_f1_ci95, nll_ci95] = self.intervals(&clusters);
 
@@ -483,47 +482,84 @@ impl<'a> Groups<'a> {
         (metrics, all.labels)
     }
 
-    fn counts_by_cluster(&self, answers: &[&JudgedAnswer]) -> Vec<ClusterCounts> {
+    fn clusters_of(&self, answers: &[&JudgedAnswer]) -> Clusters {
         let mut index: HashMap<usize, usize> = HashMap::new();
-        let mut clusters: Vec<ClusterCounts> = Vec::new();
+        let mut clusters: Vec<(ClusterCounts, f64)> = Vec::new();
         for answer in answers {
             let i = *index.entry(self.clusters[answer.row]).or_insert_with(|| {
-                clusters.push(ClusterCounts::default());
+                clusters.push(Default::default());
                 clusters.len() - 1
             });
-            let (cluster, judged) = (&mut clusters[i], &answer.judged);
-            cluster.answers += 1;
-            cluster.correct += u32::from(judged.correct);
-            if let Some(nll) = judged.nll {
-                cluster.nll_answers += 1;
-                cluster.nll += nll;
+            let ((counts, nll), judged) = (&mut clusters[i], &answer.judged);
+            counts.answers += 1;
+            counts.correct += u32::from(judged.correct);
+            if let Some(value) = judged.nll {
+                counts.nll_answers += 1;
+                *nll += value;
             }
             let first = self.labels[answer.question_id].start;
             for &label in &judged.gold {
                 let hit = judged.predicted.contains(&label);
-                cluster.labels.push((first + label, [1, 0, u32::from(hit)]));
+                counts.labels.push((first + label, [1, 0, u32::from(hit)]));
             }
             for &label in &judged.predicted {
-                cluster.labels.push((first + label, [0, 1, 0]));
+                counts.labels.push((first + label, [0, 1, 0]));
             }
         }
-        clusters
+
+        let mut kinds: Vec<ClusterCounts> = Vec::new();
+        let mut index: HashMap<ClusterCounts, usize> = HashMap::new();
+        let kind_of = |(counts, nll)| {
+            let kind = index.entry(counts).or_insert_with_key(|counts| {
+                kinds.push(counts.clone());
+                kinds.len() - 1
+            });
+            (*kind, nll)
+        };
+        let each = clusters.into_iter().map(kind_of).collect();
+        Clusters { each, kinds }
+    }
+
+    /// The sums over the clusters with the indices `drawn`.
+    fn sum(&self, clusters: &Clusters, drawn: impl Iterator<Item = usize>) -> Counts {
+        let labels = self.labels.values().map(|range| range.end).max();
+        let mut counts = Counts {
+            answers: 0,
+            correct: 0,
+            nll_answers: 0,
+            nll: 0.0,
+            labels: vec![[0; 3]; labels.unwrap_or(0)],
+        };
+        let mut times = vec![0u32; clusters.kinds.len()];
+        for i in drawn {
+            let (kind, nll) = clusters.each[i];
+            times[kind] += 1;
+            counts.nll += nll;
+        }
+        for (kind, times) in clusters.kinds.iter().zip(times) {
+            counts.answers += times * kind.answers;
+            counts.correct += times * kind.correct;
+            counts.nll_answers += times * kind.nll_answers;
+            for (label, one) in &kind.labels {
+                for (sum, one) in counts.labels[*label].iter_mut().zip(one) {
+                    *sum += times * one;
+                }
+            }
+        }
+        counts
     }
 
     /// Percentile intervals of [`Counts::metrics`] over resamples of the clusters. A resample adds
     /// up the clusters' counts and judges nothing again.
-    fn intervals(&self, clusters: &[ClusterCounts]) -> [Option<Interval>; 4] {
-        if clusters.len() < 2 || self.options.bootstrap_samples == 0 {
+    fn intervals(&self, clusters: &Clusters) -> [Option<Interval>; 4] {
+        let n = clusters.each.len();
+        if n < 2 || self.options.bootstrap_samples == 0 {
             return [None; 4];
         }
         let mut rng = DeterministicRng::new(self.options.seed);
         let mut samples: [Vec<f64>; 4] = Default::default();
-        let mut resample = Counts::new(&self.labels);
         for _ in 0..self.options.bootstrap_samples {
-            resample.clear();
-            for _ in 0..clusters.len() {
-                resample.add(&clusters[rng.gen_range(clusters.len())]);
-            }
+            let resample = self.sum(clusters, (0..n).map(|_| rng.gen_range(n)));
             for (values, value) in samples.iter_mut().zip(resample.metrics(&self.labels)) {
                 values.extend(value);
             }
@@ -539,13 +575,20 @@ impl<'a> Groups<'a> {
 /// Gold, predicted, and correct answers of one label.
 type LabelCounts = [u32; 3];
 
-/// What one cluster adds to [`Counts`].
-#[derive(Default)]
+/// Clusters of answers. Most are like many others, for example one right answer of one label, and
+/// a resample counts how often it draws each kind in place of adding up every cluster.
+struct Clusters {
+    /// The kind of each cluster, and the sum of its answers' NLL.
+    each: Vec<(usize, f64)>,
+    kinds: Vec<ClusterCounts>,
+}
+
+/// What a cluster of one kind adds to [`Counts`].
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 struct ClusterCounts {
     answers: u32,
     correct: u32,
     nll_answers: u32,
-    nll: f64,
     labels: Vec<(usize, LabelCounts)>,
 }
 
@@ -560,33 +603,6 @@ struct Counts {
 }
 
 impl Counts {
-    fn new(questions: &BTreeMap<&str, Range<usize>>) -> Self {
-        Self {
-            answers: 0,
-            correct: 0,
-            nll_answers: 0,
-            nll: 0.0,
-            labels: vec![[0; 3]; questions.values().map(|r| r.end).max().unwrap_or(0)],
-        }
-    }
-
-    fn clear(&mut self) {
-        (self.answers, self.correct, self.nll_answers, self.nll) = (0, 0, 0, 0.0);
-        self.labels.fill([0; 3]);
-    }
-
-    fn add(&mut self, cluster: &ClusterCounts) {
-        self.answers += cluster.answers;
-        self.correct += cluster.correct;
-        self.nll_answers += cluster.nll_answers;
-        self.nll += cluster.nll;
-        for &(label, counts) in &cluster.labels {
-            for (sum, count) in self.labels[label].iter_mut().zip(counts) {
-                *sum += count;
-            }
-        }
-    }
-
     /// Accuracy, macro-F1, weighted F1, and NLL.
     fn metrics(&self, questions: &BTreeMap<&str, Range<usize>>) -> [Option<f64>; 4] {
         let (mut questions_with_f1, mut macro_sum, mut weighted_sum) = (0usize, 0.0, 0.0);
