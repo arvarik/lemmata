@@ -102,7 +102,8 @@ fn child(test: &str, root: &Path) -> Command {
         .env("LEMMATA_TEST_ROOT", root)
         .env("PATH", format!("{}:{path}", root.join("bin").display()))
         .env("HOME", root.join("home"))
-        .env("LEMMATA_CACHE_DIR", root.join("cache"));
+        .env("LEMMATA_CACHE_DIR", root.join("cache"))
+        .env("UV_CACHE_DIR", "uv-cache");
     for name in SECRETS {
         cmd.env(name, SECRET);
     }
@@ -539,6 +540,9 @@ json.dump(seen, open(os.path.join(ROOT, "seen.json"), "w"))
     }
     let uv = std::fs::read_to_string(fx.path("uv.env")).unwrap();
     assert!(!uv.contains(SECRET), "uv sees a secret:\n{uv}");
+    // `uv` starts in another folder, and this path is relative to the user's.
+    let cache = format!("UV_CACHE_DIR={}\n", fx.path("uv-cache").display());
+    assert!(uv.contains(&cache), "{uv}");
 }
 
 #[test]

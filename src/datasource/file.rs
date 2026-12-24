@@ -211,6 +211,8 @@ pub(crate) struct LabelNotes {
     first_conflict: String,
     /// What is wrong with a label's value, and in how many items.
     bad_labels: BTreeMap<String, usize>,
+    /// Rows with a label whose byte offsets do not fit the cleaned text.
+    pub(crate) wrong_offsets: Vec<String>,
 }
 
 impl LabelNotes {

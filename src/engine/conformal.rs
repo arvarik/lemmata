@@ -191,6 +191,22 @@ pub(crate) fn min_calibration_items(alpha: f64) -> usize {
     ((1.0 / alpha).ceil() as usize).saturating_sub(1)
 }
 
+/// What to tell the user when the labelled items of a question, `(group, score)`, are too few for
+/// `alpha`.
+pub(crate) fn too_few_groups<G: Ord>(qid: &str, scores: &[(G, f64)], alpha: f64) -> Option<String> {
+    let groups = scores.iter().map(|s| &s.0).collect::<BTreeSet<_>>().len();
+    let (n, needed) = (scores.len(), min_calibration_items(alpha));
+    let of = match groups < n {
+        true => format!(" in {groups} groups (`leakage_group_id`)"),
+        false => String::new(),
+    };
+    (groups < needed).then(|| {
+        format!(
+            "'{qid}' has {n} labelled items{of}, and alpha {alpha} takes at least {needed}. Each of its sets holds every label."
+        )
+    })
+}
+
 /// The name and the fingerprint of what gives the probabilities: the weights, and the settings that
 /// move them. The device is not among them, because its rounding moves no score by much.
 // ponytail: `auto-best` counts by its name and settings. New weights of a model that it routes to
@@ -340,20 +356,13 @@ impl ConformalProfile {
         for (qid, answers) in read_answers(classifier, items, questions)? {
             let scores = groups.iter().zip(answers.scores());
             let scores: Vec<(&String, f64)> = scores.filter_map(|(g, s)| Some((g, s?))).collect();
-            let (n, needed) = (scores.len(), min_calibration_items(alpha));
+            let n = scores.len();
             if n == 0 {
                 eprintln!("⚠️  No item has a usable label for '{qid}', so it gets no sets.");
                 continue;
             }
-            let groups = scores.iter().map(|s| s.0).collect::<BTreeSet<_>>().len();
-            if groups < needed {
-                let of = match groups < n {
-                    true => format!(" in {groups} groups (`leakage_group_id`)"),
-                    false => String::new(),
-                };
-                eprintln!(
-                    "⚠️  '{qid}' has {n} labelled items{of}, and alpha {alpha} takes at least {needed}. Each of its sets holds every label."
-                );
+            if let Some(warning) = too_few_groups(&qid, &scores, alpha) {
+                eprintln!("⚠️  {warning}");
             }
             q_hat.insert(qid.clone(), conformal_quantile(scores, alpha));
             labelled_items.insert(qid, n);

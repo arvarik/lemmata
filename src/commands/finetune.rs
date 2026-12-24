@@ -77,7 +77,11 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
                             Err(e) => Err(e.into()),
                         };
                         match scored {
-                            Ok(r) => val_report = Some(r),
+                            Ok(Some(r)) => val_report = Some(r),
+                            Ok(None) => eprintln!(
+                                "⚠️  The run ledger has no metrics for rank, span, and extract questions. They are in {}",
+                                json.display()
+                            ),
                             // Told after the run is recorded: its GPU time is spent.
                             Err(e) => {
                                 let val = val.display();
@@ -165,11 +169,15 @@ fn shell_line(argv: impl Iterator<Item = String>) -> String {
     words.join(" ")
 }
 
-/// The JSON file of `eval --iterations 3 --warmup 2`, as the report that the run ledger reads.
-fn timed_report(path: &std::path::Path) -> Result<SystemStatsReport> {
+/// The JSON file of `eval --iterations 3 --warmup 2`, as the report that the run ledger reads. `None`
+/// for a schema with a rank, span, or extract question, which `eval` does not time.
+fn timed_report(path: &std::path::Path) -> Result<Option<SystemStatsReport>> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("Cannot read {}", path.display()))?;
     let eval: serde_json::Value = serde_json::from_str(&text)?;
+    if eval["speed"].is_null() {
+        return Ok(None);
+    }
     Ok(serde_json::from_value(serde_json::json!({
         "checkpoint": eval["model"], "dataset_items": eval["items"], "head_budget": 0,
         "benchmark_iterations": 3, "warmup_runs": 2, "speed": eval["speed"],

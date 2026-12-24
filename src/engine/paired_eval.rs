@@ -26,7 +26,9 @@ use crate::engine::calibrate::{
 };
 use crate::engine::cascade::{defer_samples, fit_samples};
 use crate::engine::classifier::{ClassifierConfig, LayaClassifier};
-use crate::engine::conformal::{conformal_quantile, mass_before, prediction_set, ranked_options};
+use crate::engine::conformal::{
+    conformal_quantile, mass_before, prediction_set, ranked_options, too_few_groups,
+};
 use crate::engine::dataset::{
     DatasetManifest, DeterministicRng, TrainedInputsFilter, compute_item_set_digest,
     compute_state_merkle_sha256, file_sha256_hex, short_digest,
@@ -2123,6 +2125,8 @@ struct FittedPostHocCalibration {
     bucket_temperatures: BTreeMap<String, f64>,
     /// Per-question symmetric APS quantile `\hat{q}_{1-\alpha}` on `cal`.
     conformal_quantiles: BTreeMap<String, f64>,
+    /// The questions with too few labels on `cal` for conformal sets.
+    warnings: Vec<String>,
     /// Certified deferral risk threshold `\tau^*` on `cal` (`None` if uncertifiable).
     defer_threshold: Option<f64>,
 }
@@ -2162,9 +2166,15 @@ fn pair_report(
     [base_label, candidate_label]: [&str; 2],
     [base, cand]: [&ScoredModel; 2],
     items: &[DataItem],
-    provenance: ProvenanceAuditReport,
+    mut provenance: ProvenanceAuditReport,
     latency: Option<PairedLatencyStats>,
 ) -> Result<PairedExperimentReport> {
+    // Both models answered the same calibration items.
+    if let Some((_, fit)) = &cand.calibrated {
+        let warnings = fit.warnings.iter();
+        let warnings = warnings.map(|w| format!("Conformal sets: in the calibration data, {w}"));
+        provenance.warnings.extend(warnings);
+    }
     let calibrated_comparison = match (&base.calibrated, &cand.calibrated) {
         (Some((base, base_fit)), Some((cand, cand_fit))) => Some(evaluate_paired_decisions(
             "calibrated",
@@ -2384,8 +2394,10 @@ fn fit_on_cal(
         config.system2_cost,
         &cal.header.model,
     );
+    let too_few = |(qid, scores): (&String, &Vec<_>)| too_few_groups(qid, scores, config.alpha);
     Ok(FittedPostHocCalibration {
         bucket_temperatures,
+        warnings: scores.iter().filter_map(too_few).collect(),
         conformal_quantiles: scores
             .into_iter()
             .map(|(qid, scores)| (qid, conformal_quantile(scores, config.alpha)))

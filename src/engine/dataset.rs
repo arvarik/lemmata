@@ -33,6 +33,8 @@ use crate::engine::metrics::{
     fnv1a64, format_utc_iso8601, parse_noul_ground_truth, parse_time_ms,
     resolve_ground_truth_for_question,
 };
+use crate::engine::primitives::offsets::{Cleaned, counts_bytes};
+use crate::engine::primitives::{is_stand_in, keeps_text};
 use crate::engine::probe::choice_labels;
 use crate::model::{
     Checkpoint, ChunkStrategy, Question, QuestionType, clean_email_body, estimate_tokens,
@@ -634,9 +636,20 @@ pub struct ImportReport {
     pub warnings: Vec<String>,
     /// `--trajectory-format` / `--preprocessor` applied to the items (`null` if neither).
     pub preprocessor: Option<PreprocessorRecord>,
+    /// Labels whose byte offsets do not fit the cleaned text. A command must not write these.
+    #[serde(skip)]
+    pub(crate) wrong_offsets: Vec<String>,
 }
 
 impl ImportReport {
+    /// For a command that writes the items.
+    fn refuse_wrong_offsets(&self) -> Result<()> {
+        match self.wrong_offsets.first() {
+            Some(first) => bail!("{first} ({} such label(s))", self.wrong_offsets.len()),
+            None => Ok(()),
+        }
+    }
+
     /// For a command that shows no report.
     pub(crate) fn warn(&self) {
         for warning in &self.warnings {
@@ -792,6 +805,7 @@ impl DatasetImporter {
         report.item_set_digest = compute_item_set_digest(&items);
 
         if let Some(out) = output_path {
+            report.refuse_wrong_offsets()?;
             write_dataset_jsonl(out, &items)?;
             report.output_path = Some(out.display().to_string());
             report.output_sha256 = Some(file_sha256_hex(out)?);
@@ -968,6 +982,8 @@ impl<'a> Loader<'a> {
             report.warnings.append(&mut reasons);
         }
         report.warnings.extend(notes.warnings(place));
+        let wrong = notes.wrong_offsets.iter().map(|w| format!("{place}, {w}"));
+        report.wrong_offsets.extend(wrong);
         let of_file = file.warnings.iter().map(|w| format!("{place}: {w}"));
         report.warnings.extend(of_file);
         if renamed > 0 {
@@ -2176,6 +2192,9 @@ fn canonicalize_gt_value(
     }
     let vmap = config.value_map.get(qid);
     let question = config.schema.as_ref().and_then(|s| s.get(qid));
+    if question.is_some_and(is_stand_in) {
+        return Ok(Some(raw_val));
+    }
     // "none" or "n/a" marks a missing label, unless the question has an option by that name. A label
     // under `default`, or under a level of a taxonomy, can be for each question.
     if let serde_json::Value::String(ref s) = raw_val
@@ -2632,10 +2651,23 @@ fn canonicalize_record(
         }
     };
 
-    let unsanitized = (!evidence_units.is_empty()).then(|| raw_state.clone());
-    let clean_state = sanitize_json_value(raw_state, config);
-    if unsanitized.is_some_and(|s| s != clean_state) {
-        evidence_units.clear(); // their byte spans no longer point at the same text
+    let mut clean_state = raw_state;
+    if !schema.into_iter().flatten().any(|(_, q)| keeps_text(q)) {
+        let clean = |s: &str| sanitize_string(s, config);
+        let counted = counts_bytes(Some(&gt_map), &evidence_units);
+        let raw_state = counted.then(|| clean_state.clone());
+        clean_state = sanitize_json_value(clean_state, config);
+        if let Some(raw_state) = raw_state.filter(|raw| *raw != clean_state) {
+            let turns = evidence_units.len();
+            let texts = Cleaned::new(&raw_state, &clean_state, &clean);
+            if let Err(e) = texts.move_offsets(Some(&mut gt_map), &mut evidence_units) {
+                notes.wrong_offsets.push(format!("row '{id}': {e}"));
+            }
+            if evidence_units.len() < turns {
+                notes
+                    .add_bad_label("the cleaning changed a turn, so the turns are left out".into());
+            }
+        }
     }
     let is_blank = match &clean_state {
         serde_json::Value::String(s) => s.trim().is_empty(),
@@ -3015,6 +3047,7 @@ impl DatasetSplitter {
         let source = ImportSource::File(input_path.to_path_buf());
         let (items, report) = DatasetImporter::import(&reading, &source, None)?;
         report.warn();
+        report.refuse_wrong_offsets()?;
         let src_sha = file_sha256_hex(input_path).ok();
         let mut output = Self::split_items(config, &items, questions, src_sha)?;
         // The `cal.jsonl` of an earlier split can hold rows of the new `train.jsonl`.

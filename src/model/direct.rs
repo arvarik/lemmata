@@ -1,6 +1,7 @@
 //! Native inference for `direct_classifier` fine-tunes: a base encoder, the mean of its last
 //! hidden states over each window's tokens, and one linear head per question (Interface 4 of the
-//! Phase 3 design). `train.py` writes the artifacts:
+//! Phase 3 design). A `rank` head reads the mean of a text and a candidate together, and a `span`
+//! head reads each token's own hidden states. `train.py` writes the artifacts:
 //!
 //! - `lemmata_head_config.json`: the paradigm, the encoder type, and each question's options in
 //!   head order.
@@ -32,7 +33,7 @@ use super::chunking::window_evidence;
 use super::eurobert::EuroBert;
 use super::native::{
     PairFrame, ScoreRequest, Scored, Windows, device, encoder_config, framed, in_passes,
-    json_usize, load_tokenizer, padded, pooled, read_json, text_windows,
+    json_usize, load_tokenizer, padded, pooled, read_json, state_windows_capped, text_windows,
 };
 use super::neobert::NeoBert;
 use super::safetensors::{inspect_safetensors, weights_file};
@@ -44,7 +45,7 @@ pub const HEAD_CONFIG: &str = "lemmata_head_config.json";
 /// The head weights in a direct classifier's artifacts directory.
 pub const HEAD_WEIGHTS: &str = "direct_head.safetensors";
 /// Texts whose window logits stay cached, so scoring one question at a time reads a text once.
-const CACHED_TEXTS: usize = 64;
+pub(crate) const CACHED_TEXTS: usize = 64;
 
 /// True when `dir` holds direct-classifier artifacts.
 pub fn is_direct_classifier(dir: &Path) -> bool {
@@ -79,28 +80,58 @@ struct HeadConfig {
     questions: Vec<HeadQuestion>,
 }
 
+/// What a head scores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HeadKind {
+    /// A text and one candidate, from the mean of their hidden states.
+    Rank,
+    /// Each token of a text, from its hidden states.
+    Span,
+    /// The options of a question about a text, from the mean of the text's hidden states.
+    #[serde(untagged)]
+    Question(QuestionType),
+}
+
 #[derive(Deserialize)]
 struct HeadQuestion {
     id: String,
     #[serde(rename = "type")]
-    qtype: QuestionType,
+    kind: HeadKind,
     options: Vec<String>,
 }
 
-/// One question's head: its options, and where its logits start among all the heads' logits.
+/// One question's head: its options, and where its logits start among the logits of all the heads
+/// that read the same hidden states.
 struct Head {
     id: String,
-    qtype: QuestionType,
+    kind: HeadKind,
     options: Vec<String>,
     offset: usize,
 }
 
+/// A token of a text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Token {
+    /// Byte offsets `[start, end)` in the text.
+    pub span: [usize; 2],
+    /// A `span` head's logits: the mean over the windows that read the token. Empty when none did.
+    pub logits: Vec<f32>,
+}
+
 /// Every head's logits for each window of one text, the tokens those windows hold, and their byte
-/// spans in the text when there are several.
+/// spans in the text when there are several. With `span` heads, also the text's tokens.
 struct TextLogits {
     windows: Vec<Vec<f32>>,
     tokens: usize,
     spans: Vec<[usize; 2]>,
+    read: Vec<Token>,
+}
+
+/// One window's logits: every pooled head's, and every `span` head's for each of its positions.
+struct WindowLogits {
+    pooled: Vec<f32>,
+    tokens: Vec<Vec<f32>>,
 }
 
 /// SHA-256 of a text and the strategy that cut it into windows.
@@ -138,8 +169,11 @@ impl Encoder {
 pub struct DirectModel {
     tokenizer: Tokenizer,
     encoder: Encoder,
-    /// Every question's head stacked into one layer: (all options) x hidden.
-    heads: Linear,
+    /// The heads that read the mean of the hidden states, stacked into one layer: (all options) x
+    /// hidden.
+    heads: Option<Linear>,
+    /// The `span` heads, which read each token's hidden states, stacked the same way.
+    token_heads: Option<Linear>,
     questions: Vec<Head>,
     /// Each window is `[first] + window + [last]`: the tokenizer's cls token, else its bos
     /// token, then its sep token, else its eos token. EuroBERT, for one, defines only bos and eos.
@@ -245,30 +279,40 @@ impl DirectModel {
         let hvb =
             unsafe { VarBuilder::from_mmaped_safetensors(&[&weights_path], DType::F32, &device)? };
         let mismatch = || format!("{} does not match {HEAD_CONFIG}", weights_path.display());
-        let (mut weights, mut biases) = (Vec::new(), Vec::new());
+        // The layers of the pooled heads, then of the token heads.
+        let mut layers = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
+        let mut outputs = [0; 2];
         let mut questions = Vec::with_capacity(head_cfg.questions.len());
-        let mut offset = 0;
         for (i, q) in head_cfg.questions.into_iter().enumerate() {
             let n = q.options.len();
-            weights.push(
+            let layer = usize::from(q.kind == HeadKind::Span);
+            layers[layer].0.push(
                 hvb.get((n, hidden), &format!("heads.{i}.weight"))
                     .with_context(mismatch)?,
             );
-            biases.push(
+            layers[layer].1.push(
                 hvb.get(n, &format!("heads.{i}.bias"))
                     .with_context(mismatch)?,
             );
             questions.push(Head {
                 id: q.id,
-                qtype: q.qtype,
+                kind: q.kind,
                 options: q.options,
-                offset,
+                offset: outputs[layer],
             });
-            offset += n;
+            outputs[layer] += n;
         }
         if questions.is_empty() {
             bail!("{} lists no questions", head_path.display());
         }
+        let stacked = |(weights, biases): (Vec<Tensor>, Vec<Tensor>)| -> Result<Option<Linear>> {
+            if weights.is_empty() {
+                return Ok(None);
+            }
+            let bias = Tensor::cat(&biases, 0)?;
+            Ok(Some(Linear::new(Tensor::cat(&weights, 0)?, Some(bias))))
+        };
+        let [heads, token_heads] = layers;
 
         let manifest_path = artifacts_dir.join("training_manifest.json");
         let manifest = manifest_path
@@ -284,7 +328,8 @@ impl DirectModel {
         Ok(Self {
             tokenizer,
             encoder,
-            heads: Linear::new(Tensor::cat(&weights, 0)?, Some(Tensor::cat(&biases, 0)?)),
+            heads: stacked(heads)?,
+            token_heads: stacked(token_heads)?,
             questions,
             first,
             last,
@@ -300,11 +345,27 @@ impl DirectModel {
     /// Score several requests. Each distinct text goes through the encoder once, however many
     /// questions ask about it: one window per pass on the CPU, padded passes on a GPU.
     pub fn score_batch(&self, reqs: &[ScoreRequest]) -> Result<Vec<Scored>> {
-        let keys: Vec<TextKey> = reqs.iter().map(|r| text_key(r.state, r.strategy)).collect();
+        let states: Vec<_> = reqs.iter().map(|r| (r.state, r.strategy)).collect();
+        let texts = self.read(&states)?;
+        // The first question about a text carries its tokens, so each text counts once.
+        let mut counted = HashSet::new();
+        reqs.iter()
+            .zip(&texts)
+            .map(|(req, (key, text))| {
+                let tokens = if counted.insert(key) { text.tokens } else { 0 };
+                self.answer(req, text, tokens)
+            })
+            .collect()
+    }
+
+    /// Every head's logits for each text, with the text's key. A distinct text goes through the
+    /// encoder once, or not at all while it is cached.
+    fn read(&self, states: &[(&str, ChunkStrategy)]) -> Result<Vec<(TextKey, Arc<TextLogits>)>> {
+        let keys: Vec<TextKey> = states.iter().map(|&(s, c)| text_key(s, c)).collect();
         let mut texts: HashMap<TextKey, Arc<TextLogits>> = HashMap::new();
-        let mut fresh: Vec<(TextKey, Windows)> = Vec::new();
+        let mut fresh = Vec::new();
         let mut seen = HashSet::new();
-        for (req, &key) in reqs.iter().zip(&keys) {
+        for (&(state, strategy), &key) in states.iter().zip(&keys) {
             if !seen.insert(key) {
                 continue;
             }
@@ -312,33 +373,174 @@ impl DirectModel {
                 Some(text) => {
                     texts.insert(key, text);
                 }
-                None => fresh.push((key, self.windows(req.state, req.strategy)?)),
+                None => fresh.push((key, state, strategy, self.windows(state, strategy)?)),
             }
         }
         let seqs: Vec<Vec<u32>> = fresh
             .iter()
-            .flat_map(|(_, (w, _))| w.iter().cloned())
+            .flat_map(|(_, _, _, (w, _))| w.iter().cloned())
             .collect();
-        let mut rows = self.forward(&seqs)?.into_iter();
-        for (key, (windows, spans)) in fresh {
+        let mut rows = self.passes(&seqs, |pass| self.text_pass(pass))?.into_iter();
+        for (key, state, strategy, (windows, spans)) in fresh {
+            let rows: Vec<WindowLogits> = rows.by_ref().take(windows.len()).collect();
             let text = Arc::new(TextLogits {
-                windows: rows.by_ref().take(windows.len()).collect(),
+                read: match self.token_heads {
+                    Some(_) => self.token_means(state, strategy, &rows)?,
+                    None => Vec::new(),
+                },
+                windows: rows.into_iter().map(|w| w.pooled).collect(),
                 tokens: windows.iter().map(Vec::len).sum(),
                 spans,
             });
             self.remember(key, text.clone());
             texts.insert(key, text);
         }
-        // The first question about a text carries its tokens, so each text counts once.
-        let mut counted = HashSet::new();
-        reqs.iter()
-            .zip(keys)
-            .map(|(req, key)| {
-                let text = &texts[&key];
-                let tokens = if counted.insert(key) { text.tokens } else { 0 };
-                self.answer(req, text, tokens)
+        Ok(keys.iter().map(|k| (*k, texts[k].clone())).collect())
+    }
+
+    /// Where the logits of question `id` start among those of its layer. An error when the model
+    /// has no `kind` head for it with these outputs.
+    pub fn head(&self, id: &str, kind: HeadKind, options: &[String]) -> Result<usize> {
+        let Some(head) = self.questions.iter().find(|h| h.id == id && h.kind == kind) else {
+            bail!(
+                "This direct classifier has no {kind:?} head for '{id}'. It was trained on questions {}. Use the schema it was fine-tuned on.",
+                self.question_ids()
+            );
+        };
+        if head.options != options {
+            bail!(
+                "The head for '{id}' was trained for {:?}, and the schema asks for {options:?}. Use the schema it was fine-tuned on.",
+                head.options
+            );
+        }
+        Ok(head.offset)
+    }
+
+    /// The tokens of `state` with the logits of the `span` head of question `id`, and how many
+    /// tokens the model read. One forward pass gives these and [`Self::score_batch`]'s logits.
+    pub fn tokens(
+        &self,
+        id: &str,
+        options: &[String],
+        state: &str,
+        strategy: ChunkStrategy,
+    ) -> Result<(Vec<Token>, usize)> {
+        let offset = self.head(id, HeadKind::Span, options)?;
+        let (_, text) = self.read(&[(state, strategy)])?.remove(0);
+        let own = |t: &Token| Token {
+            span: t.span,
+            // An unread token has no logits at all.
+            logits: t
+                .logits
+                .iter()
+                .skip(offset)
+                .take(options.len())
+                .copied()
+                .collect(),
+        };
+        let tokens: Vec<Token> = text.read.iter().map(own).collect();
+        refuse_nan(id, tokens.iter().flat_map(|t| &t.logits).copied())?;
+        Ok((tokens, text.tokens))
+    }
+
+    /// The logit of the `rank` head of question `id` for each of `candidates` with `state`, the
+    /// indexes of the candidates that it read only in part, and how many tokens it read. A pair is
+    /// `[first] state [last] candidate [last]`. A candidate keeps its start, at most half of the
+    /// window, and the state takes what the longest one leaves. When the state takes several
+    /// windows, each candidate keeps its highest logit.
+    pub fn rank(
+        &self,
+        id: &str,
+        options: &[String],
+        state: &str,
+        candidates: &[&str],
+        strategy: ChunkStrategy,
+    ) -> Result<(Vec<f64>, Vec<usize>, usize)> {
+        let column = self.head(id, HeadKind::Rank, options)?;
+        let room = self.max_len.saturating_sub(3);
+        let mut ends = Vec::with_capacity(candidates.len());
+        let mut cut = Vec::new();
+        for (i, text) in candidates.iter().enumerate() {
+            let ids = self
+                .tokenizer
+                .encode(*text, false)
+                .map_err(|e| anyhow!(e))?;
+            let ids = ids.get_ids();
+            if ids.len() > room / 2 {
+                cut.push(i);
+            }
+            ends.push(framed(
+                self.last,
+                &ids[..ids.len().min(room / 2)],
+                self.last,
+            ));
+        }
+        let longest = ends.iter().map(Vec::len).max().unwrap_or(2) - 2;
+        let (windows, _) = text_windows(
+            &self.tokenizer,
+            state,
+            room - longest,
+            strategy,
+            self.max_windows,
+        )?;
+        let pairs = windows.iter().flat_map(|w| {
+            let start = [&[self.first], w.as_slice()].concat();
+            ends.iter().map(move |end| [&start[..], end].concat())
+        });
+        let pairs: Vec<Vec<u32>> = pairs.collect();
+        let rows = self.forward(&pairs)?;
+        refuse_nan(id, rows.iter().map(|row| row[column]))?;
+        let best = |i: usize| {
+            let own = rows.iter().skip(i).step_by(ends.len());
+            own.map(|row| f64::from(row[column]))
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        let logits = (0..ends.len()).map(best).collect();
+        Ok((logits, cut, pairs.iter().map(Vec::len).sum()))
+    }
+
+    /// `state`'s tokens, each with the mean of its rows in `windows`. A window's rows are for all of
+    /// its positions, the framing tokens included.
+    fn token_means(
+        &self,
+        state: &str,
+        strategy: ChunkStrategy,
+        windows: &[WindowLogits],
+    ) -> Result<Vec<Token>> {
+        let enc = self
+            .tokenizer
+            .encode(state, false)
+            .map_err(|e| anyhow!(e))?;
+        let offsets = enc.get_offsets().iter();
+        let mut tokens: Vec<Token> = offsets
+            .map(|&(start, end)| Token {
+                span: [start, end],
+                logits: Vec::new(),
             })
-            .collect()
+            .collect();
+        // The same cuts as the windows', over the tokens' positions.
+        let index: Vec<usize> = (0..tokens.len()).collect();
+        let room = self.max_len.saturating_sub(2);
+        let cuts = state_windows_capped(&index, room, strategy, self.max_windows);
+        let mut reads = vec![0f32; tokens.len()];
+        for (cut, window) in cuts.iter().zip(windows) {
+            for (&i, row) in cut.iter().zip(&window.tokens[1..]) {
+                reads[i] += 1.0;
+                tokens[i].logits.resize(row.len(), 0.0);
+                for (sum, z) in tokens[i].logits.iter_mut().zip(row) {
+                    *sum += z;
+                }
+            }
+        }
+        for (token, n) in tokens.iter_mut().zip(reads) {
+            token.logits.iter_mut().for_each(|z| *z /= n);
+        }
+        Ok(tokens)
+    }
+
+    fn question_ids(&self) -> String {
+        let ids: Vec<&str> = self.questions.iter().map(|h| h.id.as_str()).collect();
+        ids.join(", ")
     }
 
     /// Tokens per window.
@@ -371,7 +573,7 @@ impl DirectModel {
             .iter()
             .map(|w| columns.iter().map(|&c| f64::from(w[c])).collect())
             .collect();
-        if !(self.multi_label && head.qtype == QuestionType::Choice) {
+        if !(self.multi_label && head.kind == HeadKind::Question(QuestionType::Choice)) {
             return Ok(pooled(&per_window, &text.spans, input_tokens));
         }
         let logits = max_pool(&per_window);
@@ -387,16 +589,17 @@ impl DirectModel {
     /// The head for `req`'s question: by id when the head config knows the id, else the one
     /// head of the question's type whose options match all of the question's.
     fn head_for(&self, req: &ScoreRequest) -> Result<&Head> {
-        if let Some(head) = req
-            .question_id
-            .and_then(|id| self.questions.iter().find(|h| h.id == id))
-        {
+        let is_question = |h: &&Head| matches!(h.kind, HeadKind::Question(_));
+        if let Some(head) = req.question_id.and_then(|id| {
+            let mut heads = self.questions.iter().filter(is_question);
+            heads.find(|h| h.id == id)
+        }) {
             return Ok(head);
         }
         let q = req.question;
         let options = q.render_options();
         let mut found = self.questions.iter().filter(|h| {
-            h.qtype == q.qtype
+            h.kind == HeadKind::Question(q.qtype)
                 && h.options.len() == options.len()
                 && columns(h, q, &options).is_ok()
         });
@@ -411,11 +614,7 @@ impl DirectModel {
                 "This direct classifier has no head for the {:?} question {:?} with options {options:?}. It was trained on questions {}. Classify with the schema it was fine-tuned on.",
                 req.question.qtype,
                 req.question.instructions,
-                self.questions
-                    .iter()
-                    .map(|h| h.id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                self.question_ids()
             ),
         }
     }
@@ -433,28 +632,60 @@ impl DirectModel {
         Ok((windows, spans))
     }
 
-    /// Every head's logits for each framed window.
+    /// Every pooled head's logits for each framed window or pair.
     fn forward(&self, seqs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+        self.passes(seqs, |pass| self.logits(&self.pooled(pass)?))
+    }
+
+    /// `run` over `seqs`, one result per sequence.
+    fn passes<R>(
+        &self,
+        seqs: &[Vec<u32>],
+        run: impl Fn(&[Vec<u32>]) -> Result<Vec<R>>,
+    ) -> Result<Vec<R>> {
         if self.device.is_cpu() {
             // One window per pass: padding would only add work, and memory holds one window.
             seqs.iter()
-                .map(|s| Ok(self.forward_pass(std::slice::from_ref(s))?.remove(0)))
+                .map(|s| Ok(run(std::slice::from_ref(s))?.remove(0)))
                 .collect()
         } else {
-            in_passes(seqs, Vec::len, |pass| self.forward_pass(pass))
+            in_passes(seqs, Vec::len, run)
         }
     }
 
-    fn forward_pass(&self, seqs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
-        Ok(self.pooled(seqs)?.apply(&self.heads)?.to_vec2::<f32>()?)
+    /// Every head's logits for each window of a text.
+    fn text_pass(&self, seqs: &[Vec<u32>]) -> Result<Vec<WindowLogits>> {
+        let (hidden, mask) = self.hidden(seqs)?;
+        let tokens = match &self.token_heads {
+            Some(heads) => hidden.apply(heads)?.to_vec3::<f32>()?,
+            None => vec![Vec::new(); seqs.len()],
+        };
+        let logits = self.logits(&masked_mean(&hidden, &mask)?)?;
+        let windows = logits.into_iter().zip(tokens);
+        Ok(windows
+            .map(|(pooled, tokens)| WindowLogits { pooled, tokens })
+            .collect())
+    }
+
+    /// Every pooled head's logits for each row of `pooled`. A model can have `span` heads only.
+    fn logits(&self, pooled: &Tensor) -> Result<Vec<Vec<f32>>> {
+        Ok(match &self.heads {
+            Some(heads) => pooled.apply(heads)?.to_vec2::<f32>()?,
+            None => vec![Vec::new(); pooled.dim(0)?],
+        })
     }
 
     /// Mean of the last hidden states over each sequence's real tokens, (batch, hidden).
     fn pooled(&self, seqs: &[Vec<u32>]) -> Result<Tensor> {
+        let (hidden, mask) = self.hidden(seqs)?;
+        masked_mean(&hidden, &mask)
+    }
+
+    /// The last hidden states of padded `seqs`, (batch, seq, hidden), and the mask of their real
+    /// tokens.
+    fn hidden(&self, seqs: &[Vec<u32>]) -> Result<(Tensor, Tensor)> {
         let (ids, mask) = padded(seqs, self.vocab, &self.device)?;
-        let h = self.encoder.forward(&ids, &mask)?;
-        let m = mask.unsqueeze(2)?;
-        Ok(h.broadcast_mul(&m)?.sum(1)?.broadcast_div(&m.sum(1)?)?)
+        Ok((self.encoder.forward(&ids, &mask)?, mask))
     }
 
     fn recall(&self, key: &TextKey) -> Option<Arc<TextLogits>> {
@@ -470,6 +701,23 @@ impl DirectModel {
             cache.push_back((key, text));
         }
     }
+}
+
+/// An error when a head's logits are no numbers. Each comparison with NaN is false, so they would
+/// still seem to give an answer.
+fn refuse_nan(id: &str, mut logits: impl Iterator<Item = f32>) -> Result<()> {
+    if logits.any(|z| !z.is_finite()) {
+        bail!(
+            "The model gives NaN or infinite logits for '{id}', so it has no answer. Its weights are damaged: copy its artifacts again, or train it again."
+        );
+    }
+    Ok(())
+}
+
+fn masked_mean(hidden: &Tensor, mask: &Tensor) -> Result<Tensor> {
+    let m = mask.unsqueeze(2)?;
+    let sum = hidden.broadcast_mul(&m)?.sum(1)?;
+    Ok(sum.broadcast_div(&m.sum(1)?)?)
 }
 
 /// The encoder's weights under their bare names (`layers.0…`): the base checkpoint's, with the
@@ -821,9 +1069,50 @@ mod tests {
     }
 
     #[test]
+    fn a_rank_head_names_cut_candidates_and_nan_is_an_error() {
+        let tmp = temp_dir("rank_span");
+        let base = tmp.join("base");
+        tiny_eurobert(&base);
+        let heads = tmp.join("heads");
+        let tags = ["O", "B-x", "I-x"].map(String::from);
+        let questions = json!([
+            {"id": "r", "type": "rank", "options": ["relevance"]},
+            {"id": "s", "type": "span", "options": tags},
+        ]);
+        write_heads(&heads, &base, &questions, false);
+        let answers = || {
+            let model = DirectModel::load(&base, &heads).unwrap();
+            let long = "w5 ".repeat(model.max_len);
+            let relevance = ["relevance".to_string()];
+            let plan = ChunkStrategy::TruncatePrefix;
+            let ranked = model.rank("r", &relevance, "w4 w5", &["w6", &long, "w7"], plan);
+            (ranked, model.tokens("s", &tags, "w4 w5", plan))
+        };
+        let (ranked, tokens) = answers();
+        assert_eq!(ranked.unwrap().1, [1], "the second text is too long");
+        assert_eq!(tokens.unwrap().0.len(), 2);
+
+        let path = heads.join(HEAD_WEIGHTS);
+        let mut weights = candle_core::safetensors::load(&path, &Device::Cpu).unwrap();
+        for i in 0..2 {
+            let bias = weights.get_mut(&format!("heads.{i}.bias")).unwrap();
+            *bias = (&*bias * f64::NAN).unwrap();
+        }
+        save(&weights, path);
+        let (ranked, tokens) = answers();
+        for err in [ranked.unwrap_err(), tokens.unwrap_err()] {
+            assert!(err.to_string().contains("NaN"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn padded_batches_match_one_window_at_a_time() {
         // A GPU runs windows of different lengths in one padded pass; the CPU runs one at a
         // time. The masks must keep padding out of attention and out of the mean.
+        let mut questions = one_choice();
+        let span = json!({"id": "s", "type": "span", "options": ["O", "B-x", "I-x"]});
+        questions.as_array_mut().unwrap().push(span);
         let tmp = temp_dir("padding");
         let tiny = tmp.join("tiny");
         tiny_eurobert(&tiny);
@@ -836,7 +1125,7 @@ mod tests {
         }
         for (i, base) in bases.iter().enumerate() {
             let heads = tmp.join(format!("heads{i}"));
-            write_heads(&heads, base, &one_choice(), false);
+            write_heads(&heads, base, &questions, false);
             let model = DirectModel::load(base, &heads).unwrap();
             let window = |text| {
                 model
@@ -847,10 +1136,19 @@ mod tests {
             };
             let seqs = [window("w4 w5"), window("w6 w7 w8 w9 w10 w11 w12 w13 w14")];
             assert!(seqs[0].len() < seqs[1].len());
-            let together = model.pooled(&seqs).unwrap().to_vec2::<f32>().unwrap();
-            for (row, seq) in together.iter().zip(&seqs) {
-                let alone = model.pooled(std::slice::from_ref(seq)).unwrap();
-                let alone = alone.to_vec2::<f32>().unwrap().remove(0);
+            // Each window's mean, then what the span head reads of its real tokens.
+            let rows = |seqs: &[Vec<u32>]| -> Vec<Vec<f32>> {
+                let means = model.pooled(seqs).unwrap().to_vec2::<f32>().unwrap();
+                let windows = model.text_pass(seqs).unwrap().into_iter().zip(seqs);
+                let tokens = windows.map(|(w, seq)| w.tokens[..seq.len()].concat());
+                means
+                    .into_iter()
+                    .zip(tokens)
+                    .map(|(m, t)| [m, t].concat())
+                    .collect()
+            };
+            for (row, seq) in rows(&seqs).iter().zip(&seqs) {
+                let alone = rows(std::slice::from_ref(seq)).remove(0);
                 let diff = row
                     .iter()
                     .zip(&alone)
@@ -929,27 +1227,32 @@ mod tests {
                 model.score_batch(&[req]).map(|mut s| s.remove(0).logits)
             };
             let all = |q: &Question| q.render_options();
+            // Two passes on a GPU can differ in the last bit.
+            let same = |got: &[f64], want: &[f64]| {
+                let near = got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5);
+                assert!(near && got.len() == want.len(), "{got:?} {want:?}");
+            };
 
             // Score and noul read by position and pool like single-label heads; a multi-label
             // head's choice questions keep each option's highest window logit.
             assert_ne!(pooled(&[7, 8, 9], true), pooled(&[7, 8, 9], false));
             let got = score(Some("urgency"), &urgency, &all(&urgency)).unwrap();
-            assert_eq!(got, pooled(&[7, 8, 9], false));
+            same(&got, &pooled(&[7, 8, 9], false));
             let got = score(Some("dept"), &dept, &all(&dept)).unwrap();
-            assert_eq!(got, pooled(&[2, 3, 4], multi_label));
+            same(&got, &pooled(&[2, 3, 4], multi_label));
             let shortlist = ["other".to_string(), "billing: invoices".to_string()];
             let got = score(Some("dept"), &dept, &shortlist).unwrap();
-            assert_eq!(got, pooled(&[4, 2], multi_label));
+            same(&got, &pooled(&[4, 2], multi_label));
             // Two noul questions share their options, so the id tells their heads apart.
             let got = score(Some("churn"), &churn, &all(&churn)).unwrap();
-            assert_eq!(got, pooled(&[0, 1], false));
+            same(&got, &pooled(&[0, 1], false));
             let got = score(Some("escalate"), &churn, &all(&churn)).unwrap();
-            assert_eq!(got, pooled(&[5, 6], false));
+            same(&got, &pooled(&[5, 6], false));
             let err = score(None, &churn, &all(&churn)).unwrap_err().to_string();
             assert!(err.contains("have the same options"), "{err}");
             // Without an id, a question whose type and options fit one head gets that head.
             let got = score(None, &urgency, &all(&urgency)).unwrap();
-            assert_eq!(got, pooled(&[7, 8, 9], false));
+            same(&got, &pooled(&[7, 8, 9], false));
 
             let err = score(Some("dept"), &dept, &["sales".to_string()]).unwrap_err();
             assert!(
@@ -970,7 +1273,7 @@ mod tests {
         let read = |trained: [&str; 2], criteria: Value| {
             let head = Head {
                 id: "team".into(),
-                qtype: QuestionType::Choice,
+                kind: HeadKind::Question(QuestionType::Choice),
                 options: trained.map(String::from).to_vec(),
                 offset: 0,
             };

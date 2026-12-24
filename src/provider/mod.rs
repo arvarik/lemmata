@@ -164,7 +164,7 @@ pub struct DispatchOpts {
     /// Refuse a launch whose worst case takes the scope's spend past this.
     pub budget_usd: Option<f64>,
     /// What shares `budget_usd`: launches with the same scope add up, also over days. Use the run
-    /// id for a budget of one run, and the plan's name for all runs of a climb.
+    /// id for a budget of one run. All climbs with one run ledger share theirs.
     pub budget_scope: String,
     pub pack: PackMode,
     /// The most jobs that run at the same time.
@@ -549,7 +549,7 @@ fn free_artifacts_dir(out_dir: &Path) -> Result<PathBuf> {
 }
 
 /// Keeps the last launch of a run in its `out_dir`, for a process that has to find it again.
-const LAUNCHED_FILE: &str = "remote_job.json";
+pub(crate) const LAUNCHED_FILE: &str = "remote_job.json";
 /// Why a job ended that the caller stopped.
 const STOPPED: &str = "It was stopped.";
 
@@ -571,27 +571,40 @@ impl Launched {
     }
 }
 
-/// The job that an earlier process launched for this run. A process that died between the launch and
-/// this file leaves only the reservation, and `submit` then refuses to launch the job again.
-fn earlier_launch(provider: &dyn ComputeProvider, r: &RunRequest) -> Result<Option<Launched>> {
-    let file = r.out_dir.join(LAUNCHED_FILE);
+/// The last launch that `out_dir` keeps.
+fn last_launch(out_dir: &Path, provider: &str) -> Result<Option<Launched>> {
+    let file = out_dir.join(LAUNCHED_FILE);
     let text = match std::fs::read(&file) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("Cannot read {}", file.display())),
     };
-    let kill = format!("lemmata provider {} kill", provider.name());
-    let earlier: Launched = serde_json::from_slice(&text).with_context(|| {
+    serde_json::from_slice(&text).map(Some).with_context(|| {
         format!(
-            "{} cannot be read, and it may name a job that still runs. Stop that job with `{kill}`, then delete the file.",
+            "{} cannot be read, and it may name a job that still runs. Stop that job with `lemmata provider {provider} kill`, then delete the file.",
             file.display()
         )
-    })?;
+    })
+}
+
+/// The id of the job that an earlier process launched into `out_dir`, while it may still run.
+pub fn job_that_may_run(out_dir: &Path, provider: &str) -> Result<Option<String>> {
+    let last = last_launch(out_dir, provider)?.filter(Launched::may_run);
+    Ok(last.map(|l| l.handle.job_id))
+}
+
+/// The job that an earlier process launched for this run. A process that died between the launch and
+/// its file leaves only the reservation, and `submit` then refuses to launch the job again.
+fn earlier_launch(provider: &dyn ComputeProvider, r: &RunRequest) -> Result<Option<Launched>> {
+    let Some(earlier) = last_launch(&r.out_dir, provider.name())? else {
+        return Ok(None);
+    };
     let same = !r.fingerprint.is_empty() && earlier.fingerprint == r.fingerprint;
     if !same && earlier.may_run() {
         bail!(
-            "{} names a job with other settings or data, which may still run. Use another directory, or stop that job with `{kill} {}` and delete the file.",
-            file.display(),
+            "{} names a job with other settings or data, which may still run. Use another directory, or stop that job with `lemmata provider {} kill {}` and delete the file.",
+            r.out_dir.join(LAUNCHED_FILE).display(),
+            provider.name(),
             earlier.handle.job_id
         );
     }

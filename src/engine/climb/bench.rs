@@ -1215,11 +1215,5 @@ fn tested(s: &PairedComparisonSummary, objective: Metric) -> (Metric, &MetricDel
     if let Some(change) = own {
         return (objective, change, change.p_perm);
     }
-    // With one decision per group of items, the decisions are independent, and McNemar's mid-p needs
-    // no random permutations.
-    let p = match s.total_decisions == s.evaluated_units {
-        true => s.overall_mcnemar.p_mid,
-        false => s.accuracy.p_perm,
-    };
-    (Metric::Accuracy, &s.accuracy, p)
+    (Metric::Accuracy, &s.accuracy, s.accuracy_p())
 }

@@ -2592,7 +2592,8 @@ pub struct FinetunePrepareArgs {
     pub checkpoint: String,
 
     /// Train one linear head per question on the encoder's pooled output instead of the base's
-    /// own head (NLI or MLM). Any non-Laya backbone; automatic for a base encoder without a task head
+    /// own head (NLI or MLM). Any non-Laya backbone; automatic for a base encoder without a task head.
+    /// Rank, span, and extract questions need it
     #[arg(long)]
     pub direct_head: bool,
 
@@ -2686,7 +2687,8 @@ pub struct FinetunePrepareArgs {
     #[arg(long, default_value_t = 2)]
     pub grad_accum: usize,
 
-    /// Mild cross-entropy label smoothing (`0.0` to disable; Keep small to avoid post-hoc ECE inflation)
+    /// Mild cross-entropy label smoothing (`0.0` to disable; Keep small to avoid post-hoc ECE inflation).
+    /// It changes the loss of choice, score, and noul questions only
     #[arg(long, default_value_t = 0.02)]
     pub label_smoothing: f64,
 

@@ -1170,6 +1170,21 @@ fn finetune_prepare_train_py_validation_and_five_layer_verify_leakage_guards() {
     assert!(ok_rep.row_leakage_checked);
     assert!(ok_rep.leaked_item_ids.is_empty());
 
+    // Another schema fails, and does not only show FAIL in the table.
+    let other = tmp.join("other_schema.json");
+    let text = r#"{"other": {"type": "noul", "instructions": "Another question?"}}"#;
+    std::fs::write(&other, text).unwrap();
+    let schema_rep = verify_artifact(&VerifyArtifactOptions {
+        artifact_dir: artifacts_dir.clone(),
+        split_dir: None,
+        test_file: None,
+        schema_path: Some(other),
+        base_dir: Some(base_dir.clone()),
+    })
+    .unwrap();
+    assert_eq!(schema_rep.schema_verified, Some(false));
+    assert!(!schema_rep.valid && schema_rep.errors.len() == 1);
+
     // Passing `val.jsonl` as `--test-file` MUST fail Layer 4 & Layer 5!
     let split_leak_rep = verify_artifact(&VerifyArtifactOptions {
         artifact_dir: artifacts_dir.clone(),

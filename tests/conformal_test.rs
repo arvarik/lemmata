@@ -282,6 +282,14 @@ fn the_calibration_items_of_a_group_count_once() {
     );
     assert_eq!(dir.read("out.json")["q_hat"]["dept"], 1.0);
 
+    // The report of a comparison says so too, once for the two models.
+    let compare = "compare --paired -b english --candidate multilingual -f test.jsonl -s schema.json \
+                   --bootstrap-samples 100 --permutations 100 --json";
+    let compare = |cal| dir.ok(&format!("{compare} --cal-file {cal}")).0;
+    let count = |report: String| report.matches("24 labelled items in 12 groups").count();
+    assert_eq!(count(compare("splits/cal.jsonl")), 0);
+    assert_eq!(count(compare("pairs.jsonl")), 1);
+
     // `defer fit` keeps its bound, and says what it takes for granted.
     let fit = |file| format!("defer fit -v {file} -s schema.json --target-accuracy 0.01");
     let warning = "24 labelled items come from 12 groups";

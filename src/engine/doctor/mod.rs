@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use comfy_table::{Cell, Color, ContentArrangement, Table};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -32,6 +32,7 @@ use super::dataset::{
 };
 use super::hierarchical::{is_path_label, label_names, label_nodes, node_columns};
 use super::metrics::parse_time_ms;
+use super::primitives::offsets::{Cleaned, counts_bytes};
 use super::probe::choice_labels;
 use crate::datasource::DataItem;
 use crate::datasource::trajectory::prepare_file_items;
@@ -278,6 +279,25 @@ struct Row {
     item: DataItem,
 }
 
+impl Row {
+    /// Its text as it is now, when labels or turns have byte offsets into it.
+    fn counted_state(&self) -> Option<Value> {
+        let counted = counts_bytes(self.item.ground_truth.as_ref(), &self.item.evidence_units);
+        counted.then(|| self.item.state.clone())
+    }
+
+    /// Moves these offsets from the text of `old` to the text now. `clean` changed the strings in it.
+    fn move_offsets(&mut self, old: Option<Value>, clean: &dyn Fn(&str) -> String) -> Result<()> {
+        let item = &mut self.item;
+        let Some(old) = old.filter(|old| *old != item.state) else {
+            return Ok(());
+        };
+        Cleaned::new(&old, &item.state, clean)
+            .move_offsets(item.ground_truth.as_mut(), &mut item.evidence_units)
+            .map_err(|e| anyhow!("Row {}, '{}': {e}", self.row, item.id))
+    }
+}
+
 /// The rows of one file, and what was found and changed in them so far.
 struct Doctor<'a> {
     opts: &'a DoctorOptions,
@@ -379,7 +399,7 @@ fn examine(
         Some(path) => {
             let mut other = Doctor::new(opts, questions);
             let other_file = other.read(path)?;
-            other.fix_values();
+            other.fix_values()?;
             let mut report =
                 drift::compare(&items, other_file, &other.items(path)?, questions, opts)?;
             let unreadable = other.repairs.iter().filter(|r| r.rule == "unreadable_row");
@@ -1711,7 +1731,7 @@ impl Doctor<'_> {
     fn repair(&mut self, terminal: &mut Option<Terminal>) -> Result<()> {
         loop {
             let before = self.repairs.len();
-            self.fix_values();
+            self.fix_values()?;
             self.drop_empty();
             if self.opts.drop_leaky_cols {
                 self.move_leaky_columns()?;
@@ -1724,11 +1744,12 @@ impl Doctor<'_> {
     }
 
     /// The repairs that need no other row to agree: ids, text, and the form of the labels.
-    fn fix_values(&mut self) {
+    fn fix_values(&mut self) -> Result<()> {
         self.fix_ids();
-        self.fix_text();
+        self.fix_text()?;
         self.fix_labels();
         self.fix_score_base();
+        Ok(())
     }
 
     fn fix_ids(&mut self) {
@@ -1761,30 +1782,34 @@ impl Doctor<'_> {
         }
     }
 
-    fn fix_text(&mut self) {
+    fn fix_text(&mut self) -> Result<()> {
+        let next = |text: &str| {
+            TEXT_RULES
+                .iter()
+                .find_map(|(rule, fix)| Some((*rule, fix(text)?)))
+        };
+        let clean = |text: &str| {
+            let mut text = text.to_string();
+            while let Some((_, after)) = next(&text) {
+                text = after;
+            }
+            text
+        };
         let Self { rows, repairs, .. } = self;
-        for Row { row, item } in rows {
-            let DataItem {
-                id,
-                state,
-                evidence_units,
-                ..
-            } = item;
+        for r in rows {
+            let (row, old) = (r.row, r.counted_state());
+            let DataItem { id, state, .. } = &mut r.item;
             each_text(state, "state", &mut |field, value| {
                 let Value::String(text) = value else { return };
-                let next = |text: &str| {
-                    TEXT_RULES
-                        .iter()
-                        .find_map(|(rule, fix)| Some((*rule, fix(text)?)))
-                };
                 while let Some((rule, after)) = next(text) {
                     let (before, shown) = difference(text, &after);
-                    repairs.push(Repair::new(*row, id, rule, field, before, shown));
+                    repairs.push(Repair::new(row, id, rule, field, before, shown));
                     *text = after;
-                    evidence_units.clear(); // their byte spans were for the old text
                 }
             });
+            r.move_offsets(old, &clean)?;
         }
+        Ok(())
     }
 
     fn fix_labels(&mut self) {
@@ -2042,7 +2067,9 @@ impl Doctor<'_> {
                 }
             }
         }
-        for Row { row, item } in &mut self.rows {
+        for r in &mut self.rows {
+            let old = r.counted_state();
+            let Row { row, item } = r;
             for column in &leaky {
                 let state = item.state.as_object_mut();
                 let Some(value) = state.and_then(|s| s.shift_remove(column)) else {
@@ -2052,7 +2079,6 @@ impl Doctor<'_> {
                 let taken = item.metadata.contains_key(column);
                 let key = if taken { field.clone() } else { column.clone() };
                 item.metadata.insert(key, value.clone());
-                item.evidence_units.clear(); // their byte spans were for the old text
                 self.repairs.push(Repair::new(
                     *row,
                     &item.id,
@@ -2062,6 +2088,7 @@ impl Doctor<'_> {
                     Value::Null,
                 ));
             }
+            r.move_offsets(old, &|text| text.to_string())?;
         }
         Ok(())
     }

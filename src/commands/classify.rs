@@ -6,6 +6,7 @@ use std::io::Write;
 
 use lemmata::cli::OutputFormat;
 use lemmata::datasource::DataItem;
+use lemmata::engine::primitives::Schema;
 use lemmata::engine::{
     AttestationEngine, ConformalProfile, DecisionCache, LayaClassifier, compute_schema_hash,
     deciding_answers,
@@ -84,6 +85,9 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
         ("--conformal", args.conformal.as_deref()),
     ];
     keep_inputs(&outputs, &inputs)?;
+    if let Some(schema) = Schema::open(args.schema.as_deref())? {
+        return super::primitives::classify(&args, &schema);
+    }
     let inline_text = args.text.as_deref().or(args.positional_text.as_deref());
 
     let source = resolve_data_source_filtered(
@@ -394,7 +398,7 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
     failure.map_or(Ok(()), Err)
 }
 
-fn format_answer_value(ans: &lemmata::model::DecisionAnswer, sep: &str) -> String {
+pub(super) fn format_answer_value(ans: &lemmata::model::DecisionAnswer, sep: &str) -> String {
     if let Some(labels) = &ans.selected_labels {
         labels.join(sep)
     } else if let Some(c) = &ans.choice {

@@ -18,6 +18,7 @@ pub mod gpu;
 pub mod guide;
 pub mod models;
 pub mod ood;
+pub mod primitives;
 pub mod probe;
 pub mod provider;
 pub mod schema;
@@ -190,7 +191,7 @@ fn guard_leakage(
     cfg: &ClassifierConfig,
     file: Option<&std::path::Path>,
     items: &[DataItem],
-    questions: &std::collections::BTreeMap<String, lemmata::model::Question>,
+    questions: &std::collections::BTreeMap<String, impl serde::Serialize>,
     allow_leakage: bool,
 ) -> Result<()> {
     for spec in members {
