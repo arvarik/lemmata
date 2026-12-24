@@ -7,7 +7,8 @@ use std::path::PathBuf;
     about = "High-performance System 1 decision platform for bidirectional encoders (Laya, ModernBERT, DeBERTa-v3, EuroBERT, NeoBERT)",
     version,
     author,
-    after_help = "Get started: `lemmata guide quickstart`. Sample data and schemas: `lemmata guide --samples .`"
+    after_help = "Get started: `lemmata guide quickstart`. Sample data and schemas: `lemmata guide --samples .`",
+    mut_subcommands(finite_floats)
 )]
 pub struct Cli {
     /// Inference backend. `native` runs real weights and fails when a checkpoint has none
@@ -69,7 +70,8 @@ pub struct Cli {
 
     /// Shell command that rewrites items wherever they load, after --trajectory-format: DataItem
     /// JSONL on stdin, the same items in the same order on stdout (only `state` and
-    /// `evidence_units` may change). Its SHA-256 goes into manifests and the cache fingerprint
+    /// `evidence_units` may change). Its SHA-256 goes into manifests and the cache fingerprint. The
+    /// files of a split made with it hold its output, so they are read as they are
     #[arg(long, global = true, env = "LEMMATA_PREPROCESSOR")]
     pub preprocessor: Option<String>,
 
@@ -78,6 +80,24 @@ pub struct Cli {
 }
 
 pub use crate::model::native::{Backend, DeviceChoice};
+
+/// Refuses `nan` and `inf` on a float flag. Rust parses both, and a NaN limit such as
+/// `--min-accuracy nan` or `--budget-usd nan` passes every check that it should fail.
+pub(crate) fn finite_float(arg: clap::Arg) -> clap::Arg {
+    if arg.get_value_parser().type_id() != std::any::TypeId::of::<f64>() {
+        return arg;
+    }
+    arg.value_parser(|s: &str| match s.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => Err("expected a finite number"),
+    })
+}
+
+fn finite_floats(command: clap::Command) -> clap::Command {
+    command
+        .mut_args(finite_float)
+        .mut_subcommands(finite_floats)
+}
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {

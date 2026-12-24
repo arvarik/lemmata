@@ -1,1 +1,378 @@
 //! v0.1.6 regressions: cli.
+
+use std::fs;
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use super::{lemmata, tmp};
+
+const DATA: &str = "data/customer_support.jsonl";
+const SCHEMA: &str = "schema/questions.json";
+
+/// Runs lemmata on the mock backend: exit code (101 is a panic), stdout, and stderr.
+fn run(args: &[&str]) -> (Option<i32>, String, String) {
+    let out = lemmata(&[&["--backend", "mock"], args].concat());
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    (out.status.code(), text(&out.stdout), text(&out.stderr))
+}
+
+fn ok(args: &[&str]) -> String {
+    let (code, stdout, stderr) = run(args);
+    assert_eq!(code, Some(0), "{args:?}: {stderr}");
+    stdout
+}
+
+/// The message of a command that must fail, and not by a panic.
+fn fails(args: &[&str]) -> String {
+    let (code, _, stderr) = run(args);
+    assert!(
+        code == Some(1) || code == Some(2),
+        "{args:?} exited {code:?}: {stderr}"
+    );
+    stderr
+}
+
+/// A safetensors file with one tensor.
+fn write_weights(path: &Path) {
+    let header = br#"{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend_from_slice(header);
+    bytes.extend_from_slice(&[0; 4]);
+    fs::write(path, bytes).unwrap();
+}
+
+/// A minimal LoRA adapter of `english` that verifies clean. `edit` changes its training manifest.
+fn write_adapter(dir: &Path, edit: impl FnOnce(&mut Value)) {
+    fs::create_dir_all(dir).unwrap();
+    let weights = dir.join("adapter_model.safetensors");
+    write_weights(&weights);
+    fs::write(
+        dir.join("adapter_config.json"),
+        r#"{"peft_type": "LORA", "base_model_name_or_path": "convaiinnovations/laya"}"#,
+    )
+    .unwrap();
+    let mut manifest = json!({
+        "manifest_version": lemmata::model::adapter::TRAINING_MANIFEST_VERSION,
+        "run_id": "ft_1",
+        "status": "completed",
+        "base_model": {"checkpoint_slug": "english", "repo_id": "convaiinnovations/laya"},
+        "method": {"mode": "lora"},
+        "preprocessor": null,
+        "artifacts": {
+            "adapter_safetensors_sha256": lemmata::engine::file_sha256_hex(&weights).unwrap()
+        }
+    });
+    edit(&mut manifest);
+    fs::write(dir.join("training_manifest.json"), manifest.to_string()).unwrap();
+}
+
+#[test]
+fn ensemble_weights_must_be_one_finite_number_per_member() {
+    for (weights, why) in [
+        ("nan,1", "'nan'"),
+        ("inf,1", "'inf'"),
+        ("-1,2", "'-1'"),
+        ("abc,1", "'abc'"),
+        // v0.1.5 dropped the bad entry and used 0.6,0.4.
+        ("0.6,abc,0.4", "'abc'"),
+        ("1", "count"),
+        ("0,0", "positive sum"),
+    ] {
+        let flag = format!("--weights={weights}");
+        let e = fails(&[
+            "ensemble",
+            "-c",
+            "english,multilingual",
+            &flag,
+            "--text",
+            "Refund my invoice",
+        ]);
+        assert!(e.contains(why), "{weights}: {e}");
+    }
+}
+
+/// v0.1.5 dropped such an entry, so the command scored with other settings than the file's.
+#[test]
+fn a_config_entry_that_is_not_a_number_is_refused() {
+    let dir = tmp("config_entry");
+    let config = dir.join("config.json");
+    let score = |body: &str| {
+        fs::write(&config, body).unwrap();
+        let config = config.to_str().unwrap();
+        run(&["test", "-f", DATA, "-s", SCHEMA, "--config", config])
+    };
+    for (body, entry) in [
+        (r#"{"temperature": "1.8"}"#, "`temperature`"),
+        (
+            r#"{"temperature_by_options": {"choice:3-5": "1.8"}}"#,
+            "`temperature_by_options`",
+        ),
+        (r#"{"cost_weights": {"billing": "5"}}"#, "`cost_weights`"),
+        (r#"{"qats": {"enabled": true}}"#, "`qats`"),
+    ] {
+        let (code, _, e) = score(body);
+        assert!(code == Some(1) && e.contains(entry), "{body}: {code:?} {e}");
+    }
+    // What `rl_agent_config.json` holds, and an empty setting.
+    let (code, _, e) = score(
+        r#"{"temperature": [1.2, 1.0, 1.5], "temperature_by_options": {"choice:3-5": 1.8}, "qats": null}"#,
+    );
+    assert_eq!(code, Some(0), "{e}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A NaN limit passes every check, so `test --min-accuracy nan` was a gate that never failed.
+#[test]
+fn no_float_flag_takes_nan_or_inf() {
+    use clap::{CommandFactory, Parser, error::ErrorKind};
+    use lemmata::cli::Cli;
+
+    let mut commands = vec![(vec!["lemmata".to_string()], Cli::command())];
+    let mut checked = 0;
+    while let Some((argv, command)) = commands.pop() {
+        for arg in command.get_arguments() {
+            if arg.get_value_parser().type_id() != std::any::TypeId::of::<f64>() {
+                continue;
+            }
+            for bad in ["nan", "inf"] {
+                let flag = format!("--{}={bad}", arg.get_long().unwrap());
+                let err = Cli::try_parse_from(argv.iter().chain([&flag])).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::ValueValidation, "{argv:?} {flag}");
+            }
+            checked += 1;
+        }
+        for sub in command.get_subcommands() {
+            let mut argv = argv.clone();
+            argv.push(sub.get_name().to_string());
+            commands.push((argv, sub.clone()));
+        }
+    }
+    assert!(checked > 50, "only {checked} float flags found");
+    let e = fails(&["test", "-f", DATA, "-s", SCHEMA, "--min-accuracy", "nan"]);
+    assert!(e.contains("--min-accuracy"), "{e}");
+}
+
+#[test]
+fn calibrate_saves_a_profile_that_the_adapter_reads_back() {
+    let dir = tmp("calibrate_adapter");
+    let name = "lemmata_calibration.json";
+    let probabilities = |adapter: &Path| -> Vec<Value> {
+        let a = adapter.to_str().unwrap();
+        let args = ["classify", "--adapter", a, "-f", DATA, "-s", SCHEMA];
+        let out = ok(&[&args[..], &["--format", "json"]].concat());
+        let rows: Vec<Value> = serde_json::from_str(&out).unwrap();
+        rows.iter()
+            .map(|r| r[1]["answers"]["department"]["probabilities"].clone())
+            .collect()
+    };
+    // v0.1.5 made a directory where the profile belongs, with the profile inside.
+    let nest = |adapter: &Path, profile: &str| {
+        let path = adapter.join(name);
+        let _ = fs::remove_file(&path);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join(name), profile).unwrap();
+    };
+
+    // One adapter as v0.1.5 left it, and one that train.py calibrated, whose manifest records the
+    // profile's SHA-256.
+    let (broken, trained) = (dir.join("broken"), dir.join("trained"));
+    write_adapter(&broken, |_| {});
+    nest(&broken, "{}");
+    write_adapter(&trained, |m| {
+        let profile = trained.join(name);
+        fs::write(&profile, "{}").unwrap();
+        m["artifacts"]["calibration_sha256"] =
+            json!(lemmata::engine::file_sha256_hex(&profile).unwrap());
+    });
+
+    for adapter in [&broken, &trained] {
+        let a = adapter.to_str().unwrap();
+        let before = probabilities(adapter);
+        assert!(before[0].is_object(), "{before:?}");
+        let args = ["calibrate", "--adapter", a, "-v", DATA, "-s", SCHEMA];
+        let flags = ["--min-bucket-samples", "2", "--persist-to-model"];
+        ok(&[&args[..], &flags].concat());
+        assert!(adapter.join(name).is_file(), "{a}");
+        assert_ne!(
+            probabilities(adapter),
+            before,
+            "{a} ignores its saved profile"
+        );
+        // The adapter still passes its integrity checks.
+        ok(&["finetune", "verify", "--artifact", a]);
+    }
+    // The old directory is set aside, not deleted.
+    assert!(broken.join(format!("{name}.v0.1.5")).join(name).is_file());
+
+    // Without a new calibration, the profile that v0.1.5 saved in its directory is read.
+    let calibrated = probabilities(&broken);
+    let profile = fs::read_to_string(broken.join(name)).unwrap();
+    nest(&broken, &profile);
+    assert_eq!(probabilities(&broken), calibrated);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn allow_leakage_never_excuses_a_damaged_artifact() {
+    let dir = tmp("allow_leakage");
+    let base = dir.join("base");
+    fs::create_dir_all(&base).unwrap();
+    write_weights(&base.join("model.safetensors"));
+    let verify = |name: &str, edit: &dyn Fn(&mut Value), flags: &[&str]| {
+        let adapter = dir.join(name);
+        write_adapter(&adapter, |m| {
+            // Trained on the very file it is checked against.
+            let sha = lemmata::engine::file_sha256_hex(Path::new(DATA)).unwrap();
+            m["dataset_provenance"] = json!({"train": {"file_sha256": sha}});
+            edit(m);
+        });
+        let args = [
+            "finetune",
+            "verify",
+            "--artifact",
+            adapter.to_str().unwrap(),
+            "--base-dir",
+            base.to_str().unwrap(),
+            "-f",
+            DATA,
+        ];
+        run(&[&args, flags].concat())
+    };
+
+    let (code, _, e) = verify("leaky", &|_| {}, &[]);
+    assert!(code == Some(1) && e.contains("DATA LEAKAGE"), "{e}");
+    let (code, _, e) = verify("leaky", &|_| {}, &["--allow-leakage"]);
+    assert_eq!(code, Some(0), "{e}");
+
+    let damage: [(&str, &dyn Fn(&mut Value), &str); 4] = [
+        (
+            "tampered",
+            &|m| m["artifacts"]["adapter_safetensors_sha256"] = json!("00"),
+            "Tamper",
+        ),
+        ("failed", &|m| m["status"] = json!("failed"), "status"),
+        (
+            "wrong_base",
+            &|m| m["base_model"]["remote_base_header_sha256"] = json!("00"),
+            "Base checkpoint incompatibility",
+        ),
+        (
+            "transform",
+            &|m| {
+                m["preprocessor"] = json!({"trajectory_format": "turns", "max_tool_chars": 2000});
+            },
+            "--trajectory-format",
+        ),
+    ];
+    for (name, edit, why) in damage {
+        let (code, _, e) = verify(name, edit, &["--allow-leakage"]);
+        assert!(code == Some(1) && e.contains(why), "{name}: {code:?} {e}");
+        // The message names what is wrong, not the overlap that the flag allows.
+        assert!(!e.contains("DATA LEAKAGE"), "{name}: {e}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_empty_schema_fails_without_a_panic() {
+    let dir = tmp("empty_schema");
+    let schema = dir.join("schema.json");
+    fs::write(&schema, "{}").unwrap();
+    let schema = schema.to_str().unwrap();
+    let e = fails(&["conformal", "-f", DATA, "-s", schema]);
+    assert!(e.contains("no questions"), "{e}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `tee -a <log>` is a preprocessor that changes nothing and logs each row it is given.
+#[test]
+fn a_split_made_with_a_preprocessor_is_not_preprocessed_again() {
+    let dir = tmp("preprocess_once");
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let (raw, splits, log) = (path("raw.jsonl"), path("splits"), path("log"));
+    let rows: String = (0..40)
+        .map(|i| {
+            let department = ["billing", "technical"][i % 2];
+            let row = json!({
+                "id": format!("t{i}"),
+                "state": format!("Ticket {i} about {department} from customer number {}", i * 7919),
+                "ground_truth": {"department": department}
+            });
+            format!("{row}\n")
+        })
+        .collect();
+    fs::write(&raw, rows).unwrap();
+    let prep = format!("tee -a {log}");
+    let logged = || fs::read_to_string(&log).unwrap().lines().count();
+    ok(&[
+        "dataset",
+        "split",
+        "--file",
+        &raw,
+        "-s",
+        SCHEMA,
+        "--out-dir",
+        &splits,
+        "--preprocessor",
+        &prep,
+    ]);
+    assert_eq!(logged(), 40);
+
+    let (train, export) = (format!("{splits}/train.jsonl"), path("ensemble.json"));
+    let defer = ["defer", "fit", "--target-accuracy", "0.01", "-v"];
+    let ensemble = [
+        "ensemble",
+        "-c",
+        "english,multilingual",
+        "--export-ensemble",
+        &export,
+        "--fit-weights",
+    ];
+    let on = |command: &[&str], file: &str, prep: &str| {
+        let tail = [file, "-s", SCHEMA, "--no-ledger", "--preprocessor", prep];
+        run(&[command, &tail].concat())
+    };
+    for command in [&defer[..], &ensemble] {
+        // The flags of the split read its files as they are.
+        let (code, _, e) = on(command, &train, &prep);
+        assert_eq!(code, Some(0), "{e}");
+        assert_eq!(logged(), 40, "{command:?} preprocessed {train} again");
+        // Other flags cannot: the rows already hold another rewrite.
+        let (code, _, e) = on(command, &train, "cat");
+        assert!(code == Some(1), "{e}");
+        assert!(e.contains("already hold its output"), "{e}");
+    }
+    // A raw file is preprocessed, once.
+    let (code, _, e) = on(&defer, &raw, &prep);
+    assert_eq!(code, Some(0), "{e}");
+    assert_eq!(logged(), 80);
+    // Nothing says what an edited split file holds.
+    fs::write(&train, fs::read_to_string(&train).unwrap() + "\n").unwrap();
+    let (code, _, e) = on(&defer, &train, &prep);
+    assert!(code == Some(1) && e.contains("changed since"), "{e}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_script_behind_an_interpreter_is_called_out_once() {
+    let dir = tmp("unhashed_script");
+    let script = dir.join("prep.sh");
+    fs::write(&script, "#!/bin/sh\nexec cat\n").unwrap();
+    let warnings = |preprocessor: &str| {
+        let (code, _, stderr) = run(&[
+            "classify",
+            "-f",
+            DATA,
+            "-s",
+            SCHEMA,
+            "--preprocessor",
+            preprocessor,
+        ]);
+        assert_eq!(code, Some(0), "{stderr}");
+        stderr.matches("SHA-256 does not cover").count()
+    };
+    assert_eq!(warnings(&format!("sh {}", script.display())), 1);
+    assert_eq!(warnings("cat"), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
