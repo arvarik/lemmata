@@ -4,6 +4,30 @@ All notable changes to lemmata are listed here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+The first part of 0.2: one evaluation engine for the commands that score answers, and the removal of features that did not work on real data.
+
+### Added
+- **`test --min-macro-f1` and `--max-nll`**, two more CI gates. A gate on a metric that does not apply fails.
+- **`test --predictions-out` and `report --predictions-out`** write every answer with its label and probabilities, so that a later comparison does not run the model again.
+- **`ensemble --fit-weights`** fits on yes/no, score, and multi-label questions too, not only on single-label choice.
+
+### Changed: numbers that differ from 0.1.6
+- **`test` and `report` print the same number for the same metric.** They had two scoring loops with other rules. The table at the top of `tests/eval_golden_test.rs` holds the definition of every metric.
+  - ECE and Brier are `null` in JSON and `N/A` in a table when they do not apply. They were 0.0, which reads as perfect.
+  - The soft accuracy of a score question divides by the span of its own rubric, and not always by 5.
+  - AURC gives equal confidences their average rank, so the order of the rows no longer changes it.
+  - Macro-F1 is the mean over the questions of every type. NLL covers every type.
+  - The Brier score of a yes/no question is 0 to 1, as documented. It was twice that.
+- **`ood fit` and `ood score` read the embeddings of the frozen encoder.** They measured the distance on hashed words, and `--fpr 0.05` flagged 11 to 12 % of new support tickets that belong. One threshold for both signals now keeps the rate. A profile from an older version is refused, with the command that fits a new one.
+- **An ensemble answers yes at a probability of exactly 0.5**, as every other command does, and a tie goes to the first option of the schema. Its latency is the slowest member's in every path.
+
+### Removed
+- **`lemmata learn`.** `lemmata guide` keeps the workflow recipes, and `guide --samples DIR` the sample files.
+- **`classify --url`.** It read a page with a home-made HTML parser, and could be pointed at local files. Pipe the text in: `curl -s URL | your-html-to-text | lemmata classify --stdin`.
+- **`--shortlist-k`.** It dropped options by matching words against a fixed list of support-ticket synonyms, and could drop the right one. Schemas with many options run in rounds without it.
+- **`calibrate --adaptive` and `--adaptive-gamma`** (Q-ATS). The scaling read hashed words. Temperatures for each question type and `--fit-bias` stay.
+- From the Rust library: the guardrail policy engine, the web page reader, the option shortlist, hashed word features, the MLM prompt renderer, `email_questions`, `chunk_text_for_window`, and the second `TrainedInputsFilter`.
+
 ## [0.1.6] - 2026-12-24
 
 This release fixes silent wrong results, wasted GPU and API money, and integrity gaps. No command, flag, or file format is removed.
