@@ -95,8 +95,15 @@ pub fn load_checkpoint_calibration_from(dir: &Path) -> Option<CalibratedAgentCon
         // v0.1.5 saved an adapter's profile one directory too deep.
         path.push(MODEL_CALIBRATION_FILENAME);
     }
-    let content = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&content).ok()
+    let content = std::fs::read_to_string(&path).ok()?;
+    serde_json::from_str(&content)
+        .inspect_err(|e| {
+            eprintln!(
+                "⚠️  {} is not a calibration profile ({e}), so the model runs without it. Fit it again with `lemmata calibrate --persist-to-model`.",
+                path.display()
+            )
+        })
+        .ok()
 }
 
 /// Apply a persisted `CalibratedAgentConfig` onto a `ClassifierConfig`.

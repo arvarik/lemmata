@@ -437,7 +437,8 @@ fn every_command_reads_a_preprocessed_split_as_it_is() {
     let (train, cal, test) = (file("train"), file("cal"), file("test"));
     let (run_dir, plan) = (path("run"), path("climb.json"));
     let experiment = ["experiment", "--base", "english", "--split-dir", &splits];
-    let climb = ["climb", "init", "--split-dir", &splits, "--force", "--out"];
+    let climb = ["climb", "init", "--candidate", "eurobert"];
+    let climb = [&climb[..], &["--split-dir", &splits, "--force", "--out"]].concat();
     let prepare = ["finetune", "prepare", "--split-dir", &splits, "--out"];
     let commands = [
         vec!["dataset", "verify", "--split-dir", &splits],

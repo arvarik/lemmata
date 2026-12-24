@@ -549,6 +549,7 @@ fn a_plan_cannot_name_the_test_split_by_another_spelling_or_a_link() {
     std::fs::hard_link(splits.join("test.jsonl"), dir.join("runs/hard.jsonl")).unwrap();
     std::fs::copy(splits.join("test.jsonl"), dir.join("runs/copy.jsonl")).unwrap();
     let absolute = splits.join("test.jsonl");
+    let before = std::fs::read_to_string(&absolute).unwrap();
     // The raw text of a JSON string: the last ones spell `t` as an escape, and `/` too.
     for spelling in [
         "splits/test.jsonl",
@@ -593,8 +594,8 @@ fn a_plan_cannot_name_the_test_split_by_another_spelling_or_a_link() {
         refused(&run(&dir, &["climb", "run"]), &["test split"]);
     }
     assert!(!dir.join("runs/ledger.jsonl").exists(), "something ran");
-    let rows = std::fs::read_to_string(&absolute).unwrap();
-    assert_eq!(rows.lines().count(), 2, "the test split changed");
+    let after = std::fs::read_to_string(&absolute).unwrap();
+    assert_eq!(after, before, "the test split changed");
 }
 
 /// Without another run, `finalize` compared the champion with itself, and spent the test split on

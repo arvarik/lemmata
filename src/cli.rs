@@ -2882,6 +2882,10 @@ pub struct TeacherLabelArgs {
     #[arg(long, value_name = "USD")]
     pub max_teacher_usd: Option<f64>,
 
+    /// Ask again for the items that the teacher refused for good, or that no try could answer
+    #[arg(long)]
+    pub retry_errors: bool,
+
     /// Reject answers below this confidence (`teacher_confidence`, or the top of `teacher_probs`)
     #[arg(long, default_value_t = 0.0)]
     pub min_teacher_confidence: f64,
