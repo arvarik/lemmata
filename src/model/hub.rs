@@ -1059,7 +1059,7 @@ impl Progress {
 
     fn at(&self, file: &PlanFile, have: u64) {
         self.bar.set_message(file.name.clone());
-        self.bar.set_position(self.done.get() + have);
+        self.bar.set_position(self.done.get().saturating_add(have));
         if self.bar.is_hidden() && self.spoke.get().elapsed() > Duration::from_secs(10) {
             let (have, size) = (HumanBytes(have), HumanBytes(file.size));
             self.say(&format!("{}: {have} of {size}", file.name));
