@@ -2,8 +2,10 @@ use anyhow::{Context, Result, bail};
 use indicatif::HumanBytes;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 use super::checkpoint::Checkpoint;
+use super::direct::HEAD_WEIGHTS;
 use super::home;
 use super::hub::{Hub, Plan, SourceRecord};
 
@@ -87,6 +89,37 @@ impl HfRepo {
         Ok(())
     }
 
+    /// Check the download in `dir`, and say how to use it.
+    pub fn ready(&self, dir: &Path) -> Result<String> {
+        let at = dir.display();
+        if dir.join("adapter_config.json").exists() && !dir.join("model.safetensors").exists() {
+            return Ok(format!(
+                "{self} is ready in {at}. It is an adapter: use it with `--adapter {at}`."
+            ));
+        }
+        self.verify_download(dir)?;
+        let family = super::adapter::detect_checkpoint_family(dir)?;
+        // A directory outside the model home has no other name than its path.
+        let built_in = Checkpoint::downloadable_checkpoints()
+            .iter()
+            .find(|c| c.repo_id() == self.repo_id() && c.local_dir() == dir);
+        let name = match built_in {
+            Some(checkpoint) => checkpoint.short_name().to_string(),
+            None if dir == self.local_dir() => self.to_string(),
+            None => at.to_string(),
+        };
+        let mut text = format!(
+            "{self} is ready in {at} ({}). Use it with `-c {name}`.",
+            family.model_type()
+        );
+        if super::adapter::is_base_encoder(dir) {
+            text.push_str(&format!(
+                "\n   It is a base encoder without a task head: fine-tune it with `lemmata finetune run -c {self} --split-dir <splits> --schema <schema.json>`, then pass `--adapter <run>/artifacts`."
+            ));
+        }
+        Ok(text)
+    }
+
     fn sharded(&self) -> String {
         format!(
             "{self} ships sharded safetensors (model-0000N-of-0000M.safetensors), and lemmata's native loaders read one model.safetensors. Save the model as a single file (transformers: `save_pretrained(dir, max_shard_size=\"100GB\")`) and pass that directory with -c."
@@ -111,6 +144,8 @@ pub fn download(
     dir: &Path,
     dry_run: bool,
 ) -> Result<Plan> {
+    // `Hub::download` knows the caches that exist, and this one knows them by their layout.
+    home::refuse_hf_cache(dir)?;
     let hub = Hub::from_env()?;
     let plan = hub.plan(repo, revision, subfolder, raw)?;
     if !raw {
@@ -127,23 +162,31 @@ pub fn download(
         HumanBytes(plan.total_bytes()),
         dir.display()
     );
-    // The same weights are kept as they are, so a file with another time holds new ones.
-    let written = || -> Vec<_> {
-        let names = plan.files.iter().map(|f| &f.name);
-        names
-            .filter(|name| name.ends_with(".safetensors"))
-            .filter_map(|name| dir.join(name).metadata().ok()?.modified().ok())
-            .collect()
-    };
-    let before = written();
+    let before = weights_written(dir);
     hub.download(&plan, dir)?;
-    if !before.is_empty() && before != written() {
+    warn_of_new_weights(dir, &before);
+    Ok(plan)
+}
+
+/// When each weights file in `dir` was written. A download keeps the ones that did not change.
+fn weights_written(dir: &Path) -> Vec<SystemTime> {
+    [
+        "model.safetensors",
+        "adapter_model.safetensors",
+        HEAD_WEIGHTS,
+    ]
+    .iter()
+    .filter_map(|name| dir.join(name).metadata().ok()?.modified().ok())
+    .collect()
+}
+
+fn warn_of_new_weights(dir: &Path, before: &[SystemTime]) {
+    if !before.is_empty() && weights_written(dir) != before {
         eprintln!(
             "⚠️  {} has new weights. Temperatures that were fitted on the old ones do not fit them: run `lemmata calibrate --persist-to-model` again.",
             dir.display()
         );
     }
-    Ok(plan)
 }
 
 /// lemmata cannot load shards, so say so before gigabytes are here.
@@ -252,12 +295,11 @@ impl HfCli {
         cmd
     }
 
-    /// The arguments of `login` or `whoami`: `hf` keeps them under `auth`, and the older
-    /// `huggingface-cli` does not.
-    fn auth_args<'a>(&self, subcommand: &'a str) -> Vec<&'a str> {
+    /// The subcommand that logs in. `hf` keeps it under `auth`, and `huggingface-cli` does not.
+    fn login(&self) -> &'static str {
         match self.argv.last().is_some_and(|a| a == "huggingface-cli") {
-            true => vec![subcommand],
-            false => vec!["auth", subcommand],
+            true => "login",
+            false => "auth login",
         }
     }
 }
@@ -329,19 +371,6 @@ impl Downloader {
         })
     }
 
-    /// Check if the user is authenticated in Hugging Face CLI.
-    pub fn check_auth(&self) -> Option<String> {
-        let mut whoami = self.cli.command();
-        let output = whoami.args(self.cli.auth_args("whoami")).output().ok()?;
-
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            Some(stdout)
-        } else {
-            None
-        }
-    }
-
     /// Download a System 1 checkpoint to a local directory.
     pub fn download(&self, checkpoint: Checkpoint, target_dir: &Path, dry_run: bool) -> Result<()> {
         if checkpoint == Checkpoint::AutoRoute {
@@ -363,11 +392,14 @@ impl Downloader {
         println!("   Context Window:  {} tokens", checkpoint.context_window());
         println!("   Destination:     {}", target_str);
 
-        if let Some(user_info) = self.check_auth() {
-            println!("   HF Auth:         Logged in ({})", user_info);
-        } else {
-            println!("   HF Auth:         No active token found (public download)");
-        }
+        let token = Hub::from_env().is_ok_and(|hub| hub.has_token());
+        println!(
+            "   HF Auth:         {}",
+            match token {
+                true => "Token found",
+                false => "No token found (public download)",
+            }
+        );
 
         if dry_run {
             println!("\n[DRY RUN] Would execute command:");
@@ -378,6 +410,7 @@ impl Downloader {
             return Ok(());
         }
 
+        let before = weights_written(&effective_dir);
         prepare_cli_target(&effective_dir)?;
         println!("\n📥 Downloading model files via {}...", self.cli);
         let mut cmd = self.cli.command();
@@ -419,6 +452,7 @@ impl Downloader {
             "✅ Download and verification complete: {}",
             report.path.display()
         );
+        warn_of_new_weights(&effective_dir, &before);
         Ok(())
     }
 
@@ -443,6 +477,7 @@ impl Downloader {
             println!("[DRY RUN] Would execute command:\n   {shown}");
             return Ok(());
         }
+        let before = weights_written(dir);
         prepare_cli_target(dir)?;
         println!("📥 Downloading {hf} into {}...\n   {shown}", dir.display());
         let status = cmd
@@ -453,21 +488,11 @@ impl Downloader {
                 "`{shown}` failed with exit code {:?}. Check the repo name and your network; a gated repo needs `{} {}`.",
                 status.code(),
                 self.cli,
-                self.cli.auth_args("login").join(" ")
+                self.cli.login()
             );
         }
-        hf.verify_download(dir)?;
-        let family = super::adapter::detect_checkpoint_family(dir)?;
-        println!(
-            "✅ {hf} is ready in {} ({}). Use it with `-c {hf}`.",
-            dir.display(),
-            family.model_type()
-        );
-        if super::adapter::is_base_encoder(dir) {
-            println!(
-                "   It is a base encoder without a task head: fine-tune it with `lemmata finetune run -c {hf} --split-dir <splits> --schema <schema.json>`, then pass `--adapter <run>/artifacts`."
-            );
-        }
+        println!("✅ {}", hf.ready(dir)?);
+        warn_of_new_weights(dir, &before);
         Ok(())
     }
 
@@ -683,8 +708,8 @@ mod hf_cli_tests {
         assert_eq!(cmd.get_args().count(), 3);
         let err = found(&[]).unwrap_err().to_string();
         assert!(err.contains("astral.sh/uv/install.sh"), "{err}");
-        // `huggingface-cli` refuses `auth whoami` and `auth login`.
-        let login = |cli: &str| found(&[cli]).unwrap().auth_args("login").join(" ");
+        // `huggingface-cli` refuses `auth login`.
+        let login = |cli: &str| found(&[cli]).unwrap().login();
         assert_eq!(login("hf"), "auth login");
         assert_eq!(login("uvx"), "auth login");
         assert_eq!(login("huggingface-cli"), "login");

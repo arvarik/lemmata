@@ -327,7 +327,7 @@ pub struct DownloadArgs {
     #[arg(short, long, default_value = "models/laya")]
     pub target_dir: PathBuf,
 
-    /// Show download command without fetching weights
+    /// List the files and their sizes, and download nothing
     #[arg(long)]
     pub dry_run: bool,
 

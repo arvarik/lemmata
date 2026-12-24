@@ -141,6 +141,13 @@ fn blob(seed: u8) -> Vec<u8> {
         .collect()
 }
 
+/// A safetensors file with one byte, for a command that reads the header.
+fn tensor(value: u8) -> Vec<u8> {
+    let header = br#"{"x": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}}"#;
+    let length = (header.len() as u64).to_le_bytes();
+    [&length[..], &header[..], &[value]].concat()
+}
+
 /// The API's answer for `files`: sizes for all, and a SHA-256 for weights and tokenizer.json.
 fn listing(files: &Files, commit: &str) -> Value {
     let siblings: Vec<Value> = files
@@ -736,6 +743,79 @@ fn a_directory_holds_one_checkpoint() {
     let refused = refuse_other_model(&dir, &plan).unwrap_err().to_string();
     assert!(refused.contains("org/model/large"), "{refused}");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_download_command_needs_no_hf_cli_and_reports_new_weights() {
+    let version = Arc::new(AtomicUsize::new(1));
+    let served = version.clone();
+    let server = Server::start(move |r| {
+        let mut repo = plain_repo();
+        match served.load(Ordering::SeqCst) {
+            3 => {
+                repo.remove(WEIGHTS);
+                let index = b"{\"weight_map\": {\"x\": \"s-1.safetensors\"}}";
+                repo.insert("model.safetensors.index.json".into(), index.to_vec());
+                repo.insert("s-1.safetensors".into(), blob(3));
+            }
+            version => _ = repo.insert(WEIGHTS.into(), tensor(version as u8)),
+        }
+        answer(&repo, r)
+    });
+    let home = temp_dir("command");
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_lemmata"))
+            // With no PATH there is no `hf` and no `uvx`.
+            .env_clear()
+            .env("HOME", &home)
+            .env("HF_ENDPOINT", &server.url)
+            .args(["download", "-c", "hf:org/model"])
+            .args(args)
+            .current_dir(&home)
+            .output()
+            .unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (out.status.success(), text(&out.stdout), text(&out.stderr))
+    };
+    let dir = home.join(".cache/lemmata/models/hf/org--model");
+
+    let (ok, out, err) = run(&["--dry-run"]);
+    assert!(ok, "{err}");
+    assert!(out.contains(COMMIT) && out.contains(WEIGHTS), "{out}");
+    assert!(!dir.exists());
+
+    let (ok, out, err) = run(&[]);
+    assert!(ok, "{err}");
+    assert!(out.contains("-c hf:org/model"), "{out}");
+    assert_eq!(SourceRecord::load(&dir).unwrap().revision, COMMIT);
+    // Only weights that replace others need new temperatures.
+    let (_, _, again) = run(&[]);
+    for err in [err, again] {
+        assert!(!err.contains("lemmata calibrate"), "{err}");
+    }
+    version.store(2, Ordering::SeqCst);
+    let (ok, _, err) = run(&[]);
+    assert!(ok && err.contains("lemmata calibrate"), "{err}");
+
+    // lemmata cannot load shards, so they are refused before they are fetched.
+    version.store(3, Ordering::SeqCst);
+    let (ok, _, err) = run(&[]);
+    assert!(!ok && err.contains("--raw"), "{err}");
+    assert_eq!(server.count("s-1.safetensors"), 0);
+    assert_eq!(tree(&dir)[WEIGHTS], tensor(2));
+
+    // `-c hf:` finds only the model home, and `-c laya-en` is another model.
+    version.store(1, Ordering::SeqCst);
+    let of_english = home.join(".cache/lemmata/models/laya");
+    for dir in ["mine", of_english.to_str().unwrap()] {
+        let (_, out, err) = run(&["--target-dir", dir]);
+        assert!(out.contains(&format!("-c {dir}`")), "{out}{err}");
+    }
+    // Other projects read that cache, also when this is its first file.
+    let (ok, _, err) = run(&["--target-dir", ".cache/huggingface/hub/x"]);
+    assert!(!ok && err.contains("Hugging Face cache"), "{err}");
+    assert!(!home.join(".cache/huggingface").exists());
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[test]

@@ -18,7 +18,7 @@ use lemmata::model::direct::is_direct_classifier;
 use lemmata::model::downloader::{download, refuse_other_model, refuse_shards};
 use lemmata::model::hub::{self, Content, Hub, Plan, PlanFile, SourceRecord, Upload};
 use lemmata::model::{
-    Checkpoint, Downloader, HeadParadigm, HfRepo, ModelSpec, Question, TrainingManifest,
+    Checkpoint, Downloader, HeadParadigm, HfCli, HfRepo, ModelSpec, Question, TrainingManifest,
     detect_checkpoint_family, home, inspect_model_directory, inspect_safetensors, is_base_encoder,
     scan_registered_models,
 };
@@ -38,20 +38,12 @@ pub fn handle_download(args: DownloadArgs) -> Result<()> {
             println!("✅ {hf} in {} has what lemmata reads", dir.display());
             return Ok(());
         }
-        return Downloader::detect()?.download_hf(&hf, &dir, args.dry_run);
+        return fetch(&hf, &dir, args.dry_run);
     }
     let checkpoints: Vec<Checkpoint> = if download_all {
         Checkpoint::downloadable_checkpoints().to_vec()
     } else {
         vec![parse_checkpoint(&args.checkpoint)?]
-    };
-
-    let downloader = if args.verify_only {
-        Downloader::detect().unwrap_or(Downloader {
-            cli: lemmata::model::HfCli::named("hf"),
-        })
-    } else {
-        Downloader::detect()?
     };
 
     let resolve_target_dir = |ckpt: Checkpoint| -> std::path::PathBuf {
@@ -63,10 +55,13 @@ pub fn handle_download(args: DownloadArgs) -> Result<()> {
     };
 
     if args.verify_only {
+        let verifier = Downloader {
+            cli: HfCli::named("hf"),
+        };
         let mut failed = Vec::new();
         for &checkpoint in &checkpoints {
             let target = resolve_target_dir(checkpoint);
-            let report = downloader.verify_checkpoint(checkpoint, &target)?;
+            let report = verifier.verify_checkpoint(checkpoint, &target)?;
             println!(
                 "🔍 Verifying checkpoint {} in {}",
                 checkpoint.repo_id(),
@@ -100,8 +95,28 @@ pub fn handle_download(args: DownloadArgs) -> Result<()> {
     }
 
     for checkpoint in checkpoints {
-        let target = resolve_target_dir(checkpoint);
-        downloader.download(checkpoint, &target, args.dry_run)?;
+        for (repo, dir) in checkpoint.downloads(&resolve_target_dir(checkpoint)) {
+            fetch(&repo, &dir, args.dry_run)?;
+        }
+    }
+    Ok(())
+}
+
+/// Download the root of `repo` into `dir`, or only list its files.
+fn fetch(repo: &HfRepo, dir: &std::path::Path, dry_run: bool) -> Result<()> {
+    let plan = download(repo, "main", "", false, dir, dry_run)?;
+    if !dry_run {
+        println!("✅ {}", repo.ready(dir)?);
+        return Ok(());
+    }
+    println!(
+        "[dry-run] {repo} at commit {}: {} into {}",
+        plan.commit,
+        HumanBytes(plan.total_bytes()),
+        dir.display()
+    );
+    for file in &plan.files {
+        println!("   • {} ({})", file.name, HumanBytes(file.size));
     }
     Ok(())
 }
@@ -165,7 +180,7 @@ pub fn handle_info(args: InfoArgs) -> Result<()> {
     };
 
     let verifier = Downloader {
-        cli: lemmata::model::HfCli::named("hf"),
+        cli: HfCli::named("hf"),
     };
     let primary_ckpt = checkpoints.first().copied().unwrap_or(Checkpoint::English);
     let local_verification = verifier

@@ -548,7 +548,6 @@ fn test_documented_commands_parse() {
 #[test]
 fn test_gpu_doctor_json() {
     let out = Command::new(env!("CARGO_BIN_EXE_lemmata"))
-        // A token skips the Hugging Face login check, which would need the network.
         .env("HF_TOKEN", "unused")
         .args(["gpu", "doctor", "--json"])
         .output()

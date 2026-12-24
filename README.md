@@ -192,10 +192,10 @@ lemmata completions powershell | Out-String | Invoke-Expression
 ## 🛠️ CLI Commands & Usage
 
 ### 1. Download Model Weights (`lemmata download`)
-Leverages the user's authenticated `hf` CLI (`hf download <repo> --local-dir <dir>`) to pull checkpoints:
+Downloads over HTTPS with a built-in client, so it needs no Python and no `hf` CLI. It continues an interrupted download, checks the SHA-256 of the weights, and records the commit in `lemmata_source.json`. For gated models it reads your token from `HF_TOKEN` or from the file that `hf auth login` writes:
 
 ```bash
-# Preview download command with user's HF authentication
+# List the files and their sizes, and download nothing
 lemmata download --checkpoint english --dry-run
 
 # Download the multilingual checkpoint to local directory
@@ -579,7 +579,7 @@ An adapter runs only on the base weights it was trained on: another base is refu
 
 #### On the GPU host itself (`lemmata gpu`, `lemmata finetune run`)
 
-`gpu doctor` reports the GPUs, the driver, whether this lemmata build can use CUDA, `uv`, the Hugging Face CLI and login, free disk space, a fast scratch disk (such as `/opt/dlami/nvme`), and the EC2 instance type and Spot status. It suggests a precision, CUDA wheels, and a batch size for training. `gpu setup` installs `uv` when missing, writes `.env.lemmata` with the Hugging Face, `uv`, and lemmata caches on the scratch disk, and downloads the PyTorch wheels once (`--no-warm-uv` skips that).
+`gpu doctor` reports the GPUs, the driver, whether this lemmata build can use CUDA, `uv`, the Hugging Face CLI and token, free disk space, a fast scratch disk (such as `/opt/dlami/nvme`), and the EC2 instance type and Spot status. It suggests a precision, CUDA wheels, and a batch size for training. `gpu setup` installs `uv` when missing, writes `.env.lemmata` with the Hugging Face, `uv`, and lemmata caches on the scratch disk, and downloads the PyTorch wheels once (`--no-warm-uv` skips that).
 
 `finetune run` takes the `finetune prepare` options and trains in one step: it prepares the bundle, picks the CUDA wheels from the GPU it finds (`--cuda` overrides), reuses the base weights that are installed, streams `uv run train.py`, and runs the five-layer verification on the artifact. Ctrl-C, a `SIGTERM`, or a dropped SSH session makes `train.py` save a checkpoint; run long jobs in `tmux` anyway, so their output stays visible. After a Spot interruption it exits 75 and prints the command to resume (the same command with `--resume`). `--resume` continues only the run that saved the checkpoint, and refuses another model, data set, schema, or setting in the bundle. (It does not compare flags given to `train.py` by hand.) A run that is already complete is not trained again. With `--s3-backup s3://bucket/prefix` the checkpoints are copied there, and on a new instance the resume command restores them first.
 

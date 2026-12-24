@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::finetune::CudaBackend;
-use crate::model::HfCli;
 use crate::model::native::NO_CUDA;
+use crate::model::{HfCli, hub::Hub};
 
 /// One GPU, as `nvidia-smi` reports it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -65,7 +65,7 @@ pub struct Doctor {
     pub lemmata_cuda: Check,
     pub uv: Option<String>,
     pub hf_cli: Option<String>,
-    /// `HF_TOKEN` is set, or the CLI is logged in.
+    /// A Hugging Face token was found. It is not checked with the Hub.
     pub hf_auth: bool,
     pub disks: Vec<Disk>,
     /// Instance storage that `gpu setup` would put caches on.
@@ -269,16 +269,6 @@ fn ec2() -> Option<Ec2> {
 
 pub fn doctor() -> Doctor {
     let gpus = gpus();
-    let hf = HfCli::detect().ok();
-    let hf_auth = std::env::var_os("HF_TOKEN").is_some_and(|t| !t.is_empty())
-        || hf.as_ref().is_some_and(|cli| {
-            cli.command()
-                .args(["auth", "whoami"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        });
     let disks: Vec<Disk> = std::iter::once("/")
         .chain(SCRATCH_DIRS)
         .map(Path::new)
@@ -294,8 +284,8 @@ pub fn doctor() -> Doctor {
             Err(detail) => Check { ok: false, detail },
         },
         uv: output(&["uv", "--version"]),
-        hf_cli: hf.map(|c| c.to_string()),
-        hf_auth,
+        hf_cli: HfCli::detect().ok().map(|cli| cli.to_string()),
+        hf_auth: Hub::from_env().is_ok_and(|hub| hub.has_token()),
         scratch_dir: scratch_dir(&disks).map(|d| d.path.clone()),
         disks,
         ec2: ec2(),
@@ -338,15 +328,15 @@ pub fn print_doctor(d: &Doctor) {
         mark(d.hf_cli.is_some()),
         d.hf_cli
             .as_deref()
-            .unwrap_or("missing (install uv for `uvx`)")
+            .unwrap_or("missing (`dataset import --hf` needs it; install uv for `uvx`)")
     );
     println!(
-        "{} Hugging Face login: {}",
+        "{} Hugging Face token: {}",
         mark(d.hf_auth),
         if d.hf_auth {
-            "yes"
+            "found"
         } else {
-            "no (public models only; set HF_TOKEN for gated ones)"
+            "none (public models only; set HF_TOKEN for gated ones)"
         }
     );
     for disk in &d.disks {
