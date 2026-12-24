@@ -104,12 +104,22 @@ pub fn pinned_source(dir: &Path, repo_id: &str) -> Option<(String, String)> {
             .filter(|source| source.repo_id.eq_ignore_ascii_case(repo_id))
             .map(|source| (source.revision, source.subfolder));
     }
-    // What the Hugging Face CLI keeps beside the files that it downloads.
-    let meta = dir.join(".cache/huggingface/download/config.json.metadata");
+    let (commit, _) = hf_cli_record(dir, "config.json")?;
+    // An update that was cut leaves the weights of the older commit.
+    let is_whole = hf_cli_record(dir, "model.safetensors").is_none_or(|(of, _)| of == commit);
+    is_whole.then(|| (commit, String::new()))
+}
+
+/// What the Hugging Face CLI recorded when it downloaded the file `name` into `dir`: its commit,
+/// and the SHA-256 of a large file.
+pub fn hf_cli_record(dir: &Path, name: &str) -> Option<(String, Option<String>)> {
+    let meta = dir.join(format!(".cache/huggingface/download/{name}.metadata"));
     let meta = std::fs::read_to_string(meta).ok()?;
-    let commit = meta.lines().next()?;
-    let is_commit = commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit());
-    is_commit.then(|| (commit.to_string(), String::new()))
+    let mut lines = meta.lines().map(str::to_ascii_lowercase);
+    let is_hex =
+        |text: &String, len| text.len() == len && text.bytes().all(|b| b.is_ascii_hexdigit());
+    let commit = lines.next().filter(|text| is_hex(text, 40))?;
+    Some((commit, lines.next().filter(|text| is_hex(text, 64))))
 }
 
 /// Refuse to write into `dir` when it is in a Hugging Face cache (see [`in_hf_cache`]).
@@ -188,6 +198,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pinned("acme/enc"), Some((old, String::new())));
+        // An update of these files that was cut: the weights are of another commit.
+        let weights = meta.join("model.safetensors.metadata");
+        std::fs::write(weights, format!("{new}\n\"etag\"\n1.5\n")).unwrap();
+        assert_eq!(pinned("acme/enc"), None);
 
         // lemmata's own download replaced those files, so its record is the one that counts.
         let record = |repo: &str| {

@@ -1037,6 +1037,39 @@ fn an_update_keeps_what_the_user_changed() {
     }
 }
 
+/// The Hugging Face CLI keeps the commit and the hash of each file beside it.
+#[test]
+fn a_folder_of_the_hf_cli_is_checked_against_its_records() {
+    let hub = Server::start(|_| status(500));
+    let user = User::new("hf_cli", &hub);
+    write_all(&user.path("plain"), &nli());
+    let good = sha256_hex(&nli()[WEIGHTS]);
+    let import = |config: &str, weights: &str, sha256: &str, args: &[&str]| {
+        for (name, commit, etag) in [
+            ("config.json", config, "a".repeat(40)),
+            (WEIGHTS, weights, sha256.to_string()),
+        ] {
+            let meta = format!("plain/.cache/huggingface/download/{name}.metadata");
+            write(&user.path(&meta), format!("{commit}\n{etag}\n1.5\n"));
+        }
+        user.models(&[&["import", "plain", "--as", "hf:org/a"], args].concat())
+    };
+    let damaged = "b".repeat(64);
+    for (config, weights, sha256, args, want) in [
+        (PUSHED, COMMIT, &good, &[][..], "files of two commits"),
+        (PUSHED, PUSHED, &good, &["--revision", COMMIT], PUSHED),
+        (COMMIT, COMMIT, &damaged, &[], "is damaged"),
+    ] {
+        let error = import(config, weights, sha256, args).unwrap_err();
+        assert!(error.contains(want), "{want}: {error}");
+        let copied = names(&user.path("models"));
+        assert!(copied.is_empty(), "{want}: {copied:?}");
+    }
+    import(COMMIT, COMMIT, &good, &[]).unwrap();
+    let record = read_json(&user.path("models/hf/org--a/lemmata_source.json"));
+    assert_eq!(record["revision"], COMMIT);
+}
+
 /// `download --verify-only` names `models inspect` as its new name, so a CI step relies on the exit
 /// code.
 #[test]

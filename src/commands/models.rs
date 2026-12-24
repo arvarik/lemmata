@@ -732,7 +732,7 @@ fn import_model(args: &ModelsImportArgs, json: bool) -> Result<()> {
                 let commit = args
                     .revision
                     .clone()
-                    .or_else(|| Some(home::pinned_source(typed, &repo.repo_id())?.0));
+                    .or_else(|| Some(home::hf_cli_record(typed, "config.json")?.0));
                 let commit = commit.with_context(|| {
                     format!(
                         "{} does not say which commit of {repo} it holds. Pass it with --revision (the model's page on the Hub lists its commits)",
@@ -789,6 +789,21 @@ fn import_model(args: &ModelsImportArgs, json: bool) -> Result<()> {
             .filter(|f| f.name.ends_with(".safetensors"))
         {
             file.sha256 = record.files.get(&file.name).cloned();
+        }
+    } else {
+        // What the Hugging Face CLI recorded beside each file.
+        for file in &mut files {
+            let Some((of, sha256)) = home::hf_cli_record(&from, &file.name) else {
+                continue;
+            };
+            if !of.eq_ignore_ascii_case(&commit) {
+                bail!(
+                    "{} in {} is from commit {of}, not {commit}. An update that was interrupted leaves files of two commits. Get the model again with `lemmata models download {repo}`",
+                    file.name,
+                    from.display()
+                );
+            }
+            file.sha256 = sha256.or(file.sha256.take());
         }
     }
     if let Some(ckpt) = named {
