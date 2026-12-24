@@ -5,6 +5,7 @@ pub mod direct;
 pub mod downloader;
 pub mod eurobert;
 pub mod head_dispatch;
+pub mod hub;
 pub mod meta_router;
 pub mod native;
 pub mod neobert;
