@@ -291,7 +291,7 @@ impl CalibrationTuner {
 
         // The gold labels of each item, by question. One distribution over the labels gives a set
         // of them no probability.
-        let mut labelled: Vec<(&DataItem, Vec<(&str, Vec<usize>)>)> = Vec::new();
+        let mut labelled = Vec::new();
         let (mut invalid, mut sets) = (Vec::new(), 0);
         for item in items {
             let mut labels = Vec::new();
