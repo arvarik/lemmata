@@ -3,6 +3,7 @@
 
 use lemmata::engine::dataset::sha256_hex;
 use lemmata::model::HfRepo;
+use lemmata::model::downloader::{refuse_other_model, refuse_shards};
 use lemmata::model::hub::{Hub, Plan, SourceRecord};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -347,6 +348,8 @@ fn shards_come_from_the_index_at_the_root_and_in_a_subfolder() {
             "tokenizer_config.json"
         ]
     );
+    let refused = refuse_shards(&plan).unwrap_err().to_string();
+    assert!(refused.contains("--raw"), "{refused}");
 
     // A composite decision model names its files in config.json, and its index is in `backbone/`.
     let config = json!({
@@ -716,6 +719,22 @@ fn an_update_switches_versions_at_once_and_the_same_commit_keeps_edited_files() 
     assert_eq!(on_disk["tokenizer_config.json"], b"{}");
     assert_eq!(on_disk["mine.txt"], b"notes");
     assert_eq!(SourceRecord::load(&dir).unwrap().revision, "f".repeat(40));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_directory_holds_one_checkpoint() {
+    let server = Server::start(|r| answer(&plain_repo(), r));
+    let hub = hub(&server);
+    let mut plan = hub.plan(&repo(), "main", "", false).unwrap();
+    let dir = temp_dir("taken");
+    refuse_shards(&plan).unwrap();
+    refuse_other_model(&dir, &plan).unwrap();
+    hub.download(&plan, &dir).unwrap();
+    refuse_other_model(&dir, &plan).unwrap();
+    plan.subfolder = "large".into();
+    let refused = refuse_other_model(&dir, &plan).unwrap_err().to_string();
+    assert!(refused.contains("org/model/large"), "{refused}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
