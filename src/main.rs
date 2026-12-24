@@ -774,8 +774,8 @@ fn handle_compare(args: CompareArgs) -> Result<()> {
             }
         }
     }
-    let items =
-        resolve_data_source(&args.data_dir, args.file.as_deref(), false, None)?.read_items_for(&questions)?;
+    let items = resolve_data_source(&args.data_dir, args.file.as_deref(), false, None)?
+        .read_items_for(&questions)?;
     if items.is_empty() {
         bail!("No data items found for Model Arena comparison.");
     }
@@ -1427,8 +1427,8 @@ fn handle_explain(args: ExplainArgs) -> Result<()> {
 fn handle_conformal(args: ConformalArgs) -> Result<()> {
     let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
     let questions = load_questions_or_inline(args.schema.as_deref(), "Classify department")?;
-    let items =
-        resolve_data_source(&args.data_dir, args.file.as_deref(), false, None)?.read_items_for(&questions)?;
+    let items = resolve_data_source(&args.data_dir, args.file.as_deref(), false, None)?
+        .read_items_for(&questions)?;
 
     let (qid, question) = if let Some(target_qid) = &args.qid {
         questions
@@ -2623,8 +2623,8 @@ fn handle_calibrate(args: CalibrateArgs) -> Result<()> {
         .parse::<CalibrationLoss>()
         .map_err(|e| anyhow::anyhow!(e))?;
     let questions = load_schema_or_default(args.schema.as_deref())?;
-    let items =
-        resolve_data_source(&args.data_dir, args.val_data.as_deref(), false, None)?.read_items_for(&questions)?;
+    let items = resolve_data_source(&args.data_dir, args.val_data.as_deref(), false, None)?
+        .read_items_for(&questions)?;
 
     if items.is_empty() {
         bail!("No validation items found to calibrate. Check --val-data path or data directory.");
@@ -3615,7 +3615,9 @@ fn resolve_experiment_candidate(
         && !p.join("model.safetensors").exists()
     {
         if let Some(base_str) = explicit_base.filter(|b| !b.contains('+')) {
-            ModelSpec::resolve(base_str, Some(p))?
+            // `--base` is the baseline. The adapter may have been trained on another base.
+            ModelSpec::resolve(base_str, Some(p))
+                .or_else(|e| ModelSpec::resolve(&norm, None).map_err(|_| e))?
         } else {
             ModelSpec::resolve(&norm, None)?
         }

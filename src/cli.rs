@@ -2098,7 +2098,7 @@ pub struct FinetuneRunArgs {
     #[arg(long)]
     pub merge_full: bool,
 
-    /// Validate every N steps (default: train.py's, once per epoch)
+    /// Validate every N steps (default: train.py's, twice per epoch)
     #[arg(long)]
     pub eval_steps: Option<usize>,
 

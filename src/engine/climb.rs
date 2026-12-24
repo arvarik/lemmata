@@ -188,7 +188,6 @@ impl ClimbPlan {
                 }
             }
         }
-        plan.check_fine_tunes()?;
         Ok((plan, questions))
     }
 
@@ -462,9 +461,7 @@ fn check_fine_tune(c: &Candidate, plan: &ClimbPlan) -> Result<()> {
     let (args, max_len) = finetune_args(map, plan, Path::new("."))?;
     // The wheels change nothing that is checked here.
     let opts = crate::finetune::prepare_options(&args.prepare, CudaBackend::Cpu, max_len)?;
-    let direct = opts.direct_head || crate::model::is_base_encoder(&opts.model.base_weights_dir());
-    crate::finetune::peft_defaults_for(opts.model.family, opts.unfreeze_laya_head, direct)?;
-    Ok(())
+    crate::finetune::check_training_setup(&opts).map(drop)
 }
 
 /// A loaded plan with its val and cal items.
@@ -773,6 +770,8 @@ pub enum ClimbOutcome {
 /// tries them again.
 pub fn run(opts: &RunOptions) -> Result<ClimbOutcome> {
     let mut b = Bench::load(&opts.plan)?;
+    // Not in `load`: `board`, `diff`, and `finalize` need no base weights on this machine.
+    b.plan.check_fine_tunes()?;
     if let Some(rate) = opts.gpu_hourly_usd {
         b.plan.rates.gpu_hourly_usd = rate;
         b.plan.rates.validate()?;

@@ -63,14 +63,18 @@ pub fn parse_cost_weights(spec: &str) -> Result<BTreeMap<String, f64>> {
     if trimmed.is_empty() {
         return Ok(BTreeMap::new());
     }
+    let entry = |k: &str, w: f64| {
+        let k = k.trim();
+        if !(w > 0.0 && w.is_finite()) {
+            bail!("Cost weight for '{k}' must be a positive number (got {w})");
+        }
+        Ok((k.to_lowercase(), w))
+    };
     let path = Path::new(trimmed);
     if path.exists() {
         let content = std::fs::read_to_string(path)?;
         let raw: BTreeMap<String, f64> = serde_json::from_str(&content)?;
-        return Ok(raw
-            .into_iter()
-            .map(|(k, v)| (k.trim().to_lowercase(), v.max(0.01)))
-            .collect());
+        return raw.iter().map(|(k, w)| entry(k, *w)).collect();
     }
     let mut map = BTreeMap::new();
     for part in trimmed.split(',') {
@@ -88,14 +92,7 @@ pub fn parse_cost_weights(spec: &str) -> Result<BTreeMap<String, f64>> {
             .trim()
             .parse()
             .map_err(|_| anyhow::anyhow!("Invalid numeric cost weight in '{}'", part))?;
-        if !(w > 0.0 && w.is_finite()) {
-            bail!(
-                "Cost weight for '{}' must be a positive number (got {})",
-                k.trim(),
-                w
-            );
-        }
-        map.insert(k.trim().to_lowercase(), w);
+        map.extend([entry(k, w)?]);
     }
     Ok(map)
 }

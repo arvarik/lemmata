@@ -16,7 +16,9 @@ use crate::datasource::DataItem;
 use crate::datasource::file::{
     Column, LabelNotes, classify_column, find_question, label_columns, merge_labels,
 };
-use crate::datasource::trajectory::{ItemTransform, PreprocessorRecord, item_transform};
+use crate::datasource::trajectory::{
+    ItemTransform, PreprocessorRecord, held_rewrite, item_transform,
+};
 use crate::engine::attest::to_hex;
 use crate::engine::cache::compute_schema_hash;
 use crate::engine::calibrate::DEFAULT_MIN_BUCKET_SAMPLES;
@@ -805,7 +807,10 @@ impl DatasetImporter {
         }
 
         // Every dataset read (`import`, `split`, `experiment`, `verify`) sees the served text.
-        let items = transform.apply(items)?;
+        let items = match source {
+            ImportSource::File(path) => transform.for_file(path)?.apply(items)?,
+            _ => transform.apply(items)?,
+        };
         report.preprocessor = transform.record();
         report.imported_items = items.len();
         report.item_set_digest = compute_item_set_digest(&items);
@@ -2341,7 +2346,9 @@ impl DatasetSplitter {
         let items = read_dataset_items(input_path, questions)?;
         let src_sha = file_sha256_hex(input_path).ok();
         let mut output = Self::split_items(config, &items, questions, src_sha)?;
-        output.manifest.preprocessor = item_transform().record();
+        // Split again without the flag, a split file still holds its preprocessor's output.
+        let held = held_rewrite(input_path).ok().flatten();
+        output.manifest.preprocessor = held.or_else(|| item_transform().record());
         std::fs::create_dir_all(out_dir)
             .with_context(|| format!("Failed to create split dir {}", out_dir.display()))?;
 

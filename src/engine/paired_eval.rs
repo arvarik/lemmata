@@ -534,12 +534,16 @@ pub fn verify_experiment_provenance_with_base_dir(
                     if base_st.exists() {
                         let local_hdr = crate::model::safetensors_header_sha256(&base_st)?;
                         if !local_hdr.eq_ignore_ascii_case(remote_hdr) {
-                            bail!(
+                            let what = format!(
                                 "Base checkpoint header mismatch: candidate adapter was trained against safetensors header {}, but local base {} has header {}",
                                 &remote_hdr[..16.min(remote_hdr.len())],
                                 base_st.display(),
                                 &local_hdr[..16.min(local_hdr.len())]
                             );
+                            if !crate::model::adapter::allow_base_mismatch() {
+                                bail!("{what}");
+                            }
+                            report.warnings.push(what);
                         }
                     }
                 }

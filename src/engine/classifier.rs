@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -634,6 +634,13 @@ impl LayaClassifier {
                         qid,
                         est_option_tokens
                     ))
+                    // A fine-tune may have been trained with a larger budget.
+                    && est_option_tokens
+                        > crate::model::TrainingManifest::load_opt(
+                            &self.config.model_spec().active_config_dir(),
+                        )
+                        .and_then(|m| m.base_model.head_max_len)
+                        .unwrap_or(0)
                 {
                     eprintln!(
                         "⚠️  Warning: Question '{}' options (~{} tokens) exceed the Laya head budget ({} tokens). lemmata scores them in rounds, which is slower. `route` sends questions with more than 20 options to an NLI model.",
@@ -1050,16 +1057,24 @@ impl LayaClassifier {
                 probe.question_id
             );
         }
-        if let Some(expected_fp) = &probe.model_fingerprint
-            && let spec = self.config.model_spec()
-            && spec.is_recorded_as(expected_fp).is_ok_and(|same| !same)
-        {
-            bail!(
-                "The probe for '{}' was fitted on weights/adapter fingerprint {}, which differs from the active model ({}). Refit the probe with `lemmata probe fit`.",
-                probe.question_id,
-                &expected_fp[..expected_fp.len().min(12)],
-                spec.display_model_id()
-            );
+        if let Some(expected_fp) = &probe.model_fingerprint {
+            let spec = self.config.model_spec();
+            // Hashes the adapter file, so once per process and not per item, as weights load once.
+            static SAME_MODEL: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+            let key = format!("{expected_fp}|{spec:?}");
+            if !SAME_MODEL.lock().is_ok_and(|seen| seen.contains(&key)) {
+                if spec.is_recorded_as(expected_fp).is_ok_and(|same| !same) {
+                    bail!(
+                        "The probe for '{}' was fitted on weights/adapter fingerprint {}, which differs from the active model ({}). Refit the probe with `lemmata probe fit`.",
+                        probe.question_id,
+                        &expected_fp[..expected_fp.len().min(12)],
+                        spec.display_model_id()
+                    );
+                }
+                if let Ok(mut seen) = SAME_MODEL.lock() {
+                    seen.insert(key);
+                }
+            }
         }
         let embedding = match embedding {
             Some(e) => e,

@@ -19,7 +19,7 @@ use crate::datasource::trajectory::{
 };
 use crate::datasource::{DataItem, DataSource, FileSource};
 use crate::engine::compute_schema_hash;
-use crate::engine::metrics::resolve_ground_truth_for_question;
+use crate::engine::metrics::{is_ground_truth_for, resolve_ground_truth_for_question};
 use crate::model::adapter::{allow_base_mismatch, refuse_stale_artifact};
 use crate::model::{
     Checkpoint, ChunkStrategy, HfRepo, MergeReport, ModelSpec, Question, QuestionType,
@@ -1191,7 +1191,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
                         q,
                         questions.len(),
                     )
-                    .is_some()
+                    .is_some_and(|label| is_ground_truth_for(q.qtype, label))
                 })
             })
             .count()
@@ -1790,7 +1790,9 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
         // train.py hashed the served text, so hash the test rows the same way. The ids of the
         // questions it was trained on tell their label columns from the inputs.
         let trained = &manifest.schema.questions;
-        let questions = trained.keys().map(|id| (id.clone(), Question::new_noul("")));
+        let questions = trained
+            .keys()
+            .map(|id| (id.clone(), Question::new_noul("")));
         let rows = FileSource::new(test_path).read_items_for(&questions.collect())?;
         let test_items = prepare_file_items(test_path, rows)?;
         let test_merkle = compute_state_merkle(&test_items);

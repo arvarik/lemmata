@@ -629,7 +629,7 @@ fn tier2_settings(
         .transpose()?;
     let manifest = start
         .as_ref()
-        .and_then(|spec| crate::model::TrainingManifest::load_opt(spec.adapter_dir.as_deref()?));
+        .and_then(|spec| crate::model::TrainingManifest::load_opt(&spec.active_config_dir()));
     if let (Some(spec), Some(m)) = (&start, manifest) {
         let base = &m.base_model;
         if a.checkpoint.trim().eq_ignore_ascii_case("english") {
