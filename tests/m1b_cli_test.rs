@@ -85,9 +85,12 @@ fn run(dir: &Path, line: &str) -> (i32, String, String) {
             String::new(),
         );
     }
+    // A test can put a program of its own in `bin`.
+    let path = std::env::var("PATH").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_lemmata"))
         .args(line.split_whitespace())
         .current_dir(dir)
+        .env("PATH", format!("{}:{path}", dir.join("bin").display()))
         .env("LEMMATA_BACKEND", "mock")
         .env("LEMMATA_MODELS_DIR", "models")
         .env("LEMMATA_CACHE_DIR", dir.join("cache"))
@@ -327,6 +330,49 @@ fn eval_has_what_test_and_report_had() {
     assert_eq!(run(&dir, "eval --text refund -s q.json -i 1").0, 0);
     let (code, _, stderr) = eval("--json --format md");
     assert!(code == 2 && stderr.contains("--format"), "{stderr}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `finetune run --auto-eval` scores the new adapter with `eval`, and the run ledger gets the
+/// numbers.
+#[cfg(unix)]
+#[test]
+fn auto_eval_runs_eval_and_records_its_numbers() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = workspace("auto_eval");
+    // A `uv` that leaves what train.py leaves.
+    let uv = dir.join("bin/uv");
+    std::fs::create_dir(dir.join("bin")).unwrap();
+    let script = r#"#!/bin/sh
+cd "$(dirname "$2")/../artifacts" || exit 1
+echo '{"manifest_version": "lemmata-ft-2026.1", "run_id": "fake", "status": "completed",
+  "base_model": {"checkpoint_slug": "eurobert"}, "method": {"mode": "lora", "r": 16},
+  "environment": {"gpu_name": "fake", "wall_time_secs": 5}}' > training_manifest.json
+echo '{"peft_type": "LORA"}' > adapter_config.json
+printf '\002\000\000\000\000\000\000\000{}' > adapter_model.safetensors
+"#;
+    std::fs::write(&uv, script).unwrap();
+    std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (code, stdout, stderr) = run(
+        &dir,
+        "finetune run --train train.jsonl --val val.jsonl --schema q.json -c eurobert --cpu \
+         --out ft --auto-eval --ledger ledger.jsonl",
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(!stderr.contains("deprecated: "), "{stderr}");
+    let json = |file: &str| {
+        let text = std::fs::read_to_string(dir.join(file)).unwrap();
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()
+    };
+    let (report, record) = (json("ft/val_report.json"), json("ledger.jsonl"));
+    assert_eq!(record["metrics"]["accuracy"], 0.75, "{record}");
+    for name in ["accuracy", "macro_f1", "nll", "ece", "aurc"] {
+        assert_eq!(record["metrics"][name], report[name], "{name}");
+    }
+    let p95 = &report["speed"]["latency_p95_ms"];
+    assert!(p95.is_number() && record["metrics"]["p95_ms"] == *p95);
+    assert!(record["cascade"]["cost_per_1k_correct_usd"].is_number());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

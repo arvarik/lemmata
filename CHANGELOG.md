@@ -31,6 +31,7 @@ The old names work until v0.3, with the same flags, stdout, and exit code. Each 
 - **`eval` is `test` and `report` in one command.** It has the flags, the text, and the gates of `test`, and `--format`, `--output`, and the timed passes of `report`. `--format json` gives the JSON of `test --json`, and `--iterations` adds `speed`, `uncertainty`, and `performance` to it. The JSON, CSV, and compact formats of `report` stay as they were only under that name.
 - **`compare --paired`** takes every flag of `experiment`. Without `--paired`, `compare` ranks models side by side, as before.
 - **`lemmata models` lists the recommended models.** In 0.1.6 it was a second name of `info`, so a script that reads its output has to change.
+- **`finetune run --auto-eval` scores with `eval`.** `val_report.json` beside the artifacts is now the JSON of `eval`: the metrics are at the top level, and the timed passes are in `speed`. It was the JSON of `report`, so a script that reads the file has to change.
 
 ### Changed: numbers that differ from 0.1.6
 - **`test` and `report` print the same number for the same metric.** They had two scoring loops with other rules. The table at the top of `tests/eval_golden_test.rs` holds the definition of every metric.
