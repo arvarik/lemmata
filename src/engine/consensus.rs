@@ -283,7 +283,6 @@ impl ConsensusEngine {
             if active.len() > 1 {
                 cfg.temperature = 1.0;
                 cfg.temperature_by_options.clear();
-                cfg.qats_profile = None;
                 cfg.cost_weights.clear();
                 cfg.local_weights_path = None;
                 cfg.adapter_path = None;

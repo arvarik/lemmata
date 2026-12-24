@@ -201,7 +201,6 @@ fn test_arena_and_slice_matrix_with_options() {
         3,
         ChunkStrategy::HeadTail,
         Some("This ticket is about {label} ({description})."),
-        4,
     )
     .unwrap();
     assert_eq!(arena.models.len(), 2);

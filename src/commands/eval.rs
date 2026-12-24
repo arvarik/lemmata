@@ -47,7 +47,6 @@ pub fn handle_test(args: TestArgs) -> Result<()> {
     if let Some(s) = chunk_strategy {
         cfg.chunk_strategy = s;
     }
-    cfg.shortlist_k = args.shortlist_k;
     cfg.probe = load_probe(args.probe.as_deref())?;
     if let Some(config_path) = &args.config {
         apply_calibrated_config(&mut cfg, config_path, args.temperature.is_none())?;
@@ -206,7 +205,6 @@ pub fn handle_report(args: ReportArgs) -> Result<()> {
     if let Some(s) = chunk_strategy {
         cfg.chunk_strategy = s;
     }
-    cfg.shortlist_k = args.shortlist_k;
     cfg.probe = load_probe(args.probe.as_deref())?;
     if let Some(config_path) = &args.config {
         apply_calibrated_config(&mut cfg, config_path, args.temperature.is_none())?;

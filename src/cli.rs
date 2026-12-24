@@ -512,10 +512,6 @@ pub struct CompareArgs {
     #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
 
-    /// Keep only the top-k options by lexical match (hashed word features and a synonym table) before model scoring (0 = disabled)
-    #[arg(long, default_value_t = 0)]
-    pub shortlist_k: usize,
-
     /// Output arena report as JSON
     #[arg(long)]
     pub json: bool,
@@ -551,7 +547,7 @@ pub struct TestArgs {
 
     /// Score with an ensemble file from `lemmata ensemble --export-ensemble`, in place of -c and
     /// --adapter. Its members are served as they were trained
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "probe", "config", "temperature", "chunk_strategy", "hypothesis_template", "shortlist_k"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "probe", "config", "temperature", "chunk_strategy", "hypothesis_template"])]
     pub ensemble: Option<PathBuf>,
 
     /// Temperature scaling factor during evaluation
@@ -606,10 +602,6 @@ pub struct TestArgs {
     /// truncate-prefix, head-tail, or sliding-window
     #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
-
-    /// Keep only the top-k options by lexical match (hashed word features and a synonym table) before model scoring (0 = disabled)
-    #[arg(long, default_value_t = 0)]
-    pub shortlist_k: usize,
 
     /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
     /// zero-shot scoring for its question
@@ -1409,7 +1401,7 @@ pub struct ReportArgs {
 
     /// Score with an ensemble file from `lemmata ensemble --export-ensemble`, in place of -c and
     /// --adapter. Its members are served as they were trained
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "probe", "config", "temperature", "chunk_strategy", "hypothesis_template", "shortlist_k"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "probe", "config", "temperature", "chunk_strategy", "hypothesis_template"])]
     pub ensemble: Option<PathBuf>,
 
     /// Temperature scaling factor
@@ -1428,10 +1420,6 @@ pub struct ReportArgs {
     /// truncate-prefix, head-tail, or sliding-window
     #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
-
-    /// Keep only the top-k options by lexical match before model scoring (0 = disabled)
-    #[arg(long, default_value_t = 0)]
-    pub shortlist_k: usize,
 
     /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
     /// zero-shot scoring for its question
@@ -2544,10 +2532,6 @@ pub struct ExperimentArgs {
     /// Custom NLI hypothesis or MLM verbalizer template
     #[arg(long)]
     pub hypothesis_template: Option<String>,
-
-    /// Lexical option shortlist size (`0` = disabled)
-    #[arg(long, default_value_t = 0)]
-    pub shortlist_k: usize,
 
     /// Enable multi-label sigmoid scoring for both models
     #[arg(long)]

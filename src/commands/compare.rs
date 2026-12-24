@@ -57,7 +57,6 @@ pub fn handle_compare(args: CompareArgs) -> Result<()> {
         args.top_disagreements,
         chunk_strategy,
         args.hypothesis_template.as_deref(),
-        args.shortlist_k,
         slice_mode.as_ref(),
     )?;
 
@@ -215,12 +214,11 @@ pub fn handle_experiment(args: ExperimentArgs) -> Result<()> {
 
     let overrides = chunk_strategy.is_some()
         || args.hypothesis_template.is_some()
-        || args.shortlist_k != 0
         || args.multi_label
         || args.multi_label_threshold != 0.40;
     if overrides && resolved_candidates.iter().any(|c| c.2.is_some()) {
         bail!(
-            "An ensemble file's members are served as they were trained, so --chunk-strategy, --hypothesis-template, --shortlist-k, --multi-label, and --multi-label-threshold cannot apply to it. Leave them out."
+            "An ensemble file's members are served as they were trained, so --chunk-strategy, --hypothesis-template, --multi-label, and --multi-label-threshold cannot apply to it. Leave them out."
         );
     }
     let configure_cls = |spec: &ModelSpec| -> LayaClassifier {
@@ -229,7 +227,6 @@ pub fn handle_experiment(args: ExperimentArgs) -> Result<()> {
             cfg.chunk_strategy = s;
         }
         cfg.hypothesis_template = args.hypothesis_template.clone();
-        cfg.shortlist_k = args.shortlist_k;
         cfg.multi_label |= args.multi_label;
         cfg.multi_label_threshold = args.multi_label_threshold;
         LayaClassifier::new(cfg)

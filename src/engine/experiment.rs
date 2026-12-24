@@ -39,11 +39,10 @@ impl ExperimentRunner {
             top_disagreements,
             crate::model::ChunkStrategy::default(),
             None,
-            0,
         )
     }
 
-    /// Head-to-Head Model Arena with configurable chunking strategy, hypothesis template, and bi-encoder shortlisting.
+    /// Head-to-Head Model Arena with configurable chunking strategy and hypothesis template.
     pub fn run_arena_with_options(
         items: &[DataItem],
         questions: &BTreeMap<String, Question>,
@@ -51,7 +50,6 @@ impl ExperimentRunner {
         top_disagreements: usize,
         chunk_strategy: crate::model::ChunkStrategy,
         hypothesis_template: Option<&str>,
-        shortlist_k: usize,
     ) -> Result<ModelArenaReport> {
         let (report, _) = Self::run_arena_with_slices(
             items,
@@ -60,7 +58,6 @@ impl ExperimentRunner {
             top_disagreements,
             chunk_strategy,
             hypothesis_template,
-            shortlist_k,
             None,
         )?;
         Ok(report)
@@ -76,7 +73,6 @@ impl ExperimentRunner {
         top_disagreements: usize,
         chunk_strategy: crate::model::ChunkStrategy,
         hypothesis_template: Option<&str>,
-        shortlist_k: usize,
         slice_by: Option<&super::slicing::SliceBy>,
     ) -> Result<(
         ModelArenaReport,
@@ -94,7 +90,6 @@ impl ExperimentRunner {
             top_disagreements,
             Some(chunk_strategy),
             hypothesis_template,
-            shortlist_k,
             slice_by,
         )
     }
@@ -109,7 +104,6 @@ impl ExperimentRunner {
         top_disagreements: usize,
         chunk_strategy: Option<crate::model::ChunkStrategy>,
         hypothesis_template: Option<&str>,
-        shortlist_k: usize,
         slice_by: Option<&super::slicing::SliceBy>,
     ) -> Result<(
         ModelArenaReport,
@@ -138,7 +132,7 @@ impl ExperimentRunner {
         for spec in specs {
             let ckpt = spec.family;
             let model_label = spec.display_model_id();
-            let mut cls = LayaClassifier::with_model_spec(spec).with_shortlist_k(shortlist_k);
+            let mut cls = LayaClassifier::with_model_spec(spec);
             if let Some(s) = chunk_strategy {
                 cls = cls.with_chunk_strategy(s);
             }

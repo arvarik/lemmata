@@ -355,7 +355,7 @@ fn test_command_aliases_model_flags_and_positional_ergonomics() {
         _ => panic!("Expected Commands::Explain"),
     }
 
-    // 2. CompareArgs adapter flags (--chunk-strategy, --shortlist-k, --hypothesis-template)
+    // 2. CompareArgs adapter flags (--chunk-strategy, --hypothesis-template)
     let cli_cmp = Cli::try_parse_from([
         "lemmata",
         "compare",
@@ -363,8 +363,6 @@ fn test_command_aliases_model_flags_and_positional_ergonomics() {
         "english,deberta-v3",
         "--chunk-strategy",
         "head-tail",
-        "--shortlist-k",
-        "4",
         "--hypothesis-template",
         "This ticket is about {label}.",
     ])
@@ -373,7 +371,6 @@ fn test_command_aliases_model_flags_and_positional_ergonomics() {
         Commands::Compare(args) => {
             assert_eq!(args.checkpoints, "english,deberta-v3");
             assert_eq!(args.chunk_strategy, "head-tail");
-            assert_eq!(args.shortlist_k, 4);
             assert_eq!(
                 args.hypothesis_template.as_deref(),
                 Some("This ticket is about {label}.")
