@@ -26,7 +26,8 @@
 //!
 //! | Metric | Definition | Differs today |
 //! |---|---|---|
-//! | Noul answer | true when `p >= 0.5` | `ensemble` votes true when `p > 0.5`. `calibrate` takes false on a tie |
+//! | Noul answer | true when `p >= 0.5` | `calibrate` takes false on a tie |
+//! | Two options with equal probability | the first option of the schema wins | |
 //! | ECE and Brier without a decision to score | `None`: `null` in JSON, `N/A` in a table | `test`, `report`: 0.0 |
 //! | Brier, one label | sum over the options of `(p - y)^2`, 0 to 2 | `test`, `report`: the same sum over the sigmoids of a multi-label model, which can pass 2 |
 //! | Brier, Noul | `(p - y)^2`, 0 to 1 | `test`, `report`, `experiment`, `calibrate`: `2(p - y)^2` |
@@ -41,18 +42,18 @@
 //!   `probe_refresh` count the answer as wrong, and `conformal` as not covered. The others leave
 //!   the label out.
 //! - A Score label above the last level: `calibrate` takes it for the last level, and so does
-//!   `experiment` for NLL and Brier. `teacher_audit` leaves it out. For the others the answer is
-//!   wrong or not covered.
+//!   `experiment` for NLL and Brier. `teacher_audit` and `ensemble` leave it out. For the others the
+//!   answer is wrong or not covered.
 //! - A label with spaces around it: `probe_refresh` calls the answer wrong. The command itself
 //!   trims the labels when it reads them.
 //! - A right Score: `abs(score - y) < 0.5`, but the most likely level for `calibrate`.
 //! - Brier of a Score: `experiment` and `calibrate` include it. `test` and `report` leave it out.
 //! - ECE: `experiment` leaves out Scores and label sets when there is another decision. `test` and
 //!   `report` leave out only label sets.
-//! - NLL: `report` takes one-label Choice and Noul, `probe_refresh` also Score, `experiment` every
-//!   type. The floor for p is 5e-5 in `probe_refresh`, 1e-12 in `report`, `calibrate`, and
-//!   `ensemble`, and none in `experiment`. With cost weights, `experiment` scores the weighted Noul
-//!   probability, and `calibrate` weights the rows.
+//! - NLL: `report` takes one-label Choice and Noul, `probe_refresh` also Score, `experiment` and
+//!   `ensemble` every type. The floor for p is 5e-5 in `probe_refresh` and `ensemble`, 1e-12 in
+//!   `report` and `calibrate`, and none in `experiment`. With cost weights, `experiment` scores the
+//!   weighted Noul probability, and `calibrate` weights the rows.
 //! - Macro-F1, the mean over the questions: `ledger` takes Choice questions with label sets,
 //!   `experiment` without them, and `probe_refresh` also Score and Noul.
 //! - Kappa: `compare` pools all questions and unlabelled items. `teacher_audit` gives one kappa per
@@ -62,8 +63,6 @@
 //!   the answer.
 //! - Accuracy when no item is kept, and overall accuracy without labels in the slice table of
 //!   `compare`: 0.0.
-//! - Two options with equal probability: the first option of the schema wins, but the last label of
-//!   the alphabet in `ensemble`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
