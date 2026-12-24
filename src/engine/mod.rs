@@ -11,7 +11,6 @@ pub mod eval;
 pub mod evaluator;
 pub mod experiment;
 pub mod explain;
-pub mod features;
 pub mod guide;
 pub mod hierarchical;
 pub mod ledger;
