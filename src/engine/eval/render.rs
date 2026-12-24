@@ -98,6 +98,31 @@ pub(crate) fn number(value: Option<f64>) -> String {
     value.map_or("N/A".to_string(), |v| format!("{v:.4}"))
 }
 
+/// Every metric under its JSON name, with its interval.
+fn values(m: &Metrics) -> [(&'static str, Option<f64>, Option<Interval>); 19] {
+    [
+        ("sample_count", Some(m.sample_count as f64), None),
+        ("accuracy", m.accuracy, m.accuracy_ci95),
+        ("accuracy_wilson95", m.accuracy, m.accuracy_wilson95),
+        ("macro_f1", m.macro_f1, m.macro_f1_ci95),
+        ("weighted_f1", m.weighted_f1, m.weighted_f1_ci95),
+        ("micro_f1", m.micro_f1, None),
+        ("exact_match", m.exact_match, None),
+        ("soft_accuracy", m.soft_accuracy, None),
+        ("score_mae", m.score_mae, None),
+        ("nll", m.nll, m.nll_ci95),
+        ("brier_score", m.brier_score, None),
+        ("ece", m.ece, None),
+        ("ace", m.ace, None),
+        ("mce", m.mce, None),
+        ("avg_confidence", m.avg_confidence, None),
+        ("aurc", m.aurc, None),
+        ("excess_aurc", m.excess_aurc, None),
+        ("roc_auc", m.roc_auc, None),
+        ("pr_auc", m.pr_auc, None),
+    ]
+}
+
 fn estimate(value: Option<f64>, interval: Option<Interval>) -> String {
     match interval {
         Some([low, high]) => format!("{} [{low:.4}, {high:.4}]", number(value)),
