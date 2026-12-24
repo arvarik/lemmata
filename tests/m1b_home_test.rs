@@ -150,7 +150,9 @@ fn a_checkpoint_comes_from_the_first_home_that_has_it() {
         ],
     );
     // A complete copy goes first.
-    write(&cache.join(euro).join("model.safetensors"), "");
+    for file in ["config.json", "model.safetensors"] {
+        write(&cache.join(euro).join(file), "{}");
+    }
     find(&[], &[(euro_repo, cache.join(euro), false)]);
 
     // A directory that the user names is the only home.
@@ -458,6 +460,21 @@ fn a_training_manifest_that_cannot_be_read_is_an_error() {
     // A file of that name from another tool says nothing about this model.
     write(&lora.join("training_manifest.json"), r#"{"epochs": 3}"#);
     on_base().unwrap();
+}
+
+// Weights without a config cannot be used, and they hid the complete copy.
+#[test]
+fn lone_weights_do_not_hide_a_complete_checkpoint() {
+    let host = Host::new("lone");
+    let complete = host.path("home/.cache/lemmata/models/laya");
+    let dir = || {
+        let info = host.json(&[], &["info", "-c", "english", "--json"]);
+        info["checkpoints"][0]["local_dir"].clone()
+    };
+    write(&host.path("work/models/laya/model.safetensors"), "x");
+    assert_eq!(dir(), "models/laya", "no other copy exists");
+    laya(&complete, "x");
+    assert_eq!(dir(), complete.to_str().unwrap());
 }
 
 // A terminal acts on control characters, and the config of a download can hold them.

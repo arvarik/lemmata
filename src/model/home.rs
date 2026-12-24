@@ -47,12 +47,7 @@ fn homes(flag: Option<&Path>, env: impl Fn(&str) -> Option<OsString>) -> Vec<Pat
         .collect()
 }
 
-/// What a complete download has: its weights, or lemmata's record of them.
-const COMPLETE: [&str; 3] = [
-    "model.safetensors",
-    "model.safetensors.index.json",
-    SourceRecord::FILE,
-];
+const WEIGHTS: [&str; 2] = ["model.safetensors", "model.safetensors.index.json"];
 
 /// What an interrupted download can have, or a checkpoint that only its calibration is kept of.
 pub(super) const CONFIGS: [&str; 4] = [
@@ -68,11 +63,15 @@ pub(super) const CONFIGS: [&str; 4] = [
 pub fn checkpoint_dir(name: &str) -> PathBuf {
     let mut dirs: Vec<PathBuf> = model_homes().iter().map(|home| home.join(name)).collect();
     // Only the files of `dir` itself count: a folder in it can be another checkpoint.
-    let first_with = |files: &[&str]| {
-        let has_one = |dir: &PathBuf| files.iter().any(|file| dir.join(file).exists());
-        dirs.iter().position(has_one)
+    let has = |dir: &Path, files: &[&str]| files.iter().any(|file| dir.join(file).exists());
+    // lemmata's record of a download is written last. Weights alone cannot be loaded, and the
+    // calibration, the last of the configs, does not describe a model.
+    let complete = |dir: &PathBuf| {
+        has(dir, &[SourceRecord::FILE]) || (has(dir, &WEIGHTS) && has(dir, &CONFIGS[..3]))
     };
-    let found = first_with(&COMPLETE).or_else(|| first_with(&CONFIGS));
+    let in_part = |dir: &PathBuf| has(dir, &WEIGHTS) || has(dir, &CONFIGS);
+    let found = dirs.iter().position(complete);
+    let found = found.or_else(|| dirs.iter().position(in_part));
     dirs.swap_remove(found.unwrap_or(dirs.len() - 1))
 }
 
