@@ -313,11 +313,19 @@ fn test_command_aliases_model_flags_and_positional_ergonomics() {
         _ => panic!("Expected Commands::Download"),
     }
 
-    let cli_models = Cli::try_parse_from(["lemmata", "models", "--model", "neobert"])
-        .expect("`lemmata models --model` must parse");
-    match cli_models.command {
+    let cli_info = Cli::try_parse_from(["lemmata", "info", "--model", "neobert"])
+        .expect("`lemmata info --model` must parse");
+    match cli_info.command {
         Commands::Info(args) => assert_eq!(args.checkpoint, "neobert"),
         _ => panic!("Expected Commands::Info"),
+    }
+
+    // `models` was a second name of `info`. Now it is a group of commands.
+    let cli_models =
+        Cli::try_parse_from(["lemmata", "models"]).expect("`lemmata models` must parse");
+    match cli_models.command {
+        Commands::Models(args) => assert!(args.command.is_none()),
+        _ => panic!("Expected Commands::Models"),
     }
 
     let cli_tune = Cli::try_parse_from([

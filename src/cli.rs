@@ -3,6 +3,9 @@ use std::path::PathBuf;
 
 use crate::benchmark::BenchMode;
 
+mod models;
+pub use models::*;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "lemmata",
@@ -134,8 +137,13 @@ pub enum Commands {
     Bench(BenchArgs),
 
     /// Display System 1 model architecture specifications and local environment status
-    #[command(visible_alias = "models")]
     Info(InfoArgs),
+
+    /// Find, download, import, inspect, and publish models
+    #[command(
+        after_help = "Examples:\n  lemmata models\n  lemmata models search toxicity\n  lemmata models info hf:answerdotai/ModernBERT-base\n  lemmata models download multilingual\n  lemmata models push runs/ft_v1/artifacts --repo my-org/my-model"
+    )]
+    Models(ModelsArgs),
 
     /// Inspect local Safetensors weights, tensor shapes, parameter counts, and integrity
     Inspect(InspectArgs),
