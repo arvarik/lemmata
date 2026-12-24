@@ -1721,7 +1721,7 @@ pub fn merge_adapter_to_dir(
     let base_st_path = base_dir.join("model.safetensors");
     if !base_st_path.exists() {
         bail!(
-            "Base checkpoint weights not found at {}. Run `lemmata models download` first.",
+            "Base checkpoint weights not found at {}. Run `lemmata models download <model>` first.",
             base_st_path.display()
         );
     }

@@ -669,8 +669,8 @@ pub struct EvalArgs {
     #[arg(long, default_value_t = 0.0)]
     pub max_regression: f64,
 
-    /// Time this many passes over the items. The output then also has the speed, and how sure the
-    /// answers are. Without it, one pass evaluates all items as fast as it can
+    /// Time this many passes over the items. The table, Markdown, and JSON then also have the speed,
+    /// and how sure the answers are. Without it, one pass evaluates all items as fast as it can
     #[arg(short, long, value_name = "N")]
     pub iterations: Option<usize>,
 

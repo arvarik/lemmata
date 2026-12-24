@@ -270,7 +270,7 @@ pub fn handle_info(args: InfoArgs) -> Result<()> {
         }
     } else {
         println!(
-            "   Status: Directory does not exist yet. Run `lemmata models download` to fetch weights."
+            "   Status: Directory does not exist yet. Run `lemmata models download <model>` to fetch weights."
         );
     }
     println!();
@@ -901,7 +901,7 @@ fn print_fields(fields: &[(&str, String)]) {
 }
 
 /// Every command that scores or embeds text with a model.
-const SCORING: &str = "classify, eval, report, bench, compare, explain, calibrate, conformal, defer, ensemble, probe, ood, teacher select";
+const SCORING: &str = "classify, eval, bench, compare, explain, calibrate, conformal, defer, ensemble, probe, ood, teacher select";
 
 fn inspect_model(model: &str, json: bool) -> Result<()> {
     // An installed `<org>/<repo>`, as the other commands take it. A folder of that name goes first.

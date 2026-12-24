@@ -7,8 +7,8 @@ All notable changes to lemmata are listed here. The format follows [Keep a Chang
 The first part of 0.2: one evaluation engine for the commands that score answers, and the removal of features that did not work on real data.
 
 ### Added
-- **`test --min-macro-f1` and `--max-nll`**, two more CI gates. A gate on a metric that does not apply fails.
-- **`test --predictions-out` and `report --predictions-out`** write every answer with its label and probabilities, so that a later comparison does not run the model again.
+- **`eval --min-macro-f1` and `--max-nll`**, two more CI gates. A gate on a metric that does not apply fails.
+- **`eval --predictions-out`** writes every answer with its label and probabilities as JSON lines.
 - **`ensemble --fit-weights`** fits on yes/no, score, and multi-label questions too, not only on single-label choice. The lowest probability that counts is now 5e-5, so one confident mistake no longer decides the weights. That gives other weights on a schema with only choice questions too.
 - **Downloads without Python and without the `hf` CLI.** `lemmata download` fetches models over HTTPS with a built-in client. It continues an interrupted download and checks the SHA-256 of the weights. A model that lemmata cannot run, or one with sharded weights, is refused before its weights are fetched. An update with new weights says to calibrate again. `--dry-run` lists the files and their sizes.
 - **`--models-dir` and `LEMMATA_MODELS_DIR`** name the directory of the downloaded checkpoints.
