@@ -280,6 +280,68 @@ fn a_worse_score_error_is_a_regression() {
     assert!(why.contains("Score MAE"), "{why}");
 }
 
+/// A worse ECE is a regression only when its interval is clear of zero. An ECE on 30 items is noisy:
+/// by the estimate alone, about one in six simulated comparisons of equal models was a regression.
+#[test]
+fn a_worse_ece_is_a_regression_only_with_an_interval_clear_of_zero() {
+    // The raw logit gap that gives the top answer probability p.
+    let gap = |p: f64| (p / (1.0 - p)).ln();
+    // `right` of 30 items are right, all with probability p.
+    let logits = |i: usize, right: usize, p: f64| {
+        if i < right {
+            vec![0.0, gap(p)]
+        } else {
+            vec![gap(p), 0.0]
+        }
+    };
+    let run = |base: (usize, f64), cand: (usize, f64), resamples: usize| {
+        let rows: Vec<Row> = (0..30)
+            .map(|i| Row {
+                cells: vec![(
+                    json!(true),
+                    logits(i, base.0, base.1),
+                    logits(i, cand.0, cand.1),
+                )],
+                group: None,
+            })
+            .collect();
+        let cfg = PairedExperimentConfig {
+            bootstrap_samples: resamples,
+            ..gate()
+        };
+        let r = paired(cfg, &model(), &nouls(1), &rows, false);
+        (
+            r.primary.ece.clone(),
+            r.verdict,
+            r.verdict_reasons.join("; "),
+        )
+    };
+
+    // The same 24 right answers. Base |0.8 - 0.82| = 0.02, candidate |0.8 - 0.88| = 0.08: +0.06. In
+    // a resample with 27 or more right, the candidate is the better calibrated one.
+    let (ece, v, why) = run((24, 0.82), (24, 0.88), 500);
+    assert!(
+        (ece.delta - 0.06).abs() < 1e-3 && ece.ci_low < 0.0,
+        "{ece:?}"
+    );
+    assert_eq!(v, ExperimentVerdict::Inconclusive, "{why}");
+
+    // One more right answer, given with 0.98. Base |0.5 - 0.52| = 0.02, candidate
+    // |0.5333 - 0.98| = 0.4467. No resample brings the candidate close.
+    let (ece, v, why) = run((15, 0.52), (16, 0.98), 500);
+    assert!(
+        (ece.delta - 0.4267).abs() < 1e-3 && ece.ci_low > 0.0,
+        "{ece:?}"
+    );
+    assert_eq!(v, ExperimentVerdict::Regressed, "{why}");
+    assert!(why.starts_with("Top-label ECE degraded"), "{why}");
+
+    // Without a bootstrap the interval is the estimate itself, and shows nothing.
+    let (ece, v, why) = run((15, 0.52), (16, 0.98), 0);
+    assert_eq!(ece.ci_method, "point");
+    assert_eq!(v, ExperimentVerdict::Inconclusive, "{why}");
+}
+
 /// All of a, b, c are right. One model picks {a}: F1 = 2*1 / (2*1 + 2) = 0.5. The other picks
 /// {a, b}: F1 = 2*2 / (2*2 + 1) = 0.8. Neither is an exact match, so accuracy is 0 for both, and
 /// only the multi-label F1 shows the difference.
@@ -333,6 +395,33 @@ fn promote_with_calibration_has_the_same_floor() {
     assert_eq!(v, ExperimentVerdict::Inconclusive, "{why}");
     let (v, why) = verdict(&nouls(1), &rows(30));
     assert_eq!(v, ExperimentVerdict::PromoteWithCalibration, "{why}");
+    assert!(why.contains("supply `--cal-data`"), "{why}");
+}
+
+/// A caller who gave calibration data is not told to give it. The candidate fixes the base's 10
+/// errors of 40, but at the lowest temperature, 0.5, it still answers with only 0.96 what is always
+/// right: its ECE stays at 0.04, and the base's falls to 0.
+#[test]
+fn the_advice_after_a_calibration_is_not_to_calibrate() {
+    let rows: Vec<Row> = (0..40)
+        .map(|i| Row {
+            cells: vec![(
+                json!(true),
+                if i < 10 { NO } else { YES }.to_vec(),
+                vec![0.0, 1.589],
+            )],
+            group: None,
+        })
+        .collect();
+    let r = paired(gate(), &model(), &nouls(1), &rows, true);
+    let why = r.verdict_reasons.join("; ");
+    assert_eq!(
+        r.verdict,
+        ExperimentVerdict::PromoteWithCalibration,
+        "{why}"
+    );
+    assert!(why.contains("calibrate on more data"), "{why}");
+    assert!(!why.contains("--cal-data"), "{why}");
 }
 
 /// `PROMOTE_WITH_CALIBRATION` has the same quality rule. Both models get the same 32 of 40 items

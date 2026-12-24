@@ -4145,9 +4145,9 @@ fn determine_verdict(
 
     // Regressions first. A test over units is valid at every N: with 5 units its p-value cannot go
     // below 0.03, so a small one is proof however few there are, and hiding it would pass a worse
-    // model. A bootstrap interval is not (two units that agree give one of width zero), nor is a
-    // point estimate. Those count only from the floor up, where they keep the check as sensitive
-    // as one unadjusted test per metric.
+    // model. A bootstrap interval is not (two units that agree give one of width zero), so it
+    // counts only from the floor up. There it keeps the check as sensitive as one unadjusted test
+    // per metric. An estimate without an interval is proof of nothing.
     let worse = |t: &TestedMetric| {
         let (gain, _, high) = t.gain();
         (gain < 0.0 && t.p < alpha) || (powered && high < 0.0 && t.m.ci_method != "point")
@@ -4161,7 +4161,7 @@ fn determine_verdict(
     if worse(nll) && nll.m.ci_low > 0.02 && acc_delta <= 0.0 {
         reasons.push(format!("{} got worse", nll.describe()));
     }
-    if powered && ece.delta > 0.05 {
+    if powered && ece.delta > 0.05 && ece.ci_low > 0.0 && ece.ci_method != "point" {
         reasons.push(format!(
             "Top-label ECE degraded by {:+.4} ({:.4} -> {:.4})",
             ece.delta, ece.base, ece.candidate
@@ -4218,8 +4218,13 @@ fn determine_verdict(
             return (ExperimentVerdict::Promote, reasons);
         }
         if quality_gain {
+            let next = if cal.is_some() {
+                "the temperatures fitted on the calibration data did not fix it, so calibrate on more data before promotion"
+            } else {
+                "supply `--cal-data` (`lemmata calibrate`) before promotion"
+            };
             reasons.push(format!(
-                "Top-label ECE degraded by {:+.4}; supply `--cal-data` (`lemmata calibrate`) before promotion",
+                "Top-label ECE degraded by {:+.4}; {next}",
                 ece.delta
             ));
             return (ExperimentVerdict::PromoteWithCalibration, reasons);
