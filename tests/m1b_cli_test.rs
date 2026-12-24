@@ -157,11 +157,17 @@ fn steady(text: &str) -> String {
 }
 
 /// The old names, and the command that replaces each one.
-const RENAMED: [(&str, &str); 4] = [
+const RENAMED: [(&str, &str); 10] = [
     ("test ", "eval"),
     ("report ", "eval"),
     ("experiment ", "compare --paired"),
     ("ab ", "compare --paired"),
+    ("teacher refresh ", "probe refresh"),
+    ("download --verify-only ", "models inspect"),
+    ("pull ", "models inspect"),
+    ("download ", "models download"),
+    ("info ", "models "),
+    ("inspect ", "models inspect"),
 ];
 
 /// The fixture is from the commit before v0.2 changed the first command. `LEMMATA_BLESS=1` records
@@ -322,6 +328,26 @@ fn eval_has_what_test_and_report_had() {
     let (code, _, stderr) = eval("--json --format md");
     assert!(code == 2 && stderr.contains("--format"), "{stderr}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn every_short_name_finds_its_command() {
+    use clap::CommandFactory;
+    let cli = lemmata::cli::Cli::command();
+    for (alias, name) in [
+        ("data", "dataset"),
+        ("run", "classify"),
+        ("predict", "classify"),
+        ("infer", "classify"),
+        ("ft", "finetune"),
+        ("tune", "calibrate"),
+        ("why", "explain"),
+        ("cookbook", "guide"),
+        ("howto", "guide"),
+    ] {
+        let command = cli.find_subcommand(alias).expect(alias);
+        assert_eq!(command.get_name(), name, "{alias}");
+    }
 }
 
 #[test]

@@ -73,7 +73,10 @@ pub fn handle_teacher(args: lemmata::cli::TeacherArgs, max_len: Option<u32>) -> 
             let rec = LedgerRecord::from_teacher_label(&summary, &a.queue, a.round)?;
             record_run(&a.ledger, &rec);
         }
-        TeacherCommands::Refresh(r) => handle_probe_refresh(r)?,
+        TeacherCommands::Refresh(r) => {
+            super::deprecated("teacher refresh", "'lemmata probe refresh'");
+            handle_probe_refresh(r)?;
+        }
         TeacherCommands::Round(r) => match lemmata::teacher::round::run(&r, max_len)? {
             std::ops::ControlFlow::Continue(rounds) => {
                 println!(

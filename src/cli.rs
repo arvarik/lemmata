@@ -116,8 +116,8 @@ fn finite_floats(command: clap::Command) -> clap::Command {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Download or verify System 1 model checkpoints from Hugging Face Hub
-    #[command(visible_alias = "pull")]
+    /// The name of `models download` in 0.1. v0.3 removes it
+    #[command(hide = true, alias = "pull")]
     Download(DownloadArgs),
 
     /// Classify data ingested from data/ folder, files, stdin, or inline text
@@ -154,7 +154,8 @@ pub enum Commands {
     )]
     Bench(BenchArgs),
 
-    /// Display System 1 model architecture specifications and local environment status
+    /// `models list` and `models info` in 0.1. v0.3 removes it
+    #[command(hide = true)]
     Info(InfoArgs),
 
     /// Find, download, import, inspect, and publish models
@@ -163,7 +164,8 @@ pub enum Commands {
     )]
     Models(ModelsArgs),
 
-    /// Inspect local Safetensors weights, tensor shapes, parameter counts, and integrity
+    /// The name of `models inspect` in 0.1. v0.3 removes it
+    #[command(hide = true)]
     Inspect(InspectArgs),
 
     /// Explain decisions via contrastive token leave-one-out margin ablation
@@ -2601,8 +2603,8 @@ pub enum TeacherCommands {
     Select(TeacherSelectArgs),
     /// Label a queue with a teacher LLM or command, and keep only the answers that pass the gate
     Label(TeacherLabelArgs),
-    /// Tier 1: refit the probe bundle on gold and teacher rows, and promote it only if val does
-    /// not get worse (the same as `probe refresh`)
+    /// The name of `probe refresh` in 0.1. v0.3 removes it
+    #[command(hide = true)]
     Refresh(ProbeRefreshArgs),
     /// The flywheel: rounds of select, label, merge, Tier 1 refresh and/or Tier 2 distillation,
     /// each promoted only if val does not get worse, recorded in the ledger

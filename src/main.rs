@@ -95,7 +95,14 @@ fn main() -> Result<()> {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Commands::Download(args) => handle_download(args),
+        Commands::Download(args) => {
+            let new = match args.verify_only {
+                true => "'lemmata models inspect <model>'",
+                false => "'lemmata models download <model>'",
+            };
+            commands::deprecated("download", new);
+            handle_download(args)
+        }
         Commands::Classify(args) => handle_classify(args),
         Commands::Compare(CompareCommand::Arena(args)) => handle_compare(args),
         Commands::Compare(CompareCommand::Paired(args)) => handle_experiment(args),
@@ -109,8 +116,17 @@ fn run(cli: Cli) -> Result<()> {
             handle_eval(args, true)
         }
         Commands::Bench(args) => handle_bench(args),
-        Commands::Info(args) => handle_info(args),
-        Commands::Inspect(args) => handle_inspect(args),
+        Commands::Info(args) => {
+            commands::deprecated(
+                "info",
+                "'lemmata models list' or 'lemmata models info <model>'",
+            );
+            handle_info(args)
+        }
+        Commands::Inspect(args) => {
+            commands::deprecated("inspect", "'lemmata models inspect <model>'");
+            handle_inspect(args)
+        }
         Commands::Models(args) => handle_models(args),
         Commands::Explain(args) => handle_explain(args),
         Commands::Conformal(args) => handle_conformal(args),

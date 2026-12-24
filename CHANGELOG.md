@@ -13,6 +13,25 @@ The first part of 0.2: one evaluation engine for the commands that score answers
 - **Downloads without Python and without the `hf` CLI.** `lemmata download` fetches models over HTTPS with a built-in client. It continues an interrupted download and checks the SHA-256 of the weights. A model that lemmata cannot run, or one with sharded weights, is refused before its weights are fetched. An update with new weights says to calibrate again. `--dry-run` lists the files and their sizes.
 - **`--models-dir` and `LEMMATA_MODELS_DIR`** name the directory of the downloaded checkpoints.
 
+### Changed: commands with a new name
+The old names work until v0.3, with the same flags, stdout, and exit code. Each one prints one line on stderr that names the new command.
+
+| 0.1.6 | Now |
+|---|---|
+| `lemmata download -c MODEL`, `lemmata pull` | `lemmata models download MODEL` |
+| `lemmata download --verify-only -c MODEL` | `lemmata models inspect MODEL` |
+| `lemmata info`, `lemmata info --inventory` | `lemmata models` |
+| `lemmata info -c MODEL` | `lemmata models info MODEL` |
+| `lemmata inspect -c MODEL` | `lemmata models inspect MODEL` |
+| `lemmata test ...` | `lemmata eval ...` |
+| `lemmata report ...` | `lemmata eval --iterations 3 --warmup 2 ...` |
+| `lemmata experiment ...`, `lemmata ab ...` | `lemmata compare --paired ...` |
+| `lemmata teacher refresh ...` | `lemmata probe refresh ...` |
+
+- **`eval` is `test` and `report` in one command.** It has the flags, the text, and the gates of `test`, and `--format`, `--output`, and the timed passes of `report`. `--format json` gives the JSON of `test --json`, and `--iterations` adds `speed`, `uncertainty`, and `performance` to it. The JSON, CSV, and compact formats of `report` stay as they were only under that name.
+- **`compare --paired`** takes every flag of `experiment`. Without `--paired`, `compare` ranks models side by side, as before.
+- **`lemmata models` lists the recommended models.** In 0.1.6 it was a second name of `info`, so a script that reads its output has to change.
+
 ### Changed: numbers that differ from 0.1.6
 - **`test` and `report` print the same number for the same metric.** They had two scoring loops with other rules. The table at the top of `tests/eval_golden_test.rs` holds the definition of every metric.
   - ECE and Brier are `null` in JSON and `N/A` in a table when they do not apply. They were 0.0, which reads as perfect.
@@ -60,11 +79,15 @@ The first part of 0.2: one evaluation engine for the commands that score answers
 - **A probe was used when nothing could tell whether it was fitted on that model.** That is an error now.
 
 ### Removed
+Each of these commands and flags ends with exit code 2, and the error names what replaces it.
+
 - **`lemmata learn`.** `lemmata guide` keeps the workflow recipes, and `guide --samples DIR` the sample files.
+- **`classify --taxonomy`**, with `--path-threshold` and `--beam`. `lemmata taxonomy run --schema FILE` gives the same answers. It has no `--stdin`, `--limit`, `--extensions`, or `--no-recursive`.
 - **`classify --url`.** It read a page with a home-made HTML parser, and could be pointed at local files. Extract the text yourself and pass it as one text: `lemmata classify "$(curl -s URL | your-html-to-text)" --labels billing,technical`. (`--stdin` reads one item per line.)
 - **`--shortlist-k`.** It dropped options by matching words against a fixed list of support-ticket synonyms, and could drop the right one. Schemas with many options run in rounds without it.
 - **`calibrate --adaptive` and `--adaptive-gamma`** (Q-ATS). The scaling read hashed words. Temperatures for each question type and `--fit-label-bias` stay.
-- From the Rust library: the guardrail policy engine, the web page reader, the option shortlist, hashed word features, the MLM prompt renderer, `email_questions`, and the second `TrainedInputsFilter`.
+
+From the Rust library: the guardrail policy engine, the web page reader, the option shortlist, hashed word features, the MLM prompt renderer, `email_questions`, and the second `TrainedInputsFilter`.
 
 ## [0.1.6] - 2026-12-24
 
