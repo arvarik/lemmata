@@ -28,3 +28,25 @@ jobs:
 
       - name: Run Cargo Audit Check
         run: cargo audit --deny warnings
+
+  python-audit:
+    name: Python Audit (train.py, teacher.py)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+
+      - name: Audit what the embedded Python scripts install
+        run: |
+          set -eu
+          for script in $(git grep -lE '^# /// script' -- 'src/*.py'); do
+            echo "== $script"
+            # Advisories name the plain version of torch, not its +cpu and +cu126 builds.
+            uv export --quiet --script "$script" --no-hashes --no-annotate --no-header |
+              sed -E 's/[+](cpu|cu[0-9]+)//' | sort -u > "$RUNNER_TEMP/requirements.txt"
+            test -s "$RUNNER_TEMP/requirements.txt"
+            uvx pip-audit --disable-pip --no-deps -r "$RUNNER_TEMP/requirements.txt"
+          done
