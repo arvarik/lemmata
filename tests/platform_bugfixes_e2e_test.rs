@@ -1,6 +1,5 @@
 use lemmata::datasource::{DataItem, FileSource};
-use lemmata::engine::slicing::{SliceBy, compute_arena_slice_matrix_with_options};
-use lemmata::engine::{ClassifierConfig, ExperimentRunner, LayaClassifier};
+use lemmata::engine::{ClassifierConfig, ExperimentRunner, LayaClassifier, SliceBy};
 use lemmata::model::{Checkpoint, ChunkStrategy, Downloader, ModelSpec, Question, QuestionType};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -204,7 +203,7 @@ fn test_arena_and_slice_matrix_with_options() {
         3,
         Some(ChunkStrategy::HeadTail),
         Some("This ticket is about {label} ({description})."),
-        None,
+        Some(&SliceBy::AutoPrefix),
     )
     .unwrap();
     assert_eq!(arena.models.len(), 2);
@@ -212,16 +211,8 @@ fn test_arena_and_slice_matrix_with_options() {
     // With HeadTail chunking, 512-token DeBERTa-v3-ZS sees the incident at the tail of long_01..04
     assert!(arena.models[0].accuracy.unwrap_or(0.0) >= 0.70);
 
-    let (slices, rows) = compute_arena_slice_matrix_with_options(
-        &long_items,
-        &questions,
-        &checkpoints,
-        &SliceBy::AutoPrefix,
-        ChunkStrategy::HeadTail,
-        Some("This ticket is about {label} ({description})."),
-    )
-    .unwrap();
-    assert!(slices.contains(&"long".to_string()));
-    assert_eq!(rows.len(), 2);
-    assert!(rows[0].slice_accuracies["long"] >= 0.60);
+    let matrix = arena.slice_matrix.unwrap();
+    assert!(matrix.slices.contains(&"long".to_string()));
+    assert_eq!(matrix.rows.len(), 2);
+    assert!(matrix.rows[0].slice_accuracies["long"] >= 0.60);
 }

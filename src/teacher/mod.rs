@@ -1,8 +1,9 @@
 //! The teacher loop's first two steps. `select` picks the pool rows System 1 is least sure of,
 //! and `label` sends them to a teacher LLM (`--teacher-cmd`, or the embedded `teacher.py` runner)
 //! and keeps the answers that pass the audit gate. lemmata itself makes no network calls: the
-//! teacher is a child process.
+//! teacher is a child process. `draft` has the same runner write the questions of `schema infer`.
 
+pub mod draft;
 pub mod label;
 pub mod round;
 pub mod select;

@@ -469,6 +469,15 @@ impl ModelSpec {
         self.model_dir.is_some() || self.adapter_dir.is_some()
     }
 
+    /// A stock model as downloaded: no adapter, and no weights that a fine-tune wrote.
+    pub fn is_zero_shot(&self) -> bool {
+        self.adapter_dir.is_none()
+            && !self
+                .base_weights_dir()
+                .join("training_manifest.json")
+                .exists()
+    }
+
     /// Directory holding the base `model.safetensors`.
     pub fn base_weights_dir(&self) -> PathBuf {
         self.model_dir
@@ -902,22 +911,39 @@ impl ModelSpec {
             model_dir,
             adapter_dir: Some(adir.clone()),
         };
-        // Then the weights: a directory, or another revision under the same name. A direct
+        // Then the weights: a directory, or another revision under the same name. A retrained base
+        // has the header of the old one, so the SHA-256 of the file counts too: the one that its
+        // download recorded, because reading gigabytes at each start takes seconds. A direct
         // classifier's full fine-tune brings its own.
-        let base = spec.base_weights_dir().join("model.safetensors");
-        if let Some(trained_on) = manifest.as_ref().and_then(|m| m.base_model.header_sha256())
+        let dir = spec.base_weights_dir();
+        let base = dir.join("model.safetensors");
+        if let Some(manifest) = &manifest
             && adir.join("adapter_config.json").exists()
             && base.exists()
         {
-            let present = safetensors_header_sha256(&base)?;
-            if present != trained_on {
+            let mut other = None;
+            if let Some(trained_on) = manifest.base_model.header_sha256() {
+                let here = safetensors_header_sha256(&base)?;
+                other = (here != trained_on).then_some(("safetensors header", trained_on, here));
+            }
+            let run = manifest.extra.get("trained_as");
+            if let Some(trained_on) = run.and_then(|run| run.get("base_sha256")?.as_str())
+                && other.is_none()
+            {
+                let here = match super::home::recorded_weights(&dir) {
+                    Some(sha256) => sha256,
+                    None => sha256_file(&base)?,
+                };
+                other = (here != trained_on).then_some(("weights SHA-256", trained_on, here));
+            }
+            if let Some((part, trained_on, here)) = other {
                 let short = |sha: &str| sha.chars().take(12).collect::<String>();
                 let what = format!(
-                    "'{}' was trained on a base with safetensors header {}, and {} has {}: pass the base it was trained on with -c",
+                    "'{}' was trained on a base with {part} {}, and {} has {}: pass the base it was trained on with -c",
                     adir.display(),
                     short(trained_on),
                     base.display(),
-                    short(&present)
+                    short(&here)
                 );
                 base_mismatch(&what, allow)?;
             }

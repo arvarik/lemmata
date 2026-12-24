@@ -1,12 +1,11 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use super::traits::{DataItem, DataSource};
+use crate::engine::dataset::{ImportConfig, Loader};
 use crate::engine::metrics::resolve_ground_truth_for_question;
-use crate::model::{Question, QuestionType};
+use crate::model::Question;
 
 type Questions = BTreeMap<String, Question>;
 type Row = serde_json::Map<String, serde_json::Value>;
@@ -114,7 +113,8 @@ pub(crate) fn merge_labels(
 ) -> Result<Vec<String>> {
     let only_question = questions
         .filter(|q| q.len() == 1)
-        .and_then(|q| q.keys().next());
+        .and_then(|q| q.keys().next())
+        .map(String::as_str);
     let mut named = Vec::new();
     let mut unnamed = Vec::new();
     for (column, question) in columns {
@@ -125,10 +125,14 @@ pub(crate) fn merge_labels(
                     named.push((question_id(id, questions), column, id, value));
                 }
             }
-            (question, Some(value)) => match question.or(only_question) {
-                Some(id) => named.push((id.clone(), column, column, value)),
-                None => unnamed.push((column, value)),
-            },
+            (question, Some(value)) => {
+                // A question can be called `label` itself. Its answers are for no other question.
+                let own = || find_question(column, questions).or(only_question);
+                match question.map(String::as_str).or_else(own) {
+                    Some(id) => named.push((id.to_string(), column, column, value)),
+                    None => unnamed.push((column, value)),
+                }
+            }
         }
     }
 
@@ -148,13 +152,15 @@ pub(crate) fn merge_labels(
     // `default` answers every question without an answer of its own. A label that only repeats a
     // named one must not be there, or it answers another question that has the same option.
     for (column, value) in unnamed {
-        let repeats = |known: &serde_json::Value| same_answer(known, value);
-        if named.iter().any(|(_, _, _, v)| repeats(v)) || gt.values().any(repeats) {
-            continue;
-        }
         let Some(converted) = convert("default", column, value.clone())? else {
             continue;
         };
+        // A class number that stands for "pos" does not repeat the same number in another column.
+        let copied = same_answer(&converted, value)
+            && named.iter().any(|(_, _, _, v)| same_answer(v, value));
+        if copied || gt.values().any(|known| same_answer(known, &converted)) {
+            continue;
+        }
         let alone = BTreeMap::from([("default".to_string(), converted.clone())]);
         let adds = !gt.contains_key("default")
             && questions.into_iter().flatten().any(|(id, q)| {
@@ -175,10 +181,14 @@ pub(crate) fn merge_labels(
 pub(crate) struct LabelNotes {
     /// Columns that look like labels and stay in the model's input.
     inputs: BTreeSet<String>,
-    /// Columns called like a question that stay in the model's input.
+    /// Columns called like a question that hold its labels.
+    pub(crate) answers: BTreeSet<String>,
+    /// Columns called like a question that stay in the model's input, beside a `--label-map`.
     pub(crate) named: BTreeSet<String>,
     /// Label columns of a question that the schema does not have.
     unused: BTreeSet<String>,
+    /// Columns that nothing reads, because a flag names the ones of the input.
+    pub(crate) left_out: BTreeSet<String>,
     /// How many items have labels that disagree, and what is wrong with the first of them.
     conflicts: usize,
     first_conflict: String,
@@ -221,6 +231,12 @@ impl LabelNotes {
                 self.inputs
             ));
         }
+        if !self.answers.is_empty() {
+            out.push(format!(
+                "{source}: {:?} have the name of a question, so they are read as its labels, and the model does not see them. If one is an input, give it another name",
+                self.answers
+            ));
+        }
         if !self.named.is_empty() {
             out.push(format!(
                 "{source}: {:?} have the name of a question, and the model reads them as input. If they hold the answers, make them labels with `dataset import --label-map <question>=<column>`",
@@ -233,6 +249,12 @@ impl LabelNotes {
                 self.unused
             ));
         }
+        if !self.left_out.is_empty() {
+            out.push(format!(
+                "{source}: {:?} are left out, because `--text-col` or `--state-cols` names the input. To keep them beside the text, use `--meta-cols`",
+                self.left_out
+            ));
+        }
         if self.conflicts > 0 {
             out.push(format!(
                 "{source}: {} item(s) with labels that disagree, first {}. Correct them, or choose the column with `dataset import --label-map <question>=<column>`",
@@ -243,19 +265,6 @@ impl LabelNotes {
     }
 }
 
-/// Option names are text, and JSON may hold the label of one as a number: `{"tier": 0}`.
-fn option_text(label: serde_json::Value) -> serde_json::Value {
-    match label {
-        serde_json::Value::Number(_) | serde_json::Value::Bool(_) => label.to_string().into(),
-        serde_json::Value::Array(labels) => labels.into_iter().map(option_text).collect(),
-        other => other,
-    }
-}
-
-fn is_blank(v: &serde_json::Value) -> bool {
-    v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty())
-}
-
 /// `"Sales"` and `"sales"`, or `1` and `"1"`, are the same answer.
 fn same_answer(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     let text = |v: &serde_json::Value| match v.as_str() {
@@ -263,38 +272,6 @@ fn same_answer(a: &serde_json::Value, b: &serde_json::Value) -> bool {
         None => v.to_string(),
     };
     text(a) == text(b)
-}
-
-/// Takes the labels out of a row and leaves its inputs in their order.
-fn take_labels(
-    row: &mut Row,
-    id: &str,
-    questions: Option<&Questions>,
-    beside_state: bool,
-    notes: &mut LabelNotes,
-) -> BTreeMap<String, serde_json::Value> {
-    let columns = label_columns(row, questions, beside_state, |_| false, notes);
-    let mut gt = BTreeMap::new();
-    let mut keep = |qid: &str, _: &str, v| {
-        let choice = questions
-            .and_then(|q| q.get(qid))
-            .is_some_and(|q| q.qtype == QuestionType::Choice);
-        let v = if choice { option_text(v) } else { v };
-        Ok((!is_blank(&v)).then_some(v))
-    };
-    // `keep` never fails, so neither does this.
-    let against = merge_labels(&mut gt, row, &columns, questions, &mut keep).unwrap_or_default();
-    notes.add_conflict(id, &against);
-    for (column, _) in columns {
-        row.shift_remove(&column);
-    }
-    if !beside_state {
-        let called_like_a_question = |name: &&String| find_question(name, questions).is_some();
-        notes
-            .named
-            .extend(row.keys().filter(called_like_a_question).cloned());
-    }
-    gt
 }
 
 /// Ingests data from a single local file.
@@ -307,266 +284,36 @@ impl FileSource {
         Self { path: path.into() }
     }
 
-    /// Reads `path` without a schema. A `label_x` or `target_x` column then stays an input, and a
-    /// warning says so: only [`DataSource::read_items_for`] knows which `x` is a question.
+    /// Reads `path` without a schema. A `label_x`, `target_x`, or `x` column then stays an input:
+    /// only [`DataSource::read_items_for`] knows which `x` is a question.
     pub fn parse_file(path: &Path) -> Result<Vec<DataItem>> {
         Self::parse_file_for(path, None)
     }
 
-    pub(super) fn parse_file_for(
-        path: &Path,
-        questions: Option<&Questions>,
-    ) -> Result<Vec<DataItem>> {
-        if !path.exists() {
-            bail!("Input file does not exist: {}", path.display());
-        }
-
-        if let Ok(meta) = std::fs::metadata(path)
-            && meta.len() == 0
-        {
-            return Ok(vec![]);
-        }
-
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-
-        let path_str = path.display().to_string();
-        let mut notes = LabelNotes::default();
-
-        let items = match ext.as_str() {
-            "json" => Self::parse_json(path, questions, &mut notes),
-            "jsonl" => Self::parse_jsonl(path, questions, &mut notes),
-            "csv" => Self::parse_csv(path, questions, &mut notes),
-            "txt" | "md" | "text" => Self::parse_plain_text(path),
-            _ => {
-                // Try JSON first, fallback to lines
-                if let Ok(items) = Self::parse_json(path, questions, &mut notes) {
-                    Ok(items)
-                } else {
-                    Self::parse_plain_text(path)
-                }
-            }
-        }
-        .with_context(|| format!("Failed to parse data file: {path_str}"))?;
-        for warning in notes.warnings(&path_str) {
-            eprintln!("⚠️  {warning}");
-        }
+    fn parse_file_for(path: &Path, questions: Option<&Questions>) -> Result<Vec<DataItem>> {
+        let config = ImportConfig::reading(questions);
+        let mut loader = Loader::new(&config, false);
+        let items = read_whole_file(&mut loader, path)?;
+        loader.report.warn();
         Ok(items)
     }
+}
 
-    fn parse_json(
-        path: &Path,
-        questions: Option<&Questions>,
-        notes: &mut LabelNotes,
-    ) -> Result<Vec<DataItem>> {
-        let file = File::open(path)?;
-        let reader = BufReader::new(file);
-        let val: serde_json::Value = serde_json::from_reader(reader)?;
-        let path_str = path.display().to_string();
-
-        match val {
-            serde_json::Value::Array(arr) => {
-                let mut items = Vec::with_capacity(arr.len());
-                for (i, v) in arr.into_iter().enumerate() {
-                    items.push(Self::json_value_to_item(
-                        format!(
-                            "{}:{}",
-                            path.file_stem().and_then(|s| s.to_str()).unwrap_or("item"),
-                            i
-                        ),
-                        v,
-                        &path_str,
-                        questions,
-                        notes,
-                    ));
-                }
-                Ok(items)
-            }
-            serde_json::Value::Object(_) => {
-                let id = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("item")
-                    .to_string();
-                Ok(vec![Self::json_value_to_item(
-                    id, val, &path_str, questions, notes,
-                )])
-            }
-            _ => bail!("JSON must be an object or array of objects"),
-        }
+/// The items of `path`, for a command that has no report to show which rows it left out. A damaged
+/// line of a `.jsonl` file is skipped with a warning, and `finetune` counts the lines again. In the
+/// other formats nobody would notice that rows are missing, so it is an error.
+pub(super) fn read_whole_file(loader: &mut Loader, path: &Path) -> Result<Vec<DataItem>> {
+    let skipped = loader.report.skipped_malformed;
+    let warnings = loader.report.warnings.len();
+    let items = loader.read_file(path)?;
+    let jsonl = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+    if loader.report.skipped_malformed > skipped && !jsonl {
+        let why = loader.report.warnings.split_off(warnings).join("\n");
+        bail!("{why}\nCorrect the rows, or leave them out with `dataset import`");
     }
-
-    fn parse_jsonl(
-        path: &Path,
-        questions: Option<&Questions>,
-        notes: &mut LabelNotes,
-    ) -> Result<Vec<DataItem>> {
-        let file = File::open(path)?;
-        let reader = BufReader::new(file);
-        let path_str = path.display().to_string();
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("item");
-        let mut items = Vec::new();
-
-        for (idx, line) in reader.lines().enumerate() {
-            let line = line?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<serde_json::Value>(trimmed) {
-                Ok(val) => {
-                    items.push(Self::json_value_to_item(
-                        format!("{stem}:{idx}"),
-                        val,
-                        &path_str,
-                        questions,
-                        notes,
-                    ));
-                }
-                Err(err) => {
-                    eprintln!(
-                        "⚠️  [line {}] Skipping malformed JSONL in {}: {}",
-                        idx + 1,
-                        path_str,
-                        err
-                    );
-                }
-            }
-        }
-        Ok(items)
-    }
-
-    fn parse_csv(
-        path: &Path,
-        questions: Option<&Questions>,
-        notes: &mut LabelNotes,
-    ) -> Result<Vec<DataItem>> {
-        let file = File::open(path)?;
-        let mut rdr = csv::Reader::from_reader(file);
-        let raw_headers = rdr.headers()?.clone();
-        let headers: Vec<String> = raw_headers
-            .iter()
-            .enumerate()
-            .map(|(idx, h)| {
-                if idx == 0 {
-                    h.trim_start_matches('\u{feff}').trim().to_string()
-                } else {
-                    h.trim().to_string()
-                }
-            })
-            .collect();
-        let path_str = path.display().to_string();
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("item");
-
-        let mut items = Vec::new();
-        for (idx, result) in rdr.records().enumerate() {
-            let record = result?;
-            let mut map = serde_json::Map::new();
-            let mut id = format!("{stem}:{idx}");
-
-            for (header, val) in headers.iter().zip(record.iter()) {
-                if header.eq_ignore_ascii_case("id") || header.eq_ignore_ascii_case("item_id") {
-                    id = val.to_string();
-                } else {
-                    map.insert(header.clone(), serde_json::Value::String(val.to_string()));
-                }
-            }
-            // Every other column of a CSV row is an input, a `state` column too.
-            let gt = take_labels(&mut map, &id, questions, false, notes);
-
-            let mut item = DataItem::new(id, serde_json::Value::Object(map), &path_str);
-            if !gt.is_empty() {
-                item = item.with_ground_truth(gt);
-            }
-            items.push(item);
-        }
-        Ok(items)
-    }
-
-    fn parse_plain_text(path: &Path) -> Result<Vec<DataItem>> {
-        let content = std::fs::read_to_string(path)?;
-        let path_str = path.display().to_string();
-        let id = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("doc")
-            .to_string();
-
-        let state = serde_json::json!({
-            "text": content,
-            "filename": path.file_name().and_then(|s| s.to_str()).unwrap_or("unknown")
-        });
-
-        Ok(vec![DataItem::new(id, state, path_str)])
-    }
-
-    pub(super) fn json_value_to_item(
-        default_id: String,
-        val: serde_json::Value,
-        source_uri: &str,
-        questions: Option<&Questions>,
-        notes: &mut LabelNotes,
-    ) -> DataItem {
-        match val {
-            // `shift_remove` keeps the order of the other fields, which is the order the model reads.
-            serde_json::Value::Object(mut map) => {
-                let as_id = |v| match v {
-                    serde_json::Value::String(s) => Some(s),
-                    serde_json::Value::Number(n) => Some(n.to_string()),
-                    _ => None,
-                };
-                let id = map
-                    .shift_remove("id")
-                    .and_then(as_id)
-                    .or_else(|| map.shift_remove("item_id").and_then(as_id))
-                    .unwrap_or(default_id);
-                let has_state = map.contains_key("state");
-                let gt = take_labels(&mut map, &id, questions, has_state, notes);
-
-                // A "metadata" object is never model-visible, with or without an explicit "state".
-                let metadata: BTreeMap<_, _> = match map.get("metadata") {
-                    Some(serde_json::Value::Object(_)) => map
-                        .shift_remove("metadata")
-                        .and_then(|v| serde_json::from_value(v).ok())
-                        .unwrap_or_default(),
-                    _ => BTreeMap::new(),
-                };
-                let resolved_source = map
-                    .shift_remove("source_uri")
-                    .and_then(|v| v.as_str().map(str::to_string))
-                    .unwrap_or_else(|| source_uri.to_string());
-                // If "state" is explicitly provided, treat this object as a canonical DataItem envelope
-                // and preserve any sibling "evidence_units" field cleanly.
-                let mut evidence_units = Vec::new();
-                let state = if let Some(st) = map.shift_remove("state") {
-                    evidence_units = map
-                        .shift_remove("evidence_units")
-                        .and_then(|v| serde_json::from_value(v).ok())
-                        .unwrap_or_default();
-                    st
-                } else {
-                    serde_json::Value::Object(map)
-                };
-
-                let mut item = DataItem::new(id, state, resolved_source);
-                if !gt.is_empty() {
-                    item = item.with_ground_truth(gt);
-                }
-                if !metadata.is_empty() {
-                    item = item.with_metadata(metadata);
-                }
-                item.evidence_units = evidence_units;
-                item
-            }
-            serde_json::Value::String(text) => {
-                DataItem::new(default_id, serde_json::json!({ "text": text }), source_uri)
-            }
-            other => DataItem::new(default_id, other, source_uri),
-        }
-    }
+    Ok(items)
 }
 
 impl DataSource for FileSource {
@@ -586,10 +333,14 @@ impl DataSource for FileSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::dataset::{RawFile, json_record};
 
     fn read(id: &str, val: serde_json::Value, questions: Option<&Questions>) -> DataItem {
-        let notes = &mut LabelNotes::default();
-        FileSource::json_value_to_item(id.into(), val, "test", questions, notes)
+        let config = ImportConfig::reading(questions);
+        let mut rows = RawFile::default();
+        rows.rows.push((1, json_record(val)));
+        let mut loader = Loader::new(&config, false);
+        loader.add(rows, id, "test", "test").unwrap().remove(0)
     }
 
     #[test]

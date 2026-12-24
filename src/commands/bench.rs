@@ -13,8 +13,8 @@ use lemmata::model::native;
 use lemmata::resolve_data_source_filtered;
 
 use super::{
-    apply_calibrated_config, load_probe, load_questions_or_inline, log_status, model_name,
-    scoring_model,
+    apply_calibrated_config, load_questions_or_inline, log_status, model_name, scoring_model,
+    use_probe,
 };
 
 pub fn handle_bench(args: BenchArgs) -> Result<()> {
@@ -23,7 +23,7 @@ pub fn handle_bench(args: BenchArgs) -> Result<()> {
         args.adapter.as_deref(),
         args.ensemble.as_deref(),
     )?;
-    cfg.probe = load_probe(args.probe.as_deref())?;
+    use_probe(&mut cfg, args.probe.as_deref())?;
     if let Some(path) = &args.config {
         apply_calibrated_config(&mut cfg, path, true)?;
     }

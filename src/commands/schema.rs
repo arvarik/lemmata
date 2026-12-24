@@ -8,8 +8,9 @@ use lemmata::cli::{
 };
 use lemmata::engine::{SchemaKnapsackOptimizer, SchemaSynthesizer};
 use lemmata::load_questions_from_file;
+use lemmata::teacher::{draft::write_questions, label::Teacher};
 
-use super::{keep_inputs, parse_checkpoint, write_json_file, write_output};
+use super::{keep_inputs, parse_checkpoint, resolve_model_spec, write_json_file, write_output};
 
 pub fn handle_schema(args: SchemaArgs) -> Result<()> {
     match args.action {
@@ -88,7 +89,19 @@ fn handle_schema_infer(args: SchemaInferArgs) -> Result<()> {
         "🔍 Analyzing dataset for schema induction: {}",
         args.data.display()
     );
-    let rep = synth.infer_from_file(&args.data)?;
+    let mut rep = synth.infer_from_file(&args.data)?;
+    if let Some(spec) = args.llm {
+        let teacher = Teacher::Provider {
+            spec,
+            samples: 1,
+            concurrency: 8,
+            price_in_per_mtok: args.price_in_per_mtok,
+            price_out_per_mtok: args.price_out_per_mtok,
+            prices_file: args.prices_file,
+        };
+        let cost = write_questions(&teacher, &mut rep, args.max_llm_usd)?;
+        println!("✍️  --llm wrote the text of the questions, for ${cost:.4}");
+    }
     println!(
         "\n✨ Successfully inferred {} questions from {} samples:",
         rep.total_questions, rep.total_samples_analyzed
@@ -133,6 +146,9 @@ fn handle_schema_infer(args: SchemaInferArgs) -> Result<()> {
         ]);
     }
     println!("{table}\n");
+    for note in &rep.notes {
+        eprintln!("⚠️  {note}");
+    }
 
     let json_schema = serde_json::to_string_pretty(&rep.schema)?;
     if let Some(out_path) = args.output {
@@ -146,7 +162,8 @@ fn handle_schema_infer(args: SchemaInferArgs) -> Result<()> {
 
 fn handle_schema_optimize(args: SchemaOptimizeArgs) -> Result<()> {
     let questions = load_questions_from_file(&args.schema)?;
-    let result = SchemaKnapsackOptimizer::optimize(&questions, args.budget);
+    let spec = resolve_model_spec(&args.checkpoint, None)?;
+    let result = SchemaKnapsackOptimizer::new(&spec)?.optimize(&questions, args.budget)?;
     let reduction = if result.original_tokens > 0 {
         (1.0 - (result.optimized_tokens as f64 / result.original_tokens as f64)) * 100.0
     } else {
@@ -154,9 +171,10 @@ fn handle_schema_optimize(args: SchemaOptimizeArgs) -> Result<()> {
     };
 
     println!(
-        "\n✂️  Schema Criteria Knapsack Token Optimizer\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\nInput Schema    : {}\nTarget Budget   : {} tokens (ModernBERT / mmBERT head limit)\nOriginal Tokens : {} tokens\nOptimized Tokens: {} tokens\nPruned Clauses  : {}\nToken Reduction : -{:.1}%",
+        "\n✂️  Schema Criteria Knapsack Token Optimizer\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\nInput Schema    : {}\nModel           : {}\nTarget Budget   : {} tokens for the instructions and options of a question\nOriginal Tokens : {} tokens\nOptimized Tokens: {} tokens\nPruned Clauses  : {}\nToken Reduction : -{:.1}%",
         args.schema.display(),
-        args.budget,
+        spec.display_model_id(),
+        result.target_budget,
         result.original_tokens,
         result.optimized_tokens,
         result.pruned_clauses,
@@ -168,6 +186,9 @@ fn handle_schema_optimize(args: SchemaOptimizeArgs) -> Result<()> {
         for (qid, (before, after)) in &result.per_question_tokens {
             println!("  - {}: {} -> {} tokens", qid, before, after);
         }
+    }
+    for note in &result.notes {
+        lemmata::ui::warn(note);
     }
 
     if let Some(out_path) = &args.output {

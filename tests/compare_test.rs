@@ -6,9 +6,9 @@ use std::time::Instant;
 
 use lemmata::datasource::DataItem;
 use lemmata::engine::{
-    CalibrationMode, ClassifierConfig, EvalEngine, EvalOptions, ExperimentRunner,
-    ExperimentVerdict, LayaClassifier, PairedExperimentConfig, PairedExperimentReport,
-    PairedExperimentRunner,
+    CalibrationMode, ClassifierConfig, EvalEngine, EvalOptions, ExperimentParticipant,
+    ExperimentRunner, ExperimentVerdict, LayaClassifier, PairedExperimentConfig,
+    PairedExperimentReport, PairedExperimentRunner,
 };
 use lemmata::model::{Checkpoint, DecisionResult, ModelSpec, Question};
 use serde_json::{Value, json};
@@ -468,6 +468,50 @@ fn a_flip_within_one_level_is_listed() {
         [json!(["broken", 3]), json!(["fixed", 2])],
         "{flips}"
     );
+}
+
+/// A stock model gives one label or a set, as it is asked. The gold labels here are the sets that it
+/// serves, so it is right only when it is asked for sets, as its candidate is. A base with an
+/// adapter was trained for one label, and stays as it is.
+#[test]
+fn a_stock_base_is_asked_for_sets_when_the_candidate_serves_them() {
+    let topics = Question::new_choice("Which topics?", names(["billing", "technical", "praise"]));
+    let questions = BTreeMap::from([("topics".to_string(), topics)]);
+    let (stock, mut sets, mut trained) = (model(&[]), model(&[]), model(&[]));
+    sets.multi_label = true;
+    trained.adapter_path = Some("adapter".into());
+
+    let state = json!({"text": "The invoice is wrong, and the app crashes."});
+    let served = LayaClassifier::new(sets.clone()).classify(&state, &questions);
+    let gold = served.unwrap().answers["topics"].selected_labels.clone();
+    assert!(gold.as_ref().unwrap().len() > 1, "{gold:?}");
+    let gold = BTreeMap::from([("topics".to_string(), json!(gold))]);
+    let items = [DataItem::new("i0", state, "test").with_ground_truth(gold)];
+
+    for (base, accuracy, notes) in [(stock, 1.0, 1), (trained, 0.0, 0)] {
+        let [base, candidate] = [("base", &base), ("candidate", &sets)].map(|(label, cfg)| {
+            ExperimentParticipant::new(label, LayaClassifier::new(cfg.clone()))
+        });
+        let report = PairedExperimentRunner::run_paired(
+            &raw(50, 50),
+            &base,
+            &candidate,
+            &items,
+            None,
+            &questions,
+            None,
+            None,
+        )
+        .unwrap();
+        let of = &report.primary.accuracy;
+        assert_eq!([of.base, of.candidate], [accuracy, 1.0]);
+        let text = PairedExperimentRunner::format_markdown(&report);
+        assert_eq!(
+            text.matches("base was asked for sets").count(),
+            notes,
+            "{text}"
+        );
+    }
 }
 
 /// The models of the arena tests, on the keyword mock. EuroBERT and NeoBERT read "no crash" as a

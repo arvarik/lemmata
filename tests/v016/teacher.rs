@@ -13,8 +13,9 @@ const SCHEMA: &str = r#"{"dept": {"type": "choice", "instructions": "Which team?
 const BILLING: &str = r#"{"labels": {"dept": "billing", "escalate": "false"}}"#;
 
 /// `anthropic`, as teacher.py uses it: `script.json` maps an item's text to the reply's text, or
-/// to the HTTP error the real package raises. It answers any other item: teacher.py asks about one
-/// of its own when an item is refused. Logs the text of every item it is asked about.
+/// to the error the real package raises: one with an HTTP status, or, with none, a lost connection.
+/// It answers any other item: teacher.py asks about one of its own when an item is refused. Logs the
+/// text of every item it is asked about.
 const ANTHROPIC_PY: &str = r#"import json, os
 from types import SimpleNamespace as Obj
 
@@ -26,6 +27,10 @@ class APIStatusError(Exception):
         super().__init__(f"Error code: {status} - {message}")
         self.status_code = status
         self.response = Obj(headers={})
+
+
+class APIConnectionError(Exception):
+    pass
 
 
 class Anthropic:
@@ -40,6 +45,8 @@ class Anthropic:
         with open(os.path.join(HERE, "asked.txt"), "a") as log:
             log.write(text + "\n")
         if isinstance(reply, dict):
+            if reply["status"] is None:
+                raise APIConnectionError(reply["message"])
             raise APIStatusError(reply["status"], reply["message"])
         return Obj(stop_reason="end_turn", content=[Obj(type="text", text=reply)],
                    usage=Obj(input_tokens=1000, output_tokens=100))
@@ -85,9 +92,11 @@ impl Bench {
             .env("LEMMATA_CACHE_DIR", self.dir.join("cache"))
             .env("PATH", format!("{}:{path}", bin.display()))
             .env("PYTHONPATH", &bin)
+            .env("ANTHROPIC_API_KEY", KEY)
             .args(["teacher", "label", "--queue", "queue.jsonl"])
             .args(["--schema", "schema.json", "--output", "labeled.jsonl"])
-            .args(["--teacher", teacher])
+            // One request at a time, so that the order of the requests is known.
+            .args(["--teacher", teacher, "--concurrency", "1"])
             .args(extra)
             .output()
             .unwrap()
@@ -126,6 +135,73 @@ fn stderr(out: &Output) -> String {
 }
 
 const CLAUDE: &str = "anthropic:claude-haiku-4-5";
+const KEY: &str = "not-a-real-key";
+
+/// The labels, the rejected answers, and the journal are files that people share.
+#[test]
+fn a_key_that_the_provider_repeats_is_neither_printed_nor_written() {
+    let Some(b) = Bench::new("repeated_key", &["ticket one", "ticket two"]) else {
+        return;
+    };
+    let refusal =
+        |status: u16, text: &str| json!({"status": status, "message": format!("{text}{KEY}")});
+    let all = refusal(401, "Invalid token: Bearer ");
+    let one = refusal(400, "Your headers: authorization=Bearer ");
+    let answer = json!({"labels": {"dept": "billing", "escalate": "false"}, "rationale": KEY});
+    let answer = json!(answer.to_string());
+    for (first, second, works) in [(&all, &all, false), (&answer, &one, true)] {
+        b.script(json!({"ticket one": first, "ticket two": second}));
+        let out = b.label(CLAUDE, &[]);
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), stderr(&out));
+        assert_eq!(out.status.success(), works, "{stderr}");
+        assert!(stderr.contains("Bearer ***"), "{stderr}");
+        assert!(
+            !stdout.contains(KEY) && !stderr.contains(KEY),
+            "{stdout}{stderr}"
+        );
+        // `bin` holds the script of the stand-in.
+        let found = Command::new("grep")
+            .args(["-rl", "--exclude-dir=bin", KEY, "."])
+            .current_dir(&b.dir)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&found.stdout), "");
+        assert_eq!(found.status.code(), Some(1), "{}", self::stderr(&found));
+    }
+    let rejected = b.lines("labeled.rejected.jsonl").concat();
+    assert!(rejected.contains("authorization=Bearer ***"), "{rejected}");
+}
+
+/// The provider got the request and can bill it, though its reply never came.
+#[test]
+fn a_lost_reply_counts_against_the_budget_of_every_later_run() {
+    let Some(b) = Bench::new("lost_reply", &["ticket one"]) else {
+        return;
+    };
+    b.script(json!({"ticket one": {"status": null, "message": "Connection error."}}));
+    let cost = || b.summary()["cost_usd"].as_f64().unwrap();
+    let mut lost = None;
+    for _ in 0..3 {
+        // Enough for one request at its highest price, and not for two.
+        let out = b.label(CLAUDE, &["--max-teacher-usd", "0.03"]);
+        assert_eq!(b.lines("bin/asked.txt"), ["ticket one"], "{}", stderr(&out));
+        assert!(b.lines("labeled.jsonl").is_empty());
+        let lost = *lost.get_or_insert_with(cost);
+        assert!(0.02 < lost && lost <= 0.03 && cost() == lost, "{lost}");
+    }
+    // More money buys the answer, and what was lost stays counted.
+    b.script(json!({"ticket one": BILLING}));
+    let out = b.label(CLAUDE, &["--max-teacher-usd", "0.06"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(b.labels().len(), 1);
+    let answered = 0.0015; // 1000 and 100 tokens at $1 and $5
+    assert!(
+        (cost() - lost.unwrap() - answered).abs() < 1e-6,
+        "{}",
+        cost()
+    );
+    assert_eq!(b.summary()["items_sent"], 1);
+}
 
 #[test]
 fn an_over_long_item_stops_neither_the_run_nor_its_rerun() {

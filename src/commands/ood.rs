@@ -4,6 +4,7 @@ use anyhow::{Result, bail};
 use comfy_table::Table;
 
 use lemmata::engine::{LayaClassifier, OodDetector};
+use lemmata::ui::clean;
 use lemmata::{load_questions_from_file, resolve_data_source};
 
 use super::{ensure_parent_dir, keep_inputs, resolve_model_spec, write_output};
@@ -83,7 +84,7 @@ pub fn handle_ood(args: lemmata::cli::OodArgs) -> Result<()> {
             ]);
             for e in &evals {
                 table.add_row(vec![
-                    e.item_id.clone(),
+                    clean(&e.item_id),
                     if e.is_ood { "yes" } else { "no" }.to_string(),
                     format!("{:.2}", e.energy_z_score),
                     format!("{:.2}", e.distance_z_score),

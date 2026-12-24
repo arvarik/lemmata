@@ -29,7 +29,7 @@ use crate::engine::classifier::{ClassifierConfig, LayaClassifier};
 use crate::engine::conformal::{conformal_quantile, mass_before, prediction_set, ranked_options};
 use crate::engine::dataset::{
     DatasetManifest, DeterministicRng, TrainedInputsFilter, compute_item_set_digest,
-    compute_state_merkle_sha256, file_sha256_hex,
+    compute_state_merkle_sha256, file_sha256_hex, short_digest,
 };
 use crate::engine::eval::{InvalidLabel, Judged, JudgedAnswer, Predictions, QuestionJudge, number};
 use crate::engine::metrics::label_warning;
@@ -37,6 +37,7 @@ use crate::engine::probe::probe_labels;
 use crate::engine::slicing::SliceBy;
 use crate::model::adapter::trained_inputs_filter;
 use crate::model::{DecisionAnswer, DecisionResult, ModelSpec, Question, QuestionType};
+use crate::ui::clean;
 
 /// Calibration comparison protocol for `PairedExperimentRunner`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -91,6 +92,8 @@ pub struct ExperimentParticipant {
     pub classifier: LayaClassifier,
     /// Optional model/adapter artifact directory containing `training_manifest.json` and `trained_inputs.sha256.bin`.
     pub artifact_dir: Option<PathBuf>,
+    /// How this model is asked, when that is not the experiment's wording.
+    questions: Option<BTreeMap<String, Question>>,
 }
 
 impl ExperimentParticipant {
@@ -99,12 +102,53 @@ impl ExperimentParticipant {
             label: label.into(),
             classifier,
             artifact_dir: None,
+            questions: None,
         }
     }
 
     pub fn with_artifact_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.artifact_dir = Some(dir.into());
         self
+    }
+
+    /// Ask this model `questions`: the experiment's decisions in other words.
+    pub fn with_questions(mut self, questions: BTreeMap<String, Question>) -> Self {
+        self.questions = Some(questions);
+        self
+    }
+
+    /// What this model is asked. Its logits are read by position, so its options must be those of
+    /// `shared`, in the same order.
+    fn asked<'a>(
+        &'a self,
+        shared: &'a BTreeMap<String, Question>,
+    ) -> Result<&'a BTreeMap<String, Question>> {
+        let Some(own) = &self.questions else {
+            return Ok(shared);
+        };
+        for qid in shared.keys().chain(own.keys()) {
+            let decision =
+                |q: &BTreeMap<String, Question>| q.get(qid).map(|q| (q.qtype, probe_labels(q)));
+            if decision(shared) != decision(own) {
+                bail!(
+                    "{} cannot be compared: its question `{qid}` has another type or other options, or has them in another order",
+                    self.label
+                );
+            }
+        }
+        Ok(own)
+    }
+
+    /// The same model, asked for a set of labels to each choice.
+    fn asked_for_sets(&self) -> Self {
+        let mut cfg = self.classifier.config().clone();
+        cfg.multi_label = true;
+        Self {
+            label: self.label.clone(),
+            classifier: LayaClassifier::new(cfg),
+            artifact_dir: self.artifact_dir.clone(),
+            questions: self.questions.clone(),
+        }
     }
 }
 
@@ -273,6 +317,20 @@ pub struct ProvenanceAuditReport {
     pub warnings: Vec<String>,
 }
 
+impl ProvenanceAuditReport {
+    /// Add what the audit of another model on the same test items found.
+    fn absorb(&mut self, other: Self) {
+        self.verified &= other.verified;
+        self.leakage_detected |= other.leakage_detected;
+        self.leakage_overridden |= other.leakage_overridden;
+        self.leaked_item_ids.extend(other.leaked_item_ids);
+        self.leaked_item_ids.sort();
+        self.leaked_item_ids.dedup();
+        self.leaked_item_ids.truncate(25);
+        self.warnings.extend(other.warnings);
+    }
+}
+
 /// Auto-infer the base checkpoint slug or repo ID from `<artifact_dir>/training_manifest.json`
 /// or `<artifact_dir>/adapter_config.json`.
 pub fn infer_base_checkpoint_from_artifact(artifact_dir: &Path) -> Option<String> {
@@ -372,8 +430,8 @@ pub fn verify_experiment_provenance_with_base_dir(
         if dm.schema_digest != schema_sha {
             report.warnings.push(format!(
                 "Question schema digest differs from dataset_manifest.json ({} vs {})",
-                &schema_sha[..12],
-                &dm.schema_digest[..12.min(dm.schema_digest.len())]
+                short_digest(&schema_sha, 12),
+                short_digest(&dm.schema_digest, 12)
             ));
         }
         for forbidden in ["train", "val", "cal"] {
@@ -463,8 +521,8 @@ pub fn verify_experiment_provenance_with_base_dir(
                 if !actual_sha.eq_ignore_ascii_case(expected_sha) {
                     bail!(
                         "Artifact integrity check failed: adapter_model.safetensors SHA-256 ({}) != training_manifest.json ({})",
-                        &actual_sha[..16],
-                        &expected_sha[..16.min(expected_sha.len())]
+                        short_digest(&actual_sha, 16),
+                        short_digest(expected_sha, 16)
                     );
                 }
             }
@@ -485,8 +543,8 @@ pub fn verify_experiment_provenance_with_base_dir(
                 if !actual_hdr.eq_ignore_ascii_case(expected_hdr) {
                     bail!(
                         "Artifact integrity check failed: merged model.safetensors header SHA-256 ({}) != training_manifest.json ({})",
-                        &actual_hdr[..16.min(actual_hdr.len())],
-                        &expected_hdr[..16.min(expected_hdr.len())]
+                        short_digest(&actual_hdr, 16),
+                        short_digest(expected_hdr, 16)
                     );
                 }
             }
@@ -509,8 +567,8 @@ pub fn verify_experiment_provenance_with_base_dir(
                 if !actual.eq_ignore_ascii_case(&expected) {
                     bail!(
                         "Artifact integrity check failed: {file} SHA-256 ({}) != training_manifest.json ({})",
-                        &actual[..16],
-                        &expected[..16.min(expected.len())]
+                        short_digest(&actual, 16),
+                        short_digest(&expected, 16)
                     );
                 }
             }
@@ -543,9 +601,9 @@ pub fn verify_experiment_provenance_with_base_dir(
                         if !local_hdr.eq_ignore_ascii_case(remote_hdr) {
                             let what = format!(
                                 "Base checkpoint header mismatch: candidate adapter was trained against safetensors header {}, but local base {} has header {}",
-                                &remote_hdr[..16.min(remote_hdr.len())],
+                                short_digest(remote_hdr, 16),
                                 base_st.display(),
-                                &local_hdr[..16.min(local_hdr.len())]
+                                short_digest(&local_hdr, 16)
                             );
                             if !crate::model::adapter::allow_base_mismatch() {
                                 bail!("{what}");
@@ -565,8 +623,8 @@ pub fn verify_experiment_provenance_with_base_dir(
             {
                 report.warnings.push(format!(
                     "Evaluation schema SHA-256 ({}) differs from training_manifest.json ({})",
-                    &schema_sha[..12],
-                    &tm_schema_sha[..12.min(tm_schema_sha.len())]
+                    short_digest(&schema_sha, 12),
+                    short_digest(tm_schema_sha, 12)
                 ));
             }
             if let Some(base_id) = base_checkpoint_id
@@ -636,8 +694,8 @@ pub fn verify_experiment_provenance_with_base_dir(
                 {
                     report.warnings.push(format!(
                         "Test file SHA-256 ({}) differs from locked_test_guard ({})",
-                        &actual_test[..12.min(actual_test.len())],
-                        &expected_test[..12.min(expected_test.len())]
+                        short_digest(actual_test, 12),
+                        short_digest(expected_test, 12)
                     ));
                 }
             }
@@ -1335,50 +1393,85 @@ impl PairedExperimentRunner {
             bail!("--alpha, --confidence, and --target-accuracy must be strictly between 0 and 1");
         }
 
+        // A stock model gives one label or a set, as it is asked. Asked for one label, it would
+        // lose to a candidate that serves sets by the form of its answers. A trained model and an
+        // ensemble keep the form that they are served in.
+        let cfg = base.classifier.config();
+        let ask_for_sets = candidate.classifier.config().multi_label
+            && !cfg.multi_label
+            && cfg.ensemble.is_none()
+            && cfg.model_spec().is_zero_shot()
+            && questions.values().any(|q| q.qtype == QuestionType::Choice);
+        let with_sets;
+        let base = if ask_for_sets {
+            with_sets = base.asked_for_sets();
+            &with_sets
+        } else {
+            base
+        };
+
         // 1. 5-layer provenance & train/test leakage guard, on every member of an ensemble
-        let check = |spec: &ModelSpec, art_dir: Option<&Path>| {
-            verify_experiment_provenance_with_base_dir(
-                test_items,
-                test_path,
-                questions,
-                Some(base.classifier.config().checkpoint.repo_id()),
-                dataset_manifest_path,
-                art_dir,
-                Some(&spec.base_weights_dir()),
-                config.allow_leakage,
-            )
+        let asked = [base.asked(questions)?, candidate.asked(questions)?];
+        let artifacts = |p: &ExperimentParticipant| {
+            let spec = p.classifier.config().model_spec();
+            let own = p.artifact_dir.clone();
+            own.or(spec.adapter_dir).or(spec.model_dir)
         };
-        let provenance = match candidate.classifier.config().ensemble.as_deref() {
-            Some(ensemble) => {
-                ensemble_provenance(ensemble, check, test_path, config.allow_leakage)?
-            }
-            None => {
-                let cand_spec = candidate.classifier.config().model_spec();
-                let inferred_art_dir = cand_spec
-                    .adapter_dir
-                    .clone()
-                    .or_else(|| cand_spec.model_dir.clone());
-                let effective_art_dir = candidate
-                    .artifact_dir
-                    .as_deref()
-                    .or(inferred_art_dir.as_deref());
-                check(&cand_spec, effective_art_dir)?
+        let audit = |p: &ExperimentParticipant, asked, trained_from| {
+            let check = |spec: &ModelSpec, art_dir: Option<&Path>| {
+                verify_experiment_provenance_with_base_dir(
+                    test_items,
+                    test_path,
+                    asked,
+                    trained_from,
+                    dataset_manifest_path,
+                    art_dir,
+                    Some(&spec.base_weights_dir()),
+                    config.allow_leakage,
+                )
+            };
+            let model = p.classifier.config();
+            match model.ensemble.as_deref() {
+                Some(ensemble) => {
+                    ensemble_provenance(ensemble, check, test_path, config.allow_leakage)
+                }
+                None => check(&model.model_spec(), artifacts(p).as_deref()),
             }
         };
+        let base_id = base.classifier.config().checkpoint.repo_id();
+        let mut provenance = audit(candidate, asked[1], Some(base_id))?;
+        // A baseline that trained on the test rows looks better than it is.
+        if base.classifier.config().ensemble.is_some() || artifacts(base).is_some() {
+            let mut own = audit(base, asked[0], None)
+                .with_context(|| format!("The baseline {}", base.label))?;
+            // Those about the data came with the candidate.
+            own.warnings.retain(|w| !provenance.warnings.contains(w));
+            for w in &mut own.warnings {
+                *w = format!("{}: {w}", base.label);
+            }
+            provenance.absorb(own);
+        }
+
+        if ask_for_sets {
+            provenance.warnings.push(format!(
+                "The candidate answers a choice with a set of labels, so {} was asked for sets too, as with --multi-label.",
+                base.label
+            ));
+        }
 
         // 2. Execute raw test passes + ABBA timing passes
         let (base_raw_results, cand_raw_results, latency) =
-            run_paired_inference_and_timing(config, base, candidate, test_items, questions)?;
+            run_paired_inference_and_timing(config, base, candidate, test_items, asked)?;
 
         // 3. Each model's answers to the calibration items, with one model in memory at a time
         let cal_items = cal_items.filter(|_| config.calibration_mode != CalibrationMode::Raw);
-        let scored = |p: &ExperimentParticipant, test: &[(String, DecisionResult)]| {
+        let scored = |p: &ExperimentParticipant, asked, test: &[(String, DecisionResult)]| {
             let answers = |items: &[DataItem], results: &[(String, DecisionResult)]| {
                 Predictions::from_results(&p.classifier, items, questions, results, None)
             };
             let cal = match cal_items {
                 Some(items) => {
-                    let results = p.classifier.classify_batch(items, questions)?;
+                    let results = p.classifier.classify_batch(items, asked)?;
                     crate::model::native::release_models();
                     Some(answers(items, &results)?)
                 }
@@ -1390,8 +1483,8 @@ impl PairedExperimentRunner {
             config,
             [&base.label, &candidate.label],
             [
-                &scored(base, &base_raw_results)?,
-                &scored(candidate, &cand_raw_results)?,
+                &scored(base, asked[0], &base_raw_results)?,
+                &scored(candidate, asked[1], &cand_raw_results)?,
             ],
             test_items,
             provenance,
@@ -1639,8 +1732,8 @@ impl PairedExperimentRunner {
         if !p.top_regressions.is_empty() {
             out.push_str("\n🚨 Top High-Confidence Regressions (Base ✓ -> Candidate ✗):\n");
             for reg in &p.top_regressions {
-                out.push_str(&format!(
-                    "  • [{}:{}] truth='{}' | base='{}' ({:.1}%) -> cand='{}' ({:.1}%) | \"{}\"\n",
+                let line = format!(
+                    "[{}:{}] truth='{}' | base='{}' ({:.1}%) -> cand='{}' ({:.1}%) | \"{}\"",
                     reg.item_id,
                     reg.question_id,
                     reg.truth,
@@ -1649,7 +1742,8 @@ impl PairedExperimentRunner {
                     reg.candidate_pred,
                     reg.candidate_prob * 100.0,
                     reg.snippet
-                ));
+                );
+                out.push_str(&format!("  • {}\n", clean(&line)));
             }
         }
 
@@ -1670,7 +1764,7 @@ impl PairedExperimentRunner {
     /// Render the paired experiment report as GitHub-flavored Markdown (PR / model-card ready).
     pub fn format_markdown(report: &PairedExperimentReport) -> String {
         let p = &report.primary;
-        let esc = |s: &str| s.replace('|', "\\|");
+        let esc = |s: &str| clean(s).replace('|', "\\|");
         let mut md = format!(
             "# Lemmata Paired Experiment: `{}` vs `{}`\n\n**Verdict:** `{}` (regime: `{}`, {} test items, {} groups){}\n\n",
             esc(&report.base_label),
@@ -1684,7 +1778,8 @@ impl PairedExperimentRunner {
         for reason in &report.verdict_reasons {
             md.push_str(&format!("- {}\n", reason));
         }
-        if let Some(w) = label_warning(&p.invalid_labels) {
+        let labels = label_warning(&p.invalid_labels);
+        for w in report.provenance.warnings.iter().chain(&labels) {
             md.push_str(&format!("- ⚠️ {w}\n"));
         }
         md.push_str(&format!(
@@ -1884,19 +1979,12 @@ fn ensemble_provenance(
         merged = Some(match merged {
             None => rep,
             Some(mut all) => {
-                all.verified &= rep.verified;
-                all.leakage_detected |= rep.leakage_detected;
-                all.leakage_overridden |= rep.leakage_overridden;
-                all.run_id = match (all.run_id, rep.run_id) {
+                all.run_id = match (all.run_id, rep.run_id.take()) {
                     (Some(a), Some(b)) => Some(format!("{a},{b}")),
                     (a, b) => a.or(b),
                 };
-                all.split_id = all.split_id.or(rep.split_id);
-                all.leaked_item_ids.extend(rep.leaked_item_ids);
-                all.leaked_item_ids.sort();
-                all.leaked_item_ids.dedup();
-                all.leaked_item_ids.truncate(25);
-                all.warnings.extend(rep.warnings);
+                all.split_id = all.split_id.or(rep.split_id.take());
+                all.absorb(rep);
                 all
             }
         });
@@ -1922,13 +2010,13 @@ fn run_paired_inference_and_timing(
     base: &ExperimentParticipant,
     candidate: &ExperimentParticipant,
     test_items: &[DataItem],
-    questions: &BTreeMap<String, Question>,
+    [base_asked, cand_asked]: [&BTreeMap<String, Question>; 2],
 ) -> Result<(DecisionStream, DecisionStream, PairedLatencyStats)> {
     let warmup_slice = &test_items[..test_items.len().min(5)];
     for _ in 0..config.warmup_runs {
         for item in warmup_slice {
-            let _ = base.classifier.classify(&item.state, questions);
-            let _ = candidate.classifier.classify(&item.state, questions);
+            let _ = base.classifier.classify(&item.state, base_asked);
+            let _ = candidate.classifier.classify(&item.state, cand_asked);
         }
     }
 
@@ -1943,7 +2031,7 @@ fn run_paired_inference_and_timing(
     // ABBA interleaved passes so CPU thermal/cache state treats both models symmetrically
     for round in 0..iters {
         let base_first = round % 2 == 0;
-        let run_one = |cls: &LayaClassifier| -> Result<SinglePassTiming> {
+        let run_one = |cls: &LayaClassifier, questions| -> Result<SinglePassTiming> {
             let mut lats = Vec::with_capacity(test_items.len());
             let mut out = Vec::with_capacity(test_items.len());
             let t_batch = Instant::now();
@@ -1958,8 +2046,8 @@ fn run_paired_inference_and_timing(
         };
 
         if base_first {
-            let (b_out, b_lat, b_el) = run_one(&base.classifier)?;
-            let (c_out, c_lat, c_el) = run_one(&candidate.classifier)?;
+            let (b_out, b_lat, b_el) = run_one(&base.classifier, base_asked)?;
+            let (c_out, c_lat, c_el) = run_one(&candidate.classifier, cand_asked)?;
             base_latencies.extend(b_lat);
             cand_latencies.extend(c_lat);
             base_elapsed_total += b_el;
@@ -1969,8 +2057,8 @@ fn run_paired_inference_and_timing(
                 cand_final = c_out;
             }
         } else {
-            let (c_out, c_lat, c_el) = run_one(&candidate.classifier)?;
-            let (b_out, b_lat, b_el) = run_one(&base.classifier)?;
+            let (c_out, c_lat, c_el) = run_one(&candidate.classifier, cand_asked)?;
+            let (b_out, b_lat, b_el) = run_one(&base.classifier, base_asked)?;
             base_latencies.extend(b_lat);
             cand_latencies.extend(c_lat);
             base_elapsed_total += b_el;
@@ -2265,7 +2353,7 @@ fn fit_on_cal(
     let (judged, _) = cal.judged()?;
     let mut scores: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     for answer in judged.iter().filter(|a| !a.judged.multi_label) {
-        let ranked = ranked_options(&judges[answer.question_id], answer.answer);
+        let ranked = ranked_options(judges[answer.question_id].labels(), answer.answer);
         let score = mass_before(&ranked, answer.judged.gold[0]);
         let of_question = scores.entry(answer.question_id.to_string());
         of_question.or_default().push(score);
@@ -3006,7 +3094,7 @@ fn selective_risk(
             let judge = &judges[p.base.question_id];
             let set = |fit: &FittedPostHocCalibration, a: &JudgedAnswer| {
                 let quantile = *fit.conformal_quantiles.get(a.question_id)?;
-                let set = prediction_set(&ranked_options(judge, a.answer), quantile);
+                let set = prediction_set(&ranked_options(judge.labels(), a.answer), quantile);
                 Some((set.len(), set.contains(&a.judged.gold[0])))
             };
             let sides = [set(fits[0], &p.base)?, set(fits[1], &p.cand)?];

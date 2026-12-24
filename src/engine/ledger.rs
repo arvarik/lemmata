@@ -1,15 +1,18 @@
 //! The run ledger, `runs/ledger.jsonl`: one JSON line per completed run, appended under a file
 //! lock, and the cost model behind its `$/1k correct` column.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::cascade::DeferFit;
+use crate::engine::eval::EvalReport;
 use crate::engine::stats::{SystemStatsReport, interpolated_percentile};
 
 /// Where runs are recorded by default, relative to the working directory.
@@ -26,15 +29,17 @@ pub struct LedgerRecord {
     pub timestamp_utc: String,
     #[serde(default)]
     pub parent_run_id: Option<String>,
-    /// `finetune`, `probe`, `ensemble`, `defer`, `climb`, `climb_final`, `climb_failed`,
-    /// `climb_interrupted`, `teacher_label`, `teacher_refresh`, or `teacher_round`.
+    /// `finetune`, `probe`, `ensemble`, `defer`, `climb`, `climb_confirm`, `climb_final`,
+    /// `climb_failed`, `climb_interrupted`, `climb_pruned`, `teacher_label`, `teacher_refresh`, or
+    /// `teacher_round`.
     pub kind: String,
     /// What `-c` takes to load the model again.
     pub model_spec: String,
     /// Method, rank, max_len, chunking, class weights, rates: whatever made this run.
     #[serde(default)]
     pub config: serde_json::Value,
-    /// `val` or `cal`. Only a `climb_final` record is scored on `test`.
+    /// `val`, `val_confirm` (the rows of val that a climb holds out), or `cal`. Only a
+    /// `climb_final` record is scored on `test`.
     pub split_eval: String,
     pub split_sha256: String,
     #[serde(default)]
@@ -47,6 +52,22 @@ pub struct LedgerRecord {
     pub artifact_dir: Option<PathBuf>,
     #[serde(default)]
     pub locked_test_verified_clean: bool,
+    /// The question schema this run answered, as `climb` keeps it, and its SHA-256.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_sha256: Option<String>,
+    /// How many models `climb` had scored on this val split with this one. The best of many is
+    /// partly lucky.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_trials_count: Option<usize>,
+    /// Set on the board's row for a recipe that was trained with several seeds. The ledger holds
+    /// one record per seed, without this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seeds: Option<Seeds>,
+    /// Set on the board's row for a run that the plan rules out: the constraints that it breaks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub breaks: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -58,6 +79,294 @@ pub struct LedgerMetrics {
     pub aurc: Option<f64>,
     pub p50_ms: Option<f64>,
     pub p95_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weighted_f1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub micro_f1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_auc: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roc_auc: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_mae: Option<f64>,
+    /// The lowest accuracy and macro-F1 of a slice with [`MIN_SLICE_ANSWERS`] answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worst_slice_acc: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worst_slice_f1: Option<f64>,
+}
+
+/// Fewest judged answers of a slice that can be the worst one. The score of a smaller slice is
+/// mostly noise.
+pub const MIN_SLICE_ANSWERS: usize = 10;
+
+/// What runs are ranked by, and what a [`Constraint`] bounds.
+#[derive(
+    ValueEnum, Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Metric {
+    #[default]
+    Accuracy,
+    #[value(alias = "macro_f1")]
+    MacroF1,
+    #[value(alias = "weighted_f1")]
+    WeightedF1,
+    /// Multi-label questions only
+    #[value(alias = "micro_f1")]
+    MicroF1,
+    Nll,
+    Ece,
+    Aurc,
+    /// `noul` questions only
+    #[value(alias = "pr_auc")]
+    PrAuc,
+    /// `noul` questions only
+    #[value(alias = "roc_auc")]
+    RocAuc,
+    /// `score` questions only
+    #[value(alias = "score_mae")]
+    ScoreMae,
+    /// The lowest accuracy of a slice of the data
+    #[value(alias = "worst_slice_acc")]
+    WorstSliceAcc,
+    /// The lowest macro-F1 of a slice of the data
+    #[value(alias = "worst_slice_f1")]
+    WorstSliceF1,
+    #[serde(rename = "cost_per_1k_correct")]
+    #[value(aliases = ["cost_per_1k_correct", "cost-per-1k-correct"])]
+    CostPer1kCorrect,
+    #[value(alias = "p50_ms")]
+    P50Ms,
+    #[value(alias = "p95_ms")]
+    P95Ms,
+}
+
+impl Metric {
+    /// `r`'s value: the mean over its seeds, when it stands for several.
+    pub fn of(self, r: &LedgerRecord) -> Option<f64> {
+        match &r.seeds {
+            Some(seeds) => seeds.metrics.get(&self).map(|m| m.mean),
+            None => self.of_run(r),
+        }
+    }
+
+    /// The value of the run `r` itself, also when it stands for several seeds.
+    pub fn of_run(self, r: &LedgerRecord) -> Option<f64> {
+        let m = &r.metrics;
+        match self {
+            Self::Accuracy => m.accuracy,
+            Self::MacroF1 => m.macro_f1,
+            Self::WeightedF1 => m.weighted_f1,
+            Self::MicroF1 => m.micro_f1,
+            Self::Nll => m.nll,
+            Self::Ece => m.ece,
+            Self::Aurc => m.aurc,
+            Self::PrAuc => m.pr_auc,
+            Self::RocAuc => m.roc_auc,
+            Self::ScoreMae => m.score_mae,
+            Self::WorstSliceAcc => m.worst_slice_acc,
+            Self::WorstSliceF1 => m.worst_slice_f1,
+            Self::CostPer1kCorrect => r.cost_per_1k_correct(),
+            Self::P50Ms => m.p50_ms,
+            Self::P95Ms => m.p95_ms,
+        }
+    }
+
+    pub fn higher_is_better(self) -> bool {
+        !matches!(
+            self,
+            Self::Nll
+                | Self::Ece
+                | Self::Aurc
+                | Self::ScoreMae
+                | Self::CostPer1kCorrect
+                | Self::P50Ms
+                | Self::P95Ms
+        )
+    }
+
+    /// `v` turned so that higher is better.
+    pub(crate) fn gain(self, v: f64) -> f64 {
+        if self.higher_is_better() { v } else { -v }
+    }
+
+    /// A share of answers, which reads as a percentage.
+    fn is_share(self) -> bool {
+        self.higher_is_better() && !matches!(self, Self::PrAuc | Self::RocAuc)
+    }
+
+    /// `v` as the board and the run's messages print it.
+    pub fn show(self, v: f64) -> String {
+        match self {
+            Self::CostPer1kCorrect => format!("${v:.4}"),
+            Self::P50Ms | Self::P95Ms => format!("{v:.1}"),
+            _ if self.is_share() => format!("{:.1}%", v * 100.0),
+            _ => format!("{v:.4}"),
+        }
+    }
+
+    /// The change from `a` to `b`, in points for a percentage.
+    pub fn show_change(self, a: f64, b: f64) -> String {
+        match self.is_share() {
+            true => format!("{:+.1} pts", (b - a) * 100.0),
+            false => format!("{:+.4}", b - a),
+        }
+    }
+}
+
+/// The name a plan uses, as `macro_f1`.
+impl std::fmt::Display for Metric {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.serialize(f)
+    }
+}
+
+/// A bound that a champion keeps, written `p95_ms<=45` or `worst_slice_f1>=0.75`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(try_from = "String", into = "String")]
+pub struct Constraint {
+    metric: Metric,
+    at_least: bool,
+    bound: f64,
+}
+
+impl Constraint {
+    pub fn metric(&self) -> Metric {
+        self.metric
+    }
+
+    /// Whether the run `r` itself keeps the bound: it is what ships, not the mean over its seeds. A
+    /// run without the metric has not shown that it does.
+    pub fn holds(&self, r: &LedgerRecord) -> bool {
+        self.metric.of_run(r).is_some_and(|v| match self.at_least {
+            true => v >= self.bound,
+            false => v <= self.bound,
+        })
+    }
+}
+
+impl FromStr for Constraint {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let (at_least, (name, bound)) = match (s.split_once(">="), s.split_once("<=")) {
+            (Some(parts), None) => (true, parts),
+            (None, Some(parts)) => (false, parts),
+            _ => bail!(
+                "`{s}` is not a constraint. Write a metric, <= or >=, and a number, as in p95_ms<=45"
+            ),
+        };
+        let metric = <Metric as ValueEnum>::from_str(name.trim(), true).map_err(|_| {
+            let names: Vec<String> = Metric::value_variants()
+                .iter()
+                .map(Metric::to_string)
+                .collect();
+            anyhow::anyhow!(
+                "`{}` is not a metric. Use one of {}",
+                name.trim(),
+                names.join(", ")
+            )
+        })?;
+        let bound: f64 = bound
+            .trim()
+            .parse()
+            .with_context(|| format!("The bound of `{s}` is not a number"))?;
+        ensure!(bound.is_finite(), "The bound of `{s}` is not a number");
+        Ok(Self {
+            metric,
+            at_least,
+            bound,
+        })
+    }
+}
+
+impl std::fmt::Display for Constraint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let op = if self.at_least { ">=" } else { "<=" };
+        write!(f, "{}{op}{}", self.metric, self.bound)
+    }
+}
+
+impl TryFrom<String> for Constraint {
+    type Error = anyhow::Error;
+
+    fn try_from(s: String) -> Result<Self> {
+        s.parse()
+    }
+}
+
+impl From<Constraint> for String {
+    fn from(c: Constraint) -> Self {
+        c.to_string()
+    }
+}
+
+/// The runs of one recipe, trained once for each seed, and what they scored together.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Seeds {
+    pub run_ids: Vec<String>,
+    /// The metrics that every seed has.
+    pub metrics: BTreeMap<Metric, MeanStd>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct MeanStd {
+    pub mean: f64,
+    /// Sample standard deviation (n - 1).
+    pub std: f64,
+}
+
+/// Put one row in place of the seeds of each recipe: its best seed on `by` that keeps
+/// `constraints`, with what they all scored in [`LedgerRecord::seeds`]. One lucky seed then ranks
+/// no higher than its recipe.
+pub fn fold_seeds(
+    records: Vec<LedgerRecord>,
+    by: Metric,
+    constraints: &[Constraint],
+) -> Vec<LedgerRecord> {
+    let mut recipes: BTreeMap<(String, String), Vec<LedgerRecord>> = BTreeMap::new();
+    let mut out = Vec::new();
+    for r in records {
+        match r.config["recipe"].as_str().map(str::to_string) {
+            Some(recipe) if r.kind == "finetune" => {
+                let split = r.split_sha256.clone();
+                recipes.entry((recipe, split)).or_default().push(r);
+            }
+            _ => out.push(r),
+        }
+    }
+    for mut runs in recipes.into_values() {
+        sort_records(&mut runs, by);
+        // Stable: each kind stays in order.
+        runs.sort_by_key(|r| !constraints.iter().all(|c| c.holds(r)));
+        let n = runs.len() as f64;
+        let over_seeds = |metric: &Metric| -> Option<(Metric, MeanStd)> {
+            let values: Vec<f64> = runs.iter().map(|r| metric.of(r)).collect::<Option<_>>()?;
+            let mean = values.iter().sum::<f64>() / n;
+            let squares: f64 = values.iter().map(|v| (v - mean).powi(2)).sum();
+            let std = (squares / (n - 1.0)).sqrt();
+            Some((*metric, MeanStd { mean, std }))
+        };
+        let seeds = (runs.len() > 1).then(|| Seeds {
+            metrics: Metric::value_variants()
+                .iter()
+                .filter_map(over_seeds)
+                .collect(),
+            run_ids: runs.iter().map(|r| r.run_id.clone()).collect(),
+        });
+        let training = runs.iter().filter_map(|r| r.training.as_ref());
+        let (secs, cost) = training.fold((0.0, 0.0), |(secs, cost), t| {
+            (secs + t.wall_secs, cost + t.estimated_train_cost_usd)
+        });
+        let mut best = runs.swap_remove(0);
+        if let Some(t) = &mut best.training {
+            (t.wall_secs, t.estimated_train_cost_usd) = (secs, cost);
+        }
+        best.seeds = seeds;
+        out.push(best);
+    }
+    out
 }
 
 impl From<&crate::engine::probe::ValMetrics> for LedgerMetrics {
@@ -66,7 +375,7 @@ impl From<&crate::engine::probe::ValMetrics> for LedgerMetrics {
             accuracy: Some(v.accuracy),
             macro_f1: Some(v.macro_f1),
             nll: Some(v.nll),
-            ece: Some(v.ece),
+            ece: v.ece,
             ..Self::default()
         }
     }
@@ -253,6 +562,11 @@ impl LedgerRecord {
             training: None,
             artifact_dir: None,
             locked_test_verified_clean: false,
+            schema_path: None,
+            schema_sha256: None,
+            search_trials_count: None,
+            seeds: None,
+            breaks: Vec::new(),
         }
     }
 
@@ -260,42 +574,57 @@ impl LedgerRecord {
         self.cascade.as_ref().map(|c| c.cost_per_1k_correct_usd)
     }
 
-    /// The run this record's training cost is for: a failed or interrupted attempt's fine-tune,
-    /// else this run.
+    /// The run this record's training cost is for: the fine-tune of an attempt that failed, was
+    /// interrupted, or was pruned, else this run.
     pub(crate) fn trained_run(&self) -> &str {
         match (self.kind.as_str(), &self.parent_run_id) {
-            ("climb_failed" | "climb_interrupted", Some(run)) => run,
+            ("climb_failed" | "climb_interrupted" | "climb_pruned", Some(run)) => run,
             _ => &self.run_id,
         }
     }
 
-    /// An ensemble that `climb` before v0.1.6 fit on val for want of a cal split, then scored on
-    /// the same rows. It never ranks and is never the champion.
+    /// An ensemble scored on the rows that its weights were fit on: `ensemble --fit-weights`, and
+    /// `climb` before v0.1.6 for want of a cal split. It never ranks and is never the champion.
     pub(crate) fn is_in_sample(&self) -> bool {
-        self.config["weights_fit_on"] == "val"
+        self.kind == "ensemble" || self.config["weights_fit_on"] == "val"
     }
 }
 
 /// The records whose training cost counts, so that every GPU second is billed exactly once:
 ///
-/// - An attempt that fails is billed when it ends, as `climb_failed`.
+/// - An attempt that fails is billed when it ends, as `climb_failed`, and one that `climb` gives up
+///   as `climb_pruned`.
 /// - An attempt that is interrupted is billed when it stops, as `climb_interrupted`: only its own
 ///   seconds, not those already in the checkpoint it resumed from.
 /// - A fine-tune that completes is billed for its last attempt plus every interrupted one before
 ///   it, all on its own record. That record replaces the `climb_interrupted` ones, which stay in
 ///   the ledger and are left out here.
+/// - On rented machines (`config.jobs`), each record of a fine-tune is billed for all its launches
+///   so far, as the budget ledger has them. It replaces the earlier ones.
+/// - `finetune run --resume` on a complete run trains nothing, and records it again.
 ///
 /// Each attempt keeps the price per hour it ran at.
 pub(crate) fn billed(records: &[LedgerRecord]) -> impl Iterator<Item = &LedgerRecord> {
-    records
-        .iter()
-        .filter(|r| r.training.is_some() && !is_replaced(r, records))
+    not_replaced(records).filter(|r| r.training.is_some())
 }
 
-/// Whether the record of the fine-tune that completed after it holds `r`'s seconds (see
-/// [`billed`]).
-fn is_replaced(r: &LedgerRecord, records: &[LedgerRecord]) -> bool {
-    r.kind == "climb_interrupted" && records.iter().any(|done| done.run_id == r.trained_run())
+/// The records without those whose cost a later one holds (see [`billed`]).
+fn not_replaced(records: &[LedgerRecord]) -> impl Iterator<Item = &LedgerRecord> {
+    records.iter().enumerate().filter_map(move |(i, r)| {
+        let run = r.trained_run();
+        let secs = |r: &LedgerRecord| r.training.as_ref().map(|t| t.wall_secs);
+        let mut later = records[i + 1..].iter().filter(|r| r.trained_run() == run);
+        let replaced = match (r.config["jobs"].as_array(), r.kind.as_str()) {
+            (Some(own), _) => later.any(|later| {
+                let all = later.config["jobs"].as_array();
+                all.is_some_and(|all| own.iter().all(|job| all.contains(job)))
+            }),
+            (None, "climb_interrupted") => records.iter().any(|done| done.run_id == run),
+            (None, "finetune") => later.any(|same| same.run_id == run && secs(same) == secs(r)),
+            _ => false,
+        };
+        (!replaced).then_some(r)
+    })
 }
 
 impl LedgerRecord {
@@ -311,10 +640,44 @@ impl LedgerRecord {
             aurc: overall.aurc,
             p50_ms: Some(report.speed.latency_p50_ms),
             p95_ms: Some(report.speed.latency_p95_ms),
+            ..LedgerMetrics::default()
         };
         self.cascade = overall.accuracy.and_then(|accuracy| {
             LedgerCascade::keep_all(report.speed.latency_avg_ms / 1000.0, accuracy, r)
         });
+        self.config["eval_source"] = "candle_val".into();
+        self
+    }
+
+    /// Fill the metrics from an evaluation, with the keep-everything cascade. The `worst_slice_*`
+    /// metrics are over the report's slices.
+    pub fn with_eval(mut self, report: &EvalReport, r: &Rates) -> Self {
+        let m = &report.overall;
+        let latency = report.latency.as_ref();
+        let slices = || {
+            let metrics = report.slices.iter().map(|s| &s.metrics);
+            metrics.filter(|m| m.sample_count >= MIN_SLICE_ANSWERS)
+        };
+        self.metrics = LedgerMetrics {
+            accuracy: m.accuracy,
+            macro_f1: m.macro_f1,
+            nll: m.nll,
+            ece: m.ece,
+            aurc: m.aurc,
+            p50_ms: latency.map(|l| l.p50_ms),
+            p95_ms: latency.map(|l| l.p95_ms),
+            weighted_f1: m.weighted_f1,
+            micro_f1: m.micro_f1,
+            pr_auc: m.pr_auc,
+            roc_auc: m.roc_auc,
+            score_mae: m.score_mae,
+            worst_slice_acc: slices().filter_map(|m| m.accuracy).reduce(f64::min),
+            worst_slice_f1: slices().filter_map(|m| m.macro_f1).reduce(f64::min),
+        };
+        self.cascade = m
+            .accuracy
+            .zip(report.avg_latency_ms)
+            .and_then(|(accuracy, ms)| LedgerCascade::keep_all(ms / 1000.0, accuracy, r));
         self.config["eval_source"] = "candle_val".into();
         self
     }
@@ -520,26 +883,36 @@ impl LedgerCascade {
     }
 }
 
-/// Records that no other record beats on accuracy (higher), `$/1k correct` (lower), and p95
-/// latency (lower) together. A missing value counts as the worst. A cascade's cost pays for
-/// System 2, so its accuracy here is the one it reaches with System 2.
-pub fn pareto(records: &[LedgerRecord]) -> Vec<LedgerRecord> {
-    // (accuracy, -cost, -p95): higher is better on each.
+/// Records that no other record beats on `objective`, `$/1k correct` (lower), and p95 latency
+/// (lower) together. A missing value counts as the worst. A cascade's cost pays for System 2, so
+/// cascades compete among themselves, on the accuracy they reach with System 2.
+pub fn pareto(records: &[LedgerRecord], objective: Metric) -> Vec<LedgerRecord> {
+    let gain = |m: Metric, r: &LedgerRecord| m.of(r).map_or(f64::NEG_INFINITY, |v| m.gain(v));
+    // Higher is better on each.
     let point = |r: &LedgerRecord| {
-        [
-            effective_accuracy(r)
+        let quality = match is_cascade(r) {
+            true => effective_accuracy(r)
                 .or(r.metrics.accuracy)
                 .unwrap_or(f64::NEG_INFINITY),
-            -r.cost_per_1k_correct().unwrap_or(f64::INFINITY),
-            -r.metrics.p95_ms.unwrap_or(f64::INFINITY),
+            false => gain(objective, r),
+        };
+        [
+            quality,
+            gain(Metric::CostPer1kCorrect, r),
+            gain(Metric::P95Ms, r),
         ]
     };
-    let dominates = |a: [f64; 3], b: [f64; 3]| {
-        a.iter().zip(&b).all(|(x, y)| x >= y) && a.iter().zip(&b).any(|(x, y)| x > y)
+    let dominates = |a: &LedgerRecord, b: &LedgerRecord| {
+        let (x, y) = (point(a), point(b));
+        is_cascade(a) == is_cascade(b)
+            && x.iter().zip(&y).all(|(x, y)| x >= y)
+            && x.iter().zip(&y).any(|(x, y)| x > y)
     };
     records
         .iter()
-        .filter(|r| !records.iter().any(|o| dominates(point(o), point(r))))
+        // An attempt that failed has none of the three.
+        .filter(|r| point(r).iter().any(|v| v.is_finite()))
+        .filter(|r| !records.iter().any(|o| dominates(o, r)))
         .cloned()
         .collect()
 }
@@ -548,49 +921,56 @@ fn effective_accuracy(r: &LedgerRecord) -> Option<f64> {
     r.cascade.as_ref().and_then(|c| c.effective_accuracy)
 }
 
-/// What `climb board --sort` orders by: best first, missing values last.
-#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BoardSort {
-    Accuracy,
-    MacroF1,
-    CostPer1kCorrect,
-    Nll,
-    Ece,
+/// Whether a row is a System 1 / System 2 policy, not a model on its own.
+fn is_cascade(r: &LedgerRecord) -> bool {
+    r.kind == "defer" || effective_accuracy(r).is_some()
 }
 
-pub fn sort_records(records: &mut [LedgerRecord], by: BoardSort) {
-    // Higher is better for accuracy and F1, so those sort on the negated value.
-    let key = |r: &LedgerRecord| match by {
-        BoardSort::Accuracy => r.metrics.accuracy.map(|v| -v),
-        BoardSort::MacroF1 => r.metrics.macro_f1.map(|v| -v),
-        BoardSort::CostPer1kCorrect => r.cost_per_1k_correct(),
-        BoardSort::Nll => r.metrics.nll,
-        BoardSort::Ece => r.metrics.ece,
-    };
+/// Best first by `by`, missing values last.
+pub fn sort_records(records: &mut [LedgerRecord], by: Metric) {
+    let key = |r: &LedgerRecord| by.of(r).map(|v| by.gain(v));
     records.sort_by(|a, b| match (key(a), key(b)) {
-        (Some(x), Some(y)) => x.total_cmp(&y),
+        (Some(x), Some(y)) => y.total_cmp(&x),
         (a, b) => b.is_some().cmp(&a.is_some()),
     });
 }
 
-/// The board's rows: val and cal runs (only the Pareto front with `pareto`) sorted by `by`,
-/// then in-sample ones, then the test-split finals oldest first: those two are never ranked,
-/// against the rest or each other. An interrupted attempt is left out once the row of its
-/// completed fine-tune holds its cost.
-pub fn board_rows(records: Vec<LedgerRecord>, by: BoardSort, pareto: bool) -> Vec<LedgerRecord> {
-    let rows = records.iter().filter(|r| !is_replaced(r, &records));
-    let (mut finals, rows): (Vec<_>, Vec<_>) = rows.cloned().partition(|r| r.split_eval == "test");
-    let (in_sample, mut rows): (Vec<_>, Vec<_>) =
+/// The board's rows: val and cal runs sorted by `by`, a recipe's seeds as one (see
+/// [`fold_seeds`]), and then the System 2 policies, which are another kind of system. With `pareto`
+/// only the Pareto front of those that keep `constraints`. After them in-sample runs, then the rows
+/// on held-out data (`val_confirm`, `test`), oldest first: those are never ranked, against the rest
+/// or each other. An attempt is left out once a later row holds its cost.
+pub fn board_rows(
+    records: Vec<LedgerRecord>,
+    by: Metric,
+    constraints: &[Constraint],
+    pareto: bool,
+) -> Vec<LedgerRecord> {
+    let (mut held_out, rows): (Vec<_>, Vec<_>) = not_replaced(&records)
+        .cloned()
+        .partition(|r| matches!(r.split_eval.as_str(), "test" | "val_confirm"));
+    let (in_sample, rows): (Vec<_>, Vec<_>) =
         rows.into_iter().partition(LedgerRecord::is_in_sample);
+    let mut rows = fold_seeds(rows, by, constraints);
+    // A run that was given up has nothing to hold against a bound.
+    let scored = |r: &&mut LedgerRecord| r.split_eval == "val" && r.kind != "climb_pruned";
+    for r in rows.iter_mut().filter(scored) {
+        let broken = constraints.iter().filter(|c| !c.holds(r));
+        r.breaks = broken.map(Constraint::to_string).collect();
+    }
     if pareto {
-        rows = self::pareto(&rows);
+        // One that breaks a bound would push one that keeps it off the front.
+        rows.retain(|r| r.breaks.is_empty());
+        rows = self::pareto(&rows, by);
     }
     sort_records(&mut rows, by);
+    // Stable: each kind stays sorted.
+    rows.sort_by_key(is_cascade);
     if !pareto {
         rows.extend(in_sample);
     }
-    finals.sort_by(|a, b| a.timestamp_utc.cmp(&b.timestamp_utc));
-    rows.extend(finals);
+    held_out.sort_by(|a, b| a.timestamp_utc.cmp(&b.timestamp_utc));
+    rows.extend(held_out);
     rows
 }
 
@@ -607,70 +987,122 @@ pub fn training_spend(records: &[LedgerRecord]) -> String {
     )
 }
 
-/// The board as a Markdown table, for a PR or a model card.
-pub fn board_markdown(records: &[LedgerRecord]) -> String {
+/// The board as Markdown tables, for a PR or a model card.
+pub fn board_markdown(records: &[LedgerRecord], objective: Metric) -> String {
     let row = |cells: Vec<String>| format!("| {} |\n", cells.join(" | "));
-    let mut out = row(BOARD_HEADER.iter().map(|h| h.to_string()).collect());
-    out += &row(BOARD_HEADER.iter().map(|_| "---".to_string()).collect());
-    for r in records {
-        out += &row(board_cells(r));
+    let mut out = String::new();
+    for (title, rows) in sections(records) {
+        if !title.is_empty() {
+            out += &format!("\n**{title}**\n\n");
+        }
+        let header = board_header(objective);
+        out += &row(header.clone());
+        out += &row(vec!["---".to_string(); header.len()]);
+        for r in rows {
+            out += &row(board_cells(r, objective));
+        }
     }
     out
 }
 
-/// The board as a terminal table.
-pub fn board_table(records: &[LedgerRecord]) -> String {
-    let mut table = comfy_table::Table::new();
-    table.set_header(BOARD_HEADER.to_vec());
-    for r in records {
-        table.add_row(board_cells(r));
+/// The board as terminal tables.
+pub fn board_table(records: &[LedgerRecord], objective: Metric) -> String {
+    let mut out = Vec::new();
+    for (title, rows) in sections(records) {
+        let mut table = comfy_table::Table::new();
+        table.set_header(board_header(objective));
+        for r in rows {
+            table.add_row(board_cells(r, objective));
+        }
+        out.push(match title {
+            "" => table.to_string(),
+            _ => format!("\n{title}\n{table}"),
+        });
     }
-    table.to_string()
+    out.join("\n")
 }
 
-const BOARD_HEADER: [&str; 12] = [
-    "Run",
-    "Kind",
-    "Split",
-    "Accuracy",
-    "Macro-F1",
-    "NLL",
-    "ECE",
-    "p95 ms",
-    "$/1k correct",
-    "Coverage",
-    "With S2",
-    "Train $",
+/// Models on their own, and apart from them the policies that send items on to System 2: the
+/// accuracy of those rests on an assumed one.
+fn sections(records: &[LedgerRecord]) -> Vec<(&'static str, Vec<&LedgerRecord>)> {
+    let (cascades, models): (Vec<_>, Vec<_>) = records.iter().partition(|r| is_cascade(r));
+    let mut out = Vec::new();
+    if !models.is_empty() || cascades.is_empty() {
+        out.push(("", models));
+    }
+    if !cascades.is_empty() {
+        out.push(("System 1 with System 2 (defer policies)", cascades));
+    }
+    out
+}
+
+/// The board's columns that are metrics. The objective gets one of its own when it is not here.
+const BOARD_METRICS: [(Metric, &str); 6] = [
+    (Metric::Accuracy, "Accuracy"),
+    (Metric::MacroF1, "Macro-F1"),
+    (Metric::Nll, "NLL"),
+    (Metric::Ece, "ECE"),
+    (Metric::P95Ms, "p95 ms"),
+    (Metric::CostPer1kCorrect, "$/1k correct"),
 ];
 
-fn board_cells(r: &LedgerRecord) -> Vec<String> {
+fn extra_column(objective: Metric) -> Option<Metric> {
+    (!BOARD_METRICS.iter().any(|(m, _)| *m == objective)).then_some(objective)
+}
+
+fn board_header(objective: Metric) -> Vec<String> {
+    let mut header: Vec<String> = ["Run", "Kind", "Split"].map(String::from).to_vec();
+    header.extend(extra_column(objective).map(|m| m.to_string()));
+    header.extend(BOARD_METRICS.map(|(_, name)| name.to_string()));
+    header.extend(["Coverage", "With S2", "Train $"].map(String::from));
+    header
+}
+
+fn board_cells(r: &LedgerRecord, objective: Metric) -> Vec<String> {
     let f = |v: Option<f64>, fmt: &dyn Fn(f64) -> String| v.map_or("-".to_string(), fmt);
     let pct = |v: f64| format!("{:.1}%", v * 100.0);
-    let num = |v: f64| format!("{v:.4}");
-    vec![
-        r.run_id.clone(),
+    let metric = |m: Metric| {
+        let spread = r.seeds.as_ref().and_then(|s| s.metrics.get(&m));
+        f(m.of(r), &|v| m.show(v))
+            + &spread.map_or(String::new(), |s| format!(" ± {}", m.show(s.std)))
+    };
+    let trained = r.seeds.as_ref().map_or(1, |s| s.run_ids.len());
+    let mut name = r.run_id.clone();
+    match r.config["seeds"].as_u64() {
+        Some(planned) if planned > trained as u64 => {
+            name += &format!(" ({trained} of {planned} seeds)");
+        }
+        _ if trained > 1 => name += &format!(" ({trained} seeds)"),
+        _ => {}
+    }
+    if !r.breaks.is_empty() {
+        name += &format!(" ⚠️ breaks {}", r.breaks.join(", "));
+    }
+    let mut cells = vec![
+        name,
         r.kind.clone(),
         match r.is_in_sample() {
             true => format!("{} (in-sample)", r.split_eval),
             false => r.split_eval.clone(),
         },
-        f(r.metrics.accuracy, &pct),
-        f(r.metrics.macro_f1, &pct),
-        f(r.metrics.nll, &num),
-        f(r.metrics.ece, &num),
-        f(r.metrics.p95_ms, &|v| format!("{v:.1}")),
-        f(r.cost_per_1k_correct(), &|v| format!("${v:.4}")),
+    ];
+    cells.extend(extra_column(objective).map(metric));
+    cells.extend(BOARD_METRICS.map(|(m, _)| metric(m)));
+    cells.extend([
         f(r.cascade.as_ref().map(|c| c.coverage_s1), &pct),
         f(effective_accuracy(r), &pct),
         f(
             r.training.as_ref().map(|t| t.estimated_train_cost_usd),
             &|v| format!("${v:.3}"),
         ),
-    ]
+    ]);
+    cells
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
 
     fn rec(id: &str, accuracy: f64, cost: f64, p95: f64) -> LedgerRecord {
@@ -697,7 +1129,8 @@ mod tests {
                 rec("val_run", 0.5, 1.0, 10.0),
                 fin("first", "2026-01-01T00:00:00Z", 0.4),
             ],
-            BoardSort::Accuracy,
+            Metric::Accuracy,
+            &[],
             false,
         );
         let ids: Vec<&str> = rows.iter().map(|r| r.run_id.as_str()).collect();
@@ -862,7 +1295,10 @@ mod tests {
         missing.cascade = None;
         let mut all = records.clone();
         all.push(missing);
-        let ids: Vec<String> = pareto(&all).into_iter().map(|r| r.run_id).collect();
+        let ids: Vec<String> = pareto(&all, Metric::Accuracy)
+            .into_iter()
+            .map(|r| r.run_id)
+            .collect();
         // `no_cost` beats `best` on latency, so it stays: a missing cost is worst, not fatal.
         assert_eq!(ids, ["best", "tie", "cheaper", "faster", "no_cost"]);
     }
@@ -879,11 +1315,11 @@ mod tests {
         let order = |records: &[LedgerRecord]| -> Vec<String> {
             records.iter().map(|r| r.run_id.clone()).collect()
         };
-        sort_records(&mut records, BoardSort::Accuracy);
+        sort_records(&mut records, Metric::Accuracy);
         assert_eq!(order(&records), ["high", "mid", "low"]);
-        sort_records(&mut records, BoardSort::CostPer1kCorrect);
+        sort_records(&mut records, Metric::CostPer1kCorrect);
         assert_eq!(order(&records), ["low", "mid", "high"]);
-        sort_records(&mut records, BoardSort::Nll);
+        sort_records(&mut records, Metric::Nll);
         assert_eq!(order(&records), ["high", "mid", "low"]);
     }
 
@@ -903,7 +1339,7 @@ mod tests {
                 rec("a", "val", 0.8),
                 rec("b", "val", 0.9),
             ];
-            let ids: Vec<String> = board_rows(records, BoardSort::Accuracy, pareto)
+            let ids: Vec<String> = board_rows(records, Metric::Accuracy, &[], pareto)
                 .into_iter()
                 .map(|r| r.run_id)
                 .collect();
@@ -913,11 +1349,169 @@ mod tests {
         assert_eq!(rows(true), ["b", "final"]);
     }
 
+    /// A record replaces the ones before it whose launches it holds, and a second record of the same
+    /// training counts once.
+    #[test]
+    fn each_launch_and_each_training_is_billed_once() {
+        let attempt = |kind: &str, id: &str, usd: f64, jobs: Value| {
+            let mut r = LedgerRecord::new(kind, id, "eurobert");
+            r.parent_run_id = kind.starts_with("climb_").then(|| "run".into());
+            r.training = Some(LedgerTraining {
+                gpu_name: String::new(),
+                wall_secs: 60.0,
+                estimated_train_cost_usd: usd,
+            });
+            r.config["jobs"] = jobs;
+            r
+        };
+        let billed_ids = |records: &[LedgerRecord]| -> Vec<String> {
+            billed(records).map(|r| r.run_id.clone()).collect()
+        };
+        let rented = [
+            attempt("climb_failed", "first", 1.0, json!(["a"])),
+            // This host trained it in between.
+            attempt("climb_failed", "here", 7.0, Value::Null),
+            attempt("climb_interrupted", "second", 2.0, json!(["a", "b"])),
+            // Its result could not be read, twice.
+            attempt("climb_failed", "third", 3.0, json!(["a", "b", "c"])),
+            attempt("finetune", "run", 3.0, json!(["a", "b", "c"])),
+        ];
+        assert_eq!(billed_ids(&rented[..3]), ["here", "second"]);
+        assert_eq!(billed_ids(&rented), ["here", "run"]);
+
+        let once = attempt("finetune", "run", 1.0, Value::Null);
+        let mut longer = once.clone();
+        longer.training.as_mut().unwrap().wall_secs = 90.0;
+        assert_eq!(billed(&[once.clone(), once.clone()]).count(), 1);
+        assert_eq!(billed(&[once, longer]).count(), 2, "it trained on");
+    }
+
+    /// The board says which runs the plan rules out, and which recipes are not complete.
+    #[test]
+    fn the_board_marks_a_broken_bound_and_missing_seeds() {
+        let mut records = vec![rec("slow", 0.9, 1.0, 60.0), rec("fast", 0.8, 1.0, 30.0)];
+        for r in &mut records {
+            r.split_eval = "val".into();
+        }
+        records[1].config["seeds"] = json!(3);
+        let bound = ["p95_ms<=45".parse().unwrap()];
+        let rows = board_rows(records, Metric::Accuracy, &bound, false);
+        let table = board_markdown(&rows, Metric::Accuracy);
+        assert!(table.contains("| slow ⚠️ breaks p95_ms<=45 |"), "{table}");
+        assert!(table.contains("| fast (1 of 3 seeds) |"), "{table}");
+    }
+
+    /// A run that breaks a bound does not push one that keeps it off the front, and an attempt that
+    /// failed is never on it.
+    #[test]
+    fn the_pareto_front_is_of_the_runs_that_can_ship() {
+        let mut records = vec![rec("better", 0.9, 1.0, 20.0), rec("keeps", 0.8, 2.0, 30.0)];
+        for (r, nll) in records.iter_mut().zip([0.9, 0.3]) {
+            r.split_eval = "val".into();
+            r.metrics.nll = Some(nll);
+        }
+        records.push(LedgerRecord::new("climb_failed", "failed", "english"));
+        let front = |bound: &str| -> Vec<String> {
+            let bound = [bound.parse().unwrap()];
+            let rows = board_rows(records.clone(), Metric::Accuracy, &bound, true);
+            rows.into_iter().map(|r| r.run_id).collect()
+        };
+        assert_eq!(front("nll<=1"), ["better"]);
+        assert_eq!(front("nll<=0.5"), ["keeps"]);
+        assert!(front("nll<=0.1").is_empty());
+    }
+
+    #[test]
+    fn a_recipe_ranks_by_the_mean_of_its_seeds_not_by_the_lucky_one() {
+        let seed = |id: &str, accuracy: f64| {
+            let mut r = rec(id, accuracy, 1.0, 10.0);
+            r.config = serde_json::json!({"recipe": "a"});
+            r.training = Some(LedgerTraining {
+                gpu_name: String::new(),
+                wall_secs: 10.0,
+                estimated_train_cost_usd: 0.5,
+            });
+            r
+        };
+        let steady = rec("steady", 0.8, 1.0, 10.0);
+        let records = vec![seed("s1", 0.6), steady, seed("s2", 0.9), seed("s3", 0.75)];
+        let rows = board_rows(records, Metric::Accuracy, &[], false);
+        let ids: Vec<&str> = rows.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["steady", "s2"],
+            "0.75 on average, though one seed got 0.9"
+        );
+        let seeds = rows[1].seeds.as_ref().unwrap();
+        assert_eq!(seeds.run_ids, ["s2", "s3", "s1"]);
+        let accuracy = seeds.metrics[&Metric::Accuracy];
+        assert!((accuracy.mean - 0.75).abs() < 1e-12 && (accuracy.std - 0.15).abs() < 1e-12);
+        assert!(
+            !seeds.metrics.contains_key(&Metric::PrAuc),
+            "no seed has it"
+        );
+        assert_eq!(
+            rows[1].training.as_ref().unwrap().estimated_train_cost_usd,
+            1.5
+        );
+        let table = board_table(&rows, Metric::Accuracy);
+        assert!(
+            table.contains("s2 (3 seeds)") && table.contains("75.0% ± 15.0%"),
+            "{table}"
+        );
+    }
+
+    #[test]
+    fn a_constraint_reads_as_it_is_written_and_a_missing_metric_breaks_it() {
+        let c: Constraint = " worst-slice-f1 >= 0.75".parse().unwrap();
+        assert_eq!(c.to_string(), "worst_slice_f1>=0.75");
+        let mut r = rec("r", 0.9, 1.0, 45.0);
+        assert!(!c.holds(&r), "not measured, so not shown");
+        r.metrics.worst_slice_f1 = Some(0.75);
+        assert!(c.holds(&r));
+        let fast = |s: &str| s.parse::<Constraint>().unwrap().holds(&r);
+        assert!(fast("p95_ms<=45") && !fast("p95_ms<=44.9") && fast("cost_per_1k_correct<=1"));
+        for bad in [
+            "ece",
+            "ece<0.1",
+            "ece<=x",
+            "ece<=NaN",
+            "speed<=1",
+            "0<=ece<=1",
+            "0<=ece>=1",
+        ] {
+            assert!(bad.parse::<Constraint>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn system_2_policies_have_a_board_and_a_front_of_their_own() {
+        let mut policy = rec("policy", 0.7, 5.0, 10.0);
+        policy.kind = "defer".into();
+        policy.cascade.as_mut().unwrap().effective_accuracy = Some(0.97);
+        let model = rec("model", 0.8, 1.0, 10.0);
+        // The model's front ignores the policy's 97%, which rests on an assumed System 2.
+        let rows = board_rows(vec![policy, model], Metric::Accuracy, &[], true);
+        let ids: Vec<&str> = rows.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(ids, ["model", "policy"]);
+        let table = board_table(&rows, Metric::PrAuc);
+        let (models, policies) = table.split_once("System 1 with System 2").unwrap();
+        assert!(
+            models.contains("model") && !models.contains("policy"),
+            "{table}"
+        );
+        assert!(
+            policies.contains("97.0%") && models.contains("pr_auc"),
+            "{table}"
+        );
+    }
+
     #[test]
     fn the_markdown_board_is_a_table() {
         let mut r = rec("ft_a", 0.874, 0.994, 27.1);
         r.metrics.macro_f1 = Some(0.851);
-        let md = board_markdown(&[r, LedgerRecord::new("probe", "p1", "english")]);
+        let rows = [r, LedgerRecord::new("probe", "p1", "english")];
+        let md = board_markdown(&rows, Metric::Accuracy);
         let lines: Vec<&str> = md.lines().collect();
         assert_eq!(lines.len(), 4, "{md}");
         assert!(

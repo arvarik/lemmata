@@ -431,6 +431,43 @@ fn an_adapter_is_checked_against_the_copy_that_is_used() {
     assert!(err.contains(used.to_str().unwrap()), "{err}");
 }
 
+// Only the header of the base was compared, and a retrained base has the header of the old one.
+#[test]
+fn an_adapter_is_refused_on_retrained_weights_with_the_header_of_its_base() {
+    let host = Host::new("retrained");
+    let (base, lora) = (host.path("base"), host.path("lora"));
+    adapter(&lora);
+    install(&base, 1.0, true);
+    let weights = base.join("model.safetensors");
+    let manifest = json!({"manifest_version": TRAINING_MANIFEST_VERSION, "run_id": "ft_x",
+        "status": "completed", "method": {"mode": "lora"},
+        "trained_as": {"base_sha256": file_sha256_hex(&weights).unwrap()},
+        "base_model": {"checkpoint_slug": "english", "repo_id": "convaiinnovations/laya",
+            "remote_base_header_sha256": safetensors_header_sha256(&weights).unwrap()}});
+    write(&lora.join("training_manifest.json"), &manifest.to_string());
+    let on_base = || {
+        let adapter = ModelSpec::resolve(base.to_str().unwrap(), Some(&lora));
+        adapter.map_err(|e| format!("{e:#}"))
+    };
+    on_base().unwrap();
+    for recorded in [true, false] {
+        install(&base, 2.0, recorded);
+        let err = on_base().unwrap_err();
+        assert!(
+            err.contains("was trained on a base with weights SHA-256"),
+            "{err}"
+        );
+    }
+    install(&base, 1.0, false);
+    on_base().unwrap();
+    // The record of a download is believed: a start does not read gigabytes.
+    install(&base, 1.0, true);
+    let record = read(&base.join("lemmata_source.json"));
+    install(&base, 2.0, false);
+    write(&base.join("lemmata_source.json"), &record);
+    on_base().unwrap();
+}
+
 // Every check that needs the manifest was skipped, and the model was served.
 #[test]
 fn a_training_manifest_that_cannot_be_read_is_an_error() {

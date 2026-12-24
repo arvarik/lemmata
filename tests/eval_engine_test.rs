@@ -1212,7 +1212,7 @@ fn a_gate_fails_on_data_that_it_cannot_judge() {
 fn an_output_does_not_replace_an_input() {
     let dir = temp_dir("inputs");
     let path = |name: &str| dir.join(name).display().to_string();
-    let (data, schema, baseline) = (path("data.jsonl"), path("schema.json"), path("base.json"));
+    let (data, schema, baseline) = (path("train.jsonl"), path("schema.json"), path("base.json"));
     std::fs::copy(BENCHMARK[1], &data).unwrap();
     std::fs::copy(BENCHMARK[3], &schema).unwrap();
     std::fs::write(&baseline, r#"{"accuracy": 0.1}"#).unwrap();
@@ -1232,7 +1232,7 @@ fn an_output_does_not_replace_an_input() {
         (&test[..], "--predictions-out", &data),
         (&test, "--predictions-out", &baseline),
         (&test, "--html-out", &schema),
-        (&test, "--save-baseline", &path("./data.jsonl")),
+        (&test, "--save-baseline", &path("./train.jsonl")),
         (&report, "--output", &link),
         (&report, "--predictions-out", &data),
         (&paired, "--output", &link),
@@ -1269,6 +1269,24 @@ fn an_output_does_not_replace_an_input() {
             "--output",
         ),
         (format!("schema infer --data {data}"), "--output"),
+        (format!("conformal fit {file}"), "--output"),
+        (
+            format!("conformal predict --file {data} --profile {baseline}"),
+            "--output",
+        ),
+        (format!("dataset import --file {data}"), "--output"),
+        (
+            format!("dataset import --dir {}", dir.display()),
+            "--output",
+        ),
+        (
+            format!("teacher select --unlabeled {data} --schema {schema} --split-dir splits"),
+            "--output",
+        ),
+        (
+            format!("teacher label --queue {data} --schema {schema} --teacher mock:first"),
+            "--output",
+        ),
     ] {
         let args: Vec<&str> = command.split(' ').chain([output, &data]).collect();
         let (ok, _, errors) = run(&args);
@@ -1277,6 +1295,12 @@ fn an_output_does_not_replace_an_input() {
         }
     }
     assert!(not_refused.is_empty(), "{not_refused:#?}");
+    let split = format!("dataset split {file} --out-dir {}", dir.display());
+    let (ok, _, errors) = run(&split.split(' ').collect::<Vec<_>>());
+    assert!(
+        !ok && errors.contains("--out-dir would replace "),
+        "{errors}"
+    );
     assert_eq!(read(), before);
     // A missing input is reported as missing.
     let (ok, _, errors) = run(&["eval", "--file", &new, "--output", &new]);

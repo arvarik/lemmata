@@ -37,6 +37,12 @@ tensor parity with `lemmata`'s Rust/Candle inference engine.
 
 from __future__ import annotations
 
+import os
+import sys
+
+# Nothing here is imported from this folder, so a json.py that came with somebody's data never runs.
+sys.path[:] = [p for p in sys.path if p != os.path.dirname(os.path.realpath(__file__))]
+
 import argparse
 import atexit
 import contextlib
@@ -45,13 +51,11 @@ import hashlib
 import io
 import json
 import math
-import os
 import random
 import shutil
 import signal
 import struct
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -61,7 +65,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 # transformers fetches precompiled kernels from the Hub and runs them, and lemmata runs no code
-# from the Hub (an hf: base whose config asks for some is refused: `refuse_hub_code`).
+# from the Hub (a base whose config asks for some is refused: `refuse_hub_code`).
 # USE_HUB_KERNELS=YES turns the default ones back on.
 os.environ.setdefault("USE_HUB_KERNELS", "NO")
 # An operation that PyTorch lacks on an Apple GPU runs on the CPU instead of failing.
@@ -1411,7 +1415,7 @@ def position_limit(model_dir: Path) -> int | None:
     )
 
 
-def download_base(bm: dict[str, Any], trusted: bool, snapshot_download: Any) -> Path:
+def download_base(bm: dict[str, Any], snapshot_download: Any) -> Path:
     """The base from the Hub: the files that lemmata has, at the commit that it has (`hf_revision`).
     `local_subdir` is their folder in the repository, and empty for the top."""
     folder = bm.get("local_subdir") or ""
@@ -1426,41 +1430,60 @@ def download_base(bm: dict[str, Any], trusted: bool, snapshot_download: Any) -> 
         "tokenizer/tokenizer.json",
         "tokenizer/tokenizer_config.json",
     ]
-    if folder:
-        allowed, copies = [f"{folder}/{name}" for name in hf_files], []
-    else:
-        # The repository of `english` also has copies of two other bases.
-        allowed, copies = None if trusted else hf_files, ["multilingual/*", "typed-decisions/*"]
     root = snapshot_download(
         repo_id=bm["repo_id"],
         revision=bm.get("hf_revision"),
-        allow_patterns=allowed,
-        ignore_patterns=["onnx/*", "*.bin", "img/*", "*.jpeg", "*.png", *copies],
+        allow_patterns=[f"{folder}/{name}" if folder else name for name in hf_files],
     )
     return Path(root) / folder
 
 
-def with_model_code(base_dir: Path, bm: dict[str, Any], hf_hub_download: Any) -> Path:
-    """`base_dir`, or links to its files beside NeoBERT's two Python modules: lemmata downloads no
-    Python files, and transformers has no NeoBERT class. Only for a trusted checkpoint."""
-    if model_type_of(base_dir) != "neobert" or (base_dir / "model.py").exists():
-        return base_dir
+# transformers has no NeoBERT class, so NeoBERT trains with two modules of its repository. This script
+# names their commit and their SHA-256: a bundle or a model folder can come from anybody.
+NEOBERT_SLUG = "neobert-250m"
+NEOBERT_REPO = "chandar-lab/NeoBERT"
+NEOBERT_COMMIT = "5424c8efeea6491b151d62dee55a752165407430"
+NEOBERT_CODE = {
+    "model.py": "7a1a127d343604fe1f168f72cedb16c5899e316a3c7916a6434b3333e8cf8617",
+    "rotary.py": "aaf408678fb7509fc69ad0f2207b10c14009a30b95a7eaf53d995f3004f22945",
+}
+
+
+def with_model_code(base_dir: Path, hf_hub_download: Any) -> Path:
+    """The only folder whose Python code runs: NeoBERT's two modules from the Hub, beside links to the
+    weights and the tokenizer of `base_dir`. No other file of `base_dir` is in it."""
+    config = json.loads((base_dir / "config.json").read_text(encoding="utf-8"))
+    if config.get("model_type") != "neobert":
+        raise SystemExit(f"{base_dir}: its config.json is not NeoBERT's. Download the model again.")
     # transformers names its copy of the code after this directory.
     view = Path(tempfile.mkdtemp(prefix="lemmata-")) / "neobert"
     atexit.register(shutil.rmtree, view.parent, ignore_errors=True)
     view.mkdir()
-    for path in base_dir.iterdir():
-        (view / path.name).symlink_to(path)
-    for name in ("model.py", "rotary.py"):
-        code = hf_hub_download(bm["repo_id"], name, revision=bm.get("hf_revision"))
-        (view / name).symlink_to(code)
+    config["auto_map"] = {
+        "AutoConfig": "model.NeoBERTConfig",
+        "AutoModel": "model.NeoBERT",
+        "AutoModelForMaskedLM": "model.NeoBERTLMHead",
+    }
+    (view / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+    for name in ("model.safetensors", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
+        if (base_dir / name).exists():
+            (view / name).symlink_to(base_dir / name)
+    for name, sha256 in NEOBERT_CODE.items():
+        code = Path(hf_hub_download(NEOBERT_REPO, name, revision=NEOBERT_COMMIT)).read_bytes()
+        if sha256_bytes(code) != sha256:
+            raise SystemExit(
+                f"{NEOBERT_REPO}: {name} is not the file that this script expects, so it does not run. "
+                "Delete it from the Hugging Face cache, and start again."
+            )
+        (view / name).write_bytes(code)
     return view
 
 
 def self_test_download() -> int:
     """A small Hub in a directory: each base arrives with its weights, and with nothing else.
-    NeoBERT also gets its two Python modules."""
+    NeoBERT also gets its two Python modules, and never those of its folder."""
     from fnmatch import fnmatch
+    from unittest import mock
 
     laya = ["config.json", "encoder/config.json", "model.safetensors", "tokenizer/tokenizer.json"]
     copies = [f"{d}/{f}" for d in ("multilingual", "typed-decisions") for f in laya]
@@ -1475,63 +1498,90 @@ def self_test_download() -> int:
     for slug, repo, subdir, more in bases:
         with tempfile.TemporaryDirectory() as tmp:
 
-            def hub(*, repo_id: str, revision: Any, allow_patterns: Any, ignore_patterns: Any) -> str:
+            def hub(*, repo_id: str, revision: Any, allow_patterns: Any) -> str:
                 assert (repo_id, revision) == (repo, "c0ffee"), (repo_id, revision)
                 for f in [*laya, *more]:
-                    kept = allow_patterns is None or any(fnmatch(f, a) for a in allow_patterns)
-                    if kept and not any(fnmatch(f, i) for i in ignore_patterns):
+                    if any(fnmatch(f, a) for a in allow_patterns):
                         (Path(tmp) / f).parent.mkdir(parents=True, exist_ok=True)
                         (Path(tmp) / f).touch()
                 return tmp
 
-            bm = {"repo_id": repo, "local_subdir": subdir, "hf_revision": "c0ffee"}
-            base = download_base(bm, not slug.startswith("hf:"), hub)
+            base = download_base({"repo_id": repo, "local_subdir": subdir, "hf_revision": "c0ffee"}, hub)
             got = sorted(str(f.relative_to(base)) for f in base.rglob("*") if f.is_file())
             assert got == laya, (slug, got)
     with tempfile.TemporaryDirectory() as tmp:
         base, code = Path(tmp) / "base", Path(tmp) / "code"
-        base.mkdir()
         code.mkdir()
+        # A folder of another person, with Python code in every place where transformers looks for it.
+        for name in ("model.py", "rotary.py", "evil.py", "adapter_config.json", "custom_generate/generate.py"):
+            (base / name).parent.mkdir(parents=True, exist_ok=True)
+            (base / name).write_text("planted", encoding="utf-8")
+        (base / "model.safetensors").touch()
+        planted = {"AutoConfig": "evil.X", "AutoModel": "org/evil--evil.X", "AutoTokenizer": "evil.X"}
+
+        def config(model_type: str) -> None:
+            text = json.dumps({"model_type": model_type, "auto_map": planted})
+            (base / "config.json").write_text(text, encoding="utf-8")
 
         def hub_file(repo_id: str, name: str, revision: Any) -> str:
-            assert (repo_id, revision) == ("org/neobert", "c0ffee"), (repo_id, revision)
-            (code / name).touch()
+            assert (repo_id, revision) == (NEOBERT_REPO, NEOBERT_COMMIT), (repo_id, revision)
             return str(code / name)
 
-        bm = {"repo_id": "org/neobert", "hf_revision": "c0ffee"}
-        (base / "model.safetensors").touch()
-        (base / "config.json").write_text('{"model_type": "eurobert"}', encoding="utf-8")
-        assert with_model_code(base, bm, hub_file) == base
-        (base / "config.json").write_text('{"model_type": "neobert"}', encoding="utf-8")
-        view = with_model_code(base, bm, hub_file)
-        got = sorted(f.name for f in view.iterdir() if f.is_file())
-        assert got == ["config.json", "model.py", "model.safetensors", "rotary.py"], got
-        (base / "model.py").touch()
-        assert with_model_code(base, bm, hub_file) == base
+        def refused() -> bool:
+            try:
+                with_model_code(base, hub_file)
+            except SystemExit:
+                return True
+            return False
+
+        for name in NEOBERT_CODE:
+            (code / name).write_text(f"{name} of the Hub", encoding="utf-8")
+        config("neobert")
+        assert refused(), "other code than NeoBERT's ran"
+        expected = {name: sha256_file(code / name) for name in NEOBERT_CODE}
+        with mock.patch.dict(NEOBERT_CODE, expected):
+            view = with_model_code(base, hub_file)
+            got = sorted(str(f.relative_to(view)) for f in view.rglob("*"))
+            assert got == ["config.json", "model.py", "model.safetensors", "rotary.py"], got
+            assert {name: sha256_file(view / name) for name in NEOBERT_CODE} == expected
+            auto_map = json.loads((view / "config.json").read_text(encoding="utf-8"))["auto_map"]
+            assert {ref.split(".")[0] for ref in auto_map.values()} == {"model"}, auto_map
+            config("evil")
+            assert refused(), "the folder of another model got the trust of NeoBERT"
     print(f"Download self-test OK: the own files of {len(bases)} kinds of base, and nothing else")
     return 0
 
 
-def refuse_hub_code(model_dir: Path) -> None:
-    """Refuse an `hf:` base whose config would have transformers fetch code from the Hub and run
-    it: a Hub kernel for attention or experts, `flash_attention_*` without flash-attn installed
-    (transformers falls back to a Hub kernel), or a quantization method. USE_HUB_KERNELS does not
-    cover these."""
-    for cfg in (model_dir / "config.json", model_dir / "encoder" / "config.json"):
+def refuse_hub_code(model_dir: Path, builtin: bool = False) -> None:
+    """Refuse a base whose configs name Python code. For transformers' own classes that is a Hub
+    kernel for attention or experts, `flash_attention_*` without flash-attn installed (transformers
+    falls back to a Hub kernel), or a quantization method. USE_HUB_KERNELS does not cover these.
+
+    No code of an `auto_map` runs anyway, because nothing here trusts a base. Its tokenizer has one
+    only when somebody put it there. The config of a built-in base never names another repository, but
+    most fine-tunes of EuroBERT do (`EuroBERT/...--...`), and transformers has a class for them."""
+    for name in ("config.json", "encoder/config.json", "tokenizer_config.json", "tokenizer/tokenizer_config.json"):
+        cfg = model_dir / name
         if not cfg.exists():
             continue
         c = json.loads(cfg.read_text(encoding="utf-8"))
+        auto_map = c.get("auto_map")
+        if auto_map and ("tokenizer" in name or builtin and "--" in str(auto_map)):
+            raise SystemExit(
+                f"{cfg}: its auto_map names Python code ({auto_map}), and train.py runs no code of a "
+                "base. Download the model again from its own repository, or use another base."
+            )
         keys = ("attn_implementation", "_attn_implementation", "experts_implementation")
         if any(c.get(k) not in (None, "eager", "sdpa") for k in keys) or c.get("quantization_config"):
             raise SystemExit(
                 f"{cfg}: its attention, experts, or quantization settings would have transformers "
-                "fetch and run code from the Hub, and lemmata never runs code from an hf: base."
+                "fetch and run code from the Hub, and train.py runs no code of a base."
             )
 
 
 def needs_remote_code(model_dir: Path, trusted: bool) -> bool:
     """Run a checkpoint's own modeling code only when transformers has no native class for it,
-    and only for a trusted checkpoint.
+    and only from the folder that `with_model_code` made.
 
     EuroBERT's remote code targets transformers 4.x and fails to load on 5.x, which ships a
     native EuroBERT. NeoBERT has no native class, so it still runs its own model.py.
@@ -1544,7 +1594,7 @@ def needs_remote_code(model_dir: Path, trusted: bool) -> bool:
     if not trusted:
         raise SystemExit(
             f"{model_dir}: transformers has no class for model_type {model_type!r}, so it would "
-            "run Python code from the repository, and lemmata never runs code from an hf: base."
+            "run Python code of the base, and train.py runs none."
         )
     return True
 
@@ -1790,18 +1840,17 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
     bm = bundle["base_model"]
     paradigm = bm["paradigm"]
     repo_id = bm["repo_id"]
-    # An `hf:` base is any repository on the Hub, so none of its Python code runs here: not the
-    # tokenizer's, not the model's. Built-in checkpoints are known repositories.
-    trust_code = not str(bm.get("checkpoint_slug", "")).startswith("hf:")
-
+    slug = str(bm.get("checkpoint_slug", ""))
     if args.local_base_dir:
         base_dir = Path(args.local_base_dir).resolve()
     else:
-        base_dir = download_base(bm, trust_code, snapshot_download)
+        base_dir = download_base(bm, snapshot_download)
+    # A base can be any repository on the Hub, and the folder of a built-in one can come with the
+    # project of another person. So no Python code of it runs: not the tokenizer's, not the model's.
+    refuse_hub_code(base_dir, builtin=not slug.startswith("hf:"))
+    trust_code = slug == NEOBERT_SLUG
     if trust_code:
-        base_dir = with_model_code(base_dir, bm, hf_hub_download)
-    else:
-        refuse_hub_code(base_dir)
+        base_dir = with_model_code(base_dir, hf_hub_download)
 
     remote_hdr_sha = safetensors_header_sha256(base_dir / "model.safetensors")
     if bm.get("local_base_header_sha256") and bm["local_base_header_sha256"] != remote_hdr_sha:
@@ -1860,11 +1909,11 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
             super().__init__()
             agent_cfg = json.loads((ckpt_dir / "rl_agent_config.json").read_text("utf-8"))
             enc_cfg_dir = ckpt_dir / "encoder" if (ckpt_dir / "encoder").exists() else ckpt_dir
-            enc_cfg = AutoConfig.from_pretrained(str(enc_cfg_dir), trust_remote_code=trust_code)
+            enc_cfg = AutoConfig.from_pretrained(str(enc_cfg_dir), trust_remote_code=False)
             if hasattr(enc_cfg, "_attn_implementation"):
                 enc_cfg._attn_implementation = "sdpa"
             self.config = enc_cfg
-            self.encoder = AutoModel.from_config(enc_cfg, trust_remote_code=trust_code)
+            self.encoder = AutoModel.from_config(enc_cfg, trust_remote_code=False)
             d = enc_cfg.hidden_size
             head_layers = int(agent_cfg["head_layers"])
             self.type_emb = nn.Embedding(3, d)
@@ -1944,10 +1993,9 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
         if (base_dir / "tokenizer" / "tokenizer.json").exists()
         else base_dir
     )
-    # Loading the tokenizer already imports NeoBERT's remote modeling code.
     if model_type_of(base_dir) == "neobert":
         install_xformers_swiglu_shim()
-    tokenizer = AutoTokenizer.from_pretrained(str(tok_dir), trust_remote_code=trust_code)
+    tokenizer = AutoTokenizer.from_pretrained(str(tok_dir), trust_remote_code=False)
 
     entail_idx = 0
     not_entail_idx = 1
@@ -3415,7 +3463,12 @@ def write_tiny_base(base: Path, paradigm: str) -> None:
 
 
 def write_tiny_bundle(
-    bundle: Path, paradigm: str, mode: str = "lora", schema: dict[str, Any] | None = None, **hyper: Any
+    bundle: Path,
+    paradigm: str,
+    mode: str = "lora",
+    schema: dict[str, Any] | None = None,
+    slug: str = "tiny",
+    **hyper: Any,
 ) -> None:
     """A bundle as `finetune prepare` writes it. With the default two-option question, the val and
     cal labels contradict the train labels, so the longer it trains, the worse val gets."""
@@ -3438,7 +3491,7 @@ def write_tiny_bundle(
         splits[name] = {"rel_path": f"data/{name}.jsonl", "file_sha256": sha256_file(path)}
     manifest = {
         "created_by_lemmata_version": "self-test",
-        "base_model": {"checkpoint_slug": "tiny", "repo_id": "self-test/tiny", "paradigm": paradigm},
+        "base_model": {"checkpoint_slug": slug, "repo_id": "self-test/tiny", "paradigm": paradigm},
         "schema": {"schema_sha256": sha256_bytes(json.dumps(schema).encode("utf-8"))},
         "splits": splits,
         "method": {
@@ -3469,6 +3522,55 @@ def read_manifest(out: Path) -> dict[str, Any]:
 def read_events(out: Path) -> list[dict[str, Any]]:
     lines = (out / "artifacts" / "events.jsonl").read_text(encoding="utf-8").splitlines()
     return [json.loads(line) for line in lines]
+
+
+def self_test_foreign_code() -> int:
+    """No Python code that somebody put into the folder of a base runs, and a base that transformers
+    can load without that code still trains."""
+    from unittest import mock
+
+    tokenizer = {"AutoTokenizer": ["planted.PreTrainedTokenizerFast", None]}
+    model = {
+        "AutoConfig": "planted.ModernBertConfig",
+        "AutoModel": "planted.ModernBertModel",
+        "AutoModelForMaskedLM": "planted.ModernBertForMaskedLM",
+    }
+    elsewhere = {auto: f"org/other--{ref}" for auto, ref in model.items()}
+    laya, mlm = "laya_joint_decision", "mlm_cloze"
+    # slug, paradigm, the file that names the code, its auto_map, its model_type, the refusal
+    cases: list[tuple[str, str, str, Any, str | None, str]] = [
+        ("laya-multi", laya, "tokenizer/tokenizer_config.json", tokenizer, None, "auto_map"),
+        ("hf:org/encoder", mlm, "tokenizer_config.json", tokenizer, None, "auto_map"),
+        ("laya-multi", laya, "encoder/config.json", model, None, ""),
+        ("eurobert-210m", mlm, "config.json", elsewhere, None, "auto_map"),
+        ("hf:org/encoder", mlm, "config.json", elsewhere, None, ""),
+        ("eurobert-210m", mlm, "config.json", model, "planted", "no class"),
+        ("neobert-250m", mlm, "config.json", model, "neobert", "only the code of the Hub"),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        ran = Path(tmp) / "ran"
+        classes = "ModernBertConfig, ModernBertForMaskedLM, ModernBertModel, PreTrainedTokenizerFast"
+        code = f"from transformers import {classes}\nopen({str(ran)!r}, 'w').close()\n"
+        for i, (slug, paradigm, name, auto_map, model_type, refusal) in enumerate(cases):
+            base, bundle = Path(tmp) / f"base{i}", Path(tmp) / f"bundle{i}"
+            write_tiny_base(base, paradigm)
+            write_tiny_bundle(bundle, paradigm, slug=slug, epochs=1)
+            config = json.loads((base / name).read_text(encoding="utf-8"))
+            config |= {"auto_map": auto_map} | ({"model_type": model_type} if model_type else {})
+            (base / name).write_text(json.dumps(config), encoding="utf-8")
+            for module in ("planted.py", "model.py"):
+                (base / name).with_name(module).write_text(code, encoding="utf-8")
+            said = ""
+            hub = SystemExit("only the code of the Hub")
+            with mock.patch("huggingface_hub.hf_hub_download", side_effect=hub):
+                try:
+                    assert train_tiny(base, bundle, Path(tmp) / f"out{i}", "--smoke-test") == 0
+                except SystemExit as e:
+                    said = str(e)
+            assert not ran.exists(), f"{slug}: the code that {name} names ran"
+            assert (refusal in said) if refusal else not said, (slug, name, said)
+    print(f"Foreign-code self-test OK: {len(cases)} bases with planted code, and none of it ran")
+    return 0
 
 
 def self_test_resume() -> int:
@@ -4137,6 +4239,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Check on a pretend Hub that every base arrives with its weights, then exit",
     )
     p.add_argument(
+        "--self-test-foreign-code",
+        action="store_true",
+        help="Check on tiny CPU runs that no Python code from the folder of a base runs, then exit",
+    )
+    p.add_argument(
         "--self-test-distill",
         action="store_true",
         help="Check the teacher-row weights and the distillation loss, then exit",
@@ -4225,6 +4332,8 @@ def main() -> int:
         self_tests.append(self_test_device)
     if args.self_test_download:
         self_tests.append(self_test_download)
+    if args.self_test_foreign_code:
+        self_tests.append(self_test_foreign_code)
     if self_tests:
         return max([check() for check in self_tests])
     if args.check_cuda:

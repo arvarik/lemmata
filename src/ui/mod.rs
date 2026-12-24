@@ -24,6 +24,11 @@ pub fn clean(s: &str) -> String {
     out
 }
 
+/// Prints a warning as one line of plain text: it can quote an id or a text from a data file.
+pub fn warn(warning: &str) {
+    eprintln!("⚠️  {}", clean(warning));
+}
+
 /// `s` in at most `max` characters. The middle goes, because the names in a sweep often differ
 /// only at their end.
 pub(crate) fn shorten(s: &str, max: usize) -> String {

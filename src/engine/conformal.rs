@@ -1,13 +1,72 @@
+//! Split conformal prediction: for each answer the set of labels that holds the true one for at
+//! least `1 - alpha` of new items from the source of the calibration items. `lemmata conformal fit`
+//! writes a [`ConformalProfile`], and every command that builds sets builds them here.
+
 use anyhow::{Context, Result, bail};
 use comfy_table::{Cell, Color, Table};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::path::Path;
 
-use super::classifier::LayaClassifier;
-use super::eval::{Predictions, QuestionJudge};
+use super::attest::{from_hex, to_hex};
+use super::classifier::{ClassifierConfig, LayaClassifier};
+use super::dataset::TrainedInputsFilter;
+use super::eval::{Interval, Predictions, wilson};
 use super::metrics::label_warning;
+use super::probe::probe_labels;
 use crate::datasource::DataItem;
-use crate::model::{DecisionAnswer, Question};
+use crate::model::{DecisionAnswer, DecisionResult, Question, native};
+use crate::ui::clean;
+
+const PROFILE_KIND: &str = "lemmata-conformal-v1";
+
+/// What `lemmata conformal fit` writes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConformalProfile {
+    /// Always `lemmata-conformal-v1`.
+    pub kind: String,
+    /// The model's name, with `mock:` in front when its answers are simulated.
+    pub model: String,
+    /// SHA-256 of the model's weights and of every setting that moves its probabilities.
+    pub fingerprint: String,
+    /// The share of new items whose set may miss the true label.
+    pub alpha: f64,
+    /// For each question, the highest score of a label in the set (`mass_before`).
+    pub q_hat: BTreeMap<String, f64>,
+    /// The number of items behind each `q_hat`: those with one usable label.
+    pub labelled_items: BTreeMap<String, usize>,
+    /// The schema of the fit. It also tells which columns of a data file are labels.
+    pub questions: BTreeMap<String, Question>,
+    /// [`TrainedInputsFilter`] of the calibration items in hex, to know them again.
+    pub cal_rows: String,
+}
+
+/// How a profile's sets do on labelled items that it was not fitted on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConformalEval {
+    pub model: String,
+    pub target_coverage: f64,
+    pub questions: BTreeMap<String, SetReport>,
+}
+
+/// The sets of one question.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetReport {
+    pub items: usize,
+    /// The items with one usable label. The coverage is about these.
+    pub labelled_items: usize,
+    /// Share of the labelled items whose set has the label.
+    pub coverage: Option<f64>,
+    /// The 95% Wilson interval of `coverage`.
+    pub coverage_ci95: Option<Interval>,
+    /// The coverage is further under the target than chance explains, so these items differ from
+    /// the calibration items.
+    pub below_target: bool,
+    pub mean_set_size: f64,
+    pub singleton_rate: f64,
+    pub empty_rate: f64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConformalReport {
@@ -32,11 +91,11 @@ pub struct ConformalPredictionItem {
     pub is_covered: Option<bool>,
 }
 
-/// The options of `answer` by label index, the most probable first, with probabilities that sum to
-/// 1. Of options with the same probability, the first in the schema comes first.
-pub(crate) fn ranked_options(judge: &QuestionJudge, answer: &DecisionAnswer) -> Vec<(usize, f64)> {
+/// The options of `answer` by their index in `labels`, the most probable first, with probabilities
+/// that sum to 1. Of options with the same probability, the first in the schema comes first.
+pub(crate) fn ranked_options(labels: &[String], answer: &DecisionAnswer) -> Vec<(usize, f64)> {
     let p = |label| answer.probabilities.get(label).copied().unwrap_or(0.0);
-    let mut ranked: Vec<(usize, f64)> = judge.labels().iter().map(p).enumerate().collect();
+    let mut ranked: Vec<(usize, f64)> = labels.iter().map(p).enumerate().collect();
     let sum: f64 = ranked.iter().map(|o| o.1).sum();
     if sum > 1e-12 {
         ranked.iter_mut().for_each(|o| o.1 = (o.1 / sum).min(1.0));
@@ -77,10 +136,321 @@ pub(crate) fn prediction_set(ranked: &[(usize, f64)], quantile: f64) -> Vec<usiz
     within.map(|o| o.0).collect()
 }
 
+/// The labels in the set of each question in `q_hat`, the most probable first, item by item.
+pub(crate) fn prediction_sets(
+    questions: &BTreeMap<String, Question>,
+    q_hat: &BTreeMap<String, f64>,
+    results: &[(String, DecisionResult)],
+) -> Vec<BTreeMap<String, Vec<String>>> {
+    let asked: Vec<(&String, Vec<String>, f64)> = q_hat
+        .iter()
+        .filter_map(|(qid, q_hat)| Some((qid, probe_labels(questions.get(qid)?), *q_hat)))
+        .collect();
+    let sets_of = |result: &DecisionResult| {
+        let sets = asked.iter().filter_map(|(qid, labels, q_hat)| {
+            let ranked = ranked_options(labels, result.answers.get(*qid)?);
+            let set = prediction_set(&ranked, *q_hat);
+            Some((
+                (*qid).clone(),
+                set.iter().map(|&i| labels[i].clone()).collect(),
+            ))
+        });
+        sets.collect()
+    };
+    results.iter().map(|(_, result)| sets_of(result)).collect()
+}
+
+/// With fewer labelled items than this, only sets of every label keep the promise of `alpha`.
+pub(crate) fn min_calibration_items(alpha: f64) -> usize {
+    ((1.0 / alpha).ceil() as usize).saturating_sub(1)
+}
+
+/// The name and the fingerprint of what gives the probabilities: the weights, and the settings that
+/// move them. The device is not among them, because its rounding moves no score by much.
+// ponytail: `auto-best` counts by its name and settings. New weights of a model that it routes to
+// are not noticed. Add the routed specs here if those weights ever change.
+fn scorer(config: &ClassifierConfig) -> Result<(String, String)> {
+    fn add(h: &mut Sha256, config: &ClassifierConfig) -> Result<bool> {
+        // Where the files are, and what a command does with the probabilities.
+        let settings = ClassifierConfig {
+            local_weights_path: None,
+            adapter_path: None,
+            model_id_override: None,
+            escalate_threshold: 0.0,
+            multi_label_threshold: 0.0,
+            ..config.clone()
+        };
+        h.update(serde_json::to_vec(&settings)?);
+        if let Some(probe) = &config.probe {
+            h.update(serde_json::to_vec(probe.as_ref())?);
+        }
+        let Some(ensemble) = &config.ensemble else {
+            let spec = config.model_spec();
+            h.update(spec.portable_fingerprint()?);
+            return Ok(!native::uses_native(spec.family, &spec.base_weights_dir()));
+        };
+        let mut simulated = false;
+        for (member, weight) in ensemble.member_classifiers().iter().zip(ensemble.weights()) {
+            h.update(weight.to_le_bytes());
+            simulated |= add(h, member.config())?;
+        }
+        Ok(simulated)
+    }
+    let mut h = Sha256::new();
+    h.update(format!("max_len={:?}|", native::max_len_override()));
+    let simulated = add(&mut h, config)?;
+    h.update([u8::from(simulated)]);
+    let name = config.model_id_override.as_deref();
+    let name = name.unwrap_or_else(|| config.checkpoint.repo_id());
+    let mock = if simulated { "mock:" } else { "" };
+    Ok((format!("{mock}{name}"), to_hex(&h.finalize())))
+}
+
+/// The answers to one question, item by item.
+struct Answers {
+    ranked: Vec<Vec<(usize, f64)>>,
+    /// The index of the true label, of an item with one usable label.
+    gold: Vec<Option<usize>>,
+}
+
+impl Answers {
+    /// The nonconformity score of each item's true label.
+    fn scores(&self) -> Vec<Option<f64>> {
+        let items = self.ranked.iter().zip(&self.gold);
+        items
+            .map(|(ranked, gold)| Some(mass_before(ranked, (*gold)?)))
+            .collect()
+    }
+
+    /// Measure `sets`, one per item.
+    fn measure(&self, sets: &[Vec<usize>]) -> SetReport {
+        let share = |part: usize, whole: usize| part as f64 / whole.max(1) as f64;
+        let count = |size: usize| sets.iter().filter(|set| set.len() == size).count();
+        let labelled = self.gold.iter().flatten().count();
+        let covered = sets.iter().zip(&self.gold);
+        let covered = covered
+            .filter(|(set, gold)| gold.is_some_and(|label| set.contains(&label)))
+            .count();
+        let coverage = (labelled > 0).then(|| share(covered, labelled));
+        SetReport {
+            items: sets.len(),
+            labelled_items: labelled,
+            coverage,
+            coverage_ci95: coverage.map(|c| wilson(c, labelled as f64)),
+            below_target: false,
+            mean_set_size: share(sets.iter().map(Vec::len).sum(), sets.len()),
+            singleton_rate: share(count(1), sets.len()),
+            empty_rate: share(count(0), sets.len()),
+        }
+    }
+}
+
+/// Score `items`, and read the answers to each question.
+fn read_answers(
+    classifier: &LayaClassifier,
+    items: &[DataItem],
+    questions: &BTreeMap<String, Question>,
+) -> Result<BTreeMap<String, Answers>> {
+    if items.is_empty() {
+        bail!("There are no items to score");
+    }
+    let results = classifier.classify_batch(items, questions)?;
+    let predictions = Predictions::from_results(classifier, items, questions, &results, None)?;
+    let mut answers = BTreeMap::new();
+    for (qid, judge) in predictions.judges() {
+        let ranked = predictions.rows.iter().map(|row| {
+            let answer = row.answers.get(qid);
+            let answer = answer
+                .with_context(|| format!("The model returned no answer to question '{qid}'"))?;
+            Ok(ranked_options(judge.labels(), &answer.answer))
+        });
+        let ranked = ranked.collect::<Result<_>>()?;
+        let gold = vec![None; items.len()];
+        answers.insert(qid.to_string(), Answers { ranked, gold });
+    }
+    let (judged, invalid) = predictions.judged()?;
+    if let Some(warning) = label_warning(&invalid) {
+        eprintln!("⚠️  {warning}");
+    }
+    let mut label_sets: BTreeMap<&str, usize> = BTreeMap::new();
+    for answer in &judged {
+        if let ([label], Some(of)) = (&answer.judged.gold[..], answers.get_mut(answer.question_id))
+        {
+            of.gold[answer.row] = Some(*label);
+        } else {
+            *label_sets.entry(answer.question_id).or_default() += 1;
+        }
+    }
+    for (qid, n) in label_sets {
+        eprintln!(
+            "⚠️  {n} items have a set of labels for '{qid}'. The coverage is about one true label, so they count as unlabelled."
+        );
+    }
+    Ok(answers)
+}
+
+impl ConformalProfile {
+    /// Fit the quantile of each question on `items`. The model must not be trained on them: it is
+    /// surer of what it has seen, and the sets would be too small for new items.
+    pub fn fit(
+        classifier: &LayaClassifier,
+        items: &[DataItem],
+        questions: &BTreeMap<String, Question>,
+        alpha: f64,
+    ) -> Result<Self> {
+        if !(alpha > 0.0 && alpha < 1.0) {
+            bail!(
+                "--alpha must be between 0 and 1. With 0.1, the sets hold the right label for 90% of new items"
+            );
+        }
+        let (mut q_hat, mut labelled_items) = (BTreeMap::new(), BTreeMap::new());
+        for (qid, answers) in read_answers(classifier, items, questions)? {
+            let scores: Vec<f64> = answers.scores().into_iter().flatten().collect();
+            let (n, needed) = (scores.len(), min_calibration_items(alpha));
+            if n == 0 {
+                eprintln!("⚠️  No item has a usable label for '{qid}', so it gets no sets.");
+                continue;
+            }
+            if n < needed {
+                eprintln!(
+                    "⚠️  '{qid}' has {n} labelled items, and alpha {alpha} takes at least {needed}. Each of its sets holds every label."
+                );
+            }
+            q_hat.insert(qid.clone(), conformal_quantile(scores, alpha));
+            labelled_items.insert(qid, n);
+        }
+        if q_hat.is_empty() {
+            bail!("No item has a usable label for a question of the schema");
+        }
+        let (model, fingerprint) = scorer(classifier.config())?;
+        Ok(Self {
+            kind: PROFILE_KIND.to_string(),
+            model,
+            fingerprint,
+            alpha,
+            q_hat,
+            labelled_items,
+            questions: questions.clone(),
+            cal_rows: to_hex(&TrainedInputsFilter::from_items(items).to_bytes()),
+        })
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        let shown = path.display();
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("Failed to read {shown}"))?;
+        let profile: Self = serde_json::from_str(&text)
+            .ok()
+            .filter(|p: &Self| p.kind == PROFILE_KIND)
+            .with_context(|| {
+                format!(
+                    "{shown} is not a conformal profile. Write one with `lemmata conformal fit`"
+                )
+            })?;
+        let whole =
+            |qid| profile.questions.contains_key(qid) && profile.labelled_items.contains_key(qid);
+        if !profile.q_hat.keys().all(whole) {
+            bail!("{shown} is damaged. Write it again with `lemmata conformal fit`");
+        }
+        Ok(profile)
+    }
+
+    /// Refuse a run whose sets would not hold the label as often as this profile says: another
+    /// model, other settings, or a question that has changed.
+    pub fn ensure_fits(
+        &self,
+        config: &ClassifierConfig,
+        questions: &BTreeMap<String, Question>,
+    ) -> Result<()> {
+        let (model, fingerprint) = scorer(config)?;
+        if fingerprint != self.fingerprint {
+            if model != self.model {
+                bail!(
+                    "The conformal profile was fitted with {}, not {model}. Fit one for this model with `lemmata conformal fit`.",
+                    self.model
+                );
+            }
+            bail!(
+                "The conformal profile was fitted with other settings of {model}. If its calibration or --probe has changed, fit the profile again with `lemmata conformal fit`. Leave out flags that `conformal fit` does not take, such as --temperature."
+            );
+        }
+        let json = |q: &Question| serde_json::to_string(q).ok();
+        let mut asked = self
+            .q_hat
+            .keys()
+            .filter_map(|qid| Some((qid, questions.get(qid)?)));
+        if let Some((qid, _)) = asked
+            .clone()
+            .find(|(qid, q)| json(q) != json(&self.questions[*qid]))
+        {
+            bail!(
+                "Question '{qid}' has changed since the conformal profile was fitted. Fit it again with `lemmata conformal fit`."
+            );
+        }
+        if asked.next().is_none() {
+            let known: Vec<&str> = self.q_hat.keys().map(String::as_str).collect();
+            bail!(
+                "The schema has no question that the conformal profile was fitted for: {}",
+                known.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    /// The ids of the `items` that are calibration items. They set the size of the sets, so their
+    /// coverage says little about new items.
+    pub fn calibration_items(&self, items: &[DataItem]) -> Result<Vec<String>> {
+        let rows = from_hex(&self.cal_rows).unwrap_or_default();
+        let rows = TrainedInputsFilter::from_bytes(&rows).ok().context(
+            "The conformal profile is damaged. Fit it again with `lemmata conformal fit`",
+        )?;
+        let overlap = rows.check_overlap(items);
+        Ok([overlap.exact_overlap_ids, overlap.normalized_overlap_ids].concat())
+    }
+
+    /// The labels in the set of each question, the most probable first, item by item.
+    pub fn sets(&self, results: &[(String, DecisionResult)]) -> Vec<BTreeMap<String, Vec<String>>> {
+        prediction_sets(&self.questions, &self.q_hat, results)
+    }
+
+    /// Measure the sets on labelled `items`.
+    pub fn evaluate(
+        &self,
+        classifier: &LayaClassifier,
+        items: &[DataItem],
+        questions: &BTreeMap<String, Question>,
+    ) -> Result<ConformalEval> {
+        let mut questions = questions.clone();
+        questions.retain(|qid, _| self.q_hat.contains_key(qid));
+        let target = 1.0 - self.alpha;
+        let mut reports = BTreeMap::new();
+        for (qid, answers) in read_answers(classifier, items, &questions)? {
+            let ranked = answers.ranked.iter();
+            let sets: Vec<_> = ranked
+                .map(|ranked| prediction_set(ranked, self.q_hat[&qid]))
+                .collect();
+            let mut report = answers.measure(&sets);
+            if let Some(coverage) = report.coverage {
+                // These items are a sample, and so are the calibration items behind the quantile.
+                let samples = [report.labelled_items, self.labelled_items[&qid] + 2];
+                let variance = samples.map(|n| target * self.alpha / n as f64);
+                report.below_target = coverage < target - 2.0 * variance.iter().sum::<f64>().sqrt();
+            }
+            reports.insert(qid, report);
+        }
+        Ok(ConformalEval {
+            model: self.model.clone(),
+            target_coverage: target,
+            questions: reports,
+        })
+    }
+}
+
+/// `lemmata conformal` of 0.1, which fits and measures one question on the same items.
 pub struct ConformalEngine;
 
 impl ConformalEngine {
-    /// Calibrate conformal quantile threshold on labeled data and evaluate prediction sets.
+    /// The sets of `items`, each from a quantile that leaves the item itself out.
     pub fn evaluate(
         classifier: &LayaClassifier,
         items: &[DataItem],
@@ -94,45 +464,10 @@ impl ConformalEngine {
                 alpha
             );
         }
-        if items.is_empty() {
-            bail!("No calibration items provided for conformal prediction");
-        }
-
-        // 1. Nonconformity scores of the items with one usable label
         let questions = BTreeMap::from([(qid.to_string(), question.clone())]);
-        let results = classifier.classify_batch(items, &questions)?;
-        let predictions = Predictions::from_results(classifier, items, &questions, &results, None)?;
-        let judges = predictions.judges();
-        let judge = &judges[qid];
-        let ranked = predictions
-            .rows
-            .iter()
-            .map(|row| {
-                let answer = row.answers.get(qid);
-                let answer = answer
-                    .with_context(|| format!("The model returned no answer to question '{qid}'"))?;
-                Ok(ranked_options(judge, &answer.answer))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let (judged, invalid) = predictions.judged()?;
-        if let Some(warning) = label_warning(&invalid) {
-            eprintln!("⚠️  {warning}");
-        }
-        let mut gold = vec![None; items.len()];
-        let mut label_sets = 0;
-        for answer in &judged {
-            if let [label] = answer.judged.gold[..] {
-                gold[answer.row] = Some((label, mass_before(&ranked[answer.row], label)));
-            } else {
-                label_sets += 1;
-            }
-        }
-        if label_sets > 0 {
-            eprintln!(
-                "⚠️  {label_sets} items have a set of labels for '{qid}'. The coverage is about one true label, so they count as unlabelled."
-            );
-        }
-        let mut scores: Vec<f64> = gold.iter().flatten().map(|g| g.1).collect();
+        let answers = &read_answers(classifier, items, &questions)?[qid];
+        let own = answers.scores();
+        let mut scores: Vec<f64> = own.iter().flatten().copied().collect();
         scores.sort_by(f64::total_cmp);
         if scores.is_empty() {
             bail!(
@@ -140,61 +475,44 @@ impl ConformalEngine {
             );
         }
         let q_hat = conformal_quantile(scores.clone(), alpha);
-
-        // 2. Prediction sets. From 4 labels on, an item's own score stays out of its quantile.
-        let mut conformal_items = Vec::with_capacity(items.len());
-        let mut covered_count = 0;
-        let mut total_set_size = 0;
-        let mut singleton_count = 0;
-        let mut multi_count = 0;
-        let mut empty_count = 0;
-
-        for ((row, ranked), gold) in predictions.rows.iter().zip(&ranked).zip(gold) {
-            let quantile = match gold {
-                Some((_, own)) if scores.len() >= 4 => {
-                    let mut others = scores.clone();
-                    others.remove(others.partition_point(|score| *score < own));
-                    conformal_quantile(others, alpha)
-                }
-                _ => q_hat,
-            };
-            let set = prediction_set(ranked, quantile);
-            match set.len() {
-                0 => empty_count += 1,
-                1 => singleton_count += 1,
-                _ => multi_count += 1,
+        // From 4 labels on, an item's own score stays out of its quantile.
+        let quantile = |own: &Option<f64>| match own {
+            Some(own) if scores.len() >= 4 => {
+                let mut others = scores.clone();
+                others.remove(others.partition_point(|score| score < own));
+                conformal_quantile(others, alpha)
             }
-            total_set_size += set.len();
-            let is_covered = gold.map(|(label, _)| set.contains(&label));
-            covered_count += usize::from(is_covered == Some(true));
-            conformal_items.push(ConformalPredictionItem {
-                id: row.id.clone(),
-                set_size: set.len(),
-                is_singleton: set.len() == 1,
-                prediction_set: set.iter().map(|&i| judge.labels()[i].clone()).collect(),
-                is_covered,
-            });
-        }
+            _ => q_hat,
+        };
+        let sets = answers.ranked.iter().zip(&own);
+        let sets: Vec<Vec<usize>> = sets
+            .map(|(ranked, own)| prediction_set(ranked, quantile(own)))
+            .collect();
 
-        let total_eval = conformal_items.len();
+        let labels = probe_labels(question);
+        let conformal_items = items.iter().zip(&sets).zip(&answers.gold);
+        let conformal_items = conformal_items.map(|((item, set), gold)| ConformalPredictionItem {
+            id: item.id.clone(),
+            set_size: set.len(),
+            is_singleton: set.len() == 1,
+            prediction_set: set.iter().map(|&i| labels[i].clone()).collect(),
+            is_covered: gold.map(|label| set.contains(&label)),
+        });
+        let measured = answers.measure(&sets);
+        let several = sets.iter().filter(|set| set.len() > 1).count();
+        let percent = |share: f64| (share * 10000.0).round() / 100.0;
         let report = ConformalReport {
             alpha,
             target_coverage_pct: (1.0 - alpha) * 100.0,
             quantile_threshold: (q_hat * 1000.0).round() / 1000.0,
-            empirical_coverage_pct: ((covered_count as f64 / scores.len() as f64) * 10000.0)
-                .round()
-                / 100.0,
-            average_set_size: ((total_set_size as f64 / total_eval as f64) * 100.0).round() / 100.0,
-            singleton_rate_pct: ((singleton_count as f64 / total_eval as f64) * 10000.0).round()
-                / 100.0,
-            multi_label_rate_pct: ((multi_count as f64 / total_eval as f64) * 10000.0).round()
-                / 100.0,
-            empty_set_rate_pct: ((empty_count as f64 / total_eval as f64) * 10000.0).round()
-                / 100.0,
-            total_evaluated: total_eval,
+            empirical_coverage_pct: percent(measured.coverage.unwrap_or_default()),
+            average_set_size: (measured.mean_set_size * 100.0).round() / 100.0,
+            singleton_rate_pct: percent(measured.singleton_rate),
+            multi_label_rate_pct: percent(several as f64 / sets.len() as f64),
+            empty_set_rate_pct: percent(measured.empty_rate),
+            total_evaluated: sets.len(),
         };
-
-        Ok((report, conformal_items))
+        Ok((report, conformal_items.collect()))
     }
 
     pub fn print_report(report: &ConformalReport, items: &[ConformalPredictionItem]) {
@@ -265,7 +583,7 @@ impl ConformalEngine {
             };
 
             sample_table.add_row(vec![
-                Cell::new(&item.id),
+                Cell::new(clean(&item.id)),
                 Cell::new(format!("{:?}", item.prediction_set)),
                 Cell::new(format!("{}", item.set_size)),
                 Cell::new(policy),

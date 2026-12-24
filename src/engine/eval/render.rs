@@ -6,6 +6,7 @@ use comfy_table::{ContentArrangement, Table, presets};
 use super::predictions::InvalidLabel;
 use super::report::{EvalReport, Interval, Metrics, OperatingPoint, QuestionReport};
 use crate::engine::slicing::SliceBy;
+use crate::ui::clean;
 
 /// A question with more labels than this shows its most frequent mistakes, not its confusion
 /// matrix.
@@ -218,11 +219,11 @@ impl EvalReport {
             false => "",
         };
         (!listed.is_empty()).then(|| {
-            format!(
+            clean(&format!(
                 "{} gold labels are not in the schema, and their answers are not judged. {more}{}.",
                 self.invalid_label_count,
                 listed.join("; ")
-            )
+            ))
         })
     }
 

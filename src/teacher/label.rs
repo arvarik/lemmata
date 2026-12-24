@@ -16,14 +16,15 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::datasource::DataItem;
+use crate::engine::metrics::cohens_kappa;
 use crate::engine::{
     DeterministicRng, TrainedInputsFilter, choice_labels, compute_item_set_digest,
     read_dataset_items, resolve_ground_truth_for_question, sha256_hex, write_dataset_jsonl,
@@ -52,14 +53,67 @@ pub enum Teacher {
         spec: String,
         /// Answers per item: more than 1 makes the vote shares `teacher_probs`.
         samples: u32,
+        /// Requests in flight at a time.
+        concurrency: u32,
         price_in_per_mtok: Option<f64>,
         price_out_per_mtok: Option<f64>,
+        /// JSON of `{model: [input, output]}` in US dollars per million tokens, which adds to
+        /// teacher.py's list prices or replaces them.
+        prices_file: Option<PathBuf>,
     },
     /// Any shell command, run with `sh -c`.
     Cmd(String),
 }
 
+/// No cost ever passes a NaN budget, and a negative price would buy budget back.
+pub(super) fn check_usd(flag: &str, usd: Option<f64>) -> Result<()> {
+    if usd.is_some_and(|usd| !usd.is_finite() || usd < 0.0) {
+        bail!("{flag} must be an amount in US dollars, 0 or more");
+    }
+    Ok(())
+}
+
 impl Teacher {
+    /// Refuse a model spec, given with `flag`, or a price that teacher.py cannot use.
+    pub(super) fn check(&self, flag: &str) -> Result<()> {
+        let Self::Provider {
+            spec,
+            price_in_per_mtok,
+            price_out_per_mtok,
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+        check_usd("--price-in-per-mtok", *price_in_per_mtok)?;
+        check_usd("--price-out-per-mtok", *price_out_per_mtok)?;
+        // Errors never echo the spec: a base URL in it could carry a secret.
+        if !spec
+            .split_once(':')
+            .is_some_and(|(provider, model)| PROVIDERS.contains(&provider) && !model.is_empty())
+        {
+            bail!("{flag} takes <provider>:<model>, with provider one of {PROVIDERS:?}");
+        }
+        if let Some((provider, url, model)) = url_and_model(spec) {
+            check_base_url(url)?;
+            if model.is_empty() {
+                bail!("{flag} takes {provider}:<base-url>|<model>");
+            }
+        }
+        Ok(())
+    }
+
+    /// Start `cmd`, which is this teacher's.
+    pub(super) fn spawn(&self, cmd: &mut Command) -> Result<Child> {
+        cmd.spawn().map_err(|e| match self {
+            Self::Provider { spec, .. } if !spec.starts_with("mock:") => anyhow!(
+                "Cannot run `uv` ({e}). Install it with `curl -LsSf https://astral.sh/uv/install.sh | sh`"
+            ),
+            Self::Provider { .. } => anyhow!("Cannot run `python3` ({e})"),
+            Self::Cmd(_) => anyhow!("Cannot start the teacher ({e})"),
+        })
+    }
+
     /// `metadata.label_source`: `teacher:<provider>:<model>`, or `teacher:cmd:<12 hex>` (the
     /// command's SHA-256, so a key on the command line is never stored). A vLLM or
     /// OpenAI-compatible base URL is recorded the same way, as `teacher:vllm:<12 hex>|<model>`.
@@ -82,17 +136,18 @@ impl Teacher {
             json!({"teacher": self.label_source(), "prompt_sha256": self.prompt_hash(schema)});
         if let Self::Provider { samples, .. } = self {
             header["samples"] = json!(samples);
+            header["prompt"] = json!(teacher_prompt());
         }
         header
     }
 
-    /// What decides the answers besides the items: the schema, plus teacher.py and its sample
+    /// What decides the answers besides the items: the schema, plus teacher.py's prompt and sample
     /// count, or the bytes of every file the command names.
     fn prompt_hash(&self, schema: &Value) -> String {
         let mut bytes = schema.to_string().into_bytes();
         match self {
             Self::Provider { samples, .. } => {
-                bytes.extend_from_slice(TEACHER_PY.as_bytes());
+                bytes.extend_from_slice(teacher_prompt().as_bytes());
                 bytes.extend_from_slice(samples.to_string().as_bytes());
             }
             Self::Cmd(cmd) => {
@@ -104,9 +159,9 @@ impl Teacher {
         sha256_hex(&bytes)
     }
 
-    /// The teacher's process. `require_price`: a budget is enforced, so teacher.py refuses a
-    /// model it cannot price.
-    fn command(&self, require_price: bool) -> Result<Command> {
+    /// The teacher's process. `left` is what the budget still allows: teacher.py never spends
+    /// more, and refuses a model it cannot price.
+    pub(super) fn command(&self, left: Option<f64>) -> Result<Command> {
         match self {
             Self::Cmd(cmd) => {
                 let mut c = Command::new("sh");
@@ -116,8 +171,10 @@ impl Teacher {
             Self::Provider {
                 spec,
                 samples,
+                concurrency,
                 price_in_per_mtok,
                 price_out_per_mtok,
+                prices_file,
             } => {
                 // The mock provider needs no packages, so plain python3 runs it, without uv.
                 let mut c = if spec.starts_with("mock:") {
@@ -131,15 +188,20 @@ impl Teacher {
                     .arg("--teacher")
                     .arg(spec)
                     .arg("--samples")
-                    .arg(samples.to_string());
-                if let Some(p) = price_in_per_mtok {
-                    c.arg("--price-in-per-mtok").arg(p.to_string());
+                    .arg(samples.to_string())
+                    .arg("--concurrency")
+                    .arg(concurrency.to_string());
+                for (flag, usd) in [
+                    ("--price-in-per-mtok", price_in_per_mtok),
+                    ("--price-out-per-mtok", price_out_per_mtok),
+                    ("--max-usd", &left),
+                ] {
+                    if let Some(usd) = usd {
+                        c.arg(flag).arg(usd.to_string());
+                    }
                 }
-                if let Some(p) = price_out_per_mtok {
-                    c.arg("--price-out-per-mtok").arg(p.to_string());
-                }
-                if require_price {
-                    c.arg("--require-price");
+                if let Some(path) = prices_file {
+                    c.arg("--prices-file").arg(path);
                 }
                 Ok(c)
             }
@@ -147,8 +209,17 @@ impl Teacher {
     }
 }
 
+/// The name teacher.py gives its prompts. Its self-test checks that the name still fits them.
+fn teacher_prompt() -> &'static str {
+    TEACHER_PY
+        .split_once("\nPROMPT = \"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .expect("teacher.py names its prompts")
+        .0
+}
+
 /// The provider, base URL, and model of a `vllm:` or `openai-compat:` spec.
-fn url_and_model(spec: &str) -> Option<(&str, &str, &str)> {
+pub(super) fn url_and_model(spec: &str) -> Option<(&str, &str, &str)> {
     let (provider, rest) = spec.split_once(':')?;
     if !matches!(provider, "vllm" | "openai-compat") {
         return None;
@@ -179,7 +250,9 @@ pub struct LabelOptions {
     pub queue: PathBuf,
     pub schema: PathBuf,
     pub teacher: Teacher,
-    /// Stop feeding the teacher once the reported cost of this run passes it.
+    /// The most that this output may cost, over every attempt at it. teacher.py starts no request
+    /// that could pass it. A command is stopped once the cost it reports passes it, and must
+    /// report one.
     pub max_teacher_usd: Option<f64>,
     pub min_teacher_confidence: f64,
     /// Gold val rows: a stratified sample of them audits the teacher before any labelling.
@@ -213,8 +286,8 @@ pub struct LabelSummary {
     /// Rejected rows per reason (a row with two reasons counts under both).
     pub rejected_by_reason: BTreeMap<String, usize>,
     /// What the answers cost over every attempt at this output (a rerun reuses the answers in
-    /// its journals, never buying them twice), plus the val audit unless another output paid
-    /// for it (the cache).
+    /// its journals, never buying them twice), and the most that the lost replies can cost, plus
+    /// the val audit unless another output paid for it (the cache).
     pub cost_usd: f64,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -252,36 +325,8 @@ pub fn run(opts: &LabelOptions) -> Result<LabelSummary> {
     {
         bail!("--min-teacher-confidence and --min-teacher-val-acc must be between 0 and 1");
     }
-    let mut amounts = vec![("--max-teacher-usd", opts.max_teacher_usd)];
-    if let Teacher::Provider {
-        spec,
-        price_in_per_mtok,
-        price_out_per_mtok,
-        ..
-    } = &opts.teacher
-    {
-        amounts.push(("--price-in-per-mtok", *price_in_per_mtok));
-        amounts.push(("--price-out-per-mtok", *price_out_per_mtok));
-        // Errors never echo the spec: a base URL in it could carry a secret.
-        if !spec
-            .split_once(':')
-            .is_some_and(|(provider, model)| PROVIDERS.contains(&provider) && !model.is_empty())
-        {
-            bail!("--teacher takes <provider>:<model>, with provider one of {PROVIDERS:?}");
-        }
-        if let Some((provider, url, model)) = url_and_model(spec) {
-            check_base_url(url)?;
-            if model.is_empty() {
-                bail!("--teacher takes {provider}:<base-url>|<model>");
-            }
-        }
-    }
-    // No cost ever passes a NaN budget, and a negative price would buy budget back.
-    for (flag, usd) in amounts {
-        if usd.is_some_and(|usd| !usd.is_finite() || usd < 0.0) {
-            bail!("{flag} must be an amount in US dollars, 0 or more");
-        }
-    }
+    opts.teacher.check("--teacher")?;
+    check_usd("--max-teacher-usd", opts.max_teacher_usd)?;
     let questions = crate::load_questions_from_file(&opts.schema)?;
     let schema = serde_json::to_value(&questions)?;
     let mut queue = read_queue(&opts.queue, &schema)?;
@@ -581,38 +626,18 @@ fn stratified_sample(val: &[DataItem], n: usize) -> Vec<DataItem> {
     sample
 }
 
-/// Cohen's kappa of (gold, teacher) label pairs.
-fn cohens_kappa(pairs: &[(String, String)]) -> f64 {
-    let n = pairs.len() as f64;
-    let (mut gold, mut said) = (HashMap::new(), HashMap::new());
-    for (g, t) in pairs {
-        *gold.entry(g.as_str()).or_insert(0.0) += 1.0;
-        *said.entry(t.as_str()).or_insert(0.0) += 1.0;
-    }
-    let observed = pairs.iter().filter(|(g, t)| g == t).count() as f64 / n;
-    let chance: f64 = gold
-        .iter()
-        .map(|(k, c)| c / n * said.get(k).copied().unwrap_or(0.0) / n)
-        .sum();
-    // Both raters used one and the same label throughout.
-    if (1.0 - chance).abs() < 1e-12 {
-        return 1.0;
-    }
-    (observed - chance) / (1.0 - chance)
-}
-
 /// What came back from one teacher process.
 #[derive(Default)]
 struct Asked {
     answers: Vec<String>,
     /// Lines written to the teacher's stdin.
     sent: usize,
-    /// lemmata stopped the teacher at the budget.
+    /// The budget ended the run.
     stopped: bool,
     cost_usd: f64,
     input_tokens: u64,
     output_tokens: u64,
-    /// How the teacher failed, if it did (not when lemmata stopped it at the budget).
+    /// How the teacher failed, if it did (not when the budget ended the run).
     failure: Option<String>,
 }
 
@@ -620,8 +645,7 @@ impl Asked {
     /// Count the cost and tokens `answer` reports.
     fn pay(&mut self, answer: &Answer) {
         let number = |k: &str| answer.get(k).and_then(Value::as_f64).unwrap_or(0.0);
-        // A negative cost must not buy budget back.
-        self.cost_usd += number("cost_usd").max(0.0);
+        self.cost_usd += cost_of(answer).unwrap_or(0.0);
         self.input_tokens += number("input_tokens").max(0.0) as u64;
         self.output_tokens += number("output_tokens").max(0.0) as u64;
     }
@@ -639,15 +663,20 @@ struct Journaled {
 }
 
 /// The fields of an answer line: none when it is not a JSON object.
-type Answer = Map<String, Value>;
+pub(super) type Answer = Map<String, Value>;
 
-fn read_answer(line: &str) -> Answer {
+pub(super) fn read_answer(line: &str) -> Answer {
     serde_json::from_str(line).unwrap_or_default()
 }
 
 /// The id an answer names.
-fn answer_id(answer: &Answer) -> Option<String> {
+pub(super) fn answer_id(answer: &Answer) -> Option<String> {
     Some(answer.get("id")?.as_str()?.to_string())
+}
+
+/// The cost that an answer reports. A negative one is none: it must not buy budget back.
+pub(super) fn cost_of(answer: &Answer) -> Option<f64> {
+    answer.get("cost_usd")?.as_f64().filter(|usd| *usd >= 0.0)
 }
 
 /// The gate's reason for an answer that reports an error: `terminal_error` when no try can answer
@@ -663,16 +692,20 @@ fn error_reason(answer: &Answer) -> Option<&'static str> {
     }
 }
 
-/// Whether a journal that starts with the line `found` holds answers under `header`. v0.1.5 noted
-/// no sample count, and hashed the whole of a teacher.py that has changed since. Its prompt has
-/// not (`teacher.py --self-test` checks that), so its answers still stand.
+/// The prompt of v0.1.5 and v0.1.6, whose journals do not name it.
+const UNNAMED_PROMPT: &str = "72f42519ae307b0c";
+
+/// Whether a journal that starts with the line `found` holds answers under `header`. v0.1.5 and
+/// v0.1.6 hashed the whole of teacher.py in it. Its code has changed since, so their answers stand
+/// for as long as the prompt is the one that they sent. v0.1.5 did not note the sample count
+/// either: its answers count as single ones.
 fn same_teacher(found: &str, header: &Value) -> bool {
     let mut found = read_answer(found);
-    if let Some(samples) = header.get("samples")
-        && !found.contains_key("samples")
-    {
-        found.insert("samples".into(), samples.clone());
-        found.insert("prompt_sha256".into(), header["prompt_sha256"].clone());
+    if header["prompt"] == UNNAMED_PROMPT && !found.contains_key("prompt") {
+        found.entry("samples").or_insert(json!(1));
+        for field in ["prompt", "prompt_sha256"] {
+            found.insert(field.into(), header[field].clone());
+        }
     }
     Value::Object(found) == *header
 }
@@ -683,19 +716,34 @@ fn add_spend(summary: &mut LabelSummary, asked: &Asked) {
     summary.output_tokens += asked.output_tokens;
 }
 
+/// An answer journal, locked until this is dropped. Closing the file is not enough: a process that
+/// another thread is just starting can hold a copy of it.
+struct Record(File);
+
+impl Drop for Record {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// teacher.py's exit status when the budget ends the run (`BUDGET_SPENT` there).
+const BUDGET_SPENT: i32 = 3;
+
+const NO_COST: &str = "The --teacher-cmd program printed a line without `cost_usd`, so --max-teacher-usd could never stop it. Let it report what each answer cost (0 if that was free) and print nothing else, or run without --max-teacher-usd";
+
 /// Ask the teacher about the `(id, line)` items that `journal` holds no answer to, and append
 /// each answer to `journal` the moment it arrives, with the SHA-256 of the line it answered, so
 /// whatever stops this run, an answer is paid for once and its cost is never lost. An earlier
 /// answer is reused only for the very line it answered: an item whose line changed is asked again,
 /// though the earlier answer still counts as spent, and with `retry_errors` so is an item whose
 /// earlier answer is an error. A new journal starts with `header`; one with another header holds
-/// answers under another teacher, prompt, or audit sample, and is refused. Returns the reused
-/// answers and the new ones.
+/// answers under another teacher, prompt, or audit sample, and is refused, and so is one that
+/// another run is writing to. Returns the reused answers and the new ones.
 ///
-/// The lines stream from a writer thread. Once the answers' reported cost passes `budget`, stop
-/// feeding, kill the teacher (its whole process group), and keep what arrived. Items the teacher
-/// was already working on can still be paid for, so the budget can be overshot by the items in
-/// flight.
+/// The lines stream from a writer thread. teacher.py keeps to `budget` by itself. A command is
+/// killed (its whole process group) once the answers' reported cost passes `budget`: what arrived
+/// is kept, and the items it was already working on can still be paid for. At Ctrl-C the teacher
+/// is asked to stop, and what it still answers is kept too (`interrupt`).
 fn ask(
     opts: &LabelOptions,
     items: &[(&str, &str)],
@@ -710,43 +758,61 @@ fn ask(
         .collect();
     let mut asked = Asked::default();
     let mut answered = HashSet::new();
-    // A run that died mid-line left no newline: the next answer starts a line of its own.
-    let mut torn = false;
-    match std::fs::read_to_string(journal) {
-        Ok(text) => {
-            torn = !text.ends_with('\n');
-            let mut lines = text.lines();
-            if !same_teacher(lines.next().unwrap_or_default(), header) {
-                bail!(
-                    "{} holds answers already paid for under another teacher, teacher script, schema, or audit sample. Move it away to ask again",
-                    journal.display()
-                );
+    let is_command = matches!(teacher, Teacher::Cmd(_));
+
+    if let Some(dir) = journal.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(journal)
+        .with_context(|| format!("Cannot write {}", journal.display()))?;
+    // Two runs would each pay for the items without an answer.
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => bail!(
+            "Another run is writing its teacher's answers to {}. Wait until it ends, or use another --output",
+            journal.display()
+        ),
+        Err(TryLockError::Error(e)) => eprintln!(
+            "⚠️  Cannot lock {} ({e}). Do not start another run with the same --output",
+            journal.display()
+        ),
+    }
+    let mut record = Record(file);
+    let mut text = String::new();
+    record
+        .0
+        .read_to_string(&mut text)
+        .with_context(|| format!("Cannot read {}", journal.display()))?;
+    let mut lines = text.lines();
+    match lines.next() {
+        None => record.0.write_all(format!("{header}\n").as_bytes())?,
+        Some(found) if !same_teacher(found, header) => bail!(
+            "{} holds answers already paid for under another teacher, sample count, prompt, schema, or audit sample. Move it away to ask again",
+            journal.display()
+        ),
+        // A run that died mid-line left no newline: the next answer starts a line of its own.
+        Some(_) if !text.ends_with('\n') => record.0.write_all(b"\n")?,
+        Some(_) => {}
+    }
+    // A line torn by a crash holds no answer.
+    for earlier in lines.filter_map(|l| serde_json::from_str::<Journaled>(l).ok()) {
+        let answer = read_answer(&earlier.answer);
+        asked.sent += usize::from(earlier.sent_sha256.is_some());
+        asked.pay(&answer);
+        if let Some(id) = answer_id(&answer)
+            && sha
+                .get(id.as_str())
+                .is_some_and(|s| earlier.sent_sha256.as_ref() == Some(s))
+        {
+            if !opts.retry_errors || error_reason(&answer).is_none() {
+                answered.insert(id);
             }
-            // A line torn by a crash holds no answer.
-            for earlier in lines.filter_map(|l| serde_json::from_str::<Journaled>(l).ok()) {
-                let answer = read_answer(&earlier.answer);
-                asked.sent += 1;
-                asked.pay(&answer);
-                if let Some(id) = answer_id(&answer)
-                    && sha
-                        .get(id.as_str())
-                        .is_some_and(|s| earlier.sent_sha256.as_ref() == Some(s))
-                {
-                    if !opts.retry_errors || error_reason(&answer).is_none() {
-                        answered.insert(id);
-                    }
-                    asked.answers.push(earlier.answer);
-                }
-            }
+            asked.answers.push(earlier.answer);
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(dir) = journal.parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(dir)?;
-            }
-            std::fs::write(journal, format!("{header}\n"))
-                .with_context(|| format!("Cannot write {}", journal.display()))?;
-        }
-        Err(e) => return Err(e).with_context(|| format!("Cannot read {}", journal.display())),
     }
     let input: Vec<String> = items
         .iter()
@@ -760,26 +826,14 @@ fn ask(
         asked.stopped = true;
         return Ok(asked);
     }
-    let mut record = OpenOptions::new()
-        .append(true)
-        .open(journal)
-        .with_context(|| format!("Cannot write {}", journal.display()))?;
-    if torn {
-        record.write_all(b"\n")?;
-    }
-    let mut cmd = teacher.command(budget.is_some())?;
+    let mut cmd = teacher.command(budget.map(|b| b - asked.cost_usd))?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let mut child = cmd.spawn().map_err(|e| match teacher {
-        Teacher::Provider { spec, .. } if !spec.starts_with("mock:") => anyhow!(
-            "Cannot run `uv` ({e}). Install it with `curl -LsSf https://astral.sh/uv/install.sh | sh`"
-        ),
-        Teacher::Provider { .. } => anyhow!("Cannot run `python3` ({e})"),
-        Teacher::Cmd(_) => anyhow!("Cannot start the teacher ({e})"),
-    })?;
+    let mut child = teacher.spawn(&mut cmd)?;
+    let watch = interrupt::watch(child.id());
 
     let stop = Arc::new(AtomicBool::new(false));
     let sent = Arc::new(AtomicUsize::new(0));
@@ -789,7 +843,10 @@ fn ask(
         // Dropping stdin at the end closes the pipe, which ends the teacher's input.
         std::thread::spawn(move || {
             for line in input {
-                if stop.load(Ordering::Relaxed) || stdin.write_all(line.as_bytes()).is_err() {
+                if stop.load(Ordering::Relaxed)
+                    || interrupt::seen()
+                    || stdin.write_all(line.as_bytes()).is_err()
+                {
                     break;
                 }
                 sent.fetch_add(1, Ordering::Relaxed);
@@ -812,28 +869,130 @@ fn ask(
                 .filter(|r| *r == "terminal_error")
                 .map(str::to_string),
         };
-        if let Err(e) = record.write_all(format!("{}\n", json!(entry)).as_bytes()) {
+        if let Err(e) = record.0.write_all(format!("{}\n", json!(entry)).as_bytes()) {
             kill(&mut child);
             let _ = child.wait();
             return Err(e)
                 .with_context(|| format!("Cannot record an answer in {}", journal.display()));
         }
         asked.pay(&answer);
-        asked.answers.push(entry.answer);
-        if budget.is_some_and(|b| asked.cost_usd > b) {
-            asked.stopped = true;
-            stop.store(true, Ordering::Relaxed);
-            kill(&mut child);
-            break;
+        // teacher.py reports the cost of an item that got no answer, and of a request that got no reply,
+        // under a null id.
+        if !answer.get("id").is_some_and(Value::is_null)
+            || answer.contains_key("ground_truth")
+            || error_reason(&answer).is_some()
+        {
+            asked.answers.push(entry.answer);
         }
+        match budget {
+            Some(_) if is_command && cost_of(&answer).is_none() => {
+                asked.failure = Some(NO_COST.into());
+            }
+            Some(budget) if is_command && asked.cost_usd > budget => asked.stopped = true,
+            _ => continue,
+        }
+        stop.store(true, Ordering::Relaxed);
+        kill(&mut child);
+        break;
     }
     let status = child.wait()?;
+    drop(watch);
     let _ = writer.join();
     asked.sent += sent.load(Ordering::Relaxed);
-    if !asked.stopped && !status.success() {
+    if interrupt::seen() {
+        asked.failure = Some("Stopped by a signal: the same command goes on from here".into());
+    } else if !is_command && status.code() == Some(BUDGET_SPENT) {
+        asked.stopped = true;
+    } else if !asked.stopped && asked.failure.is_none() && !status.success() {
         asked.failure = Some(format!("The teacher exited with {status}"));
     }
     Ok(asked)
+}
+
+/// Ctrl-C, SIGTERM, and a hangup while a teacher works. It leads its own process group, so it only
+/// gets the signals passed on here. They ask it to stop, and lemmata lives to record what it still
+/// answers: teacher.py finishes the items in flight, since they are paid for. A second Ctrl-C kills
+/// it.
+#[cfg(unix)]
+mod interrupt {
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+
+    static GROUP: AtomicI32 = AtomicI32::new(0);
+    static SIGNALS: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn on_signal(signal: libc::c_int) {
+        let first = SIGNALS.fetch_add(1, Ordering::Relaxed) == 0;
+        let group = GROUP.load(Ordering::Relaxed);
+        let say = b"\nStopping: the teacher finishes the items it has begun. Press Ctrl-C again to kill it.\n";
+        // SAFETY: open, dup2, write, and kill are async-signal-safe.
+        unsafe {
+            if signal == libc::SIGHUP {
+                // The terminal is gone, and a message to it would be a panic.
+                let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
+                if null >= 0 {
+                    libc::dup2(null, 1);
+                    libc::dup2(null, 2);
+                }
+            }
+            if first {
+                libc::write(2, say.as_ptr().cast(), say.len());
+            }
+            if group > 0 {
+                let pass_on = match signal {
+                    libc::SIGINT if first => libc::SIGINT,
+                    libc::SIGINT => libc::SIGKILL,
+                    // A closed terminal can send several of these, so they never kill.
+                    _ => libc::SIGTERM,
+                };
+                libc::kill(-group, pass_on);
+            }
+        }
+    }
+
+    /// The dispositions to put back.
+    pub struct Watch([(libc::c_int, libc::sighandler_t); 3]);
+
+    pub fn watch(teacher: u32) -> Watch {
+        SIGNALS.store(0, Ordering::Relaxed);
+        GROUP.store(teacher as i32, Ordering::Relaxed);
+        let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        Watch([libc::SIGINT, libc::SIGTERM, libc::SIGHUP].map(|signal| {
+            // SAFETY: the handler only calls async-signal-safe functions.
+            unsafe {
+                let old = libc::signal(signal, handler);
+                // What nohup or a script had lemmata ignore stays ignored.
+                if old == libc::SIG_IGN {
+                    libc::signal(signal, old);
+                }
+                (signal, old)
+            }
+        }))
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            GROUP.store(0, Ordering::Relaxed);
+            for (signal, old) in self.0 {
+                // SAFETY: puts back what `watch` found.
+                unsafe {
+                    libc::signal(signal, old);
+                }
+            }
+        }
+    }
+
+    pub fn seen() -> bool {
+        SIGNALS.load(Ordering::Relaxed) > 0
+    }
+}
+
+#[cfg(not(unix))]
+mod interrupt {
+    pub fn watch(_teacher: u32) {}
+
+    pub fn seen() -> bool {
+        false
+    }
 }
 
 fn kill(child: &mut Child) {
@@ -880,15 +1039,17 @@ struct Gated {
 /// The audit gate. An answer is accepted when its id is a queue item answered once, and every
 /// question has a valid label, valid probabilities and confidence (when given), and enough
 /// confidence. An error counts until a later answer to the item (`retry_errors`) replaces it. A
-/// queue item without an answer is rejected as `over_budget` when lemmata stopped the teacher, and
-/// as `no_response` otherwise.
+/// queue item without an answer is rejected as `over_budget` when the budget ended the run, and as
+/// `no_response` otherwise.
 fn gate(
     asked: &Asked,
     queue_ids: &[&str],
     questions: &BTreeMap<String, Question>,
     min_confidence: f64,
 ) -> Gated {
-    let known: HashSet<&str> = queue_ids.iter().copied().collect();
+    let place: HashMap<&str, usize> = (queue_ids.iter().enumerate())
+        .map(|(n, id)| (*id, n))
+        .collect();
     let last: HashMap<String, usize> = (asked.answers.iter().enumerate())
         .filter_map(|(n, line)| Some((answer_id(&read_answer(line))?, n)))
         .collect();
@@ -906,7 +1067,7 @@ fn gate(
         let verdict = match (&parsed, &id) {
             (None, _) => Err(vec!["malformed_json".to_string()]),
             (Some(_), None) => Err(vec!["unknown_id".to_string()]),
-            (Some(_), Some(id)) if !known.contains(id.as_str()) => {
+            (Some(_), Some(id)) if !place.contains_key(id.as_str()) => {
                 Err(vec!["unknown_id".to_string()])
             }
             (Some(_), Some(id)) if !answered.insert(id.clone()) => {
@@ -935,6 +1096,11 @@ fn gate(
             .rejected
             .push(json!({"id": id, "reasons": [unanswered]}));
     }
+    // The answers come in any order.
+    gated.rejected.sort_by_key(|row| {
+        let place = row["id"].as_str().and_then(|id| place.get(id));
+        place.copied().unwrap_or(usize::MAX)
+    });
     gated
 }
 
@@ -1186,27 +1352,39 @@ mod tests {
     }
 
     #[test]
-    fn a_v015_journal_header_stands_for_its_own_teacher_and_audit_sample() {
-        let teacher = Teacher::Provider {
-            spec: "mock:first".into(),
-            samples: 3,
-            price_in_per_mtok: None,
-            price_out_per_mtok: None,
+    fn an_old_journal_header_stands_for_its_own_teacher_samples_and_audit_sample() {
+        let header = |samples: u32| {
+            let teacher = Teacher::Provider {
+                spec: "mock:first".into(),
+                samples,
+                concurrency: 1,
+                price_in_per_mtok: None,
+                price_out_per_mtok: None,
+                prices_file: None,
+            };
+            let mut header = teacher.journal_header(&json!({}));
+            header["sample_sha256"] = json!("a");
+            header
         };
-        let mut header = teacher.journal_header(&json!({}));
-        header["sample_sha256"] = json!("a");
-        let same = |found: &Value| same_teacher(&found.to_string(), &header);
+        let same = |found: &Value, samples: u32| same_teacher(&found.to_string(), &header(samples));
+        // v0.1.5 noted no sample count: its answers count as single ones, and never as votes.
         let v015 = |teacher: &str, sample: &str| json!({"teacher": teacher, "prompt_sha256": "old", "sample_sha256": sample});
-        assert!(same(&header) && same(&v015("teacher:mock:first", "a")));
-        assert!(!same(&v015("teacher:mock:first", "b")));
-        assert!(!same(&v015("teacher:mock:last", "a")));
-        // A header that notes its sample count must match in full.
-        for (field, other) in [("samples", json!(1)), ("prompt_sha256", json!("old"))] {
-            let mut found = header.clone();
-            found[field] = other;
-            assert!(!same(&found), "{field}");
+        assert!(same(&v015("teacher:mock:first", "a"), 1));
+        assert!(!same(&v015("teacher:mock:first", "a"), 5));
+        assert!(!same(&v015("teacher:mock:first", "b"), 1));
+        assert!(!same(&v015("teacher:mock:last", "a"), 1));
+        // v0.1.6 did.
+        let mut v016 = v015("teacher:mock:first", "a");
+        v016["samples"] = json!(5);
+        assert!(same(&v016, 5) && !same(&v016, 1));
+        // A header that names its prompt must match in full.
+        assert!(same(&header(5), 5) && !same(&header(5), 1));
+        for field in ["prompt", "prompt_sha256"] {
+            let mut found = header(5);
+            found[field] = json!("old");
+            assert!(!same(&found, 5), "{field}");
         }
-        assert!(!same_teacher("", &header) && !same_teacher("[1]", &header));
+        assert!(!same_teacher("", &header(1)) && !same_teacher("[1]", &header(1)));
     }
 
     #[test]

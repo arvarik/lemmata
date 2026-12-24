@@ -827,6 +827,8 @@ fn the_download_command_needs_no_hf_cli_and_reports_new_weights() {
     version.store(2, Ordering::SeqCst);
     let (ok, _, err) = run(&[]);
     assert!(ok && err.contains("lemmata calibrate"), "{err}");
+    let fitted = "Temperatures, probes, OOD profiles, defer policies, and ensembles";
+    assert!(err.contains(fitted), "{err}");
 
     // lemmata cannot load shards, so they are refused before they are fetched.
     version.store(3, Ordering::SeqCst);

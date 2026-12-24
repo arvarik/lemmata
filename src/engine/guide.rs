@@ -72,8 +72,12 @@ pub fn build_workflow_recipes() -> Vec<WorkflowRecipe> {
                     "lemmata eval --model deberta-v3 --config runs/calibration.json --file data/customer_support.jsonl --schema schema/questions.json",
                 ),
                 (
-                    "Generate Split Conformal prediction sets at 95% coverage (alpha=0.05)",
-                    "lemmata conformal --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --alpha 0.05",
+                    "Find how large the label sets must be to hold the right label for 95% of new items (alpha 0.05)",
+                    "lemmata conformal fit --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --alpha 0.05 --output runs/conformal.json",
+                ),
+                (
+                    "Show the label set of each new item. One label can run, several need a person",
+                    "lemmata conformal predict --profile runs/conformal.json --file data/customer_support.jsonl",
                 ),
                 (
                     "Write a web page with charts of the calibration (ECE and Brier score)",

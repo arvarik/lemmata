@@ -866,8 +866,8 @@ fn a_cascade_keeps_system_1s_accuracy_and_its_own() {
     };
     assert_eq!(
         ids(&[]),
-        ["defer", "measured", "defer"],
-        "best measured accuracy first"
+        ["measured", "defer", "defer"],
+        "models first, then the policies with a System 2, each best first"
     );
     // On the front, both cascades stand at the accuracy their cost buys.
     assert_eq!(

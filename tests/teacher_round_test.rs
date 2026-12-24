@@ -2,6 +2,7 @@
 //! `english` weights with a mock teacher command. They skip without the weights or `python3`;
 //! the Tier 2 test also needs `LEMMATA_TRAIN_SMOKE=1` (it runs `uv run train.py`).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -599,6 +600,24 @@ fn a_mock_teacher_flywheel_promotes_resumes_and_rejects_a_poisoned_round() {
 }
 
 #[test]
+fn a_budget_too_small_for_an_answer_ends_the_flywheel_before_any_training() {
+    if !ready() {
+        return;
+    }
+    let dir = fixture("small_budget");
+    let args = "teacher round --unlabeled pool.jsonl --split-dir splits --schema schema.json \
+                -c english --teacher mock:first,cost=0.1 --max-teacher-usd 0.05 \
+                --max-queries-per-round 4 --out flywheel";
+    let out = ok(&lemmata(&dir, &args.split_whitespace().collect::<Vec<_>>()));
+    assert!(out.contains("budget is spent"), "{out}");
+    let round_1 = dir.join("flywheel/round_1");
+    let summary = read_json(&round_1.join("labeled.summary.json"));
+    assert_eq!(summary["cost_usd"], 0.0, "{summary}");
+    assert_eq!(summary["rejected_by_reason"], json!({"over_budget": 4}));
+    assert!(!round_1.join("tier1").exists());
+}
+
+#[test]
 fn tier_2_distills_the_teacher_rows_and_never_trains_on_test() {
     if std::env::var_os("LEMMATA_TRAIN_SMOKE").is_none() || !ready() {
         eprintln!("skipping: set LEMMATA_TRAIN_SMOKE=1 with the english weights installed");
@@ -758,6 +777,73 @@ fn a_failed_labelling_attempt_is_reused_and_counted_against_the_budget() {
         "{r1}"
     );
     assert_eq!(r1["teacher_rows"], 10, "{r1}");
+}
+
+/// Rows that the budget cut off were never asked, and a later round left them out all the same.
+#[test]
+fn a_later_round_takes_the_rows_without_an_answer_and_the_errors_only_on_request() {
+    if !ready() {
+        return;
+    }
+    let dir = fixture("retry_errors");
+    // The first three answers are errors, until `fixed` exists.
+    std::fs::write(
+        dir.join("errors.py"),
+        r#"import json, os, sys
+for n, line in enumerate(sys.stdin):
+    out = {"id": json.loads(line)["id"], "cost_usd": 0.01}
+    if n < 3 and not os.path.exists("fixed"):
+        out[["error", "terminal_error"][n % 2]] = "no answer"
+    else:
+        out["ground_truth"] = {"topic": out["id"].rsplit("_", 1)[1]}
+    print(json.dumps(out), flush=True)
+"#,
+    )
+    .unwrap();
+    // Every pool row fits in the queue of a round: 24.
+    let run = |rounds: &str, usd: &str, more: &[&str]| -> String {
+        let args = format!(
+            "teacher round --unlabeled pool.jsonl --split-dir splits --schema schema.json \
+             -c english --max-teacher-usd {usd} --rounds {rounds} --out flywheel --teacher-cmd"
+        );
+        let args: Vec<&str> = args
+            .split_whitespace()
+            .chain(["python3 errors.py"])
+            .collect();
+        ok(&lemmata(&dir, &[&args, more].concat()))
+    };
+    let ids = |k: u32, file: &str| -> BTreeSet<String> {
+        read_jsonl(&dir.join(format!("flywheel/round_{k}/{file}")))
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let rejected = |reasons: &[&str]| -> BTreeSet<String> {
+        read_jsonl(&dir.join("flywheel/round_1/labeled.rejected.jsonl"))
+            .iter()
+            .filter(|r| reasons.contains(&r["reasons"][0].as_str().unwrap()))
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    // The budget ends the first round after 21 answers.
+    run("1", "0.205", &[]);
+    std::fs::write(dir.join("fixed"), "").unwrap();
+    let (cut_off, errors) = (
+        rejected(&["over_budget"]),
+        rejected(&["teacher_error", "terminal_error"]),
+    );
+    assert_eq!(
+        (ids(1, "queue.jsonl").len(), cut_off.len(), errors.len()),
+        (24, 3, 3)
+    );
+    run("2", "1", &[]);
+    assert_eq!(ids(2, "queue.jsonl"), cut_off);
+    assert_eq!(ids(2, "labeled.jsonl"), cut_off);
+    assert!(run("3", "1", &[]).contains("no pool row is left"));
+    // Its queue is empty, so a rerun selects again.
+    run("3", "1", &["--retry-errors"]);
+    assert_eq!(ids(3, "queue.jsonl"), errors);
+    assert_eq!(ids(3, "teacher_rows.jsonl").len(), 24);
 }
 
 #[test]

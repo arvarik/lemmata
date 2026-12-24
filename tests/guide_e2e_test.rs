@@ -12,6 +12,7 @@ fn shell(dir: &Path, line: &str) -> Output {
         .current_dir(dir)
         .env("PATH", format!("{}:{path}", bin.display()))
         .env("LEMMATA_BACKEND", "mock")
+        .env("LEMMATA_MODELS_DIR", dir.join("models"))
         .env("LEMMATA_ATTEST_KEY", "guide-test-key")
         .output()
         .unwrap()
@@ -28,7 +29,18 @@ fn stdout(dir: &Path, line: &str) -> String {
 fn every_recipe_command_runs_on_the_sample_files() {
     let dir = std::env::temp_dir().join(format!("lemmata_guide_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    // `schema optimize` counts with the tokenizer of its model. In this one, each word is a token.
+    std::fs::create_dir_all(dir.join("models/laya")).unwrap();
+    let tokenizer = serde_json::json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+        "normalizer": null, "pre_tokenizer": {"type": "Whitespace"}, "post_processor": null,
+        "decoder": null, "model": {"type": "WordLevel", "vocab": {"?": 0}, "unk_token": "?"},
+    });
+    std::fs::write(
+        dir.join("models/laya/tokenizer.json"),
+        tokenizer.to_string(),
+    )
+    .unwrap();
 
     stdout(&dir, "lemmata guide --samples .");
     let printed = stdout(&dir, "lemmata guide");

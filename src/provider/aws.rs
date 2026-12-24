@@ -31,7 +31,7 @@ use super::{
     sizing,
 };
 use crate::engine::dataset::{file_sha256_hex, sha256_hex};
-use crate::engine::metrics::format_utc_secs;
+use crate::engine::metrics::{format_utc_secs, unix_days};
 use crate::ui::clean;
 
 pub use init::{InitOptions, InitReport, trust_policy, worker_policy};
@@ -549,12 +549,8 @@ fn parse_time(text: &str) -> Option<u64> {
         }
         None => 0,
     };
-    // Days since the epoch, the inverse of `format_utc_secs`.
-    let y = if m <= 2 { y - 1 } else { y };
-    let yoe = y.rem_euclid(400);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let days = y.div_euclid(400) * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
-    u64::try_from(days * 86_400 + hour * 3600 + min * 60 + sec - offset).ok()
+    let at = unix_days(y, m, d) * 86_400 + hour * 3600 + min * 60 + sec - offset;
+    u64::try_from(at).ok()
 }
 
 /// 16 hexadecimal digits that no other call returns. They are not a secret.
@@ -1615,24 +1611,23 @@ impl AwsProvider {
         }
     }
 
-    /// A process that dies before AWS answers its launch leaves no `remote_job.json`, but the
-    /// reservation names the job.
-    fn refuse_a_second_launch(&self, jobs: &[RemoteJobSpec]) -> Result<()> {
+    /// Jobs of open launches that have the name of one of `jobs`, but reported their end. The others
+    /// may still run: a process that dies before AWS answers its launch leaves no `remote_job.json`,
+    /// but the reservation names the job.
+    fn ended_jobs(&self, jobs: &[RemoteJobSpec]) -> Result<Vec<String>> {
+        let mut ended = Vec::new();
         for r in self.ledger.reservations()?.iter().filter(|r| r.is_open()) {
             for (name, job_id) in r.names.iter().zip(&r.job_ids) {
-                if !jobs.iter().any(|j| j.name == *name) {
-                    continue;
-                }
-                let status = self.worker_status(job_id)?;
-                if !status.is_some_and(|s| s.state.is_final()) {
-                    bail!(
-                        "{name} is not launched, because its earlier job {job_id} may still run in {}. `lemmata provider aws ls` shows what runs in the account. To start over, stop that job with `lemmata provider aws kill {job_id}`.",
-                        r.region
-                    );
+                if jobs.iter().any(|j| j.name == *name)
+                    && self
+                        .worker_status(job_id)?
+                        .is_some_and(|s| s.state.is_final())
+                {
+                    ended.push(job_id.clone());
                 }
             }
         }
-        Ok(())
+        Ok(ended)
     }
 
     /// When the last of `job_ids` ended, if every one of them reported its end.
@@ -2016,10 +2011,10 @@ impl AwsProvider {
             _ if works && now > h.off_at() + GRACE_SECS => {
                 (JobState::Interrupted, Some("time_limit".to_string()))
             }
-            _ if works => (
-                status.as_ref().map_or(JobState::Starting, |s| s.state),
-                None,
-            ),
+            _ if works => match &status {
+                Some(s) => (s.state, non_empty(&s.reason)),
+                None => (JobState::Starting, None),
+            },
             _ => self.why_gone(h, instance)?,
         };
         // `kill` ends a job just as Spot does, and a worker cannot tell them apart. While it installs
@@ -2150,7 +2145,7 @@ impl ComputeProvider for AwsProvider {
             }
         }
         self.reconcile()?;
-        self.refuse_a_second_launch(jobs)?;
+        let ended = self.ended_jobs(jobs)?;
         let can_go_on = |j: &RemoteJobSpec| j.hardware.kind != ModelKind::Decision;
         let site = Site {
             opts,
@@ -2183,7 +2178,10 @@ impl ComputeProvider for AwsProvider {
                 ttl_mins * 60,
             );
             worst.names = l.jobs.iter().map(|&i| jobs[i].name.clone()).collect();
-            if let Err(e) = self.ledger.reserve(worst, opts.budget_usd) {
+            if let Err(e) = self
+                .ledger
+                .reserve_jobs(worst, opts.budget_usd, Some(&ended))
+            {
                 for l in &launches[..n] {
                     self.ledger.release(&l.id)?;
                 }

@@ -6,12 +6,15 @@ use std::io::Write;
 
 use lemmata::cli::OutputFormat;
 use lemmata::datasource::DataItem;
-use lemmata::engine::{AttestationEngine, DecisionCache, LayaClassifier, compute_schema_hash};
+use lemmata::engine::{
+    AttestationEngine, ConformalProfile, DecisionCache, LayaClassifier, compute_schema_hash,
+};
+use lemmata::ui::clean;
 use lemmata::{create_inline_question, load_questions_from_file, resolve_data_source_filtered};
 
 use super::{
     apply_calibrated_config, chunk_strategy_arg, ensure_parent_dir, keep_data_dir, keep_inputs,
-    load_probe, model_name, open_output_writer, scoring_model,
+    model_name, open_output_writer, scoring_model, use_probe,
 };
 
 /// Append one signed receipt per decision to `path`, continuing the hash chain of the receipts
@@ -75,6 +78,7 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
         ("--config", args.config.as_deref()),
         ("--probe", args.probe.as_deref()),
         ("--ensemble", args.ensemble.as_deref()),
+        ("--conformal", args.conformal.as_deref()),
     ];
     keep_inputs(&outputs, &inputs)?;
     let inline_text = args.text.as_deref().or(args.positional_text.as_deref());
@@ -114,10 +118,10 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
     config.multi_label_threshold = args.multi_label_threshold;
     config.escalate_threshold = args.escalate_threshold;
     config.hypothesis_template = args.hypothesis_template.clone();
+    use_probe(&mut config, args.probe.as_deref())?;
     if let Some(s) = chunk_strategy {
         config.chunk_strategy = s;
     }
-    config.probe = load_probe(args.probe.as_deref())?;
     if (args.temperature - 1.0).abs() > 1e-6 {
         config.temperature = args.temperature;
         if args.config.is_none() {
@@ -133,6 +137,14 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
         )?;
     }
     let classifier = LayaClassifier::new(config);
+    let conformal = match &args.conformal {
+        Some(path) => {
+            let profile = ConformalProfile::load(path)?;
+            profile.ensure_fits(classifier.config(), &questions)?;
+            Some(profile)
+        }
+        None => None,
+    };
 
     let mut cache = if args.cache {
         Some(DecisionCache::open(&classifier)?)
@@ -205,6 +217,9 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
         );
     }
 
+    // The labels in the set of each answer, by item and question.
+    let sets = conformal.map(|profile| profile.sets(&raw_results));
+
     let indexed_results: Vec<(usize, (String, lemmata::model::DecisionResult))> =
         if args.escalate_only {
             raw_results
@@ -219,53 +234,66 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
         } else {
             raw_results.into_iter().enumerate().collect()
         };
-    let results: Vec<(String, lemmata::model::DecisionResult)> = indexed_results
-        .iter()
-        .map(|(_, pair)| pair.clone())
-        .collect();
+    let as_json = || -> Result<Vec<(&String, serde_json::Value)>> {
+        let rows = indexed_results.iter().map(|(i, (id, res))| {
+            let mut res = serde_json::to_value(res)?;
+            for (qid, set) in sets.iter().flat_map(|sets| &sets[*i]) {
+                res["answers"][qid]["prediction_set"] = serde_json::json!(set);
+            }
+            Ok((id, res))
+        });
+        rows.collect()
+    };
+    let set_of = |i: usize, qid: &str, sep: &str| {
+        let set = sets.as_ref()?[i].get(qid).map(|set| set.join(sep));
+        Some(set.unwrap_or_default())
+    };
 
     let mut out_writer = open_output_writer(args.output.as_deref())?;
 
     match args.format {
-        OutputFormat::Json => writeln!(out_writer, "{}", serde_json::to_string(&results)?)?,
+        OutputFormat::Json => writeln!(out_writer, "{}", serde_json::to_string(&as_json()?)?)?,
         OutputFormat::Pretty => {
-            writeln!(out_writer, "{}", serde_json::to_string_pretty(&results)?)?
+            writeln!(out_writer, "{}", serde_json::to_string_pretty(&as_json()?)?)?
         }
         OutputFormat::Jsonl => {
-            for (id, res) in &results {
-                let row = serde_json::json!({ "id": id, "answers": res.answers, "latency_ms": res.latency_ms });
+            for (id, res) in as_json()? {
+                let row = serde_json::json!({ "id": id, "answers": res["answers"], "latency_ms": res["latency_ms"] });
                 writeln!(out_writer, "{}", serde_json::to_string(&row)?)?;
             }
         }
         OutputFormat::Csv => {
             let mut wtr = csv::Writer::from_writer(out_writer);
-            wtr.write_record([
+            let header = [
                 "item_id",
                 "question_id",
                 "prediction",
                 "confidence",
                 "act_probability",
                 "latency_ms",
-            ])?;
-            for (id, res) in &results {
+            ];
+            let set = sets.is_some().then_some("prediction_set");
+            wtr.write_record(header.into_iter().chain(set))?;
+            for (i, (id, res)) in &indexed_results {
                 for (qid, ans) in &res.answers {
-                    wtr.write_record([
-                        id.as_str(),
-                        qid.as_str(),
-                        &format_answer_value(ans, "; "),
-                        &format!("{:.4}", ans.confidence),
-                        &ans.act_probability
+                    let row = [
+                        id.clone(),
+                        qid.clone(),
+                        format_answer_value(ans, "; "),
+                        format!("{:.4}", ans.confidence),
+                        ans.act_probability
                             .map(|p| format!("{:.4}", p))
                             .unwrap_or_default(),
-                        &format!("{:.2}", res.latency_ms),
-                    ])?;
+                        format!("{:.2}", res.latency_ms),
+                    ];
+                    wtr.write_record(row.into_iter().chain(set_of(*i, qid, "; ")))?;
                 }
             }
             wtr.flush()?;
         }
         OutputFormat::Compact => {
-            for (id, res) in &results {
-                write!(out_writer, "{id} => ")?;
+            for (i, (id, res)) in &indexed_results {
+                write!(out_writer, "{} => ", clean(id))?;
                 for (qid, ans) in &res.answers {
                     if let Some(labels) = &ans.selected_labels {
                         write!(
@@ -281,13 +309,16 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
                     } else if let Some(n) = ans.noul {
                         write!(out_writer, "{qid}:{n:.4} ")?;
                     }
+                    if let Some(set) = set_of(*i, qid, ", ") {
+                        write!(out_writer, "{{{set}}} ")?;
+                    }
                 }
                 writeln!(out_writer, "[{:.1}ms]", res.latency_ms)?;
             }
         }
         OutputFormat::Table => {
             let mut table = Table::new();
-            table.set_header(vec![
+            let header = [
                 Cell::new("Item ID").fg(Color::Cyan),
                 Cell::new("Input Snippet").fg(Color::White),
                 Cell::new("Question").fg(Color::Blue),
@@ -295,12 +326,14 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
                 Cell::new("Confidence").fg(Color::Yellow),
                 Cell::new("Escalate?").fg(Color::DarkGrey),
                 Cell::new("Latency").fg(Color::DarkGrey),
-            ]);
+            ];
+            let set = sets.is_some().then(|| Cell::new("Prediction Set"));
+            table.set_header(header.into_iter().chain(set));
 
             for (orig_idx, (id, res)) in &indexed_results {
                 let snippet = items
                     .get(*orig_idx)
-                    .map(|it| it.preview_text(40))
+                    .map(|it| clean(&it.preview_text(40)))
                     .unwrap_or_default();
                 for (qid, ans) in &res.answers {
                     let pred_str = match ans.noul {
@@ -312,22 +345,24 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
                     } else {
                         "no"
                     };
-                    table.add_row(vec![
-                        Cell::new(id),
+                    let row = [
+                        Cell::new(clean(id)),
                         Cell::new(&snippet),
                         Cell::new(qid),
                         Cell::new(pred_str),
                         Cell::new(format!("{:.1}%", ans.confidence * 100.0)),
                         Cell::new(esc_str),
                         Cell::new(format!("{:.1}ms", res.latency_ms)),
-                    ]);
+                    ];
+                    let set = set_of(*orig_idx, qid, ", ").map(Cell::new);
+                    table.add_row(row.into_iter().chain(set));
                 }
             }
 
             writeln!(
                 out_writer,
                 "\n{table}\n\nClassified {} items across {} questions using {} checkpoint.\n",
-                results.len(),
+                indexed_results.len(),
                 questions.len(),
                 model_name(classifier.config())
             )?;

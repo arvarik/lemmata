@@ -28,6 +28,7 @@ pub use report::{
 };
 
 pub(crate) use render::{Section, number};
+pub(crate) use report::wilson;
 
 pub use super::metrics::P_FLOOR;
 

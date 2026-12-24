@@ -8,11 +8,12 @@ use lemmata::datasource::trajectory::prepare_file_items;
 use lemmata::datasource::{DataSource, FileSource};
 use lemmata::engine::ledger::{LedgerRecord, Rates, record_run};
 use lemmata::engine::{CascadeConfig, CascadeRouter, LayaClassifier, model_provenance_id};
+use lemmata::ui::clean;
 use lemmata::{load_questions_from_file, resolve_data_source};
 
 use super::{
-    keep_inputs, load_probe, load_questions_or_inline, log_status, model_name, scored_on,
-    scoring_model, write_json_file,
+    guard_fit, keep_inputs, load_questions_or_inline, log_status, model_name, scored_on,
+    scoring_model, use_probe, write_json_file,
 };
 
 fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
@@ -36,8 +37,15 @@ fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
         &args.val_data,
         FileSource::new(&args.val_data).read_items_for(&questions)?,
     )?;
+    guard_fit(
+        &specs,
+        &args.val_data,
+        &items,
+        "the policy would keep items that it gets wrong",
+        args.allow_leakage,
+    )?;
     let mut config = config;
-    config.probe = load_probe(args.probe.as_deref())?;
+    use_probe(&mut config, args.probe.as_deref())?;
     let classifier = LayaClassifier::new(config);
     log_status(
         args.json,
@@ -190,7 +198,7 @@ pub fn handle_defer(args: DeferArgs) -> Result<()> {
             }
 
             let mut config = config;
-            config.probe = load_probe(run_args.probe.as_deref())?;
+            use_probe(&mut config, run_args.probe.as_deref())?;
             let classifier = LayaClassifier::new(config);
             let router = CascadeRouter::new(CascadeConfig {
                 risk_threshold,
@@ -230,7 +238,7 @@ pub fn handle_defer(args: DeferArgs) -> Result<()> {
                         for dec in &decisions {
                             println!(
                                 "{} => {} (risk={:.3}, cost=${:.4})",
-                                dec.item_id,
+                                clean(&dec.item_id),
                                 dec.tier.badge(),
                                 dec.risk,
                                 dec.cost_usd
@@ -247,7 +255,7 @@ pub fn handle_defer(args: DeferArgs) -> Result<()> {
                         ]);
                         for dec in &decisions {
                             table.add_row(vec![
-                                Cell::new(&dec.item_id),
+                                Cell::new(clean(&dec.item_id)),
                                 Cell::new(dec.tier.badge()),
                                 Cell::new(format!("{:.4}", dec.risk)),
                                 Cell::new(format!("${:.4}", dec.cost_usd)),

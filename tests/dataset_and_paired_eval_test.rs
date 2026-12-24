@@ -252,6 +252,7 @@ fn import_csv_bom_mapping_score_offset_multilabel_and_metadata_isolation() {
         clean_email: true,
         drop_empty: true,
         strict: true,
+        ..ImportConfig::default()
     };
 
     let (items, report) =
@@ -285,7 +286,8 @@ fn import_csv_bom_mapping_score_offset_multilabel_and_metadata_isolation() {
     std::fs::write(
         &json_path,
         serde_json::to_string(&serde_json::json!([
-            {"id": 1, "text": "Cafe\u{0301} billing refund", "label": 0},
+            // The accent of the `s` is one that a table of common pairs did not have.
+            {"id": 1, "text": "Cafe\u{0301} s\u{0327}a billing refund", "label": 0},
             {"id": 2, "text": "Server crash", "label": 1}
         ]))
         .unwrap(),
@@ -308,7 +310,7 @@ fn import_csv_bom_mapping_score_offset_multilabel_and_metadata_isolation() {
     )
     .unwrap();
     assert_eq!(ml_items[0].id, "1");
-    assert_eq!(ml_items[0].state_text(), "Café billing refund");
+    assert_eq!(ml_items[0].state_text(), "Café şa billing refund");
     assert_eq!(
         ml_items[0].ground_truth.as_ref().unwrap().get("dept"),
         Some(&serde_json::json!("billing"))
@@ -491,7 +493,7 @@ fn split_groups_templates_near_duplicates_and_enforces_rare_class_train_floor() 
         seed: 42,
         group_col: Some("customer_id".into()),
         dedup_sim: 0.80,
-        dedup_action: DedupAction::Group,
+        ..SplitConfig::default()
     };
     let manifest1 =
         DatasetSplitter::split_to_dir(&split_cfg, &src_file, &schema, &split_dir).unwrap();
@@ -527,18 +529,24 @@ fn split_groups_templates_near_duplicates_and_enforces_rare_class_train_floor() 
     assert_eq!(sec_sup["test"], 1);
 
     // Verify 3-way `--no-cal` split omits `cal`
-    let no_cal_out = DatasetSplitter::split_items(
-        &SplitConfig {
-            ratios: SplitRatios::three_way_no_cal(),
-            ..split_cfg
-        },
-        &items,
-        &schema,
-        None,
-    )
-    .unwrap();
+    let no_cal = SplitConfig {
+        ratios: SplitRatios::three_way_no_cal(),
+        ..split_cfg
+    };
+    let no_cal_out = DatasetSplitter::split_items(&no_cal, &items, &schema, None).unwrap();
     assert!(!no_cal_out.splits.contains_key("cal"));
     assert_eq!(no_cal_out.splits.len(), 3);
+
+    // The `cal.jsonl` of an earlier split can hold rows of the new train. It must not stay there.
+    let train = std::fs::read(split_dir.join("train.jsonl")).unwrap();
+    let refused = DatasetSplitter::split_to_dir(&no_cal, &src_file, &schema, &split_dir);
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("cal.jsonl is already there"), "{refused}");
+    assert_eq!(std::fs::read(split_dir.join("train.jsonl")).unwrap(), train);
+    let three = tmp.path.join("splits_3way");
+    for _ in 0..2 {
+        DatasetSplitter::split_to_dir(&no_cal, &src_file, &schema, &three).unwrap();
+    }
 
     // Verify `DatasetVerifier` reports ZERO cross-split leakage on `split_dir`!
     let verify_rep =
@@ -550,6 +558,133 @@ fn split_groups_templates_near_duplicates_and_enforces_rare_class_train_floor() 
             .any(|f| f.stage == "cross_split_leakage"),
         "expected 0 cross-split leakage findings, got {:?}",
         verify_rep.findings
+    );
+}
+
+/// A group with rows on both sides of a cut goes whole to the split of its latest row, so that
+/// train never holds a row from after its cut.
+#[test]
+fn a_split_by_time_trains_on_the_earliest_rows_and_verify_checks_the_cuts() {
+    let tmp = TempTestDir::new("time_split");
+    let path = |name: &str| tmp.path.join(name).display().to_string();
+    let lemmata = |args: &[&str]| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_lemmata"));
+        command.args(args).output().unwrap()
+    };
+    let ask = serde_json::json!({"vip": Question::new_noul("Is this a VIP?")});
+    std::fs::write(path("schema.json"), ask.to_string()).unwrap();
+
+    // One row a day, the latest first. The times have every form that the flag reads.
+    let time = |day: i64| match day % 4 {
+        0 => serde_json::json!(format!("2026-01-{day:02}T00:00:00Z")),
+        1 => serde_json::json!(format!("2026-01-{:02} 01:00:00+03:00", day + 1)),
+        2 => serde_json::json!(1_767_225_600 + (day - 1) * 86_400),
+        _ => serde_json::json!(((1_767_225_600 + (day - 1) * 86_400) * 1000).to_string()),
+    };
+    let row = |day: i64, at: serde_json::Value| {
+        let word = char::from(b'a' + day as u8);
+        // The rows of day 3 and day 19 are of one customer.
+        let customer = if day == 3 { 19 } else { day };
+        serde_json::json!({
+            "id": format!("r{day}"), "text": format!("ticket {word}"), "gt_vip": day % 2 == 0,
+            "metadata": {"created_at": at, "customer": customer},
+        })
+    };
+    let days = |seventh: serde_json::Value| {
+        let at = |day| if day == 7 { seventh.clone() } else { time(day) };
+        let rows = (1..=20)
+            .rev()
+            .map(|day| row(day, at(day)).to_string() + "\n");
+        rows.collect::<String>()
+    };
+    let (data, schema, out) = (path("all.jsonl"), path("schema.json"), path("splits"));
+    let split = [
+        "dataset",
+        "split",
+        "-f",
+        &data,
+        "-s",
+        &schema,
+        "-o",
+        &out,
+        "--ratios",
+        "0.5,0.2,0.1,0.2",
+        "--group-col",
+        "customer",
+        "--time-col",
+        "created_at",
+    ];
+
+    // Nothing says on which side of a cut such a row belongs.
+    for (value, why) in [
+        ("soon", "1 of 20 rows"),
+        ("2026-01-07", "without an offset"),
+    ] {
+        std::fs::write(&data, days(value.into())).unwrap();
+        let refused = lemmata(&split);
+        let err = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{err}");
+        assert!(
+            err.contains(why) && err.contains(&format!("'r7' has \"{value}\"")),
+            "{err}"
+        );
+    }
+
+    std::fs::write(&data, days(time(7))).unwrap();
+    let done = lemmata(&split);
+    let err = String::from_utf8_lossy(&done.stderr);
+    assert!(done.status.success(), "{err}");
+    assert!(
+        err.contains("1 group(s)") && err.contains("test 1"),
+        "{err}"
+    );
+    let read = |name: &str| std::fs::read_to_string(tmp.path.join("splits").join(name)).unwrap();
+    for (name, want) in [
+        ("train", vec![1, 2, 4, 5, 6, 7, 8, 9, 10, 11]),
+        ("val", vec![12, 13, 14, 15]),
+        ("cal", vec![16, 17]),
+        ("test", vec![3, 18, 19, 20]),
+    ] {
+        let day = |line: &str| {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            row["id"].as_str().unwrap()[1..].parse::<i32>().unwrap()
+        };
+        let mut got: Vec<i32> = read(&format!("{name}.jsonl")).lines().map(day).collect();
+        got.sort_unstable();
+        assert_eq!(got, want, "{name}");
+    }
+    let manifest: serde_json::Value = serde_json::from_str(&read("dataset_manifest.json")).unwrap();
+    let starts = serde_json::json!({"val": time(12), "cal": time(16), "test": time(18)});
+    assert_eq!(manifest["time_cuts"]["starts"], starts);
+
+    let wrong_rows = || {
+        let verify = lemmata(&[
+            "dataset",
+            "verify",
+            "--split-dir",
+            &out,
+            "-s",
+            &schema,
+            "--json",
+        ]);
+        let report: serde_json::Value = serde_json::from_slice(&verify.stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap().clone();
+        let cuts = findings
+            .into_iter()
+            .find(|f| f["code"] == "TIME_CUT_CROSSED");
+        cuts.map(|f| f["sample_ids"].clone())
+    };
+    assert_eq!(wrong_rows(), None);
+    // Two rows change places: one is now too late for train, and one too early for test.
+    let (train, test) = (read("train.jsonl"), read("test.jsonl"));
+    let line = |file: &str, id: &str| file.lines().find(|l| l.contains(id)).unwrap().to_string();
+    let (early, late) = (line(&train, "\"r5\""), line(&test, "\"r20\""));
+    let at = |name: &str| tmp.path.join("splits").join(name);
+    std::fs::write(at("train.jsonl"), train.replace(&early, &late)).unwrap();
+    std::fs::write(at("test.jsonl"), test.replace(&late, &early)).unwrap();
+    assert_eq!(
+        wrong_rows(),
+        Some(serde_json::json!(["train:r20", "test:r5"]))
     );
 }
 
@@ -1562,29 +1697,10 @@ fn regression_paired_eval_custom_temperature_and_layer4_base_header() {
         .is_err()
     );
 
-    // Case B: Layer 4 `remote_base_header_sha256` mismatch -> error
-    write_tm("completed", &"0".repeat(64), &cal_sha);
-    let l4_err = lemmata::engine::verify_experiment_provenance_with_base_dir(
-        &items,
-        None,
-        &schema,
-        Some("convaiinnovations/laya"),
-        None,
-        Some(&art_dir),
-        Some(&base_dir),
-        false,
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(
-        l4_err.contains("Base checkpoint header mismatch"),
-        "{l4_err}"
-    );
-
-    // Case C: Tampered `calibration_sha256` -> error
-    write_tm("completed", &real_base_hdr, &"f".repeat(64));
-    assert!(
-        lemmata::engine::verify_experiment_provenance_with_base_dir(
+    // Case B: Layer 4 `remote_base_header_sha256` mismatch -> error, also for one that is not ASCII
+    for other in ["0".repeat(64), "€".repeat(40)] {
+        write_tm("completed", &other, &cal_sha);
+        let l4_err = lemmata::engine::verify_experiment_provenance_with_base_dir(
             &items,
             None,
             &schema,
@@ -1594,8 +1710,31 @@ fn regression_paired_eval_custom_temperature_and_layer4_base_header() {
             Some(&base_dir),
             false,
         )
-        .is_err()
-    );
+        .unwrap_err()
+        .to_string();
+        assert!(
+            l4_err.contains("Base checkpoint header mismatch"),
+            "{l4_err}"
+        );
+    }
+
+    // Case C: Tampered `calibration_sha256` -> error
+    for other in ["f".repeat(64), "€".repeat(40)] {
+        write_tm("completed", &real_base_hdr, &other);
+        assert!(
+            lemmata::engine::verify_experiment_provenance_with_base_dir(
+                &items,
+                None,
+                &schema,
+                Some("convaiinnovations/laya"),
+                None,
+                Some(&art_dir),
+                Some(&base_dir),
+                false,
+            )
+            .is_err()
+        );
+    }
 
     // Case D: Deleted `adapter_model.safetensors` -> error (never silently skipped!)
     write_tm("completed", &real_base_hdr, &cal_sha);
@@ -1669,6 +1808,7 @@ fn a_label_named_none_is_kept_when_the_schema_has_that_option() {
         clean_email: false,
         drop_empty: true,
         strict: false,
+        ..ImportConfig::default()
     };
     let schema = cfg.schema.clone().unwrap();
     let (items, _) = DatasetImporter::import(&cfg, &ImportSource::File(src.clone()), None).unwrap();

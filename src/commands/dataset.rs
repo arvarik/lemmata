@@ -11,7 +11,7 @@ use lemmata::engine::{
 };
 use lemmata::load_questions_from_file;
 
-use super::{chunk_strategy_arg, parse_checkpoint};
+use super::{chunk_strategy_arg, parse_checkpoint, resolve_model_spec};
 
 fn parse_csv_list(opt: &Option<String>) -> Vec<String> {
     opt.as_deref()
@@ -73,6 +73,9 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
                 score_offset: imp.score_offset,
                 multi_label_sep: imp.multi_label_sep,
                 normalize_nfc: imp.normalize_nfc,
+                normalize_nfkc: imp.normalize_nfkc,
+                strip_invisible: imp.strip_invisible,
+                strip_html: imp.strip_html,
                 clean_email: imp.clean_email,
                 drop_empty: imp.drop_empty,
                 strict: imp.strict,
@@ -110,8 +113,10 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
                 ratios,
                 seed: sp.seed,
                 group_col: sp.group_col,
+                time_col: sp.time_col,
                 dedup_sim: sp.dedup_sim,
                 dedup_action,
+                strict: sp.strict,
             };
             let manifest = DatasetSplitter::split_to_dir(&cfg, &sp.file, &questions, &sp.out_dir)?;
             if sp.json {
@@ -156,6 +161,45 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
                     report.fail_count,
                     report.warn_count
                 );
+            }
+            Ok(())
+        }
+        DatasetCommands::Doctor(d) => {
+            use lemmata::engine::doctor;
+            let opts = doctor::DoctorOptions {
+                file: d.file,
+                id_col: d.id_col,
+                text_col: d.text_col,
+                state_cols: parse_csv_list(&d.state_cols),
+                meta_cols: parse_csv_list(&d.meta_cols),
+                label_map: parse_key_val_pairs(&d.label_map)?,
+                fix: d.fix,
+                out: d.out,
+                report_dir: d.report_dir,
+                allow_test_read_only: d.allow_test_read_only,
+                resolve_conflicts: d.resolve_conflicts,
+                time_col: d.time_col,
+                drop_leaky_cols: d.drop_leaky_cols,
+                interactive: d.interactive,
+                model: d
+                    .checkpoint
+                    .map(|c| resolve_model_spec(&c, None))
+                    .transpose()?,
+                chunk_strategy: chunk_strategy_arg(&d.chunk_strategy)?,
+                find_label_errors: d.find_label_errors,
+                folds: d.folds,
+                group_col: d.group_col,
+                dedup_sim: d.dedup_sim,
+                seed: d.seed,
+                drop_label_errors: d.drop_label_errors,
+                embedding_cache: d.embedding_cache,
+                compare_to: d.compare_to,
+            };
+            let report = doctor::run(&opts, &load_questions_from_file(&d.schema)?)?;
+            if d.json {
+                println!("{}", doctor::format_json(&report)?);
+            } else {
+                print!("{}", doctor::format_table(&report));
             }
             Ok(())
         }

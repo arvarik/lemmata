@@ -25,7 +25,7 @@ use super::chunking::{window_evidence, window_weights};
 use super::{Checkpoint, ChunkStrategy, Evidence, Question, QuestionType, pool_window_logits};
 
 /// Upstream `build_sequence` keeps at most this many tokens per option text.
-const MAX_OPTION_TOKENS: usize = 48;
+pub(crate) const MAX_OPTION_TOKENS: usize = 48;
 /// Both NLI fine-tunes were trained at 512 tokens (`model_max_length` in tokenizer_config.json).
 /// `--max-len` or a fine-tuned length goes past it.
 const DEFAULT_NLI_MAX_LEN: usize = 512;

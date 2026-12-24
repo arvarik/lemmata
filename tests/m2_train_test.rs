@@ -1,4 +1,5 @@
-//! The self-tests of `train.py` for long runs: live events, checkpoints, small GPUs, and devices.
+//! The self-tests of `train.py` for long runs: live events, checkpoints, small GPUs, devices, and
+//! bases that bring Python code.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -33,6 +34,11 @@ fn self_test(flag: &str, ok: &str) {
 #[test]
 fn a_run_survives_a_kill_a_small_gpu_and_nan() {
     self_test("--self-test-recovery", "Recovery self-test OK");
+}
+
+#[test]
+fn no_python_code_from_the_folder_of_a_base_runs() {
+    self_test("--self-test-foreign-code", "Foreign-code self-test OK");
 }
 
 #[test]
@@ -192,5 +198,42 @@ fn every_run_with_the_same_train_py_starts_the_same_copy() {
     std::fs::remove_dir_all(dir.join("cache")).unwrap();
     std::fs::write(dir.join("cache"), "").unwrap();
     assert_eq!(start("a", "--cpu"), Path::new("a/bundle/train.py"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `gpu setup` prepares the environment of the runs that come later, so it starts the same copy.
+/// This `uv` only writes down its arguments. Under the name `nvidia-smi` it reports a GPU.
+#[cfg(unix)]
+#[test]
+fn gpu_setup_and_a_later_run_start_the_same_copy() {
+    use std::os::unix::fs::symlink;
+    let uv = "echo \"$*\" >> \"$0.args\"\necho 0, NVIDIA L4, 23034, 570.133.20, 8.9\n";
+    let dir = workspace("setup", uv);
+    symlink("uv", dir.join("bin/nvidia-smi")).unwrap();
+    symlink(env!("CARGO_BIN_EXE_lemmata"), dir.join("bin/lemmata")).unwrap();
+    let commands = format!(
+        "lemmata gpu setup --nvme-dir {}
+         . ./.env.lemmata
+         lemmata finetune run -c eurobert --train train.jsonl --val val.jsonl \\
+           --schema schema.json --out run",
+        dir.display()
+    );
+    let path = std::env::var("PATH").unwrap();
+    let said = Command::new("sh")
+        .current_dir(&dir)
+        .env("PATH", format!("{}:{path}", dir.join("bin").display()))
+        .env("LEMMATA_MODELS_DIR", dir.join("models"))
+        .args(["-c", &commands])
+        .output()
+        .unwrap();
+    let args = std::fs::read_to_string(dir.join("bin/uv.args")).unwrap();
+    let started: Vec<&str> = args
+        .split_whitespace()
+        .filter(|a| a.ends_with("/train.py"))
+        .collect();
+    assert!(
+        started.len() == 2 && started[0] == started[1],
+        "{args}\n{said:?}"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -3,6 +3,7 @@
 //! refits the probes (Tier 1) and/or distills a fine-tune (Tier 2), and promotes a candidate only
 //! when val accuracy and NLL do not get worse. `test.jsonl` only keeps its rows out of the queue.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
@@ -95,8 +96,8 @@ impl Round {
 
     /// Go on from the champion of the round before when this round's is worse: a rerun with
     /// another `--tier` can have promoted a new one there.
-    fn rebase(&mut self, prev: &Round) {
-        let (holds, reason) = val_gate(&prev.val, &self.val, 0.0, 0.0, "system");
+    fn rebase(&mut self, prev: &Round, drop: f64, rise: f64) {
+        let (holds, reason) = val_gate(&prev.val, &self.val, drop, rise, "system");
         if holds {
             return;
         }
@@ -239,6 +240,44 @@ impl Flywheel<'_> {
         write_json(&dir.join("round.json"), r)
     }
 
+    /// The queue rows of the rounds before `k` that are not queued again, as a file in `round_<k>/`
+    /// (none when there is no such row). A row that the budget left without an answer is not among
+    /// them, and with `--retry-errors` neither is one whose answer was an error.
+    fn answered_before(&self, k: u32) -> Result<Vec<PathBuf>> {
+        let mut again = vec!["over_budget"];
+        if self.a.retry_errors {
+            again.extend(["teacher_error", "terminal_error", "no_response"]);
+        }
+        let mut answered = String::new();
+        for dir in (1..k).map(|j| self.dir(j)) {
+            let row = |line: &str| serde_json::from_str::<serde_json::Value>(line);
+            let mut open = HashSet::new();
+            let rejected = std::fs::read_to_string(dir.join("labeled.rejected.jsonl"))?;
+            for line in rejected.lines() {
+                let row = row(line)?;
+                if row["reasons"][0]
+                    .as_str()
+                    .is_some_and(|r| again.contains(&r))
+                {
+                    open.insert(row["id"].to_string());
+                }
+            }
+            for line in std::fs::read_to_string(dir.join("queue.jsonl"))?.lines() {
+                if !open.contains(&row(line)?["id"].to_string()) {
+                    answered.push_str(line);
+                    answered.push('\n');
+                }
+            }
+        }
+        if answered.is_empty() {
+            return Ok(Vec::new());
+        }
+        std::fs::create_dir_all(self.dir(k))?;
+        let path = self.dir(k).join("answered_before.jsonl");
+        std::fs::write(&path, answered)?;
+        Ok(vec![path])
+    }
+
     /// Round `k` after `done`: `None` when it stopped before selecting anything.
     fn round(
         &self,
@@ -249,6 +288,7 @@ impl Flywheel<'_> {
     ) -> Result<ControlFlow<PathBuf, Option<Round>>> {
         let a = self.a;
         let dir = self.dir(k);
+        let (drop, rise) = (a.max_val_acc_drop, a.max_val_nll_rise);
         let prev = done.last().context("round 0 comes first")?;
         let mut r = match self.load(k)? {
             Some(r) if r.done(a.tier) => {
@@ -260,7 +300,7 @@ impl Flywheel<'_> {
                     println!("🔁 Round {k} never ran this --tier: it goes on with the rows it has");
                     r.complete = false;
                 }
-                r.rebase(prev);
+                r.rebase(prev, drop, rise);
                 r
             }
             None => {
@@ -271,29 +311,50 @@ impl Flywheel<'_> {
                     println!("⏹  The teacher budget is spent: ${spent:.4} of ${max}");
                     return Ok(ControlFlow::Continue(None));
                 }
-                // 1. Select, leaving out the rows queued in earlier rounds. The queue of an
-                // earlier attempt at this round is kept, so label reuses its answers item for item.
+                // 1. Select, leaving out the rows answered in earlier rounds. The queue of an
+                // earlier attempt at this round is kept, so label reuses its answers item for item. An
+                // empty one is not: other flags can fill it.
                 let queue = dir.join("queue.jsonl");
-                let selected = match std::fs::read_to_string(queue.with_extension("summary.json")) {
-                    Ok(text) => serde_json::from_str::<SelectSummary>(&text)?,
-                    Err(_) => select::run(&SelectOptions {
+                // An OOD profile only scores the model that it was fitted with, and a conformal
+                // profile the model with its probes.
+                let (start, now) = (&done[0].system, &prev.system);
+                let ood = (a.ood.clone()).filter(|_| now.model == start.model);
+                if a.ood.is_some() && ood.is_none() {
+                    println!(
+                        "⚠️  Round {k} selects without --ood: the profile fits the starting model, and tier 2 has replaced it"
+                    );
+                }
+                let conformal = (a.conformal.clone())
+                    .filter(|_| (&now.model, &now.probe) == (&start.model, &start.probe));
+                if a.conformal.is_some() && conformal.is_none() {
+                    println!(
+                        "⚠️  Round {k} selects without --conformal: the profile fits the starting system, and an earlier round has replaced it"
+                    );
+                }
+                let earlier = std::fs::read_to_string(queue.with_extension("summary.json")).ok();
+                let earlier = earlier.map(|text| serde_json::from_str::<SelectSummary>(&text));
+                let selected = match earlier.transpose()?.filter(|s| s.queued > 0) {
+                    Some(selected) => selected,
+                    None => select::run(&SelectOptions {
                         unlabeled: a.unlabeled.clone(),
                         split_dir: a.split_dir.clone(),
                         schema: a.schema.clone(),
                         model: ModelSpec::resolve(&prev.system.model, None)?,
                         probe: prev.system.probe.clone(),
                         policy: prev.system.policy.clone(),
-                        conformal: None,
-                        ensemble: None,
-                        ood: None,
+                        conformal,
+                        ensemble: a.ensemble.clone(),
+                        ood,
+                        only_flagged: a.only_flagged,
                         max_queries: a.max_queries_per_round,
                         near_dup_threshold: NEAR_DUP_THRESHOLD,
-                        exclude: (1..k).map(|j| self.dir(j).join("queue.jsonl")).collect(),
+                        exclude: self.answered_before(k)?,
                         output: queue.clone(),
                     })?,
                 };
                 if selected.queued == 0 {
-                    println!("⏹  Round {k}: no pool row is left to queue");
+                    let flagged = if a.only_flagged { "flagged " } else { "" };
+                    println!("⏹  Round {k}: no {flagged}pool row is left to queue");
                     return Ok(ControlFlow::Continue(None));
                 }
                 // 2. Label. The val audit runs once: later rounds read its cached result. Label
@@ -310,8 +371,9 @@ impl Flywheel<'_> {
                     min_teacher_val_acc: a.min_teacher_val_acc,
                     round: k,
                     output: dir.join("labeled.jsonl"),
-                    audit_cache_dir: a.out.join("audit"),
-                    retry_errors: false,
+                    audit_cache_dir: (a.audit_cache_dir.clone())
+                        .unwrap_or_else(|| a.out.join("audit")),
+                    retry_errors: a.retry_errors,
                 })?;
                 record_run(
                     &a.ledger,
@@ -321,6 +383,13 @@ impl Flywheel<'_> {
                     "🧑‍🏫 Round {k}: {} of {} queued rows labelled, ${:.4}",
                     labelled.accepted, selected.queued, labelled.cost_usd
                 );
+                // The teacher stops before the budget, not past it: what is left can be too little
+                // for one more answer, and then there is nothing new to train on.
+                if labelled.accepted == 0 && labelled.rejected_by_reason.contains_key("over_budget")
+                {
+                    println!("⏹  The teacher budget is spent: what is left buys no answer");
+                    return Ok(ControlFlow::Continue(None));
+                }
                 // 3. Merge: gold rows, then every teacher row so far whose state no gold row has.
                 let gold_filter = TrainedInputsFilter::from_items(gold);
                 let mut teacher = Vec::new();
@@ -392,8 +461,8 @@ impl Flywheel<'_> {
                 // Step 6 fits the policy of whichever system wins.
                 target_accuracy: None,
                 confidence: DEFER_CONFIDENCE,
-                max_val_acc_drop: 0.0,
-                max_val_nll_rise: 0.0,
+                max_val_acc_drop: drop,
+                max_val_nll_rise: rise,
                 out: out.clone(),
             })?;
             record_run(
@@ -442,7 +511,7 @@ impl Flywheel<'_> {
             let model = format!("{}+{}", ft.prepare.checkpoint, artifacts.display());
             let clf = classifier(&ModelSpec::resolve(&model, None)?, None, None);
             let (candidate, _) = val_metrics(&clf, &self.val, &self.questions)?;
-            let (promoted, reason) = val_gate(&r.val, &candidate, 0.0, 0.0, "system");
+            let (promoted, reason) = val_gate(&r.val, &candidate, drop, rise, "system");
             println!("🎓 Round {k}, tier 2: {reason}");
             r.training = LedgerRecord::from_finetune("", &model, &artifacts, &self.rates)?.training;
             if promoted {
@@ -820,7 +889,10 @@ mod tests {
         // A rerun with --tier 2 promoted a fine-tune in the round before.
         let prev = record("m+tier2", 0.9, Some(true), Some(true));
         let mut worse = record("m", 0.8, Some(true), None);
-        worse.rebase(&prev);
+        // It is within these limits of the champion before, as --max-val-acc-drop can allow.
+        worse.rebase(&prev, 0.11, 0.11);
+        assert_eq!(worse.system.model, "m");
+        worse.rebase(&prev, 0.0, 0.0);
         assert_eq!(
             (worse.system.model.as_str(), worse.val.accuracy),
             ("m+tier2", 0.9)
@@ -833,7 +905,7 @@ mod tests {
         );
         for accuracy in [0.9, 0.95] {
             let mut holds = record("m", accuracy, Some(true), None);
-            holds.rebase(&prev);
+            holds.rebase(&prev, 0.0, 0.0);
             assert_eq!(holds.system.model, "m");
             assert!(holds.tier1.unwrap().promoted);
         }

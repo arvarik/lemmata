@@ -20,10 +20,9 @@ use crate::engine::calibrate::{
 };
 use crate::engine::cascade::{CascadeConfig, CascadeRouter};
 use crate::engine::classifier::{ClassifierConfig, LayaClassifier};
-use crate::engine::metrics::{
-    calculate_ece, parse_noul_ground_truth, resolve_ground_truth_for_question, winning_probability,
-};
-use crate::model::{ChunkStrategy, DecisionAnswer, ModelSpec, Question, QuestionType};
+use crate::engine::eval::{EvalOptions, Metrics, Predictions};
+use crate::engine::metrics::resolve_ground_truth_for_question;
+use crate::model::{ChunkStrategy, ModelSpec, Question};
 
 /// The promoted bundle in `--out`.
 pub const BUNDLE_FILE: &str = "probe_bundle.json";
@@ -61,7 +60,9 @@ pub struct ValMetrics {
     pub accuracy: f64,
     pub macro_f1: f64,
     pub nll: f64,
-    pub ece: f64,
+    /// `None` without an answer to a yes/no question or a choice of one label.
+    #[serde(default)]
+    pub ece: Option<f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub questions: BTreeMap<String, ValMetrics>,
 }
@@ -80,9 +81,6 @@ pub struct RefreshReport {
     pub embedded_cached: usize,
     pub seconds: f64,
 }
-
-/// Answers round probabilities to 1e-4, so a 0 means less than this.
-const P_FLOOR: f64 = 5e-5;
 
 /// Fit a candidate bundle on the gold train rows and the teacher rows, fit each probe's
 /// temperature on cal (and the deferral policy, with `target_accuracy`), and compare candidate
@@ -281,10 +279,11 @@ pub fn classifier(
     strategy: Option<ChunkStrategy>,
 ) -> LayaClassifier {
     let mut cfg = ClassifierConfig::with_model_spec(spec);
-    if let Some(s) = bundle.map(|b| b.strategy).or(strategy) {
-        cfg.chunk_strategy = s;
+    match (bundle, strategy) {
+        (Some(bundle), _) => cfg.use_probes(Arc::new(bundle.clone())),
+        (None, Some(strategy)) => cfg.chunk_strategy = strategy,
+        (None, None) => {}
     }
-    cfg.probe = bundle.map(|b| Arc::new(b.clone()));
     LayaClassifier::new(cfg)
 }
 
@@ -360,45 +359,6 @@ fn fit_temperatures(
     Ok(())
 }
 
-/// One answer judged against its label as `lemmata test` judges it: (true label, predicted
-/// label, correct, probability of the true label).
-fn judge(ans: &DecisionAnswer, truth: &serde_json::Value) -> Option<(String, String, bool, f64)> {
-    let prob = |key: &str| {
-        ans.probabilities
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(key))
-            .map_or(0.0, |(_, &p)| p)
-    };
-    match ans.qtype {
-        QuestionType::Choice => {
-            let t = truth.as_str()?;
-            let predicted = ans.choice.as_deref().unwrap_or_default();
-            let correct = predicted.eq_ignore_ascii_case(t);
-            Some((t.to_lowercase(), predicted.to_lowercase(), correct, prob(t)))
-        }
-        QuestionType::Noul => {
-            let t = parse_noul_ground_truth(truth)?;
-            let p = ans.noul.unwrap_or(0.5);
-            let p_true = if t { p } else { 1.0 - p };
-            Some((
-                t.to_string(),
-                (p >= 0.5).to_string(),
-                (p >= 0.5) == t,
-                p_true,
-            ))
-        }
-        QuestionType::Score => {
-            let y = truth
-                .as_f64()
-                .or_else(|| truth.as_str()?.trim().parse().ok())?;
-            let s = ans.score.unwrap_or(0.0);
-            let level = format!("{}", y.round() as i64);
-            let predicted = format!("{}", s.round() as i64);
-            Some((level.clone(), predicted, (s - y).abs() < 0.5, prob(&level)))
-        }
-    }
-}
-
 /// `clf`'s metrics on the labelled answers of `items`, and its latency on each item in ms.
 pub fn val_metrics(
     clf: &LayaClassifier,
@@ -406,58 +366,30 @@ pub fn val_metrics(
     questions: &BTreeMap<String, Question>,
 ) -> Result<(ValMetrics, Vec<f64>)> {
     let results = clf.classify_batch(items, questions)?;
-    // Per question: (true, predicted) labels, correct, NLL, and top probability per answer.
-    type Judged = (Vec<(String, String)>, Vec<bool>, Vec<f64>, Vec<f64>);
-    let mut judged: BTreeMap<&str, Judged> = BTreeMap::new();
-    for (item, (_, res)) in items.iter().zip(&results) {
-        for (qid, q) in questions {
-            let Some(truth) = resolve_ground_truth_for_question(
-                item.ground_truth.as_ref(),
-                qid,
-                q,
-                questions.len(),
-            ) else {
-                continue;
-            };
-            let Some(ans) = res.answers.get(qid) else {
-                continue;
-            };
-            let Some((t, p, correct, p_true)) = judge(ans, truth) else {
-                continue;
-            };
-            let j = judged.entry(qid).or_default();
-            j.0.push((t, p));
-            j.1.push(correct);
-            j.2.push(-p_true.max(P_FLOOR).ln());
-            j.3.push(winning_probability(ans));
-        }
-    }
-    if judged.is_empty() {
-        bail!("The val rows have no labels for the schema's questions.");
-    }
-    let metrics = |pairs: &[(String, String)], correct: &[bool], nll: &[f64], conf: &[f64]| {
-        let n = correct.len().max(1) as f64;
-        let labels = crate::engine::stats::label_stats(pairs);
-        ValMetrics {
-            accuracy: correct.iter().filter(|&&c| c).count() as f64 / n,
-            macro_f1: crate::engine::stats::f1_averages(&labels).0.unwrap_or(0.0),
-            nll: nll.iter().sum::<f64>() / n,
-            ece: calculate_ece(conf, correct, 10),
-            questions: BTreeMap::new(),
-        }
+    let options = EvalOptions {
+        bootstrap_samples: 0,
+        ..EvalOptions::default()
     };
-    let mut all: Judged = Default::default();
-    let mut per_question = BTreeMap::new();
-    for (qid, (pairs, correct, nll, conf)) in judged {
-        per_question.insert(qid.to_string(), metrics(&pairs, &correct, &nll, &conf));
-        all.1.extend(correct);
-        all.2.extend(nll);
-        all.3.extend(conf);
+    let predictions = Predictions::from_results(clf, items, questions, &results, None)?;
+    let report = predictions.report(&options)?;
+    if let Some(warning) = report.label_warning() {
+        eprintln!("⚠️  {warning}");
     }
-    let mut overall = metrics(&[], &all.1, &all.2, &all.3);
-    overall.macro_f1 =
-        per_question.values().map(|m| m.macro_f1).sum::<f64>() / per_question.len() as f64;
-    overall.questions = per_question;
+    let metrics = |m: &Metrics| {
+        Some(ValMetrics {
+            accuracy: m.accuracy?,
+            macro_f1: m.macro_f1?,
+            nll: m.nll?,
+            ece: m.ece,
+            questions: BTreeMap::new(),
+        })
+    };
+    let mut overall = metrics(&report.overall)
+        .context("The val rows have no labels for the schema's questions.")?;
+    let questions = report.questions.iter();
+    overall.questions = questions
+        .filter_map(|(qid, q)| Some((qid.clone(), metrics(&q.metrics)?)))
+        .collect();
     Ok((overall, results.iter().map(|(_, r)| r.latency_ms).collect()))
 }
 

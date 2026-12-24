@@ -1,6 +1,7 @@
 //! `lemmata teacher select` and `lemmata teacher label`, run through the binary with the mock
 //! backend. The label tests use small Python teachers and skip without `python3`.
 
+use lemmata::teacher::label::{LabelOptions, LabelSummary, Teacher, run};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -223,6 +224,28 @@ fn select_ranks_dedups_and_excludes_held_out_rows() {
     );
     ok(&out);
     assert_eq!(ids(&read_jsonl(&dir.join("runs/top1.jsonl"))), ["dup_a"]);
+
+    // --only-flagged queues no confident row, and --exclude no row of an earlier queue.
+    let out = lemmata(
+        &dir,
+        &[
+            "teacher",
+            "select",
+            "--unlabeled",
+            "pool.jsonl",
+            "--split-dir",
+            "splits",
+            "--schema",
+            "schema.json",
+            "--only-flagged",
+            "--exclude",
+            "runs/top1.jsonl",
+            "--output",
+            "runs/next.jsonl",
+        ],
+    );
+    ok(&out);
+    assert_eq!(ids(&read_jsonl(&dir.join("runs/next.jsonl"))), ["dup_b"]);
 }
 
 /// `lemmata ood fit` on 20 gold rows with `checkpoint`, into `dir/ood.json`.
@@ -401,6 +424,15 @@ fn label_fixture(tag: &str, queue: &[(&str, &str)]) -> PathBuf {
         .collect();
     write_jsonl(&dir.join("queue.jsonl"), &lines);
     dir
+}
+
+/// `label_fixture` with a queue of `n` items, `q0` and on.
+fn label_fixture_of(tag: &str, n: usize) -> PathBuf {
+    let texts: Vec<(String, String)> = (0..n)
+        .map(|i| (format!("q{i}"), format!("ticket number {i}")))
+        .collect();
+    let queue: Vec<(&str, &str)> = texts.iter().map(|(id, text)| (&**id, &**text)).collect();
+    label_fixture(tag, &queue)
 }
 
 fn by_id(rows: &[Value]) -> std::collections::BTreeMap<String, Value> {
@@ -603,14 +635,7 @@ fn label_stops_feeding_the_teacher_at_the_budget() {
     if !has_python() {
         return;
     }
-    let queue: Vec<(String, String)> = (0..10)
-        .map(|i| (format!("q{i}"), format!("ticket number {i}")))
-        .collect();
-    let queue: Vec<(&str, &str)> = queue
-        .iter()
-        .map(|(a, b)| (a.as_str(), b.as_str()))
-        .collect();
-    let dir = label_fixture("label_budget", &queue);
+    let dir = label_fixture_of("label_budget", 10);
     std::fs::write(
         dir.join("dollar_teacher.py"),
         r#"import json, sys
@@ -652,6 +677,30 @@ for line in sys.stdin:
     assert_eq!(ids(&rejected), ["q3", "q4", "q5", "q6", "q7", "q8", "q9"]);
 }
 
+/// `lemmata teacher label` on `dir`'s queue, with a `uv` that runs teacher.py under plain python3
+/// (no package is installed, nothing is fetched), and the modules of `dir/bin` for its SDKs.
+#[cfg(unix)]
+fn label_with_stand_ins(dir: &Path, teacher: &str, extra: &[&str]) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("uv"), "#!/bin/sh\nshift\nexec python3 \"$@\"\n").unwrap();
+    std::fs::set_permissions(bin.join("uv"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_lemmata"));
+    cmd.current_dir(dir)
+        .env("LEMMATA_BACKEND", "mock")
+        .env("LEMMATA_CACHE_DIR", dir.join("cache"))
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .env("PYTHONPATH", &bin)
+        .env_remove("OPENAI_API_KEY")
+        .args(["teacher", "label", "--queue", "queue.jsonl"])
+        .args(["--schema", "schema.json", "--output", "labeled.jsonl"])
+        .args(["--teacher", teacher])
+        .args(extra);
+    cmd
+}
+
 #[cfg(unix)]
 #[test]
 fn label_refuses_an_unpriced_model_under_a_budget() {
@@ -659,35 +708,7 @@ fn label_refuses_an_unpriced_model_under_a_budget() {
         return;
     }
     let dir = label_fixture("label_unpriced", &[("q1", "Refund the invoice")]);
-    // A `uv` that runs teacher.py with plain python3: no package is installed, nothing fetched.
-    let bin = dir.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(bin.join("uv"), "#!/bin/sh\nshift\nexec python3 \"$@\"\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(bin.join("uv"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_lemmata"))
-        .current_dir(&dir)
-        .env("LEMMATA_BACKEND", "mock")
-        .env("LEMMATA_CACHE_DIR", dir.join("cache"))
-        .env(
-            "PATH",
-            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
-        )
-        .env_remove("OPENAI_API_KEY")
-        .args([
-            "teacher",
-            "label",
-            "--queue",
-            "queue.jsonl",
-            "--schema",
-            "schema.json",
-            "--teacher",
-            "openai:gpt-5-pro",
-            "--max-teacher-usd",
-            "1",
-            "--output",
-            "labeled.jsonl",
-        ])
+    let out = label_with_stand_ins(&dir, "openai:gpt-5-pro", &["--max-teacher-usd", "1"])
         .output()
         .unwrap();
     // gpt-5-pro contains gpt-5's key but has no price of its own, so the budget could not hold:
@@ -1146,13 +1167,14 @@ fn label_refuses_base_urls_that_could_carry_a_secret() {
 
 #[test]
 fn a_clean_base_url_is_recorded_only_as_a_hash() {
-    use lemmata::teacher::label::Teacher;
     let label_source = |spec: &str| {
         Teacher::Provider {
             spec: spec.to_string(),
             samples: 1,
+            concurrency: 1,
             price_in_per_mtok: None,
             price_out_per_mtok: None,
+            prices_file: None,
         }
         .label_source()
     };
@@ -1171,4 +1193,304 @@ fn a_clean_base_url_is_recorded_only_as_a_hash() {
         label_source("anthropic:claude-opus-5-5"),
         "teacher:anthropic:claude-opus-5-5"
     );
+}
+
+/// `run` on `label_fixture`'s files with a command as the teacher.
+fn label_by_command(dir: &Path, script: &str, budget: Option<f64>) -> anyhow::Result<LabelSummary> {
+    let script = dir.join(script);
+    run(&LabelOptions {
+        queue: dir.join("queue.jsonl"),
+        schema: dir.join("schema.json"),
+        teacher: Teacher::Cmd(format!(
+            "python3 '{}' '{}'",
+            script.display(),
+            dir.display()
+        )),
+        max_teacher_usd: budget,
+        min_teacher_confidence: 0.0,
+        audit_val: None,
+        audit_val_sample: 0,
+        min_teacher_val_acc: None,
+        round: 1,
+        output: dir.join("labeled.jsonl"),
+        audit_cache_dir: dir.join("audit"),
+        retry_errors: false,
+    })
+}
+
+fn lines(path: &Path) -> usize {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let start = std::time::Instant::now();
+    while !done() {
+        assert!(start.elapsed().as_secs() < 60, "no {what} in 60 s");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_budget_refuses_a_command_that_reports_no_cost() {
+    if !has_python() {
+        return;
+    }
+    let dir = label_fixture("label_no_cost", &[("q1", "a"), ("q2", "b"), ("q3", "c")]);
+    std::fs::write(
+        dir.join("silent.py"),
+        r#"import json, os, sys, time
+for line in sys.stdin:
+    with open(os.path.join(sys.argv[1], "asked.txt"), "a") as log:
+        log.write("x\n")
+    print(json.dumps({"id": json.loads(line)["id"], "ground_truth": {"dept": "billing"}}), flush=True)
+    time.sleep(0.5)  # lemmata stops the command here
+"#,
+    )
+    .unwrap();
+    // The budget could never stop it, so its first answer does.
+    let err = label_by_command(&dir, "silent.py", Some(5.0)).unwrap_err();
+    assert!(err.to_string().contains("cost_usd"), "{err}");
+    assert_eq!(lines(&dir.join("asked.txt")), 1);
+    // Without a budget there is nothing to keep to, and the first answer is reused.
+    let summary = label_by_command(&dir, "silent.py", None).unwrap();
+    assert_eq!((summary.accepted, lines(&dir.join("asked.txt"))), (3, 3));
+}
+
+#[test]
+fn a_second_run_with_the_same_output_does_not_pay_again() {
+    if !has_python() {
+        return;
+    }
+    let dir = label_fixture("label_lock", &[("q1", "a"), ("q2", "b")]);
+    std::fs::write(
+        dir.join("slow.py"),
+        r#"import json, os, sys, time
+at = lambda name: os.path.join(sys.argv[1], name)
+for line in sys.stdin:
+    with open(at("asked.txt"), "a") as log:
+        log.write("x\n")
+    for _ in range(3000):  # 30 seconds at most, so that a second run that is let in fails the test
+        if not os.path.exists(at("go")):
+            time.sleep(0.01)
+    print(json.dumps({"id": json.loads(line)["id"], "ground_truth": {"dept": "billing"}, "cost_usd": 1.0}), flush=True)
+"#,
+    )
+    .unwrap();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| label_by_command(&dir, "slow.py", None));
+        wait_until("request", || lines(&dir.join("asked.txt")) == 1);
+        let second = label_by_command(&dir, "slow.py", None).unwrap_err();
+        assert!(second.to_string().contains("Another run"), "{second}");
+        std::fs::write(dir.join("go"), "").unwrap();
+        assert_eq!(first.join().unwrap().unwrap().accepted, 2);
+    });
+    // Once the first is done, the second finds its answers.
+    let summary = label_by_command(&dir, "slow.py", None).unwrap();
+    assert_eq!((summary.accepted, summary.cost_usd), (2, 2.0));
+    assert_eq!(lines(&dir.join("asked.txt")), 2);
+}
+
+#[test]
+fn a_v015_journal_of_single_answers_does_not_stand_for_votes() {
+    if !has_python() {
+        return;
+    }
+    let dir = label_fixture("label_v015_votes", &[("q1", "a"), ("q2", "b")]);
+    let label = |samples: &str| {
+        let args = ["teacher", "label", "--queue", "queue.jsonl", "--schema"];
+        let more = ["schema.json", "--teacher", "mock:first,cost=1"];
+        let out = ["--teacher-samples", samples, "--output", "labeled.jsonl"];
+        lemmata(&dir, &[&args[..], &more[..], &out[..]].concat())
+    };
+    ok(&label("1"));
+    let journal = dir.join("labeled.answers.jsonl");
+    let text = std::fs::read_to_string(&journal).unwrap();
+    // v0.1.5 wrote no sample count, and its votes looked like single answers.
+    let v015 = json!({"teacher": "teacher:mock:first,cost=1", "prompt_sha256": "0".repeat(64)});
+    let answers = text.split_once('\n').unwrap().1;
+    std::fs::write(&journal, format!("{v015}\n{answers}")).unwrap();
+    let out = label("5");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("labeled.answers.jsonl"), "{stderr}");
+    ok(&label("1"));
+    let summary = read_json(&dir.join("labeled.summary.json"));
+    assert_eq!(summary["cost_usd"], 2.0, "{summary}");
+}
+
+#[test]
+fn a_provider_teacher_never_passes_the_budget() {
+    if !has_python() {
+        return;
+    }
+    let dir = label_fixture_of("label_ceiling", 9);
+    let label = |usd: &str| {
+        let args = ["teacher", "label", "--queue", "queue.jsonl", "--schema"];
+        let more = ["schema.json", "--teacher", "mock:first,cost=1"];
+        let out = ["--max-teacher-usd", usd, "--output", "labeled.jsonl"];
+        ok(&lemmata(&dir, &[&args[..], &more[..], &out[..]].concat()));
+        let s = read_json(&dir.join("labeled.summary.json"));
+        let over = s["rejected_by_reason"]["over_budget"].as_u64();
+        (s["accepted"].as_u64(), over, s["cost_usd"].as_f64())
+    };
+    // $2.50 buys two answers at $1, however many workers ask. More money buys only the rest.
+    assert_eq!(label("2.5"), (Some(2), Some(7), Some(2.0)));
+    assert_eq!(label("2.5"), (Some(2), Some(7), Some(2.0)));
+    assert_eq!(label("8"), (Some(8), Some(1), Some(8.0)));
+    assert_eq!(label("20"), (Some(9), None, Some(9.0)));
+}
+
+/// Its requests wait for the file `go`, and it logs each.
+#[cfg(unix)]
+const WAITING_ANTHROPIC: &str = r#"import os, time
+from types import SimpleNamespace as Obj
+
+at = lambda name: os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+
+
+class Anthropic:
+    def __init__(self, **options):
+        self.messages = self
+
+    def create(self, **request):
+        with open(at("asked.txt"), "a") as log:
+            log.write("x\n")
+        while not os.path.exists(at("go")):
+            time.sleep(0.01)
+        text = Obj(type="text", text='{"labels": {"dept": "billing"}}')
+        return Obj(stop_reason="end_turn", content=[text], usage=Obj(input_tokens=1000, output_tokens=100))
+"#;
+
+#[cfg(unix)]
+#[test]
+fn a_signal_keeps_the_answers_in_flight_and_a_second_ctrl_c_kills_the_teacher() {
+    if !has_python() {
+        return;
+    }
+    let dir = label_fixture_of("label_signal", 20);
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::write(dir.join("bin/anthropic.py"), WAITING_ANTHROPIC).unwrap();
+    let (asked, journal) = (dir.join("bin/asked.txt"), dir.join("labeled.answers.jsonl"));
+    let start = |requests: usize| {
+        let flags = ["--concurrency", "4"];
+        let mut cmd = label_with_stand_ins(&dir, "anthropic:claude-haiku-4-5", &flags);
+        cmd.stderr(std::fs::File::create(dir.join("err.txt")).unwrap());
+        // SAFETY: signal(2) is async-signal-safe. A shell starts its background jobs, and so these
+        // tests in one, with SIGINT ignored.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().unwrap();
+        wait_until("requests", || lines(&asked) == requests);
+        child
+    };
+    let said = |text: &str| {
+        let err = std::fs::read_to_string(dir.join("err.txt")).unwrap();
+        err.contains(text)
+    };
+    let send = |child: &std::process::Child, signal| {
+        // SAFETY: kill(2) has no memory-safety preconditions.
+        unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+    };
+
+    // Killed by the second Ctrl-C, though its requests never end: nothing was answered.
+    let mut child = start(4);
+    send(&child, libc::SIGINT);
+    wait_until("stop", || said("4 requests in flight"));
+    assert!(child.try_wait().unwrap().is_none());
+    send(&child, libc::SIGINT);
+    assert!(!child.wait().unwrap().success());
+    assert_eq!(lines(&journal), 1);
+
+    // After any other signal, the four in flight are answered and kept, and no other item is asked.
+    let mut child = start(8);
+    send(&child, libc::SIGTERM);
+    wait_until("stop", || said("4 requests in flight"));
+    send(&child, libc::SIGTERM);
+    std::fs::write(dir.join("bin/go"), "").unwrap();
+    assert!(!child.wait().unwrap().success());
+    assert!(said("Stopped by a signal"));
+    assert_eq!((lines(&asked), lines(&journal)), (8, 1 + 4));
+    assert_eq!(read_jsonl(&dir.join("labeled.jsonl")).len(), 4);
+
+    // The same command asks for the rest.
+    assert!(start(8 + 16).wait().unwrap().success());
+    assert_eq!(read_jsonl(&dir.join("labeled.jsonl")).len(), 20);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_missing_key_is_one_line() {
+    if !has_python() {
+        return;
+    }
+    let dir = label_fixture("label_no_key", &[("q1", "a")]);
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    // As the real package does it.
+    let openai = r#"class OpenAI:
+    def __init__(self, **options):
+        raise Exception("Missing credentials. Please pass an `api_key`.")
+"#;
+    std::fs::write(dir.join("bin/openai.py"), openai).unwrap();
+    let out = label_with_stand_ins(&dir, "openai:gpt-5", &[])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("OPENAI_API_KEY"), "{stderr}");
+    assert!(!stderr.contains("Traceback"), "{stderr}");
+}
+
+/// The mock provider describes each option with its first text.
+#[test]
+fn schema_infer_takes_the_text_of_its_questions_from_a_model_and_the_options_from_the_data() {
+    if !has_python() {
+        return;
+    }
+    let dir = unique_temp_dir("draft");
+    let mut rows = "text,dept,stars,vip\n".to_string();
+    for i in 0..12 {
+        let (text, dept) = [("Slow app", "Tech"), ("Wrong invoice", "Money")][i % 2];
+        rows += &format!("{text} {i},{dept},{},{}\n", i % 3 + 1, ["yes", "no"][i / 6]);
+    }
+    std::fs::write(dir.join("rows.csv"), rows).unwrap();
+    let infer = |llm: &str, usd: &str| {
+        let args =
+            format!("schema infer --data rows.csv -o out.json --llm {llm} --max-llm-usd {usd}");
+        let out = lemmata(&dir, &args.split_whitespace().collect::<Vec<_>>());
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), stderr)
+    };
+    let (done, stderr) = infer("vllm:http://localhost:1/v1|m", "1");
+    assert!(!done && stderr.contains("OPENAI_BASE_URL"), "{stderr}");
+    let (done, stderr) = infer("mock:first,cost=0.1", "0.05");
+    assert!(
+        !done && stderr.contains("stopped at the budget"),
+        "{stderr}"
+    );
+    assert!(!dir.join("out.json").exists());
+    // This buys two questions of three.
+    let (done, stderr) = infer("mock:first,cost=0.1", "0.2");
+    assert!(
+        done && stderr.matches("--llm wrote nothing for").count() == 1,
+        "{stderr}"
+    );
+
+    let (done, stderr) = infer("mock:first,cost=0.1", "0.3");
+    assert!(done && !stderr.contains("wrote nothing"), "{stderr}");
+    let schema = read_json(&dir.join("out.json"));
+    assert_eq!(schema["dept"]["instructions"], "What is the dept?");
+    let criteria = ["dept", "stars", "vip"].map(|qid| schema[qid]["criteria"].clone());
+    let expected = [
+        json!({"money": "Wrong invoice 1", "tech": "Slow app 0"}),
+        json!(["Slow app 0", "Wrong invoice 1", "Slow app 2"]),
+        json!({"false": "Slow app 6", "true": "Slow app 0"}),
+    ];
+    assert_eq!(criteria, expected);
 }

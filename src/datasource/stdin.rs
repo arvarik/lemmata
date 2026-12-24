@@ -2,8 +2,8 @@ use anyhow::Result;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead};
 
-use super::file::{FileSource, LabelNotes};
 use super::traits::{DataItem, DataSource};
+use crate::engine::dataset::{ImportConfig, Loader, RawFile, json_record};
 use crate::model::Question;
 
 /// Ingests data streamed from standard input.
@@ -26,24 +26,21 @@ fn read_lines(
     lines: impl BufRead,
     questions: Option<&BTreeMap<String, Question>>,
 ) -> Result<Vec<DataItem>> {
-    let mut items = Vec::new();
-    let mut notes = LabelNotes::default();
+    let mut file = RawFile::default();
     for (idx, line) in lines.lines().enumerate() {
         let line = line?;
-        let trimmed = line.trim();
+        let trimmed = line.trim_start_matches('\u{FEFF}').trim();
         if trimmed.is_empty() {
             continue;
         }
-        let value = serde_json::from_str(trimmed)
-            .unwrap_or_else(|_| serde_json::json!({ "text": trimmed }));
-        let id = format!("stdin:{idx}");
-        items.push(FileSource::json_value_to_item(
-            id, value, "stdin", questions, &mut notes,
-        ));
+        let value = serde_json::from_str(trimmed).unwrap_or_default();
+        let record = json_record(value).or_else(|_| json_record(trimmed.into()));
+        file.rows.push((idx + 1, record));
     }
-    for warning in notes.warnings("stdin") {
-        eprintln!("⚠️  {warning}");
-    }
+    let config = ImportConfig::reading(questions);
+    let mut loader = Loader::new(&config, false);
+    let items = loader.add(file, "stdin", "stdin", "stdin")?;
+    loader.report.warn();
     Ok(items)
 }
 
@@ -68,7 +65,9 @@ mod tests {
     /// A line with a `source_uri` was taken as it is, so a `label` in it was lost.
     #[test]
     fn stdin_follows_the_label_rule_of_a_file() {
-        let input = r#"{"id":"a","state":"hi","source_uri":"a.jsonl","label":true}
+        // Some shells put a byte order mark before the first line.
+        let input = "\u{FEFF}".to_string()
+            + r#"{"id":"a","state":"hi","source_uri":"a.jsonl","label":true}
 
 {"text":"hi","target_vip":true,"target_audience":"teens","gt_other":1}
 plain text"#;

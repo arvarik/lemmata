@@ -175,7 +175,11 @@ pub enum Commands {
     #[command(visible_alias = "why")]
     Explain(ExplainArgs),
 
-    /// Calibrate and evaluate conformal prediction sets with guaranteed (1 - α) coverage
+    /// Give each item the set of labels that holds the right one with a chosen probability
+    #[command(
+        mut_args(|arg| arg.hide(true)),
+        after_help = "Examples:\n  lemmata conformal fit --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --alpha 0.1 --output runs/conformal.json\n  lemmata conformal predict --profile runs/conformal.json --text \"My card was charged twice\"\n  lemmata conformal eval --profile runs/conformal.json --file splits/test.jsonl\n  lemmata classify --conformal runs/conformal.json --file data/customer_support.jsonl --schema schema/system1_benchmark_questions.json"
+    )]
     Conformal(ConformalArgs),
 
     /// Validate and lint question schemas against Laya head token budgets
@@ -269,12 +273,12 @@ pub enum Commands {
 
     /// Pick the unlabeled items System 1 is least sure of, and label them with a teacher LLM
     #[command(
-        after_help = "Examples:\n  lemmata teacher select --unlabeled pool.jsonl --split-dir splits --schema schema/questions.json -c english --max-queries 250 --output runs/teacher/r1_queue.jsonl\n  lemmata teacher label --queue runs/teacher/r1_queue.jsonl --schema schema/questions.json --teacher anthropic:claude-opus-5-5 --max-teacher-usd 5 --audit-val splits/val.jsonl --output runs/teacher/r1_labeled.jsonl\n  lemmata teacher label --queue runs/teacher/r1_queue.jsonl --schema schema/questions.json --teacher-cmd \"python3 my_teacher.py\" --output runs/teacher/r1_labeled.jsonl"
+        after_help = "Examples:\n  lemmata teacher select --unlabeled pool.jsonl --split-dir splits --schema schema/questions.json -c english --max-queries 250 --output runs/teacher/r1_queue.jsonl\n  lemmata teacher label --queue runs/teacher/r1_queue.jsonl --schema schema/questions.json --teacher anthropic:claude-opus-5-6 --max-teacher-usd 5 --audit-val splits/val.jsonl --output runs/teacher/r1_labeled.jsonl\n  lemmata teacher label --queue runs/teacher/r1_queue.jsonl --schema schema/questions.json --teacher-cmd \"python3 my_teacher.py\" --output runs/teacher/r1_labeled.jsonl"
     )]
     Teacher(TeacherArgs),
     /// Hill-climb on the val split: run a plan of candidates, rank them, and score the winner on test once
     #[command(
-        after_help = "Examples:\n  lemmata climb init --split-dir splits --schema schema/questions.json\n  lemmata climb run --plan climb.json --budget-usd 10 --max-hours 2\n  lemmata climb board --pareto --format md\n  lemmata climb diff <run_a> <run_b>\n  lemmata climb finalize --test splits/test.jsonl"
+        after_help = "Examples:\n  lemmata climb init --split-dir splits --schema schema/questions.json\n  lemmata climb run --plan climb.json --budget-usd 10 --max-hours 2\n  lemmata climb run --provider aws --max-parallel 4 --budget-usd 10 --max-hours 2\n  lemmata climb board --pareto --format md\n  lemmata climb diff <run_a> <run_b>\n  lemmata climb finalize --test splits/test.jsonl"
     )]
     Climb(ClimbArgs),
 
@@ -477,6 +481,11 @@ pub struct ClassifyArgs {
     /// zero-shot scoring for its question
     #[arg(long)]
     pub probe: Option<PathBuf>,
+
+    /// Profile from `lemmata conformal fit`: adds to each answer the set of labels that holds the
+    /// right one with the profile's probability
+    #[arg(long, value_name = "FILE")]
+    pub conformal: Option<PathBuf>,
 }
 
 /// `lemmata compare` ranks several models, or with --paired tests candidates against one base.
@@ -893,23 +902,30 @@ pub struct ExplainArgs {
 }
 
 #[derive(Args, Debug)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct ConformalArgs {
-    /// Directory to ingest calibration data from (default: data)
-    #[arg(long, default_value = "data")]
-    pub data_dir: PathBuf,
+    #[command(subcommand)]
+    pub action: Option<ConformalCommands>,
 
-    /// Specific labeled file for calibration
-    #[arg(short, long)]
-    pub file: Option<PathBuf>,
+    #[command(flatten)]
+    pub one_file: ConformalOneFileArgs,
+}
 
-    /// Path to questions schema JSON file
-    #[arg(short, long)]
-    pub schema: Option<PathBuf>,
+#[derive(Subcommand, Debug)]
+pub enum ConformalCommands {
+    /// Find how large the sets must be, on labelled items that the model was not trained on
+    Fit(ConformalFitArgs),
 
-    /// Significance error rate alpha (e.g. 0.05 for 95% coverage guarantee)
-    #[arg(short, long, default_value_t = 0.05)]
-    pub alpha: f64,
+    /// Measure the coverage and the size of the sets on other labelled items
+    Eval(ConformalEvalArgs),
 
+    /// Show the set of labels for each item
+    Predict(ConformalPredictArgs),
+}
+
+/// The model of a conformal profile. It must be the same one in each command.
+#[derive(Args, Debug)]
+pub struct ConformalModelArgs {
     /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert)
     #[arg(
         short,
@@ -920,15 +936,137 @@ pub struct ConformalArgs {
     )]
     pub checkpoint: String,
 
-    /// Specific question ID to calibrate (default: first choice question)
-    #[arg(long)]
-    pub qid: Option<String>,
+    /// Path to a fine-tuned PEFT adapter directory folded at load time
+    #[arg(long, value_name = "DIR")]
+    pub adapter: Option<PathBuf>,
 
-    /// Output report as JSON
+    /// Score with an ensemble file from `lemmata ensemble --export-ensemble`, in place of -c and
+    /// --adapter. Its members are served as they were trained
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "probe"])]
+    pub ensemble: Option<PathBuf>,
+
+    /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
+    /// zero-shot scoring for its question
+    #[arg(long, value_name = "FILE")]
+    pub probe: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct ConformalFitArgs {
+    /// Labelled items that the model was not trained on, such as `cal.jsonl` of `dataset split`
+    #[arg(short, long, visible_alias = "cal")]
+    pub file: PathBuf,
+
+    /// Question schema
+    #[arg(short, long)]
+    pub schema: PathBuf,
+
+    /// Share of new items whose set may miss the right label: 0.05 gives sets that hold it for 95%.
+    /// An alpha takes at least 1/alpha - 1 labelled items: 19 for 0.05, 99 for 0.01
+    #[arg(short, long, default_value_t = 0.05)]
+    pub alpha: f64,
+
+    /// File to write the profile to
+    #[arg(short, long, visible_alias = "out")]
+    pub output: PathBuf,
+
+    /// Fit on items that the model was trained on. Only for debugging: the sets are too small for new
+    /// items
+    #[arg(long)]
+    pub allow_leakage: bool,
+
+    #[command(flatten)]
+    pub model: ConformalModelArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct ConformalEvalArgs {
+    /// Profile from `lemmata conformal fit`
+    #[arg(long, value_name = "FILE")]
+    pub profile: PathBuf,
+
+    /// Labelled items other than the calibration items, such as `test.jsonl` of `dataset split`
+    #[arg(short, long)]
+    pub file: PathBuf,
+
+    /// Question schema (default: the one in the profile)
+    #[arg(short, long)]
+    pub schema: Option<PathBuf>,
+
+    /// Score items that the profile was fitted on or the model was trained on. Only for debugging:
+    /// their coverage says little about new items
+    #[arg(long)]
+    pub allow_leakage: bool,
+
+    /// Output the report as JSON
     #[arg(long)]
     pub json: bool,
 
-    /// Path to a fine-tuned PEFT adapter directory folded at load time
+    #[command(flatten)]
+    pub model: ConformalModelArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct ConformalPredictArgs {
+    /// Profile from `lemmata conformal fit`
+    #[arg(long, value_name = "FILE")]
+    pub profile: PathBuf,
+
+    /// Items, labelled or not
+    #[arg(short, long, conflicts_with = "text", required_unless_present = "text")]
+    pub file: Option<PathBuf>,
+
+    /// Inline text snippet
+    #[arg(short, long)]
+    pub text: Option<String>,
+
+    /// Question schema (default: the one in the profile)
+    #[arg(short, long)]
+    pub schema: Option<PathBuf>,
+
+    /// Write the sets to this JSONL file, one item per line, and print no table
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+
+    /// Output the sets as JSON
+    #[arg(long, conflicts_with = "output")]
+    pub json: bool,
+
+    #[command(flatten)]
+    pub model: ConformalModelArgs,
+}
+
+/// The flags of 0.1, which fits and measures the sets of one question on the same items. v0.3
+/// removes them.
+#[derive(Args, Debug)]
+pub struct ConformalOneFileArgs {
+    #[arg(long, default_value = "data")]
+    pub data_dir: PathBuf,
+
+    #[arg(short, long)]
+    pub file: Option<PathBuf>,
+
+    #[arg(short, long)]
+    pub schema: Option<PathBuf>,
+
+    #[arg(short, long, default_value_t = 0.05)]
+    pub alpha: f64,
+
+    #[arg(
+        short,
+        long,
+        short_alias = 'm',
+        visible_alias = "model",
+        default_value = "english"
+    )]
+    pub checkpoint: String,
+
+    #[arg(long)]
+    pub qid: Option<String>,
+
+    #[arg(long)]
+    pub json: bool,
+
     #[arg(long, value_name = "DIR")]
     pub adapter: Option<PathBuf>,
 }
@@ -947,7 +1085,7 @@ pub enum SchemaCommands {
     /// Automatically infer questions and synthesize criteria from raw data
     Infer(SchemaInferArgs),
 
-    /// Dynamic 0/1 knapsack criteria optimizer to fit ModernBERT/mmBERT head token budgets
+    /// Shorten the descriptions of options until a model reads each question in one pass
     Optimize(SchemaOptimizeArgs),
 }
 
@@ -969,7 +1107,7 @@ pub struct SchemaValidateArgs {
 
 #[derive(Args, Debug)]
 pub struct SchemaInferArgs {
-    /// Path to CSV or JSONL data file to infer schema from
+    /// Data file, in any format that `dataset import` reads, or a directory of them
     #[arg(short, long)]
     pub data: PathBuf,
 
@@ -994,6 +1132,29 @@ pub struct SchemaInferArgs {
     /// Output file path to save inferred schema JSON
     #[arg(short, long)]
     pub output: Option<PathBuf>,
+
+    /// Let a language model write the instructions and the criteria: `<provider>:<model>`, with
+    /// bedrock, anthropic, openai, or gemini. It gets up to 5 texts of each option, so these leave
+    /// your machine
+    #[arg(long, value_name = "PROVIDER:MODEL")]
+    pub llm: Option<String>,
+
+    /// The most that --llm may cost, in US dollars: no request starts that could pass it
+    #[arg(long, value_name = "USD", requires = "llm")]
+    pub max_llm_usd: Option<f64>,
+
+    /// Price override: USD per million input tokens
+    #[arg(long, requires = "llm")]
+    pub price_in_per_mtok: Option<f64>,
+
+    /// Price override: USD per million output tokens
+    #[arg(long, requires = "llm")]
+    pub price_out_per_mtok: Option<f64>,
+
+    /// Prices for more models, or other ones than the list prices: a JSON object of
+    /// `{"<model>": [input, output]}` in USD per million tokens
+    #[arg(long, value_name = "FILE", requires = "llm")]
+    pub prices_file: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -1017,6 +1178,11 @@ pub struct EnsembleArgs {
     /// Fit the member weights on this labelled file (lowest log loss of the true label), print them, and use them
     #[arg(long, value_name = "LABELLED_FILE")]
     pub fit_weights: Option<PathBuf>,
+
+    /// Fit the weights on items that a member was trained on. Only for debugging: its weight is too
+    /// high for new items
+    #[arg(long, requires = "fit_weights")]
+    pub allow_leakage: bool,
 
     /// Write the members and their weights (fitted, given, or equal) to this ensemble file, which
     /// `--ensemble` and `compare --paired --candidate` take. Without --file, --stdin, or --text,
@@ -1139,6 +1305,11 @@ pub struct DeferFitArgs {
     #[arg(long, conflicts_with = "ensemble")]
     pub probe: Option<PathBuf>,
 
+    /// Fit on items that the model was trained on. Only for debugging: the bound does not hold for
+    /// new items
+    #[arg(long)]
+    pub allow_leakage: bool,
+
     /// Output the fit as JSON
     #[arg(long)]
     pub json: bool,
@@ -1259,9 +1430,21 @@ pub struct SchemaOptimizeArgs {
     #[arg(short, long)]
     pub schema: PathBuf,
 
-    /// Target head token budget (default: 192 for English, 256 for Multilingual)
-    #[arg(short, long, default_value_t = 192)]
-    pub budget: usize,
+    /// Model that will read the schema (english, multilingual, typed-decisions, `hf:<org>/<repo>`,
+    /// or `<DIR>`). Its tokenizer counts the tokens, so it must be downloaded
+    #[arg(
+        short,
+        long,
+        short_alias = 'm',
+        visible_alias = "model",
+        default_value = "english"
+    )]
+    pub checkpoint: String,
+
+    /// Tokens for the instructions and all options of a question (default: all that the model
+    /// reads, 192 for english and 256 for multilingual)
+    #[arg(short, long)]
+    pub budget: Option<usize>,
 
     /// Output path to save optimized schema JSON
     #[arg(short, long)]
@@ -1478,6 +1661,11 @@ pub struct CalibrateArgs {
     /// Asymmetric class cost weights (e.g. "billing=5.0,security=10.0" or path to JSON file)
     #[arg(long, visible_alias = "cost-matrix")]
     pub cost_weights: Option<String>,
+
+    /// Fit on items that the model was trained on. Only for debugging: the temperatures are too low
+    /// for new items
+    #[arg(long)]
+    pub allow_leakage: bool,
 
     /// Output report format (table, json, pretty)
     #[arg(long, default_value = "table")]
@@ -1777,6 +1965,9 @@ pub enum DatasetCommands {
 
     /// Run 5-stage preflight verification (schema bijection, MinHash leakage, sample floors, tokenizer budgets)
     Verify(DatasetVerifyArgs),
+
+    /// Find and repair flaws: encodings, label typos, scores from 1, conflicts, label errors, drift
+    Doctor(Box<DatasetDoctorArgs>),
 }
 
 #[derive(Args, Debug)]
@@ -1829,7 +2020,7 @@ pub struct DatasetImportArgs {
     #[arg(long)]
     pub text_col: Option<String>,
 
-    /// Comma-separated structured state column names
+    /// Comma-separated structured state column names, in the order that the model reads them
     #[arg(long)]
     pub state_cols: Option<String>,
 
@@ -1850,16 +2041,30 @@ pub struct DatasetImportArgs {
     pub int_labels_from_schema: bool,
 
     /// Additive offset applied to numeric `score` targets (e.g. `-1` for `1..5 -> 0..4`)
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
     pub score_offset: i64,
 
     /// Delimiter character splitting string multi-label targets into arrays (e.g. `;` or `|`)
     #[arg(long)]
     pub multi_label_sep: Option<char>,
 
-    /// Normalize line endings, strip UTF-8 BOM/NULs, and compose decomposed accents
+    /// Write every text in Unicode NFC, so an accent is one character and not two
     #[arg(long)]
     pub normalize_nfc: bool,
+
+    /// Write every text in Unicode NFKC: as `--normalize-nfc`, and full-width letters, ligatures,
+    /// and other special forms as plain letters. It also turns `x²` into `x2`
+    #[arg(long)]
+    pub normalize_nfkc: bool,
+
+    /// Take out zero-width and control characters, as `dataset doctor --fix` does
+    #[arg(long)]
+    pub strip_invisible: bool,
+
+    /// Turn HTML into text: tags, comments, styles, and scripts go, and `&amp;` becomes `&`. Blocks
+    /// and `<br>` end a line
+    #[arg(long)]
+    pub strip_html: bool,
 
     /// Strip quoted email reply headers, `>` quote lines, and legal disclaimers
     #[arg(long)]
@@ -1914,6 +2119,10 @@ pub struct DatasetSplitArgs {
     #[arg(long)]
     pub no_cal: bool,
 
+    /// Fail at a row or label that cannot be read, and at a split without rows, instead of warning
+    #[arg(long)]
+    pub strict: bool,
+
     /// Deterministic PRNG seed for Xoshiro256** and MinHash LSH permutations
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
@@ -1921,6 +2130,17 @@ pub struct DatasetSplitArgs {
     /// Metadata or state column locking records (e.g. `customer_id`, `thread_id`) into the same split
     #[arg(long)]
     pub group_col: Option<String>,
+
+    /// Split by the time in this metadata or state column, and not by the labels: train gets the
+    /// earliest rows, then come val and cal, and test gets the latest.
+    ///
+    /// A time is RFC 3339, `YYYY-MM-DD`, or Unix seconds or milliseconds, and in UTC if it has no
+    /// offset. Near duplicates and rows of one `--group-col` value stay together, in the split of the
+    /// latest one, and a warning counts the groups that cross a cut. A row without a readable time is
+    /// an error, because it could be from after the cut. So is a mix of times with and without an
+    /// offset
+    #[arg(long, value_name = "COLUMN")]
+    pub time_col: Option<String>,
 
     /// MinHash 5-gram Jaccard similarity threshold in `(0.0, 1.0]` for near-duplicate grouping
     #[arg(long, default_value_t = 0.85)]
@@ -1997,6 +2217,118 @@ pub struct DatasetVerifyArgs {
     pub strict: bool,
 
     /// Emit preflight verification report as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct DatasetDoctorArgs {
+    /// Data set to check (.jsonl, .json, .csv, .tsv, .parquet). It is never changed
+    #[arg(short, long, visible_alias = "data")]
+    pub file: PathBuf,
+
+    /// Question schema JSON file
+    #[arg(short, long)]
+    pub schema: PathBuf,
+
+    /// Record ID column of a raw file
+    #[arg(long)]
+    pub id_col: Option<String>,
+
+    /// Text column of a raw file
+    #[arg(long)]
+    pub text_col: Option<String>,
+
+    /// Comma-separated structured state columns of a raw file
+    #[arg(long)]
+    pub state_cols: Option<String>,
+
+    /// Comma-separated columns that the model must not read
+    #[arg(long)]
+    pub meta_cols: Option<String>,
+
+    /// Repeatable `<question_id>=<source_column>` label column mapping
+    #[arg(long, value_name = "QID=COL")]
+    pub label_map: Vec<String>,
+
+    /// Write a repaired copy to `--out`. Each change is in `doctor_report.json`
+    #[arg(long)]
+    pub fix: bool,
+
+    /// The repaired `.jsonl` file
+    #[arg(short, long, visible_alias = "output")]
+    pub out: Option<PathBuf>,
+
+    /// Folder of `doctor_report.json`, `conflicts.jsonl`, and `suspected_mislabels.jsonl`
+    /// (default: the folder of `--out`, else the current one)
+    #[arg(long)]
+    pub report_dir: Option<PathBuf>,
+
+    /// Check a test split without a change. `--fix` never works on one. The doctor knows a test
+    /// split by its name or by the `dataset_manifest.json` beside it. It does not recognize a
+    /// renamed copy with a line added or removed
+    #[arg(long)]
+    pub allow_test_read_only: bool,
+
+    /// Rows with the same text and different labels (default: move them to `conflicts.jsonl`)
+    #[arg(long, value_enum)]
+    pub resolve_conflicts: Option<crate::engine::doctor::ConflictPolicy>,
+
+    /// Column with the time of each row, for `--resolve-conflicts newest`: RFC 3339, `YYYY-MM-DD`, or
+    /// Unix seconds or milliseconds. Rows whose times cannot be compared go to `conflicts.jsonl`
+    #[arg(long)]
+    pub time_col: Option<String>,
+
+    /// Move the columns that give a label away from the text to the metadata
+    #[arg(long)]
+    pub drop_leaky_cols: bool,
+
+    /// Ask in the terminal about each conflict and each suspected label error
+    #[arg(long)]
+    pub interactive: bool,
+
+    /// Model for the truncation audit, the label errors, and the embedding drift
+    #[arg(short, long, short_alias = 'm', visible_alias = "model")]
+    pub checkpoint: Option<String>,
+
+    /// Long text: auto, truncate-prefix, head-tail, or sliding-window
+    #[arg(long, default_value = "auto")]
+    pub chunk_strategy: String,
+
+    /// Find wrong labels with cross-validated probes on the model's embeddings
+    #[arg(long)]
+    pub find_label_errors: bool,
+
+    /// Cross-validation folds of `--find-label-errors`
+    #[arg(long, default_value_t = 5)]
+    pub folds: usize,
+
+    /// Column whose rows stay in one fold, such as `customer_id`
+    #[arg(long)]
+    pub group_col: Option<String>,
+
+    /// MinHash similarity from which two texts are near duplicates
+    #[arg(long, default_value_t = 0.85)]
+    pub dedup_sim: f64,
+
+    /// Seed for the clusters and the permutation tests
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+
+    /// Drop the suspect labels of a train split whose quality score (0 to 1) is below this. A row
+    /// without another label goes too
+    #[arg(long, value_name = "SCORE")]
+    pub drop_label_errors: Option<f64>,
+
+    /// Embedding cache file (default: in lemmata's cache folder)
+    #[arg(long)]
+    pub embedding_cache: Option<PathBuf>,
+
+    /// Another data set, to report its drift from `--file`
+    #[arg(long, value_name = "FILE")]
+    pub compare_to: Option<PathBuf>,
+
+    /// Print the report as JSON
     #[arg(long)]
     pub json: bool,
 }
@@ -2441,23 +2773,32 @@ pub enum ClimbCommands {
         /// GPU price in USD per hour that the plan prices training at (default: AWS g6.xlarge on demand)
         #[arg(long, env = "LEMMATA_GPU_HOURLY_USD", value_name = "USD")]
         gpu_hourly_usd: Option<f64>,
+        /// What ranks the runs on val
+        #[arg(long, value_enum, default_value = "accuracy")]
+        objective: crate::engine::ledger::Metric,
+        /// Bounds that the champion keeps, as `p95_ms<=45,ece<=0.04`
+        #[arg(long = "constraint", value_name = "BOUND", value_delimiter = ',')]
+        constraints: Vec<crate::engine::ledger::Constraint>,
     },
     /// Run the plan's stages, recording each candidate in the ledger
     Run {
         /// Plan from `climb init`
         #[arg(long, default_value = "climb.json")]
         plan: PathBuf,
-        /// Stop before a fine-tune whose estimated cost would take the training spend past this
+        /// Stop before a fine-tune whose estimated cost would take the training spend past this. All
+        /// climbs with the plan's ledger share it, also after an edit of the plan. With --provider, a
+        /// machine counts at its longest possible life until it has stopped
         #[arg(long, value_name = "USD")]
         budget_usd: Option<f64>,
-        /// Stop before a candidate that would run past this many hours
+        /// Stop before a candidate that would run past this many hours. With --provider, the
+        /// machines stop then too, and --resume goes on from their checkpoints
         #[arg(long, value_name = "HOURS")]
         max_hours: Option<f64>,
         /// Skip the candidates already in the ledger, and continue interrupted training
         #[arg(long)]
         resume: bool,
         /// Train on the CPU (train.py `--cpu`)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "provider")]
         cpu: bool,
         /// A few training steps per fine-tune, to check the pipeline (train.py `--smoke-test`)
         #[arg(long)]
@@ -2465,16 +2806,46 @@ pub enum ClimbCommands {
         /// GPU price in USD per hour, in place of the plan's, for costs and --budget-usd
         #[arg(long, env = "LEMMATA_GPU_HOURLY_USD", value_name = "USD")]
         gpu_hourly_usd: Option<f64>,
+        /// Score a model that trained on rows of val, which judge it here. Its record says so. Without
+        /// this flag, climb refuses it
+        #[arg(long)]
+        allow_leakage: bool,
+        #[command(flatten)]
+        on: Box<RemoteArgs>,
+        /// With --provider: the most fine-tunes of a stage that train at the same time
+        #[arg(long, requires = "provider", default_value_t = 4, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=64))]
+        max_parallel: u32,
+        /// With --provider: `multi-gpu` puts up to 4 fine-tunes on one machine, `per-job` gives each
+        /// its own, and `auto` shares a machine between 3 or more that are alike
+        #[arg(
+            long,
+            requires = "provider",
+            default_value = "auto",
+            value_name = "MODE"
+        )]
+        pack: crate::provider::PackMode,
+        /// With --provider: give up a fine-tune that is behind the best of its stage after this many
+        /// epochs, by more than --prune-margin. Off by default: on a small val split, one eval says little
+        #[arg(long, requires = "provider", value_name = "EPOCHS")]
+        prune_after_epoch: Option<f64>,
+        /// How far behind, in the objective's own unit: 0.05 is 5 points of accuracy
+        #[arg(
+            long,
+            requires = "prune_after_epoch",
+            default_value_t = 0.05,
+            value_name = "MARGIN"
+        )]
+        prune_margin: f64,
     },
     /// Leaderboard of the ledger's runs
     Board {
         /// Run ledger
         #[arg(long, default_value = crate::engine::ledger::LEDGER_FILE)]
         ledger: PathBuf,
-        /// Order by this metric, best first
-        #[arg(long, value_enum, default_value = "accuracy")]
-        sort: crate::engine::ledger::BoardSort,
-        /// Only runs that no other run beats on accuracy, cost per 1k correct, and p95 latency at once
+        /// Order by this metric, best first (default: the plan's objective, else accuracy)
+        #[arg(long, value_enum)]
+        sort: Option<crate::engine::ledger::Metric>,
+        /// Of the runs that keep the plan's constraints, only those that no other beats on that metric, cost per 1k correct, and p95 latency at once
         #[arg(long)]
         pareto: bool,
         /// Output format
@@ -2483,7 +2854,7 @@ pub enum ClimbCommands {
         /// Also break the val champion's results down by this (`auto`, `script`, `length`, or an item field)
         #[arg(long, value_name = "FIELD")]
         slice_by: Option<String>,
-        /// Plan whose val split `--slice-by` uses
+        /// Plan whose objective orders the board and whose val split `--slice-by` uses
         #[arg(long, default_value = "climb.json")]
         plan: PathBuf,
     },
@@ -2623,7 +2994,8 @@ pub struct ExperimentArgs {
     #[arg(long)]
     pub hypothesis_template: Option<String>,
 
-    /// Enable multi-label sigmoid scoring for both models
+    /// Enable multi-label sigmoid scoring for both models (on by itself for a model that was
+    /// fine-tuned multi-label, and for a stock base that it is compared with)
     #[arg(long)]
     pub multi_label: bool,
 
@@ -2681,7 +3053,7 @@ pub enum TeacherCommands {
     Refresh(ProbeRefreshArgs),
     /// The flywheel: rounds of select, label, merge, Tier 1 refresh and/or Tier 2 distillation,
     /// each promoted only if val does not get worse, recorded in the ledger
-    Round(TeacherRoundArgs),
+    Round(Box<TeacherRoundArgs>),
 }
 
 /// What a `teacher round` retrains.
@@ -2746,9 +3118,44 @@ pub struct TeacherRoundArgs {
     #[arg(long)]
     pub max_queries_per_round: Option<usize>,
 
-    /// Stop once the teacher's cost over all rounds passes this many US dollars
+    /// Queue only the items that a signal flags, and not the surest ones up to
+    /// --max-queries-per-round
+    #[arg(long)]
+    pub only_flagged: bool,
+
+    /// Selection: a `conformal fit` profile of the starting model (see `teacher select`)
+    #[arg(long, value_name = "FILE")]
+    pub conformal: Option<PathBuf>,
+
+    /// Selection: comma-separated models, or an ensemble file (see `teacher select`)
+    #[arg(long)]
+    pub ensemble: Option<String>,
+
+    /// Selection: an OOD profile of the starting model (see `teacher select`)
+    #[arg(long, value_name = "FILE")]
+    pub ood: Option<PathBuf>,
+
+    /// The most the teacher may cost over all rounds, in US dollars. `--teacher` starts no request
+    /// that could pass it. A `--teacher-cmd` is stopped once the cost it reports passes it
     #[arg(long, value_name = "USD")]
     pub max_teacher_usd: Option<f64>,
+
+    /// Largest drop in val accuracy that still promotes a candidate
+    #[arg(long, default_value_t = 0.0)]
+    pub max_val_acc_drop: f64,
+
+    /// Largest rise in val NLL that still promotes a candidate
+    #[arg(long, default_value_t = 0.0)]
+    pub max_val_nll_rise: f64,
+
+    /// Where the teacher's val audits are kept (default: `audit/` in --out)
+    #[arg(long, value_name = "DIR")]
+    pub audit_cache_dir: Option<PathBuf>,
+
+    /// Ask again for the items that the teacher refused for good, or that no try could answer: in a
+    /// round that did not finish, and in a new round (--rounds) those of the finished ones
+    #[arg(long)]
+    pub retry_errors: bool,
 
     /// Reject answers below this confidence
     #[arg(long, default_value_t = 0.0)]
@@ -2839,9 +3246,9 @@ pub struct TeacherSelectArgs {
     #[arg(long)]
     pub policy: Option<PathBuf>,
 
-    /// `lemmata conformal --json` report (or `{question: report}`): flags items whose prediction
-    /// set holds more than one label, or none
-    #[arg(long)]
+    /// Profile from `lemmata conformal fit`: flags items whose prediction set for a question holds
+    /// more than one label, or none
+    #[arg(long, value_name = "FILE")]
     pub conformal: Option<PathBuf>,
 
     /// Comma-separated models, or an ensemble file (`ensemble --export-ensemble`), whose
@@ -2852,6 +3259,18 @@ pub struct TeacherSelectArgs {
     /// OOD profile JSON: flags out-of-distribution items
     #[arg(long)]
     pub ood: Option<PathBuf>,
+
+    /// Probe bundle that answers its questions in place of the checkpoint's own head
+    #[arg(long, value_name = "FILE")]
+    pub probe: Option<PathBuf>,
+
+    /// An earlier queue whose items are not queued again. Repeat for several
+    #[arg(long, value_name = "FILE")]
+    pub exclude: Vec<PathBuf>,
+
+    /// Queue only the items that a signal flags, and not the surest ones up to --max-queries
+    #[arg(long)]
+    pub only_flagged: bool,
 
     /// Queue at most this many items
     #[arg(long)]
@@ -2893,6 +3312,15 @@ pub struct TeacherChoice {
     /// Price override: USD per million output tokens
     #[arg(long, requires = "teacher")]
     pub price_out_per_mtok: Option<f64>,
+
+    /// Prices for more models, or other ones than the list prices: a JSON object of
+    /// `{"<model>": [input, output]}` in USD per million tokens
+    #[arg(long, value_name = "FILE", requires = "teacher")]
+    pub prices_file: Option<PathBuf>,
+
+    /// Requests in flight at a time. A rate limit or an outage lowers it for a while
+    #[arg(long, value_name = "N", default_value_t = 8, requires = "teacher", value_parser = clap::value_parser!(u32).range(1..=256))]
+    pub concurrency: u32,
 }
 
 impl TeacherChoice {
@@ -2902,8 +3330,10 @@ impl TeacherChoice {
             (Some(spec), _) => Teacher::Provider {
                 spec: spec.clone(),
                 samples: self.teacher_samples,
+                concurrency: self.concurrency,
                 price_in_per_mtok: self.price_in_per_mtok,
                 price_out_per_mtok: self.price_out_per_mtok,
+                prices_file: self.prices_file.clone(),
             },
             (None, Some(cmd)) => Teacher::Cmd(cmd.clone()),
             (None, None) => unreachable!("clap requires --teacher or --teacher-cmd"),
@@ -2924,9 +3354,15 @@ pub struct TeacherLabelArgs {
     #[command(flatten)]
     pub who: TeacherChoice,
 
-    /// Stop sending items once the teacher's reported cost passes this many US dollars
+    /// The most the teacher may cost, in US dollars, over every attempt at this --output.
+    /// `--teacher` starts no request that could pass it. A `--teacher-cmd` is stopped once the cost
+    /// it reports passes it, and must report one
     #[arg(long, value_name = "USD")]
     pub max_teacher_usd: Option<f64>,
+
+    /// Where val audits are kept, so the same teacher and sample are not paid for twice
+    #[arg(long, value_name = "DIR", default_value = "runs/teacher/audit")]
+    pub audit_cache_dir: PathBuf,
 
     /// Ask again for the items that the teacher refused for good, or that no try could answer
     #[arg(long)]

@@ -640,6 +640,9 @@ exit "$FAKE_UV_EXIT"
 
     // 5. Execute `python3 bundle/train.py --dry-validate` for a real `trained_inputs.sha256.bin`,
     // then materialize a valid DoRA adapter + calibration + `training_manifest.json` in `artifacts/`.
+    // SECURITY: a file beside train.py ran in place of the module of the same name.
+    let planted = bundle_dir.join("json.py");
+    std::fs::write(&planted, "raise SystemExit('planted json.py ran')").unwrap();
     let artifacts_dir = run_dir.join("artifacts");
     let py_dry = Command::new("python3")
         .env("CUDA_VISIBLE_DEVICES", "")
@@ -658,6 +661,7 @@ exit "$FAKE_UV_EXIT"
         "train.py --dry-validate failed: {}",
         String::from_utf8_lossy(&py_dry.stderr)
     );
+    std::fs::remove_file(planted).unwrap();
     std::fs::rename(
         artifacts_dir.join("dry_run_inputs.sha256.bin"),
         artifacts_dir.join("trained_inputs.sha256.bin"),

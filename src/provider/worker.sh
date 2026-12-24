@@ -39,10 +39,11 @@ live() {
   put "$d/log.snap" "$key/train.log"
 }
 
+# heartbeat JOB REASON
 heartbeat() {
   while [ ! -e "$S/$1/stop" ]; do
     live "$1" 262144 || true
-    status "$1" running || true
+    status "$1" running null "$2" || true
     for _ in {1..15}; do
       [ ! -e "$S/$1/stop" ] || return 0
       sleep 1
@@ -78,7 +79,10 @@ archive() {
 run_job() {
   local job=$1 gpu=$2 resume=$3 token=$4 d="$S/$1" code=0 state reason='' beat left script
   shift 4
-  if [ "$resume" != - ]; then set -- "$@" --resume; fi
+  if [ "$resume" != - ]; then
+    set -- "$@" --resume
+    reason=resumed
+  fi
   # A bundle for another trainer has no train.py. Its script reads all settings from the bundle, and
   # it saves no checkpoint to go on from.
   script="$d/bundle/train.py"
@@ -89,8 +93,9 @@ run_job() {
   else
     set -- sh "$d/bundle/run_external.sh"
   fi
-  heartbeat "$job" &
+  heartbeat "$job" "$reason" &
   beat=$!
+  reason=''
   left=$((STOP_AT - $(date +%s)))
   (
     [ "$left" -gt 0 ] || exit 75
