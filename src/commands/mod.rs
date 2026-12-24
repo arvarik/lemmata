@@ -19,6 +19,7 @@ pub mod guide;
 pub mod models;
 pub mod ood;
 pub mod probe;
+pub mod provider;
 pub mod schema;
 pub mod taxonomy;
 pub mod teacher;

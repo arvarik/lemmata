@@ -47,6 +47,8 @@ jobs:
             # Advisories name the plain version of torch, not its +cpu and +cu126 builds.
             uv export --quiet --script "$script" --no-hashes --no-annotate --no-header |
               sed -E 's/[+](cpu|cu[0-9]+)//' | sort -u > "$RUNNER_TEMP/requirements.txt"
+            # The log bridge has no dependencies, and says so.
+            if grep -qx '# dependencies = \[\]' "$script"; then continue; fi
             test -s "$RUNNER_TEMP/requirements.txt"
             uvx pip-audit --disable-pip --no-deps -r "$RUNNER_TEMP/requirements.txt"
           done

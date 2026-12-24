@@ -312,7 +312,7 @@ lemmata compare --paired \
 
 The report has the accuracy change with a paired bootstrap interval, a McNemar test, and the changes in macro-F1, NLL, calibration, conformal sets, deferral, and latency. With a `cal` split, it compares the models as they are, and after each one is calibrated.
 
-The verdict is `PROMOTE` only when the answers get significantly better: accuracy, macro-F1, multi-label F1, or score error, tested over whole items (or leakage groups, when the split has them), with a Holm correction over these metrics and NLL. It needs at least 20 labelled units (`--min-eval-units`). With several `--candidate`, the correction covers all of them, so name every candidate that you try in one command. `REGRESSED` can come from fewer units, because the test holds for any number. When only NLL improves, the verdict is `INCONCLUSIVE`, unless you pass `--allow-calibration-only-promote`.
+The verdict is `PROMOTE` only when the answers get significantly better: accuracy, macro-F1, multi-label F1, or score error, tested over whole items (or leakage groups, when the split has them), with a Holm correction over these metrics and NLL. It needs at least 20 labelled units (`--min-eval-units`). With several `--candidate`, the correction covers all of them, so name every candidate that you try in one command. `REGRESSED` can come from fewer units, because the test holds for any number. It is a sensitive alarm, not a proof: in a simulation, two equally good models got it in about 15% of the runs with 30 labelled units, and in 9% with 100. So use `--fail-on-regression` with a large test split. When only NLL improves, the verdict is `INCONCLUSIVE`, unless you pass `--allow-calibration-only-promote`.
 
 ### Measure Speed (`lemmata bench`)
 Times one item at a time for the latency of a request, or with `--mode batched` all items for the throughput. It also shows the peak memory:
@@ -546,13 +546,70 @@ An adapter runs only on the base weights it was trained on: another base is refu
 
 `gpu doctor` reports the GPUs, the driver, whether this lemmata build can use CUDA, `uv`, the Hugging Face CLI and token, free disk space, a fast scratch disk (such as `/opt/dlami/nvme`), and the EC2 instance type and Spot status. It suggests a precision, CUDA wheels, and a batch size for training. `gpu setup` installs `uv` when missing, writes `.env.lemmata` with the Hugging Face, `uv`, and lemmata caches on the scratch disk, and downloads the PyTorch wheels once (`--no-warm-uv` skips that).
 
-`finetune run` takes the `finetune prepare` options and trains in one step: it prepares the bundle, picks the CUDA wheels from the GPU it finds (`--cuda` overrides), reuses the base weights that are installed, streams `uv run train.py`, and runs the five-layer verification on the artifact. Ctrl-C, a `SIGTERM`, or a dropped SSH session makes `train.py` save a checkpoint; run long jobs in `tmux` anyway, so their output stays visible. After a Spot interruption it exits 75 and prints the command to resume (the same command with `--resume`). `--resume` continues only the run that saved the checkpoint, and refuses another model, data set, schema, or setting in the bundle. (It does not compare flags given to `train.py` by hand.) A run that is already complete is not trained again. With `--s3-backup s3://bucket/prefix` the checkpoints are copied there, and on a new instance the resume command restores them first.
+`finetune run` takes the `finetune prepare` options and trains in one step: it prepares the bundle, picks the CUDA wheels from the GPU it finds (`--cuda` overrides), reuses the base weights that are installed, streams `uv run train.py`, and runs the five-layer verification on the artifact. `train.py` saves a checkpoint after a validation and at least every 10 minutes (`--save-every-mins N`, `--save-every-eval false`), so a crash or a killed process loses minutes and not the run. Ctrl-C, a `SIGTERM`, or a dropped SSH session makes it save one too; run long jobs in `tmux` anyway, so their output stays visible. After a Spot interruption it exits 75 and prints the command to resume (the same command with `--resume`). `--resume` continues only the run that saved the checkpoint, and refuses another model, data set, schema, or training setting. A run that is already complete is not trained again. With `--s3-backup s3://bucket/prefix` the checkpoints are copied there, and on a new instance the resume command restores them first.
 
 ```bash
 lemmata gpu doctor
 lemmata gpu setup
 . ./.env.lemmata
 lemmata finetune run --split-dir splits --schema schema/questions.json -c english --out runs/ft_v1 --auto-eval
+```
+
+More flags of `finetune prepare` and `finetune run`:
+- `--device cuda|mps|cpu` picks the device to train on (default: `auto`, which takes CUDA, then the GPU of an Apple Silicon Mac, then the CPU). `--cpu` is the same as `--device cpu`, and `LEMMATA_DEVICE` does not change it. When a batch does not fit into the memory of the GPU, `train.py` halves it and accumulates the gradients.
+- `--lr-head` sets the learning rate of the decision heads (default: 1e-4, scaled as `--lr` scales the encoder's rate).
+- `--metrics-out FILE` writes the final metrics as JSON, `--tensorboard DIR` logs for TensorBoard, and `--wandb PROJECT[/RUN]` sends metrics and settings to Weights & Biases (with `WANDB_API_KEY`). They are off by default, and work on this machine only.
+- `train.py` writes its progress as JSON lines to `<out>/artifacts/events.jsonl`.
+- `finetune run` shows that progress on stderr: bars on a terminal, and JSON lines anywhere else (`--progress auto`, `jsonl`, or `none`). At the end, `training_report.html` and `training_report.md` beside `artifacts/` show the loss and validation curves, the metrics before and after training, and the settings.
+
+#### On a rented GPU in your AWS account (`finetune run --provider aws`, `lemmata provider aws`)
+
+With `--provider aws`, `finetune run` trains on an EC2 instance in your own account. It prepares the bundle here, starts the smallest GPU that fits the model (Spot, or On-Demand when Spot has no capacity), shows the live metrics, downloads the artifacts, verifies them here, and terminates the instance. It needs the AWS CLI v2 and credentials for EC2 and S3.
+
+```bash
+# Once: a private bucket, a security group without inbound ports, and a narrow role for the workers.
+# The settings go to ~/.config/lemmata/providers.toml
+lemmata provider aws init --dry-run
+lemmata provider aws init --bucket my-lemmata-runs
+lemmata provider aws status
+
+lemmata finetune run --provider aws --split-dir splits --schema schema/questions.json -c multilingual \
+  --out runs/ft_aws --max-hours 1 --budget-usd 5
+
+# What runs, what it cost so far, and when it stops. The log also works after the job ended
+lemmata provider aws ls
+lemmata provider aws logs <job-id> --follow
+lemmata provider aws kill <job-id>
+# Terminate what is past its time limit, or old with a silent worker
+lemmata provider aws gc --older-than 6h
+```
+
+- **The cost has a limit.** The first command on the instance is a timer that powers it off after `--max-hours` (default 4). It starts when the image has booted, 60 to 90 seconds after the launch. A powered-off instance is terminated, also when the training hangs or your laptop is gone. An instance that is still on 10 minutes after that is terminated by the `finetune run` that waits for it, or by `provider aws gc`. `--budget-usd` counts every launch of the run, and refuses one whose worst case (the boot and `--max-hours` at the On-Demand price) does not fit. The prices are built in for us-east-1, us-east-2, and us-west-2. For another region or type, give yours: `--aws-hourly-usd g6.xlarge=0.95`.
+- **Nothing is trained twice.** After a Spot interruption, a new instance goes on from the last checkpoint, within the same time limit. Ctrl-C terminates the instance. The same command goes on from the newest checkpoint of the run, and when lemmata itself was stopped, it finds the running job again. A second command with the same `--out` is refused while the first one runs. When lemmata was stopped before AWS answered a launch, the next command names that job, and does not start another one before you `kill` it.
+- **Without an IAM role.** Some accounts do not let you create one. `init` then prints the policies and the commands for an administrator. `init --no-role` needs none: a worker gets no AWS credentials, only signed links to the files of its own job, which end 10 minutes after the time limit. Your AWS session must live that long, `attach` does not work, and a checkpoint can have at most 5 GB. `--use-existing-role`, `--use-existing-sg`, and `--use-existing-bucket` take what you have.
+- **A gated or private base** needs `--send-hf-token`, which sends `HF_TOKEN` to the worker.
+
+A first run in a new account, and what each command prints:
+
+1. `lemmata provider aws init --dry-run` changes nothing. It prints your account, the region, and one `would` line for each thing that is missing.
+2. `lemmata provider aws init --bucket my-lemmata-runs` prints one `done:` line for each thing that it made: the role `lemmata-gpu-worker` with its policy and instance profile, a security group with the same name, the bucket with its rules, and the settings file. It ends with `Worker access: the role lemmata-gpu-worker`. With `--no-role` it makes no role, and ends with `Worker access: no AWS role: a worker gets signed links to the files of its own job`.
+3. `lemmata provider aws status` prints the `GPU quota`. One g6.xlarge needs 4 vCPUs, and many accounts start with 0. Ask for more in the Service Quotas console: L-3819A6DF for Spot, L-DB2E81BA for On-Demand.
+4. The `finetune run` above with `--max-hours 0.5` prints `==> <run> trains on AWS in <region>` with the most that this launch can cost ($0.43 on a g6.xlarge), then the live metrics, `==> <run>: <minutes> on AWS, <cost> for all launches of this run`, and the table of the five checks. The exit code is 0.
+5. `lemmata provider aws ls` prints one row for each instance: its jobs, its cost so far, and the time left. After the run it prints `No instances of lemmata in <region>.`
+
+`init` has no opposite command, because the bucket holds your runs. These commands of the AWS CLI delete all that it made. Give them the region and the profile that you gave to `init`:
+
+```bash
+aws s3 rm --recursive s3://my-lemmata-runs
+aws s3api delete-bucket --bucket my-lemmata-runs
+# After `init` with --aws-subnet, use --group-id with the id in providers.toml
+aws ec2 delete-security-group --group-name lemmata-gpu-worker
+# These four are for the role. After --no-role there is nothing to delete here
+aws iam remove-role-from-instance-profile --instance-profile-name lemmata-gpu-worker --role-name lemmata-gpu-worker
+aws iam delete-instance-profile --instance-profile-name lemmata-gpu-worker
+aws iam delete-role-policy --role-name lemmata-gpu-worker --policy-name lemmata-my-lemmata-runs
+aws iam delete-role --role-name lemmata-gpu-worker
+rm ~/.config/lemmata/providers.toml
 ```
 
 #### Any encoder, and long inputs
@@ -575,6 +632,20 @@ lemmata finetune run -c hf:answerdotai/ModernBERT-base --split-dir splits --sche
 lemmata classify -c runs/long/artifacts --trajectory-format turns --file runs.jsonl --schema schema/outcome.json --format json
 lemmata ensemble -c deberta-v3,runs/long/artifacts --file runs.jsonl --schema schema/outcome.json --trajectory-format turns
 ```
+
+#### Decision models of 4B to 27B parameters
+
+`train.py` trains bases below 3B parameters. For a larger one, the same commands use another trainer:
+- **T-Decision-1** (`hf:t-tech/T-Decision-1-4B`, `-9B`, `-27B`): Axolotl, with LoRA, or with `--qlora` on 4-bit weights.
+- **Nemotron 3.5 Decision** (`hf:nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16`): NVIDIA NeMo AutoModel, with LoRA.
+- **Any other base**: your own `--trainer-cmd`. It reads `$LEMMATA_BUNDLE_DIR` and `$LEMMATA_BASE_DIR`, and saves a PEFT adapter or a `model.safetensors` in `$LEMMATA_OUTPUT_DIR`. A base that needs the Python code in its repository is refused without `--trust-remote-code`.
+
+```bash
+lemmata models download hf:t-tech/T-Decision-1-4B
+lemmata finetune run -c hf:t-tech/T-Decision-1-4B --qlora --split-dir splits --schema schema/questions.json --out runs/t4b
+```
+
+`lemmata models download` fetches the config and the tokenizer of the first two, and the GPU host downloads the weights. The trainer comes at a pinned version, and the checkpoint that does best on the validation rows is the result. An interrupted run starts again from the beginning. lemmata picks an instance type from the size, the method, and the longest prompt, and writes it to `bundle/external.json`. `--provider aws` rents that one, On-Demand. A `--trainer-cmd` needs `--instance-type` there, and finds only the bundle and what it downloads itself. After `finetune prepare`, train on your own GPU host with `sh bundle/run_external.sh`. lemmata verifies the result, and cannot run these models yet.
 
 #### Teacher rows and distillation
 
@@ -613,7 +684,7 @@ lemmata compare --paired --base english --candidate runs/ft_latest/artifacts --s
 ```
 
 ### Hill-Climbing and the Run Ledger (`lemmata climb`)
-Each successful `finetune run`, `probe fit`, `probe refresh`, `ensemble --fit-weights`, `defer fit`, `teacher label`, each round of `teacher round`, and `climb` candidate appends one JSON line to `runs/ledger.jsonl` (`--ledger <path>` for another file, `--no-ledger` for none). A record holds the run id, kind, model spec, settings, the split it was scored on and that file's SHA-256, val metrics (accuracy, macro-F1, NLL, ECE, AURC, p50/p95 latency), the cascade cost, and for a fine-tune the GPU, wall time, and training cost. Appends take a file lock, so parallel runs never interleave lines.
+Each successful `finetune run`, `probe fit`, `probe refresh`, `ensemble --fit-weights`, `defer fit`, `teacher label`, each round of `teacher round`, and `climb` candidate appends one JSON line to `runs/ledger.jsonl` (`--ledger <path>` for another file, `--no-ledger` for none). A record holds the run id, kind, model spec, settings, the split it was scored on and that file's SHA-256, val metrics (accuracy, macro-F1, NLL, ECE, AURC, p50/p95 latency), who measured them (`eval_source` is `candle_val` for lemmata, and `train_py_val` for the validation of `train.py`, which `finetune run` records without `--auto-eval`), the cascade cost, and for a fine-tune the GPU, wall time, and training cost. Appends take a file lock, so parallel runs never interleave lines.
 
 Costs use `--gpu-hourly-usd` (env `LEMMATA_GPU_HOURLY_USD`, default $0.805, an AWS g6.xlarge on demand):
 - System 1 per 1k items: `avg_latency_secs * gpu_hourly / 3600 * 1000` (20 ms an item on the L4: $0.0045).

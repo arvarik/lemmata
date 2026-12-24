@@ -1280,3 +1280,42 @@ fn download_plans_first_and_keeps_two_models_apart() {
     let error = user.models(&["download", "english", "--dry-run", "-t", dir]);
     assert!(error.is_err(), "{error:?}");
 }
+
+/// A GPU host downloads the weights of a base that is too large for train.py, so they stay there.
+#[test]
+fn download_leaves_the_weights_of_a_base_for_another_trainer() {
+    let config = json!({"model_type": "qwen3_5", "dtype": "bfloat16",
+        "architectures": ["Qwen3_5ForConditionalGeneration"]});
+    let index = json!({"metadata": {"total_size": 10_400_000_000u64},
+        "weight_map": {"x": "a.safetensors"}});
+    let files = BTreeMap::from([
+        ("config.json", config.to_string().into_bytes()),
+        ("tokenizer.json", b"{}".to_vec()),
+        ("chat_template.jinja", b"x".to_vec()),
+        ("new256-profile.json", b"{}".to_vec()),
+        (
+            "model.safetensors.index.json",
+            index.to_string().into_bytes(),
+        ),
+        ("a.safetensors", safetensors("x", &[2, 8])),
+        ("modeling.py", b"raise SystemExit".to_vec()),
+    ]);
+    let hub = hub_of(files.clone());
+    let user = User::new("large-base", &hub);
+    let text = user.models(&["download", "hf:org/model"]).unwrap();
+    assert!(
+        text.contains("`lemmata finetune run -c hf:org/model`, which trains it with Axolotl"),
+        "{text}"
+    );
+    let dir = user.path("models/hf/org--model");
+    let mut want: Vec<&str> = files.keys().copied().collect();
+    want.retain(|name| !["a.safetensors", "modeling.py"].contains(name));
+    want.push("lemmata_source.json");
+    want.sort_unstable();
+    assert_eq!(names(&dir), want);
+    assert_eq!(
+        read_json(&dir.join("lemmata_source.json"))["revision"],
+        COMMIT
+    );
+    assert!(!hub.take().iter().any(|r| r.what.ends_with("a.safetensors")));
+}

@@ -672,6 +672,19 @@ fn train_py_runs_no_hub_kernels_unless_asked() {
 }
 
 #[test]
+fn train_py_downloads_the_weights_of_every_base() {
+    let out = Command::new("python3")
+        .args(["src/finetune/templates/train.py", "--self-test-download"])
+        .output()
+        .expect("python3 must be available");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn train_py_refuses_an_hf_base_whose_config_would_load_hub_code() {
     let code = r#"
 import json, runpy, sys, tempfile
@@ -967,6 +980,8 @@ fn finetune_prepare_train_py_validation_and_five_layer_verify_leakage_guards() {
         unfreeze_laya_head: false,
         epochs: 4,
         lr: None,
+        lr_head: None,
+        train_args: vec![],
         batch_size: 8,
         grad_accum: 2,
         label_smoothing: 0.02,
@@ -1308,6 +1323,8 @@ fn regression_preserve_order_state_parity_merge_force_and_nli_max_len() {
         unfreeze_laya_head: false,
         epochs: 2,
         lr: None,
+        lr_head: None,
+        train_args: vec![],
         batch_size: 4,
         grad_accum: 1,
         label_smoothing: 0.0,
@@ -1573,6 +1590,8 @@ fn finetune_prepare_writes_direct_heads_hf_bases_and_long_context_options() {
         unfreeze_laya_head: false,
         epochs: 1,
         lr: None,
+        lr_head: None,
+        train_args: vec![],
         batch_size: 2,
         grad_accum: 1,
         label_smoothing: 0.0,
@@ -1635,10 +1654,17 @@ fn finetune_prepare_writes_direct_heads_hf_bases_and_long_context_options() {
         manifest(&o)["run_id"].as_str().unwrap().to_string()
     };
     assert_eq!(id("id_same", &|_| {}), bm["run_id"].as_str().unwrap());
+    // A Spot replacement with another driver or a smaller GPU resumes the same run.
+    let other_host = |o: &mut PrepareOptions| {
+        o.cuda = CudaBackend::Cu129;
+        o.grad_checkpointing = "auto".into();
+    };
+    assert_eq!(id("id_host", &other_host), bm["run_id"].as_str().unwrap());
     let ids: std::collections::BTreeSet<String> = [
         bm["run_id"].as_str().unwrap().to_string(),
         id("id_rank", &|o| o.rank = 8),
         id("id_lr", &|o| o.lr = Some(1e-4)),
+        id("id_lr_head", &|o| o.lr_head = Some(1e-3)),
         id("id_epochs", &|o| o.epochs = 2),
         id("id_len", &|o| o.max_len = Some(512)),
         id("id_chunk", &|o| o.chunk_strategy = ChunkStrategy::HeadTail),
@@ -1646,7 +1672,16 @@ fn finetune_prepare_writes_direct_heads_hf_bases_and_long_context_options() {
         id("id_weights", &|o| o.class_weights = "none".into()),
     ]
     .into();
-    assert_eq!(ids.len(), 8, "{ids:?}");
+    assert_eq!(ids.len(), 9, "{ids:?}");
+    // Without --lr-head, the heads' rate moves with --lr.
+    let lr_head = |out: &str, lr: Option<f64>| {
+        let mut o = opts(out);
+        o.lr = lr;
+        manifest(&o)["hyperparameters"]["lr_head"].as_f64().unwrap()
+    };
+    let default = manifest(&opts("lr_default"))["hyperparameters"]["lr_lora"].as_f64();
+    assert_eq!(lr_head("lr_head_default", None), 1e-4);
+    assert_eq!(lr_head("lr_head_double", default.map(|lr| lr * 2.0)), 2e-4);
 
     // train.py accepts the bundle, class weights included.
     let bundle_dir = hf_opts.out_dir.join("bundle");

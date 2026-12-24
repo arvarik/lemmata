@@ -42,6 +42,7 @@ use super::direct::{HEAD_CONFIG, HEAD_WEIGHTS};
 use super::downloader::HfRepo;
 use crate::engine::dataset::sha256_hex;
 use crate::engine::model_calibration::{MODEL_CALIBRATION_FILENAME, record_calibration_sha256};
+use crate::ui::clean;
 
 /// The largest JSON document read into memory: an API answer, a config, or a shard index.
 const JSON_LIMIT: u64 = 16 << 20;
@@ -394,6 +395,12 @@ impl Hub {
         Ok(plan)
     }
 
+    /// The content of `name`, a small JSON file of `plan`.
+    pub fn read_json(&self, plan: &Plan, name: &str) -> Result<Vec<u8>> {
+        let what = format!("{}: {name}", plan.repo);
+        self.json(&self.file_url(plan, name), &what)
+    }
+
     /// The API's record of `repo` at `revision`, with a size for every file.
     fn model_info(&self, repo: &HfRepo, revision: &str) -> Result<ModelInfo> {
         let url = format!(
@@ -422,12 +429,12 @@ impl Hub {
             commit: info.sha,
             private: info.private,
             gated: !matches!(info.gated, Value::Null | Value::Bool(false)),
-            license: license.map(printable),
-            pipeline_tag: info.pipeline_tag.as_deref().map(printable),
+            license: license.map(clean),
+            pipeline_tag: info.pipeline_tag.as_deref().map(clean),
             downloads: info.downloads,
             likes: info.likes,
-            last_modified: info.last_modified.as_deref().map(printable),
-            tags: info.tags.iter().map(|tag| printable(tag)).collect(),
+            last_modified: info.last_modified.as_deref().map(clean),
+            tags: info.tags.iter().map(|tag| clean(tag)).collect(),
             files: list_folder(info.siblings, "")?.into_values().collect(),
         })
     }
@@ -487,10 +494,10 @@ impl Hub {
             .take(limit)
             .map(|f| SearchHit {
                 repo_id: f.id,
-                pipeline_tag: f.pipeline_tag.as_deref().map(printable),
+                pipeline_tag: f.pipeline_tag.as_deref().map(clean),
                 downloads: f.downloads,
                 likes: f.likes,
-                tags: f.tags.iter().map(|t| printable(t)).collect(),
+                tags: f.tags.iter().map(|t| clean(t)).collect(),
             })
             .collect())
     }
@@ -822,7 +829,7 @@ impl Hub {
                 )));
             }
             status @ (400 | 409 | 413 | 422) => {
-                let said: String = printable(header(&res, "x-error-message"))
+                let said: String = clean(header(&res, "x-error-message"))
                     .chars()
                     .take(300)
                     .collect();
@@ -1375,7 +1382,7 @@ fn unreachable_server(what: &str, e: ureq::Error) -> Fail {
     let why = match &e {
         // Its message can quote what the server sent.
         ureq::Error::Protocol(_) => "it broke the HTTP protocol".to_string(),
-        e => printable(&e.to_string()),
+        e => clean(&e.to_string()),
     };
     let error = anyhow!("{what}: cannot read from the server: {why}");
     match e {
@@ -1608,7 +1615,7 @@ fn check_runnable(
     checked.map_err(|e| {
         // The message names the temporary directory, and may quote the config.
         let why = format!("{e:#}").replace(&*dir.to_string_lossy(), what);
-        anyhow!("lemmata cannot run this model: {}{hint}", printable(&why))
+        anyhow!("lemmata cannot run this model: {}{hint}", clean(&why))
     })?;
     if base && !names.iter().any(|name| name.ends_with("tokenizer.json")) {
         bail!("{what} has no tokenizer.json, and lemmata needs a fast tokenizer file");
@@ -1881,11 +1888,6 @@ fn fetchable(name: &str) -> bool {
 
 fn is_hex(text: &str, len: usize) -> bool {
     text.len() == len && text.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// Text from the network that is safe to print: a terminal acts on control characters.
-pub fn printable(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect()
 }
 
 /// Percent-encode one part of a URL path, or a query value.

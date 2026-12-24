@@ -510,7 +510,17 @@ fn end_to_end_dataset_finetune_adapter_merge_and_paired_experiment_cli() {
         let uv = fake.join("uv");
         std::fs::write(
             &uv,
-            "#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args\"\n[ \"$FAKE_UV_EXIT\" = kill ] && kill -9 $$\nexit \"$FAKE_UV_EXIT\"\n",
+            r#"#!/bin/sh
+echo "$@" > "$(dirname "$0")/args"
+echo "a line of the trainer"
+if [ "$FAKE_UV_EXIT" = 75 ]; then
+    artifacts="$4/../artifacts"
+    mkdir -p "$artifacts"
+    echo '{"event":"step","step":7,"total_steps":60}' > "$artifacts/events.jsonl"
+fi
+[ "$FAKE_UV_EXIT" = kill ] && kill -9 $$
+exit "$FAKE_UV_EXIT"
+"#,
         )
         .unwrap();
         std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -537,9 +547,21 @@ fn end_to_end_dataset_finetune_adapter_merge_and_paired_experiment_cli() {
             stdout.contains("Resume with:") && stdout.contains("--resume"),
             "{stdout}"
         );
+        // Without a terminal, the progress is JSON lines on stderr, and so is what train.py prints.
+        assert!(!stdout.contains("a line of the trainer"), "{stdout}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let lines = stderr.lines();
+        let lines: Vec<Value> = lines.map(|l| serde_json::from_str(l).expect(l)).collect();
+        let states: Vec<&str> = lines.iter().filter_map(|l| l["state"].as_str()).collect();
+        assert_eq!(states, ["queued", "starting", "running", "interrupted"]);
+        assert!(lines.iter().any(|l| l["step"] == 7), "{stderr}");
+        let printed = |l: &Value| l["message"] == "a line of the trainer";
+        assert!(lines.iter().any(printed), "{stderr}");
         let args = std::fs::read_to_string(fake.join("args")).unwrap();
         assert!(args.starts_with("run "), "{args}");
-        assert!(args.contains("bundle/train.py --cpu"), "{args}");
+        let bundle = out_dir.join("bundle");
+        let bundle = format!("/train.py --bundle-dir {} --cpu", bundle.display());
+        assert!(args.contains(&bundle), "{args}");
         assert!(!out_dir.join("bundle/data/test.jsonl").exists());
 
         let out = run("3");
@@ -587,9 +609,16 @@ fn end_to_end_dataset_finetune_adapter_merge_and_paired_experiment_cli() {
                 .output()
                 .unwrap()
         };
+        // What the earlier attempt logged was shown then.
+        let events = s3_out.join("artifacts/events.jsonl");
+        std::fs::create_dir_all(events.parent().unwrap()).unwrap();
+        std::fs::write(&events, "{\"event\":\"step\",\"step\":50}\n").unwrap();
         let out = resume("s3://bucket/run/");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(out.status.code(), Some(75), "{stdout}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(r#""step":7"#), "{stderr}");
+        assert!(!stderr.contains(r#""step":50"#), "{stderr}");
         let log = std::fs::read_to_string(fake.join("aws_log")).unwrap();
         let syncs: Vec<&str> = log.lines().filter(|l| l.starts_with("s3 sync")).collect();
         let local = s3_out.join("checkpoints");

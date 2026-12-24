@@ -28,6 +28,7 @@ use super::downloader::HfRepo;
 use super::head_dispatch::head_paradigm_for;
 use super::registry::inspect_model_directory;
 use super::safetensors::{inspect_safetensors, safetensors_header_sha256};
+use crate::ui::clean;
 
 /// Canonical schema version for `training_manifest.json`.
 pub const TRAINING_MANIFEST_VERSION: &str = "lemmata-ft-2026.1";
@@ -335,7 +336,27 @@ impl TrainingManifest {
         let raw = std::fs::read_to_string(&p)
             .with_context(|| format!("Failed to read {}", p.display()))?;
         serde_json::from_str(&raw)
+            .map_err(plain_error)
+            .and_then(Self::from_json)
             .with_context(|| format!("Malformed training manifest in {}", p.display()))
+    }
+
+    /// Refuses control characters: a manifest can come from another machine, and a terminal obeys
+    /// what commands print of it. The questions, the results by question, and the extra fields,
+    /// such as the preprocessor, hold the user's own text. That can have several lines, and is not
+    /// printed as it is.
+    pub(crate) fn from_json(json: serde_json::Value) -> Result<Self> {
+        let manifest: Self = serde_json::from_value(json).map_err(plain_error)?;
+        let mut printed = manifest.clone();
+        printed.schema.questions.clear();
+        printed.results.clear();
+        printed.extra.clear();
+        if !is_plain(&serde_json::to_value(printed)?) {
+            bail!(
+                "It has control characters, which lemmata never writes there, so do not trust it. Copy the artifacts again, or train again"
+            );
+        }
+        Ok(manifest)
     }
 
     /// The `training_manifest.json` in `dir`, if there is one. One that cannot be read is an
@@ -352,19 +373,48 @@ impl TrainingManifest {
             )
         };
         let raw = std::fs::read(&path).with_context(malformed)?;
-        let json: serde_json::Value = serde_json::from_slice(&raw).with_context(malformed)?;
+        let json: serde_json::Value = serde_json::from_slice(&raw)
+            .map_err(plain_error)
+            .with_context(malformed)?;
         // Another tool's file of that name, as an `hf:` download can have.
         if json.get("manifest_version").is_none() {
             return Ok(None);
         }
-        serde_json::from_value(json)
-            .map(Some)
-            .with_context(malformed)
+        Self::from_json(json).map(Some).with_context(malformed)
     }
 
     /// Load `training_manifest.json` if present and valid in `dir`.
     pub fn load_opt(dir: &Path) -> Option<Self> {
         Self::load(dir).ok()
+    }
+}
+
+/// The filter of the trained texts in the artifacts `dir`, by the `name` that their manifest gives.
+/// It must be a file there, because a manifest can come from another machine.
+pub(crate) fn trained_inputs_filter(dir: &Path, name: Option<&str>) -> Result<PathBuf> {
+    let name = name.unwrap_or("trained_inputs.sha256.bin");
+    if Path::new(name).file_name() != Some(name.as_ref()) {
+        bail!(
+            "The training_manifest.json in {} names {name:?} as trained_inputs_filter_file, and that must be the name of a file beside it. Do not trust it: copy the artifacts again, or train again",
+            dir.display()
+        );
+    }
+    Ok(dir.join(name))
+}
+
+/// `error` without control characters: serde_json quotes a value that it does not know.
+fn plain_error(error: serde_json::Error) -> anyhow::Error {
+    anyhow!("{}", clean(&error.to_string()))
+}
+
+/// Whether a terminal shows each name and text in `value` as one line, and obeys none of them.
+fn is_plain(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => clean(s) == *s,
+        Value::Array(items) => items.iter().all(is_plain),
+        Value::Object(fields) => fields.iter().all(|(k, v)| clean(k) == *k && is_plain(v)),
+        _ => true,
     }
 }
 

@@ -3,10 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use comfy_table::{Cell, Color, Table};
@@ -18,18 +19,24 @@ use crate::datasource::trajectory::{
     raw_input_transform,
 };
 use crate::datasource::{DataItem, DataSource, FileSource};
+use crate::engine::cache::replace_file;
 use crate::engine::metrics::{
     is_ground_truth_for, parse_noul_ground_truth, parse_score_ground_truth,
     resolve_ground_truth_for_question,
 };
-use crate::engine::{TrainedInputsFilter, compute_schema_hash};
-use crate::model::adapter::{allow_base_mismatch, refuse_stale_artifact};
+use crate::engine::{TrainedInputsFilter, cache_dir, compute_schema_hash, sha256_hex};
+use crate::model::adapter::{allow_base_mismatch, refuse_stale_artifact, trained_inputs_filter};
 use crate::model::home::pinned_source;
+use crate::model::native::DeviceChoice;
 use crate::model::{
     Checkpoint, ChunkStrategy, HfRepo, MergeReport, ModelSpec, Question, QuestionType,
     TRAINING_MANIFEST_VERSION, TrainingManifest, is_base_encoder, merge_adapter_to_dir,
     safetensors_header_sha256, sha256_file,
 };
+use crate::ui::clean;
+use crate::ui::progress::{Dashboard, EventTail, JobState, POLL, ProgressMode};
+
+pub mod external;
 
 /// Embedded PEP 723 self-bootstrapping training script (`uv run train.py`).
 pub const TRAIN_PY_TEMPLATE: &str = include_str!("templates/train.py");
@@ -263,6 +270,8 @@ pub struct PrepareOptions {
     pub unfreeze_laya_head: bool,
     pub epochs: usize,
     pub lr: Option<f64>,
+    /// Learning rate of the heads; `None` keeps their default ratio to `lr`.
+    pub lr_head: Option<f64>,
     pub batch_size: usize,
     pub grad_accum: usize,
     pub label_smoothing: f64,
@@ -290,6 +299,8 @@ pub struct PrepareOptions {
     pub seed: u64,
     pub create_tar: bool,
     pub out_dir: PathBuf,
+    /// Flags of train.py for the command that RUN.md shows. They do not change the model.
+    pub train_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -463,8 +474,10 @@ fn render_run_md(
     backbone: &str,
     method: FinetuneMethod,
     out_dir: &Path,
+    train_args: &[String],
 ) -> String {
     let out_disp = out_dir.display();
+    let train = train_command(Path::new("train.py"), train_args);
     format!(
         "# Lemmata Fine-Tuning Bundle: `{run_id}`\n\n\
          - **Base Checkpoint**: `{repo}` (`{backbone}`)\n\
@@ -481,8 +494,9 @@ fn render_run_md(
          lemmata finetune push --run {out_disp} --remote ubuntu@ec2-gpu:~/ft/{run_id}\n\n\
          # On the GPU instance (zero virtualenv/conda setup required):\n\
          curl -LsSf https://astral.sh/uv/install.sh | sh\n\
-         cd ~/ft/{run_id}/bundle && uv run train.py\n\
-         # (On AWS Spot interruption, resume seamlessly with: `uv run train.py --resume`)\n\
+         cd ~/ft/{run_id}/bundle && {train}\n\
+         # train.py saves checkpoints as it goes. After a Spot interruption or a crash, go on with:\n\
+         # {train} --resume\n\
          ```\n\n\
          ## 3. Pull Adapter Artifacts Back & Run Paired Evaluation\n\
          ```bash\n\
@@ -492,6 +506,35 @@ fn render_run_md(
          ```\n",
         method = method.as_str(),
     )
+}
+
+/// The shell command that trains with `script` and these flags of train.py.
+pub fn train_command(script: &Path, train_args: &[String]) -> String {
+    let words = ["uv".to_string(), "run".to_string()]
+        .into_iter()
+        .chain(uv_with(train_args))
+        .chain([script.display().to_string()])
+        .chain(train_args.iter().cloned());
+    words.map(|w| shell_quote(&w)).collect::<Vec<_>>().join(" ")
+}
+
+/// What `uv run` must install for `train_args`: train.py does not list the trackers as packages.
+fn uv_with(train_args: &[String]) -> Vec<String> {
+    [("--wandb", "wandb"), ("--tensorboard", "tensorboard")]
+        .into_iter()
+        .filter(|(flag, _)| train_args.iter().any(|a| a == flag))
+        .flat_map(|(_, package)| ["--with".to_string(), package.to_string()])
+        .collect()
+}
+
+/// `word` as one word of a POSIX shell command.
+pub fn shell_quote(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./=:@,+".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
 }
 
 fn dir_files_bytes_recursive(dir: &Path) -> u64 {
@@ -692,6 +735,64 @@ pub fn prepare_options(
     max_len: Option<u32>,
 ) -> Result<PrepareOptions> {
     let model = ModelSpec::locate(&prep.checkpoint, None)?;
+    options_on(model, prep, cuda, max_len)
+}
+
+/// The options for [`external::prepare_external`] when an external trainer trains `prep`'s base.
+/// `None`: `train.py` trains it, with [`prepare_options`].
+fn external_options(
+    prep: &crate::cli::FinetunePrepareArgs,
+    max_len: Option<u32>,
+) -> Result<Option<(PrepareOptions, external::ExternalOptions)>> {
+    let trainer = external::trainer_for(&prep.checkpoint, prep.trainer_cmd.as_deref())?;
+    let hf = HfRepo::parse(&prep.checkpoint)?;
+    let Some(hf) = hf.filter(|_| trainer != external::Trainer::TrainPy) else {
+        if prep.qlora {
+            bail!("--qlora is for T-Decision-1. train.py trains this base, with --method lora.");
+        }
+        return Ok(None);
+    };
+    if prep.cuda.is_some() {
+        bail!("--cuda is for train.py. An external trainer brings its own PyTorch.");
+    }
+    let opts = options_on(external::base_spec(&hf), prep, CudaBackend::Cu126, max_len)?;
+    let ext = external::ExternalOptions {
+        trainer_cmd: prep.trainer_cmd.clone(),
+        qlora: prep.qlora,
+        trust_remote_code: prep.trust_remote_code,
+    };
+    Ok(Some((opts, ext)))
+}
+
+/// Writes the bundle for the trainer of `prep`'s base: `train.py`, with these wheels, or an external
+/// one. `tar` packs it too.
+pub fn write_bundle(
+    prep: &crate::cli::FinetunePrepareArgs,
+    cuda: CudaBackend,
+    max_len: Option<u32>,
+    tar: bool,
+) -> Result<(PrepareOptions, PrepareReport)> {
+    let (opts, ext) = match external_options(prep, max_len)? {
+        Some((opts, ext)) => (opts, Some(ext)),
+        None => (prepare_options(prep, cuda, max_len)?, None),
+    };
+    let opts = PrepareOptions {
+        create_tar: tar,
+        ..opts
+    };
+    let report = match &ext {
+        Some(ext) => external::prepare_external(&opts, ext)?,
+        None => prepare_bundle(&opts)?,
+    };
+    Ok((opts, report))
+}
+
+fn options_on(
+    model: ModelSpec,
+    prep: &crate::cli::FinetunePrepareArgs,
+    cuda: CudaBackend,
+    max_len: Option<u32>,
+) -> Result<PrepareOptions> {
     let method = prep.method.parse::<FinetuneMethod>()?;
     Ok(PrepareOptions {
         split_dir: prep.split_dir.clone(),
@@ -711,6 +812,7 @@ pub fn prepare_options(
         unfreeze_laya_head: prep.unfreeze_laya_head,
         epochs: prep.epochs,
         lr: prep.lr,
+        lr_head: prep.lr_head,
         batch_size: prep.batch_size,
         grad_accum: prep.grad_accum,
         label_smoothing: prep.label_smoothing,
@@ -731,6 +833,7 @@ pub fn prepare_options(
         seed: prep.seed,
         create_tar: prep.tar,
         out_dir: prep.out.clone(),
+        train_args: trainer_args(&prep.trainer, TRAIN_DEVICE.get().copied()),
     })
 }
 
@@ -832,6 +935,7 @@ pub fn check_training_setup(opts: &PrepareOptions) -> Result<TrainingSetup> {
         ("--neftune-alpha", opts.neftune_alpha),
         ("--rdrop-alpha", opts.rdrop_alpha),
         ("--lr", opts.lr.unwrap_or(0.0)),
+        ("--lr-head", opts.lr_head.unwrap_or(0.0)),
     ] {
         if !(v.is_finite() && v >= 0.0) {
             bail!("{flag} must be >= 0, not {v}");
@@ -899,6 +1003,27 @@ fn has_nli_labels(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Packs `out_dir/bundle` into `out_dir/bundle.tar.gz`.
+fn pack_bundle(out_dir: &Path) -> Result<PathBuf> {
+    let mut tar = Command::new("tar");
+    if cfg!(target_os = "macos") {
+        // A Mac's tar adds a `._` file for each file, and attributes that a Linux host warns of.
+        tar.env("COPYFILE_DISABLE", "1").arg("--no-xattrs");
+    }
+    let status = tar
+        .args(["-czf", "bundle.tar.gz", "bundle"])
+        .current_dir(out_dir)
+        .status()
+        .context("Cannot run `tar`")?;
+    if !status.success() {
+        bail!(
+            "`tar` could not pack {} ({status})",
+            out_dir.join("bundle").display()
+        );
+    }
+    Ok(out_dir.join("bundle.tar.gz"))
+}
+
 /// Validate dataset splits, check zero train/test overlap, and generate a portable GPU bundle.
 pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
     let ckpt = opts.model.family;
@@ -919,7 +1044,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
     let (hf_revision, local_subdir) = pinned_source(&base_dir, &repo_id).unzip();
     if hf_revision.is_none() {
         warnings.push(format!(
-            "No download record in {} names the commit of {repo_id}, so a GPU host trains on its newest one. Pin it with `lemmata models download {slug}`.",
+            "No download record in {} names the commit of {repo_id}, so a host without these files trains on its newest one. Pin it with `lemmata models download {slug}`.",
             base_dir.display()
         ));
     }
@@ -1156,6 +1281,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
     }
     std::fs::create_dir_all(&data_dir)?;
     std::fs::create_dir_all(opts.out_dir.join("artifacts"))?;
+    external::clear(&bundle_dir)?;
 
     let mut splits_map = BTreeMap::new();
 
@@ -1227,10 +1353,14 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         .then(|| safetensors_header_sha256(&local_base_st))
         .transpose()?;
 
-    let effective_lr = opts.lr.unwrap_or(match opts.method {
+    let default_lr = match opts.method {
         FinetuneMethod::Full => 2.0e-5,
         FinetuneMethod::Lora | FinetuneMethod::Dora => defaults.default_lr_lora,
-    });
+    };
+    let effective_lr = opts.lr.unwrap_or(default_lr);
+    let lr_head = opts
+        .lr_head
+        .unwrap_or(defaults.default_lr_head * (effective_lr / default_lr));
     let method = serde_json::json!({
         "mode": opts.method.as_str(),
         "peft_type": match opts.method {
@@ -1252,7 +1382,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         "batch_size": opts.batch_size,
         "grad_accum": opts.grad_accum,
         "lr_lora": effective_lr,
-        "lr_head": defaults.default_lr_head,
+        "lr_head": lr_head,
         "weight_decay": 0.01,
         "warmup_ratio": 0.08,
         "label_smoothing": opts.label_smoothing,
@@ -1273,13 +1403,18 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
     });
 
     // Deterministic short hash over the base, train sha, and every training setting: two
-    // configurations on the same data never share a run id.
+    // configurations on the same data never share a run id. How the host trains is not part of it:
+    // a Spot replacement that needs other wheels or gradient checkpointing resumes the same run.
+    let mut trained = hyperparameters.clone();
+    if let Some(settings) = trained.as_object_mut() {
+        settings.retain(|k, _| !matches!(k.as_str(), "cuda_wheel" | "grad_checkpointing"));
+    }
     let mut id_seed = format!(
         "{}|{}|{}|{}|{}|{max_len}|{head_budget}|{}",
         repo_id,
         splits_map["train"].file_sha256,
         canonical_json_string(&method)?,
-        canonical_json_string(&hyperparameters)?,
+        canonical_json_string(&trained)?,
         canonical_json_string(&chunking)?,
         canonical_json_string(&raw_input_transform().record())?,
     );
@@ -1356,27 +1491,13 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
             },
             opts.method,
             &opts.out_dir,
+            &opts.train_args,
         ),
     )?;
 
-    let tar_path = if opts.create_tar {
-        let archive = opts.out_dir.join("bundle.tar.gz");
-        let status = Command::new("tar")
-            .args([
-                "-czf",
-                &archive.display().to_string(),
-                "-C",
-                &opts.out_dir.display().to_string(),
-                "bundle",
-            ])
-            .status()
-            .context("Failed to execute `tar` to create bundle.tar.gz")?;
-        if !status.success() {
-            bail!("`tar -czf` failed with exit code {:?}", status.code());
-        }
-        Some(archive)
-    } else {
-        None
+    let tar_path = match opts.create_tar {
+        true => Some(pack_bundle(&opts.out_dir)?),
+        false => None,
     };
 
     let bundle_bytes = dir_files_bytes_recursive(&bundle_dir);
@@ -1615,13 +1736,8 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
             .filter(|p| p.exists())
     });
 
-    let filter_rel = manifest
-        .dataset_provenance
-        .locked_test_guard
-        .trained_inputs_filter_file
-        .as_deref()
-        .unwrap_or("trained_inputs.sha256.bin");
-    let filter_path = adir.join(filter_rel);
+    let guard = &manifest.dataset_provenance.locked_test_guard;
+    let filter_path = trained_inputs_filter(&adir, guard.trained_inputs_filter_file.as_deref())?;
 
     let mut split_hashes_verified = None;
     let mut row_leakage_checked = false;
@@ -1870,14 +1986,14 @@ pub fn format_verification_table(rep: &ArtifactVerificationReport) -> String {
     table.add_row(vec![
         Cell::new("1. Adapter / Weights SHA-256"),
         Cell::new(w_txt).fg(w_col),
-        Cell::new(format!("Run {} ({})", rep.run_id, rep.method)),
+        Cell::new(clean(&format!("Run {} ({})", rep.run_id, rep.method))),
     ]);
 
     let (b_txt, b_col) = badge(rep.base_header_verified);
     table.add_row(vec![
         Cell::new("2. Base Safetensors Header"),
         Cell::new(b_txt).fg(b_col),
-        Cell::new(&rep.base_checkpoint),
+        Cell::new(clean(&rep.base_checkpoint)),
     ]);
 
     let (s_txt, s_col) = badge(rep.schema_verified);
@@ -1911,10 +2027,10 @@ pub fn format_verification_table(rep: &ArtifactVerificationReport) -> String {
 
     let mut out = format!("{table}\n");
     for w in &rep.warnings {
-        out.push_str(&format!("⚠️  {w}\n"));
+        out.push_str(&format!("⚠️  {}\n", clean(w)));
     }
     for e in &rep.errors {
-        out.push_str(&format!("❌ {e}\n"));
+        out.push_str(&format!("❌ {}\n", clean(e)));
     }
     out
 }
@@ -1948,9 +2064,9 @@ pub fn push_bundle(run_dir: &Path, remote: &str, dry_run: bool) -> Result<Transp
     } else {
         run_dir.join("bundle")
     };
-    if !bundle_dir.join("train.py").exists() {
+    if !bundle_dir.join("train.py").exists() && !bundle_dir.join("run_external.sh").exists() {
         bail!(
-            "Bundle directory {} does not contain train.py. Run `lemmata finetune prepare` first.",
+            "Bundle directory {} does not contain train.py or run_external.sh. Run `lemmata finetune prepare` first.",
             bundle_dir.display()
         );
     }
@@ -1972,8 +2088,11 @@ pub fn push_bundle(run_dir: &Path, remote: &str, dry_run: bool) -> Result<Transp
             args: vec![
                 "s3".to_string(),
                 "sync".to_string(),
-                bundle_dir.display().to_string(),
+                // Its real path: with the next flag, a bundle that is itself a link uploads nothing.
+                bundle_dir.canonicalize()?.display().to_string(),
                 format!("{remote_trimmed}/bundle/"),
+                // Or it uploads the file behind a link.
+                "--no-follow-symlinks".to_string(),
                 "--exclude".to_string(),
                 "*test.jsonl*".to_string(),
             ],
@@ -1987,7 +2106,7 @@ pub fn push_bundle(run_dir: &Path, remote: &str, dry_run: bool) -> Result<Transp
         TransportPlan {
             program: "rsync".to_string(),
             args: vec![
-                "-avz".to_string(),
+                "-rtvz".to_string(), // `-a` copies links and pipes too
                 "--exclude".to_string(),
                 "*test.jsonl*".to_string(),
                 src,
@@ -2054,7 +2173,7 @@ pub fn pull_artifacts(run_dir: &Path, remote: &str, dry_run: bool) -> Result<Tra
         TransportPlan {
             program: "rsync".to_string(),
             args: vec![
-                "-avz".to_string(),
+                "-rtvz".to_string(), // `-a` copies links and pipes too
                 "--exclude".to_string(),
                 "checkpoints/".to_string(),
                 "--exclude".to_string(),
@@ -2150,10 +2269,12 @@ pub const EXIT_INTERRUPTED: i32 = 75;
 
 pub struct RunOptions {
     pub prepare: PrepareOptions,
-    /// Arguments for `train.py`, such as `--resume`. `run` adds `--local-base-dir`.
+    /// Arguments for `train.py`, such as `--resume`. `run` adds `--bundle-dir` and
+    /// `--local-base-dir`.
     pub train_args: Vec<String>,
     /// S3 prefix that checkpoints and artifacts are copied to with `aws s3 sync`.
     pub s3_backup: Option<String>,
+    pub progress: ProgressMode,
 }
 
 pub enum RunOutcome {
@@ -2164,6 +2285,23 @@ pub enum RunOutcome {
     },
     /// train.py stopped at a resumable checkpoint (exit 75).
     Interrupted { checkpoints: PathBuf },
+}
+
+/// A copy of the bundle's train.py at `<cache>/trainers/<12 hex of its SHA-256>/train.py`. `uv`
+/// makes one environment per script path, and Python compiles PyTorch and Transformers in each new
+/// one, which takes about a minute. So all runs with the same train.py start the same file.
+fn shared_train_py(bundled: &Path) -> Result<PathBuf> {
+    let text = std::fs::read(bundled)?;
+    let dir = cache_dir().join("trainers").join(&sha256_hex(&text)[..12]);
+    let path = dir.join("train.py");
+    let is_file = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
+    if !is_file || std::fs::read(&path).ok().as_ref() != Some(&text) {
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("Cannot create {}", dir.display()))?;
+        // This renames a new file into place, so it never writes through a link.
+        replace_file(&path, |out| Ok(out.write_all(&text)?))?;
+    }
+    Ok(path)
 }
 
 /// Prepare the bundle, train it with `uv run train.py`, and verify the artifact. The base
@@ -2184,6 +2322,9 @@ pub fn run(opts: &RunOptions) -> Result<RunOutcome> {
         }
     }
     let report = prepare_bundle(&opts.prepare)?;
+    for w in &report.warnings {
+        println!("⚠️  {w}");
+    }
     let out = &report.out_dir;
     let checkpoints = out.join("checkpoints");
     // A Spot replacement starts without the old instance's disk: bring its checkpoints back.
@@ -2200,19 +2341,52 @@ pub fn run(opts: &RunOptions) -> Result<RunOutcome> {
         .exists()
         .then(|| std::path::absolute(&base))
         .transpose()?;
+    if !opts.train_args.iter().any(|a| a == "--resume") {
+        // Whoever follows the events must not take an earlier run's for this one's.
+        std::fs::remove_file(out.join("artifacts/events.jsonl")).ok();
+    }
     let mut cmd = Command::new("uv");
-    cmd.arg("run").arg(report.bundle_dir.join("train.py"));
+    cmd.arg("run").args(uv_with(&opts.train_args));
+    let bundled = report.bundle_dir.join("train.py");
+    cmd.arg(shared_train_py(&bundled).unwrap_or_else(|e| {
+        println!(
+            "⚠️  This run starts about a minute later, because lemmata has no cache for train.py: \
+             {e:#}. Set LEMMATA_CACHE_DIR to a directory that you can write to."
+        );
+        bundled
+    }));
+    cmd.arg("--bundle-dir").arg(&report.bundle_dir);
     cmd.args(&opts.train_args);
     if let Some(dir) = &base {
         cmd.arg("--local-base-dir").arg(dir);
     }
+    // Python holds back what it prints into a pipe, unless it is told not to.
+    cmd.env("PYTHONUNBUFFERED", "1");
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // A resumed run finds the events of its earlier attempt. They are read now, and never shown.
+    let mut events = EventTail::new(out.join("artifacts/events.jsonl"));
+    let _ = events.read();
     let mut child = cmd.spawn().map_err(|e| {
         anyhow!("Cannot run `uv` ({e}). Install it with `lemmata gpu setup` or `curl -LsSf https://astral.sh/uv/install.sh | sh`.")
     })?;
     signals::forward_to(child.id());
-    let status = child.wait();
+    let mut dash = Dashboard::new(opts.progress, "finetune run");
+    dash.state(
+        &report.run_id,
+        JobState::Starting,
+        "installs PyTorch and loads the model",
+    );
+    let status = watch(&mut child, &mut events, &mut dash, &report.run_id);
     signals::restore();
     let status = status.context("Waiting for train.py failed")?;
+    let state = match status.code() {
+        Some(0) => JobState::Done,
+        Some(EXIT_INTERRUPTED) => JobState::Interrupted,
+        _ => JobState::Failed,
+    };
+    dash.state(&report.run_id, state, "");
+    // Takes the bars away before anything else is printed.
+    drop(dash);
 
     match status.code() {
         Some(0) => {
@@ -2222,17 +2396,7 @@ pub fn run(opts: &RunOptions) -> Result<RunOutcome> {
                     format!("{s3}/artifacts").as_ref(),
                 );
             }
-            let verified = verify_artifact(&VerifyArtifactOptions {
-                artifact_dir: out.join("artifacts"),
-                split_dir: opts.prepare.split_dir.clone(),
-                test_file: opts.prepare.forbid_test_file.clone(),
-                schema_path: Some(opts.prepare.schema_path.clone()),
-                base_dir: base,
-            })?;
-            Ok(RunOutcome::Trained {
-                artifacts: out.join("artifacts"),
-                report: Box::new(verified),
-            })
+            verify_run(&opts.prepare)
         }
         Some(EXIT_INTERRUPTED) => {
             if let Some(s3) = s3 {
@@ -2244,6 +2408,159 @@ pub fn run(opts: &RunOptions) -> Result<RunOutcome> {
     }
 }
 
+/// Waits for train.py, and shows its events as the progress of job `id` and its output as lines.
+fn watch(
+    child: &mut Child,
+    events: &mut EventTail,
+    dash: &mut Dashboard,
+    id: &str,
+) -> std::io::Result<ExitStatus> {
+    let (tx, lines) = std::sync::mpsc::channel();
+    let pipes: [Option<Box<dyn Read + Send>>; 2] = [
+        child.stdout.take().map(|p| Box::new(p) as _),
+        child.stderr.take().map(|p| Box::new(p) as _),
+    ];
+    for pipe in pipes.into_iter().flatten() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let (mut pipe, mut line) = (BufReader::new(pipe), Vec::new());
+            while pipe.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                let _ = tx.send(String::from_utf8_lossy(&line).into_owned());
+                line.clear();
+            }
+        });
+    }
+    drop(tx);
+    let status = loop {
+        let status = child.try_wait()?;
+        lines.try_iter().for_each(|line| dash.log(&line));
+        // Training goes on, also when its progress cannot be read.
+        for event in events.read().unwrap_or_default() {
+            dash.event(id, &event);
+        }
+        dash.tick(Instant::now());
+        match status {
+            Some(status) => break status,
+            None => std::thread::sleep(POLL),
+        }
+    };
+    // The last lines. A program that train.py left behind may keep the pipes open.
+    let end = Instant::now() + Duration::from_secs(1);
+    while let Some(left) = end.checked_duration_since(Instant::now())
+        && let Ok(line) = lines.recv_timeout(left)
+    {
+        dash.log(&line);
+    }
+    Ok(status)
+}
+
+/// Verifies what a training left in `<out_dir>/artifacts`, against its data, its schema, and the
+/// local base if there is one, and prints the result. Artifacts that fail are an error.
+pub(crate) fn verify_run(prep: &PrepareOptions) -> Result<RunOutcome> {
+    let base = prep.model.base_weights_dir();
+    let artifacts = prep.out_dir.join("artifacts");
+    let report = verify_artifact(&VerifyArtifactOptions {
+        artifact_dir: artifacts.clone(),
+        split_dir: prep.split_dir.clone(),
+        test_file: prep.forbid_test_file.clone(),
+        schema_path: Some(prep.schema_path.clone()),
+        base_dir: base.join("model.safetensors").exists().then_some(base),
+    })?;
+    print!("{}", format_verification_table(&report));
+    if !report.valid {
+        bail!(
+            "Fine-tuning artifact verification failed: {}",
+            report.errors.join("; ")
+        );
+    }
+    Ok(RunOutcome::Trained {
+        artifacts,
+        report: Box::new(report),
+    })
+}
+
+/// The arguments of train.py that `finetune run` takes from its own flags.
+pub(crate) fn train_args(run: &crate::cli::FinetuneRunArgs) -> Vec<String> {
+    let mut args = Vec::new();
+    for (on, flag) in [
+        (run.resume, "--resume"),
+        (run.smoke_test, "--smoke-test"),
+        (run.cpu, "--cpu"),
+        (run.merge_full, "--merge-full"),
+    ] {
+        if on {
+            args.push(flag.to_string());
+        }
+    }
+    if let Some(n) = run.eval_steps {
+        args.extend(["--eval-steps".into(), n.to_string()]);
+    }
+    if let Some(n) = run.patience {
+        args.extend(["--patience".into(), n.to_string()]);
+    }
+    if let Some(cmd) = &run.on_checkpoint_cmd {
+        args.extend(["--on-checkpoint-cmd".into(), cmd.clone()]);
+    }
+    let device = TRAIN_DEVICE.get().copied().filter(|_| !run.cpu);
+    args.extend(trainer_args(&run.prepare.trainer, device));
+    args
+}
+
+/// The device to train on: a `--device` that was typed for this command. LEMMATA_DEVICE is about
+/// inference on this machine, and a bundle often trains on another one.
+static TRAIN_DEVICE: std::sync::OnceLock<DeviceChoice> = std::sync::OnceLock::new();
+
+/// Set the device to train on. The first call wins.
+pub fn set_train_device(choice: DeviceChoice) {
+    let _ = TRAIN_DEVICE.set(choice);
+}
+
+/// The flags of train.py that `finetune prepare` and `finetune run` share. A flag that is not given
+/// is left out, so that train.py's own default holds.
+fn trainer_args(t: &crate::cli::TrainerArgs, device: Option<DeviceChoice>) -> Vec<String> {
+    let path = |p: &Option<PathBuf>| p.as_ref().map(|p| p.display().to_string());
+    let device = match device {
+        None | Some(DeviceChoice::Auto) => None,
+        Some(DeviceChoice::Cpu) => Some("cpu".to_string()),
+        Some(DeviceChoice::Metal) => Some("mps".to_string()),
+        Some(DeviceChoice::Cuda) => Some("cuda".to_string()),
+    };
+    let mut args = Vec::new();
+    for (flag, value) in [
+        ("--device", device),
+        (
+            "--save-every-mins",
+            t.save_every_mins.map(|n| n.to_string()),
+        ),
+        ("--metrics-out", path(&t.metrics_out)),
+        ("--tensorboard", path(&t.tensorboard)),
+        ("--wandb", t.wandb.clone()),
+    ] {
+        if let Some(value) = value {
+            args.extend([flag.to_string(), value]);
+        }
+    }
+    match t.save_every_eval {
+        Some(true) => args.push("--save-every-eval".into()),
+        Some(false) => args.push("--no-save-every-eval".into()),
+        None => {}
+    }
+    args
+}
+
+/// Refuses the flags of `finetune run` that an external trainer cannot follow.
+pub(crate) fn check_external_run(run: &crate::cli::FinetuneRunArgs) -> Result<()> {
+    let for_train_py = train_args(run);
+    let flag = for_train_py.first().map(String::as_str);
+    let flag = flag.or(run.s3_backup.is_some().then_some("--s3-backup"));
+    if let Some(flag) = flag.or(run.auto_eval.then_some("--auto-eval")) {
+        bail!(
+            "{flag} works only with train.py, and an external trainer trains this base. Leave it out."
+        );
+    }
+    Ok(())
+}
+
 /// `finetune run`: choose the PyTorch wheels for this host's GPU, prepare the bundle, train it,
 /// and verify the artifact. An artifact that fails verification is an error.
 pub fn run_from_args(
@@ -2251,6 +2568,10 @@ pub fn run_from_args(
     max_len: Option<u32>,
 ) -> Result<RunOutcome> {
     let prep = &run.prepare;
+    if let Some((opts, ext)) = external_options(prep, max_len)? {
+        check_external_run(run)?;
+        return external::run_external(&opts, &ext, run.progress);
+    }
     let cuda = match &prep.cuda {
         Some(c) => c.parse::<CudaBackend>()?,
         None => {
@@ -2263,42 +2584,13 @@ pub fn run_from_args(
             wheels
         }
     };
-    let mut train_args = Vec::new();
-    for (on, flag) in [
-        (run.resume, "--resume"),
-        (run.smoke_test, "--smoke-test"),
-        (run.cpu, "--cpu"),
-        (run.merge_full, "--merge-full"),
-    ] {
-        if on {
-            train_args.push(flag.to_string());
-        }
-    }
-    if let Some(n) = run.eval_steps {
-        train_args.extend(["--eval-steps".into(), n.to_string()]);
-    }
-    if let Some(n) = run.patience {
-        train_args.extend(["--patience".into(), n.to_string()]);
-    }
-    if let Some(cmd) = &run.on_checkpoint_cmd {
-        train_args.extend(["--on-checkpoint-cmd".into(), cmd.clone()]);
-    }
     let opts = RunOptions {
         prepare: prepare_options(prep, cuda, max_len)?,
-        train_args,
+        train_args: train_args(run),
         s3_backup: run.s3_backup.clone(),
+        progress: run.progress,
     };
-    let outcome = self::run(&opts)?;
-    if let RunOutcome::Trained { report, .. } = &outcome {
-        print!("{}", format_verification_table(report));
-        if !report.valid {
-            bail!(
-                "Fine-tuning artifact verification failed: {}",
-                report.errors.join("; ")
-            );
-        }
-    }
-    Ok(outcome)
+    self::run(&opts)
 }
 
 /// `aws s3 sync from to`. A failed copy warns and goes on: the source files are still there.
@@ -2393,6 +2685,28 @@ fn downloaded_base_dir(slug: &str, repo_id: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// macOS gives the files that a program writes an attribute, and its tar keeps attributes in
+    /// extra files. Its own `tar -t` hides them, so this looks at the bytes.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_bundle_from_a_mac_has_no_mac_files() {
+        let dir = std::env::temp_dir().join(format!("lemmata_mac_tar_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("bundle")).unwrap();
+        let file = dir.join("bundle/train.py");
+        std::fs::write(&file, "x").unwrap();
+        let mark = Command::new("xattr")
+            .args(["-w", "com.example.mark", "1"])
+            .arg(&file)
+            .status();
+        assert!(mark.unwrap().success());
+        let archive = pack_bundle(&dir).unwrap();
+        let bytes = Command::new("gzip").arg("-dc").arg(archive).output();
+        let text = String::from_utf8_lossy(&bytes.unwrap().stdout).into_owned();
+        assert!(text.contains("bundle/train.py"));
+        assert!(!text.contains("._train.py") && !text.contains("com.example.mark"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn verify_finds_an_hf_base_where_lemmata_download_put_it() {

@@ -9,6 +9,7 @@ use crate::engine::cache::replace_file;
 use crate::engine::calibrate::{CalibratedAgentConfig, CalibrationReport, CalibrationTuner};
 use crate::engine::classifier::ClassifierConfig;
 use crate::model::{Checkpoint, ModelSpec, Question, home, sha256_file};
+use crate::ui::clean;
 
 /// Canonical filename for per-checkpoint persisted calibration profiles.
 pub const MODEL_CALIBRATION_FILENAME: &str = "lemmata_calibration.json";
@@ -241,8 +242,9 @@ pub fn load_checkpoint_calibration_from(dir: &Path) -> Option<CalibratedAgentCon
         })
         .inspect_err(|e| {
             eprintln!(
-                "⚠️  {} is not a calibration profile ({e}), so the model runs without it. Fit it again with `lemmata calibrate --persist-to-model`.",
-                path.display()
+                "⚠️  {} is not a calibration profile ({}), so the model runs without it. Fit it again with `lemmata calibrate --persist-to-model`.",
+                path.display(),
+                clean(&e.to_string())
             )
         })
         .ok()

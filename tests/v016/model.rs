@@ -373,6 +373,8 @@ fn prepare_options(tmp: &Path) -> PrepareOptions {
         unfreeze_laya_head: false,
         epochs: 1,
         lr: None,
+        lr_head: None,
+        train_args: vec![],
         batch_size: 4,
         grad_accum: 1,
         label_smoothing: 0.0,

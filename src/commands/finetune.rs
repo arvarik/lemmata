@@ -2,18 +2,27 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use lemmata::cli::{FinetuneArgs, FinetuneCommands};
+use lemmata::cli::{FinetuneArgs, FinetuneCommands, ProviderName};
 use lemmata::datasource::trajectory::item_transform;
 use lemmata::engine::SystemStatsReport;
 use lemmata::engine::ledger::{LedgerRecord, Rates, record_run};
 use lemmata::model::ModelSpec;
+use lemmata::ui::clean;
 
+use super::provider::train_on_aws;
 use super::scored_on;
 
-/// `finetune run`: train on this host, then verify, and print what to run next.
+/// `finetune run`: train on this host or on a provider's, then verify, and print what to run next.
 fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>) -> Result<()> {
     let prep = &run.prepare;
-    match lemmata::finetune::run_from_args(&run, max_len)? {
+    let (outcome, billed_usd) = match run.remote.on.provider {
+        Some(ProviderName::Aws) => {
+            let (outcome, usd) = train_on_aws(&run, max_len)?;
+            (outcome, Some(usd))
+        }
+        None => (lemmata::finetune::run_from_args(&run, max_len)?, None),
+    };
+    match outcome {
         lemmata::finetune::RunOutcome::Trained { artifacts, report } => {
             let ckpt = prep.checkpoint.trim();
             let (art, schema) = (artifacts.display(), prep.schema.display());
@@ -94,19 +103,37 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
                     if run.smoke_test {
                         rec.config["smoke_test"] = serde_json::json!(true);
                     }
+                    // The whole life of the rented machine, not only the training.
+                    if let (Some(usd), Some(training)) = (billed_usd, rec.training.as_mut()) {
+                        training.estimated_train_cost_usd = usd;
+                    }
                     match &val {
                         Some(val) => scored_on(rec, val),
                         None => Ok(rec),
                     }
                 });
+            let training = rec.as_ref().ok().and_then(|r| r.training.as_ref());
+            let cost = training.map(|t| t.estimated_train_cost_usd);
+            let page = lemmata::ui::report_html::write_training_report(&artifacts, cost);
             match rec {
                 Ok(rec) => record_run(&run.ledger, &rec),
-                Err(e) => eprintln!("⚠️  Not recorded in the run ledger: {e}"),
+                Err(e) => eprintln!(
+                    "⚠️  Not recorded in the run ledger: {}",
+                    clean(&e.to_string())
+                ),
             }
             println!(
-                "\n✅ {}: {art}\nNext:",
+                "\n✅ {}: {art}",
                 lemmata::finetune::verified_summary(&report)
             );
+            match page {
+                Ok(page) => println!("📈 Training report: {}", page.display()),
+                Err(e) => eprintln!("⚠️  No training report: {}", clean(&format!("{e:#}"))),
+            }
+            if prep.out.join("bundle/external.json").exists() {
+                return Ok(()); // lemmata cannot run the models of an external trainer yet
+            }
+            println!("Next:");
             println!("  lemmata classify -c {ckpt} --adapter {art} --schema {schema} \"<text>\"");
             // A base encoder without a task head has no baseline to compare against.
             if let Some(dir) = &prep.split_dir
@@ -119,10 +146,23 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
             }
             unreported.map_or(Ok(()), |e| bail!(e))
         }
+        lemmata::finetune::RunOutcome::Interrupted { .. } if billed_usd.is_some() => {
+            println!(
+                "\n⏸  The training on the rented machine stopped. The same command goes on from its last checkpoint, or starts again when there is none:\n  {}",
+                shell_line(std::env::args())
+            );
+            std::process::exit(lemmata::finetune::EXIT_INTERRUPTED)
+        }
         lemmata::finetune::RunOutcome::Interrupted { checkpoints } => {
             exit_interrupted(&checkpoints, run.s3_backup.is_some())
         }
     }
+}
+
+/// A command that a shell reads as these arguments.
+fn shell_line(argv: impl Iterator<Item = String>) -> String {
+    let words: Vec<String> = argv.map(|a| lemmata::finetune::shell_quote(&a)).collect();
+    words.join(" ")
 }
 
 /// The JSON file of `eval --iterations 3 --warmup 2`, as the report that the run ledger reads.
@@ -144,27 +184,26 @@ pub fn exit_interrupted(checkpoints: &std::path::Path, s3_backup: bool) -> ! {
     if !argv.iter().any(|a| a == "--resume") {
         argv.push("--resume".into());
     }
-    let quoted: Vec<String> = argv
-        .iter()
-        .map(|a| {
-            if a.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_./=:@,+".contains(c))
-            {
-                a.clone()
-            } else {
-                format!("'{}'", a.replace('\'', "'\\''"))
-            }
-        })
-        .collect();
     println!(
         "\n⏸  Training stopped at a checkpoint in {} (Spot interruption or a signal).\nResume with:\n  {}",
         checkpoints.display(),
-        quoted.join(" ")
+        shell_line(argv.into_iter())
     );
     if s3_backup {
         println!("On a new instance, the same command first restores the checkpoints from S3.");
     }
     std::process::exit(lemmata::finetune::EXIT_INTERRUPTED);
+}
+
+/// Complete what an external trainer left in `artifacts`. Those of `train.py` are complete.
+fn finish_external(artifacts: &std::path::Path) -> Result<()> {
+    let run_dir = artifacts.parent().unwrap_or(std::path::Path::new(""));
+    if run_dir.join("bundle/external.json").exists() {
+        for warning in lemmata::finetune::external::finish_external(run_dir)? {
+            println!("⚠️  {warning}");
+        }
+    }
+    Ok(())
 }
 
 pub fn handle_finetune(args: FinetuneArgs, max_len: Option<u32>) -> Result<()> {
@@ -175,8 +214,7 @@ pub fn handle_finetune(args: FinetuneArgs, max_len: Option<u32>) -> Result<()> {
                 .as_deref()
                 .unwrap_or("cu126")
                 .parse::<lemmata::finetune::CudaBackend>()?;
-            let opts = lemmata::finetune::prepare_options(&prep, cuda, max_len)?;
-            let report = lemmata::finetune::prepare_bundle(&opts)?;
+            let (opts, report) = lemmata::finetune::write_bundle(&prep, cuda, max_len, prep.tar)?;
             if prep.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -198,16 +236,28 @@ pub fn handle_finetune(args: FinetuneArgs, max_len: Option<u32>) -> Result<()> {
                 for w in &report.warnings {
                     println!("   ⚠️  {w}");
                 }
+                let external = report.bundle_dir.join("run_external.sh");
+                let train = if external.exists() {
+                    shell_line(["sh".into(), external.display().to_string()].into_iter())
+                } else {
+                    lemmata::finetune::train_command(
+                        &report.bundle_dir.join("train.py"),
+                        &opts.train_args,
+                    )
+                };
                 println!(
-                    "   • Next Step  : see `{}` or run `uv run {}/train.py`\n",
-                    report.bundle_dir.join("RUN.md").display(),
-                    report.bundle_dir.display()
+                    "   • Next Step  : see `{}` or run `{train}`\n",
+                    report.bundle_dir.join("RUN.md").display()
                 );
             }
             Ok(())
         }
         FinetuneCommands::Run(run) => handle_finetune_run(*run, max_len),
         FinetuneCommands::Verify(ver) => {
+            // Nobody pulled the result of a `run_external.sh` that ran on this host.
+            if !ver.artifact.join("training_manifest.json").exists() {
+                finish_external(&ver.artifact)?;
+            }
             let opts = lemmata::finetune::VerifyArtifactOptions {
                 artifact_dir: ver.artifact,
                 split_dir: ver.split_dir,
@@ -282,6 +332,11 @@ pub fn handle_finetune(args: FinetuneArgs, max_len: Option<u32>) -> Result<()> {
                 println!("[dry-run] {}", plan.command_line());
             } else {
                 println!("✅ {}", plan.description);
+                let pulled = match sync.run.ends_with("artifacts") {
+                    true => sync.run,
+                    false => sync.run.join("artifacts"),
+                };
+                finish_external(&pulled)?;
             }
             Ok(())
         }
