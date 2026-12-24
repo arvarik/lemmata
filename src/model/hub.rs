@@ -543,7 +543,7 @@ impl Hub {
             let body = res.body_mut().with_config().limit(JSON_LIMIT);
             body.read_to_vec().map_err(|e| match e {
                 ureq::Error::BodyExceedsLimit(_) => Fail::Stop(anyhow!(
-                    "{what} is larger than {}, so it is not a config",
+                    "{what}: the JSON is larger than {}, the most that lemmata reads",
                     HumanBytes(JSON_LIMIT)
                 )),
                 e => unreachable_server(what, e),
@@ -655,8 +655,12 @@ impl Hub {
         let base_weights = file.name.ends_with(".safetensors")
             && !file.name.ends_with(ADAPTER_WEIGHTS)
             && !file.name.ends_with(HEAD_WEIGHTS);
+        let copied = || -> std::io::Result<()> {
+            std::fs::copy(&cached, &copy)?;
+            File::open(&copy)?.sync_all()
+        };
         let linked = base_weights && std::fs::hard_link(&cached, &copy).is_ok();
-        if (linked || std::fs::copy(&cached, &copy).is_ok()) && sha256_file(&copy)? == *sha256 {
+        if (linked || copied().is_ok()) && sha256_file(&copy)? == *sha256 {
             progress.say(&format!("{}: reused from {}", file.name, cached.display()));
             return Ok(Some((copy, sha256.clone())));
         }
