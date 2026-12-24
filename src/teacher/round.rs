@@ -571,6 +571,7 @@ fn operating_point(fit: &DeferFit, target: f64, r: &Rates) -> LedgerCascade {
         target_accuracy: target,
         coverage_s1: 0.0,
         deferral_rate: 1.0,
+        effective_accuracy: Some(r.system2_accuracy),
         system1_cost_per_1k_usd: s1,
         system2_cost_per_1k_usd: s2,
         total_cost_per_1k_usd: s1 + s2,

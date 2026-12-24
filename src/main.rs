@@ -3880,6 +3880,7 @@ fn handle_teacher(args: lemmata::cli::TeacherArgs, max_len: Option<u32>) -> Resu
                 schema: a.schema,
                 teacher: a.who.teacher(),
                 max_teacher_usd: a.max_teacher_usd,
+                retry_errors: a.retry_errors,
                 min_teacher_confidence: a.min_teacher_confidence,
                 audit_val: a.audit_val,
                 audit_val_sample: a.audit_val_sample,
