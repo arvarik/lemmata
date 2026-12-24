@@ -4,7 +4,44 @@ All notable changes to lemmata are listed here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
-### Fixed
+## [0.1.6] - 2026-12-24
+
+This release fixes silent wrong results, wasted GPU and API money, and integrity gaps. No command, flag, or file format is removed.
+
+### Added
+- **`--min-eval-units`** (default 20) and **`--allow-calibration-only-promote`** on `experiment`, for the new promotion gate below.
+- **`--allow-base-mismatch`** loads an adapter on a base it was not trained on. Without it, that is now an error.
+- **`teacher label --retry-errors`** asks again for the items that a teacher refused for good.
+- **`climb finalize --baseline <run_id>`** names the run that the champion is compared with.
+- `train.py --self-test-resume` and `--self-test-stale-cleanup`. CI runs every Python self-test on Linux and macOS, audits the packages that `train.py` and `teacher.py` install, and refuses a commit that names a cloud account, key, profile, or bucket.
+
+### Fixed: wrong results without an error
+- **A full fine-tune into a used directory served the older adapter.** `train.py` now removes the files of the other method before it exports, and lemmata refuses a directory whose weights are not the ones its `training_manifest.json` describes.
+- **Input columns such as `target_audience` vanished from the text the model reads.** Only a column that names a question in the schema (`gt_<question>`, `label_<question>`, `target_<question>`) is a label now. A row with both `ground_truth` and `label` no longer shows the second one to the model.
+- **`experiment` could say PROMOTE on two items with no accuracy gain.** A promotion now needs at least 20 labelled units, a test over whole items or leakage groups, and a Holm correction over the metrics tested. A lower NLL alone gives INCONCLUSIVE. A worse score error or multi-label F1 now counts as a regression.
+- **`--resume` took a checkpoint from another run.** The checkpoint now records its run and bundle, and the best weights and random states are saved with it.
+- **Parquet rows with NaN or infinity disappeared.** They are read, with `null` in place of the number.
+- **`defer fit` read a yes/no label written as `1.0` or `yes` as wrong.** Every command now shares one label parser. An empty or unreadable label counts as no label, not as `false` or 0.
+- **`ensemble --weights` skipped entries it could not read** and took `nan` and negative numbers. Float flags refuse `nan` and `inf` everywhere.
+- **An adapter loaded on another base with the same shapes** and answered garbage.
+- **`dataset split` gave `train` too much of a class** when the schema has more than one question: in a balanced set, a class could have 1 item in val and 1 in cal instead of 10. A split made again with the same seed differs from an old one.
+- **`finetune merge`** works for direct classifiers, and copies their heads and calibration.
+- **`calibrate --adapter --persist-to-model`** wrote a directory named `lemmata_calibration.json`, which nothing read.
+- **`finetune verify --allow-leakage`** skipped the integrity checks too. It now excuses only the overlap with the test data.
+- **`dataset import` sorted the keys of a JSON state**, so the text differed from what other commands read. The order in the file is kept.
+- **`finetune prepare` copied a JSONL split as it was**, and `train.py` dropped rows in another layout. It now always writes the canonical layout.
+- **A preprocessor ran twice** on files that `dataset split` had written with it.
+- **`--clean-email` deleted real text**: any paragraph with the word "confidential", and short messages that look like a signature.
+- **An untrained direct head could be exported** when training never beat it, and a resumed run forgot its best result.
+- **A teacher's answer with nested JSON, or with a `<think>` block, was thrown away.**
+
+### Fixed: wasted money
+- **`climb` found an impossible fine-tune only after it had trained.** Each candidate is checked when the plan loads.
+- **`--budget-usd` did not count the GPU time of interrupted attempts.**
+- **One item that a teacher refuses for good stopped `teacher label`** at every rerun. It is recorded and skipped, and short provider outages are retried.
+- **Two runs that shared the decision cache lost each other's answers.**
+
+### Fixed: smaller problems
 - **The decision cache served a model's old answers after it was retrained in place.** A model folder passed as `-c` is now fingerprinted with its heads and `training_manifest.json`, not only its weights' header.
 - **A teacher could state more confidence than its own probabilities gave.** The gate now takes the smaller of the two, for `--min-teacher-confidence` and for the confidence that weighs the row in training.
 - **`train.py` ran precompiled kernels from the Hub.** transformers 5 fetches them on its own; `train.py` now sets `USE_HUB_KERNELS=NO` unless you set it, and refuses an `hf:` base whose `config.json` asks for a Hub kernel, `flash_attention_*`, or a quantization method.
@@ -153,6 +190,7 @@ The first release.
 - `learn` runs every lesson without model downloads, and `guide --samples` writes the sample data and schemas that the recipes use.
 - Prebuilt binaries for Linux (x86_64 glibc and musl, ARM64) and macOS (Intel and Apple Silicon) with build provenance attestations, and a container image on GHCR.
 
+[0.1.6]: https://github.com/arvarik/lemmata/releases/tag/v0.1.6
 [0.1.5]: https://github.com/arvarik/lemmata/releases/tag/v0.1.5
 [0.1.4]: https://github.com/arvarik/lemmata/releases/tag/v0.1.4
 [0.1.3]: https://github.com/arvarik/lemmata/releases/tag/v0.1.3
