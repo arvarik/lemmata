@@ -2399,7 +2399,7 @@ mod tests {
     fn verify_finds_an_hf_base_where_lemmata_download_put_it() {
         assert_eq!(
             downloaded_base_dir("hf:acme/enc-base", "acme/enc-base"),
-            Some(PathBuf::from("models/hf/acme--enc-base"))
+            Some(crate::model::home::checkpoint_dir("hf/acme--enc-base"))
         );
         assert_eq!(
             downloaded_base_dir("eurobert", "EuroBERT/EuroBERT-210m"),
