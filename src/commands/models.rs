@@ -28,11 +28,7 @@ use super::{log_status, parse_checkpoint};
 pub fn handle_download(args: DownloadArgs) -> Result<()> {
     let download_all = args.all || args.checkpoint.eq_ignore_ascii_case("all");
     if !download_all && let Some(hf) = HfRepo::parse(&args.checkpoint)? {
-        let dir = if args.target_dir == std::path::Path::new("models/laya") {
-            hf.local_dir()
-        } else {
-            args.target_dir.clone()
-        };
+        let dir = args.target_dir.unwrap_or_else(|| hf.local_dir());
         if args.verify_only {
             hf.verify_download(&dir)?;
             println!("✅ {hf} in {} has what lemmata reads", dir.display());
@@ -46,12 +42,9 @@ pub fn handle_download(args: DownloadArgs) -> Result<()> {
         vec![parse_checkpoint(&args.checkpoint)?]
     };
 
-    let resolve_target_dir = |ckpt: Checkpoint| -> std::path::PathBuf {
-        if download_all && args.target_dir != std::path::Path::new("models/laya") {
-            args.target_dir.join(ckpt.short_name())
-        } else {
-            args.target_dir.clone()
-        }
+    let resolve_target_dir = |ckpt: Checkpoint| match &args.target_dir {
+        Some(dir) if download_all => Some(dir.join(ckpt.short_name())),
+        dir => dir.clone(),
     };
 
     if args.verify_only {
@@ -61,7 +54,7 @@ pub fn handle_download(args: DownloadArgs) -> Result<()> {
         let mut failed = Vec::new();
         for &checkpoint in &checkpoints {
             let target = resolve_target_dir(checkpoint);
-            let report = verifier.verify_checkpoint(checkpoint, &target)?;
+            let report = verifier.verify_checkpoint(checkpoint, target.as_deref())?;
             println!(
                 "🔍 Verifying checkpoint {} in {}",
                 checkpoint.repo_id(),
@@ -95,7 +88,7 @@ pub fn handle_download(args: DownloadArgs) -> Result<()> {
     }
 
     for checkpoint in checkpoints {
-        for (repo, dir) in checkpoint.downloads(&resolve_target_dir(checkpoint)) {
+        for (repo, dir) in checkpoint.downloads(resolve_target_dir(checkpoint).as_deref()) {
             fetch(&repo, &dir, args.dry_run)?;
         }
     }
@@ -183,16 +176,17 @@ pub fn handle_info(args: InfoArgs) -> Result<()> {
         cli: HfCli::named("hf"),
     };
     let primary_ckpt = checkpoints.first().copied().unwrap_or(Checkpoint::English);
-    let local_verification = verifier
-        .verify_checkpoint(primary_ckpt, &args.local_dir)
-        .ok();
+    let local_dir = args.local_dir.as_deref();
+    let local_verification = verifier.verify_checkpoint(primary_ckpt, local_dir).ok();
+    // What the command always reported when no directory was typed.
+    let shown_dir = local_dir.unwrap_or(Path::new("models/laya"));
 
     if args.json {
         let ckpt_json: Vec<_> = checkpoints
             .iter()
             .map(|&c| {
                 let installed = verifier
-                    .verify_checkpoint(c, &args.local_dir)
+                    .verify_checkpoint(c, local_dir)
                     .map(|r| r.is_valid)
                     .unwrap_or(false);
                 let paradigm = lemmata::model::head_paradigm_for(c);
@@ -208,7 +202,7 @@ pub fn handle_info(args: InfoArgs) -> Result<()> {
         let out = serde_json::json!({
             "checkpoints": ckpt_json,
             "device": lemmata::model::native::device_label(),
-            "local_dir": args.local_dir,
+            "local_dir": shown_dir,
             "local_valid": local_verification.as_ref().map(|r| r.is_valid).unwrap_or(false),
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
@@ -232,7 +226,7 @@ pub fn handle_info(args: InfoArgs) -> Result<()> {
 
     for ckpt in checkpoints {
         let installed = verifier
-            .verify_checkpoint(ckpt, &args.local_dir)
+            .verify_checkpoint(ckpt, local_dir)
             .map(|r| r.is_valid)
             .unwrap_or(false);
         table.add_row(vec![
@@ -254,7 +248,7 @@ pub fn handle_info(args: InfoArgs) -> Result<()> {
         local_verification
             .as_ref()
             .map(|r| r.path.display().to_string())
-            .unwrap_or_else(|| args.local_dir.display().to_string())
+            .unwrap_or_else(|| shown_dir.display().to_string())
     );
     if let Some(rep) = local_verification {
         if rep.is_valid {
@@ -675,7 +669,7 @@ fn download_models(args: &ModelsDownloadArgs, json: bool) -> Result<()> {
         if args.via_hf_cli {
             let cli = Downloader::detect()?;
             match ckpt {
-                Some(ckpt) => cli.download(ckpt, &dir, args.dry_run)?,
+                Some(ckpt) => cli.download(ckpt, Some(&dir), args.dry_run)?,
                 None => cli.download_hf(&repo, &dir, args.dry_run)?,
             }
             continue;

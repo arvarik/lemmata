@@ -636,7 +636,7 @@ fn a_missing_checkpoint_is_not_verified_by_a_subfolder() {
     let dl = Downloader {
         cli: HfCli::named("hf"),
     };
-    let ready = |ckpt| dl.verify_checkpoint(ckpt, &tmp).unwrap().is_valid;
+    let ready = |ckpt| dl.verify_checkpoint(ckpt, Some(&tmp)).unwrap().is_valid;
     assert!(ready(Checkpoint::Multilingual));
     assert!(!ready(Checkpoint::English));
     assert!(!ready(Checkpoint::AutoRoute));

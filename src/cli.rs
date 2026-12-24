@@ -321,8 +321,8 @@ pub struct DownloadArgs {
     pub all: bool,
 
     /// Destination directory for model weights. The default is the checkpoint's own directory (see --models-dir)
-    #[arg(short, long, default_value = "models/laya")]
-    pub target_dir: PathBuf,
+    #[arg(short, long)]
+    pub target_dir: Option<PathBuf>,
 
     /// List the files and their sizes, and download nothing
     #[arg(long)]
@@ -803,8 +803,8 @@ pub struct InfoArgs {
     pub checkpoint: String,
 
     /// Check this directory for downloaded checkpoints. The default is each checkpoint's own directory (see --models-dir)
-    #[arg(long, default_value = "models/laya")]
-    pub local_dir: PathBuf,
+    #[arg(long)]
+    pub local_dir: Option<PathBuf>,
 
     /// Scan and display live disk & architecture inventory across all local checkpoints (and custom HF directories)
     #[arg(long)]

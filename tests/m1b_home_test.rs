@@ -1,7 +1,7 @@
 //! The model home: where lemmata looks for a checkpoint, and the files that it never writes to.
 
 use std::collections::HashMap;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -375,7 +375,7 @@ fn a_download_with_the_hf_cli_drops_the_record_of_the_one_before() {
             write(record, "{}");
         }
         // This CLI downloads nothing, so the check that follows fails.
-        let _ = cli().download(Checkpoint::English, &dir, dry_run);
+        let _ = cli().download(Checkpoint::English, Some(&dir), dry_run);
         for record in &records {
             assert_eq!(record.exists(), dry_run, "{}", record.display());
         }
@@ -460,6 +460,27 @@ fn a_training_manifest_that_cannot_be_read_is_an_error() {
     // A file of that name from another tool says nothing about this model.
     write(&lora.join("training_manifest.json"), r#"{"epochs": 3}"#);
     on_base().unwrap();
+}
+
+// The directory that was typed had the text of the default, so it was ignored.
+#[test]
+fn a_download_goes_to_the_directory_that_was_typed_also_when_it_is_models_laya() {
+    let host = Host::new("typed");
+    let bin = host.path("bin/hf");
+    write(&bin, "#!/bin/sh\n");
+    std::fs::set_permissions(&bin, PermissionsExt::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let path = PathBuf::from(format!("{}:{path}", host.path("bin").display()));
+    let typed = ["-t", "models/laya"];
+
+    let verify = ["download", "--verify-only", "-c", "multilingual"];
+    let error = host.lemmata(&[], &[&verify[..], &typed].concat());
+    let error = error.unwrap_err();
+    assert!(error.contains("file(s) in models/laya\n"), "{error}");
+    let by_cli = ["models", "download", "multilingual", "--via-hf-cli"];
+    let args = [&by_cli[..], &["--dry-run"], &typed].concat();
+    let out = host.lemmata(&[("PATH", &path)], &args).unwrap();
+    assert!(out.contains("--local-dir models/laya "), "{out}");
 }
 
 // It was downloaded in full, and then no `-c` could use it.

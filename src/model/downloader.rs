@@ -314,26 +314,20 @@ impl std::fmt::Display for HfCli {
     }
 }
 
-/// The CLI's default for `--target-dir` and `--local-dir`. It stands for the directory that each
-/// checkpoint has in a model home.
-const OWN_DIR: &str = "models/laya";
-
-/// Where `checkpoint` is when the command line gives `target_dir`.
-fn dir_for(checkpoint: Checkpoint, target_dir: &Path) -> PathBuf {
-    match target_dir == Path::new(OWN_DIR) {
-        true => checkpoint.local_dir(),
-        false => target_dir.to_path_buf(),
-    }
+/// `target_dir`, or without one the directory that `checkpoint` has in a model home.
+fn dir_for(checkpoint: Checkpoint, target_dir: Option<&Path>) -> PathBuf {
+    target_dir.map_or_else(|| checkpoint.local_dir(), Path::to_path_buf)
 }
 
 impl Checkpoint {
     /// The repos to download for this checkpoint, each with its directory: `route` has two. A
     /// built-in checkpoint is at the root of a repo of its own.
-    pub fn downloads(self, target_dir: &Path) -> Vec<(HfRepo, PathBuf)> {
+    pub fn downloads(self, target_dir: Option<&Path>) -> Vec<(HfRepo, PathBuf)> {
         if self == Self::AutoRoute {
             let [english, multilingual] = route_dirs(target_dir);
             let parts = [(Self::English, english), (Self::Multilingual, multilingual)];
-            return parts.iter().flat_map(|(c, dir)| c.downloads(dir)).collect();
+            let repos = parts.iter().flat_map(|(c, dir)| c.downloads(Some(dir)));
+            return repos.collect();
         }
         let (org, repo) = self.repo_id().split_once('/').expect("<org>/<repo>");
         let (org, repo) = (org.to_string(), repo.to_string());
@@ -342,10 +336,10 @@ impl Checkpoint {
 }
 
 /// Where `english` and `multilingual` are, the two checkpoints of `route`.
-fn route_dirs(target_dir: &Path) -> [PathBuf; 2] {
-    match target_dir == Path::new(OWN_DIR) {
-        true => [Checkpoint::English, Checkpoint::Multilingual].map(|c| c.local_dir()),
-        false => [target_dir.to_path_buf(), target_dir.join("multilingual")],
+fn route_dirs(target_dir: Option<&Path>) -> [PathBuf; 2] {
+    match target_dir {
+        None => [Checkpoint::English, Checkpoint::Multilingual].map(|c| c.local_dir()),
+        Some(dir) => [dir.to_path_buf(), dir.join("multilingual")],
     }
 }
 
@@ -375,15 +369,20 @@ impl Downloader {
         })
     }
 
-    /// Download a System 1 checkpoint to a local directory.
-    pub fn download(&self, checkpoint: Checkpoint, target_dir: &Path, dry_run: bool) -> Result<()> {
+    /// Download a System 1 checkpoint into `target_dir`, or into its own directory.
+    pub fn download(
+        &self,
+        checkpoint: Checkpoint,
+        target_dir: Option<&Path>,
+        dry_run: bool,
+    ) -> Result<()> {
         if checkpoint == Checkpoint::AutoRoute {
             println!(
                 "⚡ `route` dispatches across English + Multilingual Laya checkpoints; downloading both..."
             );
             let [en_dir, multi_dir] = route_dirs(target_dir);
-            self.download(Checkpoint::English, &en_dir, dry_run)?;
-            return self.download(Checkpoint::Multilingual, &multi_dir, dry_run);
+            self.download(Checkpoint::English, Some(&en_dir), dry_run)?;
+            return self.download(Checkpoint::Multilingual, Some(&multi_dir), dry_run);
         }
 
         let effective_dir = dir_for(checkpoint, target_dir);
@@ -444,7 +443,7 @@ impl Downloader {
             );
         }
 
-        let report = self.verify_checkpoint(checkpoint, &effective_dir)?;
+        let report = self.verify_checkpoint(checkpoint, Some(&effective_dir))?;
         if !report.is_valid {
             bail!(
                 "Verification failed after download in {}; missing required files: {:?}",
@@ -500,11 +499,12 @@ impl Downloader {
         Ok(())
     }
 
-    /// Verify that essential model files are present for a specific checkpoint under `target_dir`.
+    /// Verify that essential model files are present for a specific checkpoint under `target_dir`,
+    /// or in its own directory.
     pub fn verify_checkpoint(
         &self,
         checkpoint: Checkpoint,
-        target_dir: &Path,
+        target_dir: Option<&Path>,
     ) -> Result<VerificationReport> {
         if checkpoint == Checkpoint::AutoRoute {
             let [en_dir, multi_dir] = route_dirs(target_dir);
@@ -519,9 +519,9 @@ impl Downloader {
             en_rep.is_valid = en_rep.missing.is_empty();
             return Ok(en_rep);
         }
-        if target_dir == Path::new(OWN_DIR) {
+        let Some(target_dir) = target_dir else {
             return self.verify(&checkpoint.local_dir());
-        }
+        };
         let sub = checkpoint.local_subdir();
         if !sub.is_empty() && !target_dir.ends_with(sub) {
             let candidate = target_dir.join(sub);
@@ -585,18 +585,18 @@ mod hf_repo_tests {
 
     #[test]
     fn every_built_in_checkpoint_names_a_repo() {
-        let dir = Path::new("x");
+        let dir = Path::new("models/laya");
         for &c in Checkpoint::downloadable_checkpoints() {
             let repo = HfRepo::parse(&format!("hf:{}", c.repo_id())).unwrap();
-            assert_eq!(c.downloads(dir), [(repo.unwrap(), dir.to_path_buf())]);
+            assert_eq!(c.downloads(Some(dir)), [(repo.unwrap(), dir.to_path_buf())]);
         }
-        let [english, multilingual] = &Checkpoint::AutoRoute.downloads(dir)[..] else {
+        let [english, multilingual] = &Checkpoint::AutoRoute.downloads(Some(dir))[..] else {
             panic!("route is two checkpoints");
         };
-        assert_eq!(*english, Checkpoint::English.downloads(dir)[0]);
+        assert_eq!(*english, Checkpoint::English.downloads(Some(dir))[0]);
         assert_eq!(
             *multilingual,
-            Checkpoint::Multilingual.downloads(&dir.join("multilingual"))[0]
+            Checkpoint::Multilingual.downloads(Some(&dir.join("multilingual")))[0]
         );
     }
 

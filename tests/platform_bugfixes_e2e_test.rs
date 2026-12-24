@@ -155,7 +155,10 @@ fn test_downloader_verify_checkpoint_no_false_positive_on_missing_dir() {
     };
 
     let rep = dl
-        .verify_checkpoint(Checkpoint::EuroBert, Path::new("/tmp/nonexistent_laya_dir"))
+        .verify_checkpoint(
+            Checkpoint::EuroBert,
+            Some(Path::new("/tmp/nonexistent_laya_dir")),
+        )
         .unwrap();
     assert!(!rep.is_valid);
     assert!(!rep.missing.is_empty());
@@ -171,7 +174,7 @@ fn test_downloader_verify_checkpoint_no_false_positive_on_missing_dir() {
 
     let non_existent_sub = tmp_root.join("missing_eurobert");
     let rep_missing = dl
-        .verify_checkpoint(Checkpoint::EuroBert, &non_existent_sub)
+        .verify_checkpoint(Checkpoint::EuroBert, Some(&non_existent_sub))
         .unwrap();
     assert!(!rep_missing.is_valid);
 
