@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::datasource::DataItem;
 use crate::engine::attest::GuardAction;
+use crate::engine::cache::replace_file;
 use crate::engine::classifier::LayaClassifier;
 use crate::engine::dataset::DeterministicRng;
 use crate::engine::metrics::{
@@ -260,6 +261,12 @@ impl OodProfile {
             );
         }
         Ok(())
+    }
+
+    /// Replace the file `path` by this profile, on one line: the covariance alone can hold 256
+    /// rows of 1024 numbers.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        replace_file(path, |out| Ok(serde_json::to_writer(out, self)?))
     }
 }
 
@@ -590,14 +597,6 @@ fn question_logits<'a>(res: &'a DecisionResult, qid: &str) -> Result<&'a [f64]> 
         .ok_or_else(|| {
             anyhow::anyhow!("The answer for '{qid}' has no raw logits, which energy scoring needs")
         })
-}
-
-pub fn euclidean_distance(a: &[f64], b: &[f64]) -> f64 {
-    a.iter()
-        .zip(b.iter())
-        .map(|(x, y)| (x - y).powi(2))
-        .sum::<f64>()
-        .sqrt()
 }
 
 #[cfg(test)]

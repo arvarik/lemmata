@@ -76,7 +76,15 @@ pub struct EvalReport {
     pub risk_coverage: Vec<CoverageLevel>,
     pub questions: BTreeMap<String, QuestionReport>,
     pub slice_by: Option<SliceBy>,
+    /// The slices with a judged answer.
     pub slices: Vec<SliceReport>,
+    /// How many slices have no judged answer, so that `slices` leaves them out. Only with
+    /// `slice_by`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slices_left_out: Option<usize>,
+    /// Items in those slices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_items_left_out: Option<usize>,
     pub bootstrap_samples: usize,
     pub bootstrap_seed: u64,
     /// Groups of items that the bootstrap resamples. Items without a `leakage_group_id` are a
@@ -298,6 +306,15 @@ impl Predictions {
                 (qid.to_string(), question)
             })
             .collect::<BTreeMap<_, _>>();
+        // The items of each slice that no answer above is in.
+        let mut left_out: BTreeMap<&str, usize> = BTreeMap::new();
+        if let Some(by) = &options.slice_by {
+            for slice in self.rows.iter().map(|row| row.slice(by)) {
+                if !by_slice.contains_key(slice) {
+                    *left_out.entry(slice).or_default() += 1;
+                }
+            }
+        }
         let slices = by_slice
             .par_iter()
             .map(|(slice, answers)| SliceReport {
@@ -346,6 +363,8 @@ impl Predictions {
             questions,
             slice_by: options.slice_by.clone(),
             slices,
+            slices_left_out: options.slice_by.as_ref().map(|_| left_out.len()),
+            slice_items_left_out: options.slice_by.as_ref().map(|_| left_out.values().sum()),
             bootstrap_samples: options.bootstrap_samples,
             bootstrap_seed: options.seed,
             clusters: groups.cluster_count,

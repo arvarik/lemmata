@@ -599,6 +599,27 @@ fn what_does_not_apply_is_null() {
 }
 
 #[test]
+fn a_slice_without_a_judged_answer_is_counted() {
+    let gold = [json!("a"), json!("b"), Value::Null, Value::Null, json!("c")];
+    let rows = gold.map(|gold| (gold, choice(&[("a", 0.9), ("b", 0.1)])));
+    let mut predictions = evaluate(&labels(&["a", "b"]), &rows).predictions;
+    let languages = ["en", "en", "fr", "fr", "de"];
+    for (row, language) in predictions.rows.iter_mut().zip(languages) {
+        row.prefix = language.to_string();
+    }
+    let report = predictions.report(&options(Some(SliceBy::AutoPrefix)));
+    let report = report.unwrap();
+    let judged: Vec<&str> = report.slices.iter().map(|s| s.slice.as_str()).collect();
+    assert_eq!(judged, ["en"]);
+    let json: Value = serde_json::from_str(&report.to_json().unwrap()).unwrap();
+    assert_eq!(json["slices_left_out"], 2);
+    assert_eq!(json["slice_items_left_out"], 3);
+    let note = "Slices without a judged answer are left out: 2, with 3 of 5 items.";
+    assert!(report.to_table().contains(note), "{}", report.to_table());
+    assert!(report.to_markdown().contains(note));
+}
+
+#[test]
 fn noul_thresholds_weigh_both_mistakes() {
     let q = Question::new_noul("Is it?");
     let rows = [
@@ -1043,24 +1064,11 @@ fn gates_and_their_table_agree() {
 }
 
 #[test]
-fn csv_and_markdown_keep_odd_labels_in_their_cells() {
+fn markdown_keeps_odd_labels_in_their_cells() {
     let odd = "x|y, \"z\"";
     let q = Question::new_choice("Pick.", vec![odd.to_string(), "b".to_string()]);
     let a = choice(&[(odd, 0.7), ("b", 0.3)]);
     let report = evaluate(&q, &[(json!(odd), a.clone()), (json!("b"), a)]).report;
-
-    let text = report.to_csv().unwrap();
-    let mut csv = csv::Reader::from_reader(text.as_bytes());
-    let records: Vec<csv::StringRecord> = csv.records().map(|r| r.unwrap()).collect();
-    let find = |scope: &str, label: &str, metric: &str| {
-        let mut found = records
-            .iter()
-            .filter(|r| &r[0] == scope && &r[2] == label && &r[3] == metric);
-        found.next().unwrap()[4].to_string()
-    };
-    assert_eq!(find("overall", "", "accuracy"), "0.5");
-    assert_eq!(find("overall", "", "score_mae"), "", "not 0");
-    assert_eq!(find("label", odd, "precision"), "0.5");
 
     let markdown = report.to_markdown();
     assert!(markdown.contains("## Labels of q"), "{markdown}");

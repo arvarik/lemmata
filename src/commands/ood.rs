@@ -33,8 +33,7 @@ pub fn handle_ood(args: lemmata::cli::OodArgs) -> Result<()> {
             let classifier = LayaClassifier::with_model_spec(&spec);
             let profile = OodDetector::fit(name, &items, &classifier, &questions, &qid, a.fpr)?;
             ensure_parent_dir(&a.output)?;
-            // On one line: the covariance alone can hold 256 rows of 1024 numbers.
-            std::fs::write(&a.output, serde_json::to_string(&profile)?)?;
+            profile.save(&a.output)?;
             println!(
                 "🛰️  OOD profile for '{qid}' on {} from {} items ({} classes). It flags about {:.1}% of new items like them. Saved to {}",
                 profile.model,

@@ -388,9 +388,19 @@ impl ConsensusEngine {
         questions: &BTreeMap<String, Question>,
         members: &MemberResults,
     ) -> Vec<ConsensusResult> {
+        let id = self.id();
+        let threshold = self
+            .active()
+            .first()
+            .map_or(0.5, |(_, clf)| clf.config().multi_label_threshold);
         (0..items.len())
             .into_par_iter()
-            .map(|item_idx| self.pool_item(&items[item_idx].id, item_idx, questions, members))
+            .map(|n| {
+                let runs = self.weights.iter().zip(members).filter(|(w, _)| **w > 0.0);
+                let decisions: Vec<_> = runs.map(|(w, run)| (*w, &run[n].1)).collect();
+                let served = pool_decision(&id, threshold, &decisions, questions);
+                self.pool_item(&items[n].id, n, questions, members, &served)
+            })
             .collect()
     }
 
@@ -400,6 +410,7 @@ impl ConsensusEngine {
         item_idx: usize,
         questions: &BTreeMap<String, Question>,
         members: &MemberResults,
+        served: &DecisionResult,
     ) -> ConsensusResult {
         let mut q_consensus_map = BTreeMap::new();
         let mut overall_disputed = false;
@@ -432,7 +443,6 @@ impl ConsensusEngine {
                 .sum();
             let disagreement = (pooled_entropy - member_entropy).max(0.0);
 
-            // A tie goes to the label that the schema lists first, as in `pool_answer`.
             let labels = probe_labels(q);
             let (best_label, best_p) = labels
                 .iter()
@@ -452,8 +462,13 @@ impl ConsensusEngine {
                 ConsensusStatus::Agreed
             };
 
+            // The answer that the pool serves. Of a label set, the most probable label.
+            let answer = served.answers.get(qid);
             let prediction = match q.qtype {
-                QuestionType::Choice => best_label,
+                QuestionType::Choice => answer
+                    .filter(|a| a.selected_labels.is_none())
+                    .and_then(|a| a.choice.clone())
+                    .unwrap_or(best_label),
                 QuestionType::Score => {
                     let expected: f64 = pooled
                         .iter()
@@ -461,9 +476,7 @@ impl ConsensusEngine {
                         .sum();
                     format!("{expected:.2}")
                 }
-                QuestionType::Noul => {
-                    format!("{:.4}", pooled.get("true").copied().unwrap_or(best_p))
-                }
+                QuestionType::Noul => format!("{:.4}", answer.and_then(|a| a.noul).unwrap_or(0.0)),
             };
 
             q_consensus_map.insert(
@@ -481,12 +494,6 @@ impl ConsensusEngine {
             );
         }
 
-        let latency_ms: f64 = members
-            .iter()
-            .zip(&self.weights)
-            .filter(|(_, w)| **w > 0.0)
-            .map(|(run, _)| run[item_idx].1.latency_ms)
-            .sum();
         ConsensusResult {
             item_id: item_id.to_string(),
             questions: q_consensus_map,
@@ -495,7 +502,7 @@ impl ConsensusEngine {
             } else {
                 ConsensusStatus::Agreed
             },
-            total_latency_ms: (latency_ms * 100.0).round() / 100.0,
+            total_latency_ms: (served.latency_ms * 100.0).round() / 100.0,
         }
     }
 
@@ -722,7 +729,10 @@ fn pool_answer(q: &Question, members: &[(f64, &DecisionAnswer)], threshold: f64)
             *probabilities.entry(label.clone()).or_default() += w / total * p;
         }
     }
-    probabilities.values_mut().for_each(|p| *p = round4(*p));
+    // A sum of products carries noise, which must not decide a tie.
+    probabilities
+        .values_mut()
+        .for_each(|p| *p = (*p * 1e9).round() / 1e9);
 
     let labels: Vec<String> = match q.qtype {
         QuestionType::Choice => Some(crate::engine::probe::choice_labels(q))
@@ -731,11 +741,22 @@ fn pool_answer(q: &Question, members: &[(f64, &DecisionAnswer)], threshold: f64)
         QuestionType::Score => (0..probabilities.len()).map(|i| i.to_string()).collect(),
         QuestionType::Noul => vec!["false".into(), "true".into()],
     };
-    let probs: Vec<f64> = labels
-        .iter()
-        .map(|l| probabilities.get(l).copied().unwrap_or(0.0))
-        .collect();
-    let best = (0..probs.len()).fold(0, |b, i| if probs[i] > probs[b] { i } else { b });
+    let values = |probabilities: &BTreeMap<String, f64>| -> Vec<f64> {
+        let value = |l| probabilities.get(l).copied().unwrap_or(0.0);
+        labels.iter().map(value).collect()
+    };
+    // The answer comes from the probabilities before their rounding, which can make a tie or reach
+    // a threshold. A yes/no answer is read off its rounded probability, so that stays below 0.5.
+    let exact = values(&probabilities);
+    let best = (0..exact.len()).fold(0, |b, i| if exact[i] > exact[b] { i } else { b });
+    probabilities.values_mut().for_each(|p| *p = round4(*p));
+    if q.qtype == QuestionType::Noul
+        && exact[1] < 0.5
+        && let Some(yes) = probabilities.get_mut("true")
+    {
+        *yes = yes.min(0.4999);
+    }
+    let probs = values(&probabilities);
     let multi_label = members.iter().any(|(_, a)| a.selected_labels.is_some());
 
     let sum = probs.iter().sum::<f64>().max(1e-12);
@@ -748,7 +769,7 @@ fn pool_answer(q: &Question, members: &[(f64, &DecisionAnswer)], threshold: f64)
         QuestionType::Choice if multi_label => {
             let mut selected: Vec<String> = labels
                 .iter()
-                .zip(&probs)
+                .zip(&exact)
                 .filter(|(_, p)| **p >= threshold)
                 .map(|(l, _)| l.clone())
                 .collect();
@@ -1070,6 +1091,36 @@ mod tests {
         let served = pool_decision("p", 0.5, &[(0.5, &runs[0]), (0.5, &runs[1])], &questions);
         assert_eq!(served.latency_ms, 12.25);
         assert_eq!(served.answers["which"].choice.as_deref(), Some("m"));
+
+        // The rounding makes a tie of 0.399975 and 0.4, and a yes of 0.499975. The answer comes
+        // before it. A sole member's answer passes through, with its own pick on such a tie.
+        let near = |yes: f64, m: f64| {
+            let mut run = member(1.0);
+            let which = DecisionAnswer {
+                choice: Some("a".into()),
+                ..given(&q, &[("m", m), ("a", 0.4), ("z", 0.2)])
+            };
+            let noul = DecisionAnswer {
+                noul: Some(yes),
+                ..given(&questions["noul"], &[("true", yes), ("false", 0.5)])
+            };
+            run.answers = [("noul".to_string(), noul), ("which".to_string(), which)].into();
+            run
+        };
+        let runs = [near(0.4999, 0.3999), near(0.5, 0.4)];
+        let members: MemberResults = runs.iter().map(|r| vec![("i".into(), r.clone())]).collect();
+        for (weights, yes) in [([0.25, 0.75], "0.4999"), ([0.0, 1.0], "0.5000")] {
+            let engine = ConsensusEngine::new([Checkpoint::English, Checkpoint::DebertaV3ZeroShot])
+                .with_weights(weights.to_vec())
+                .unwrap();
+            let pooled = &engine.pool(&items, &questions, &members)[0].questions;
+            assert_eq!(pooled["which"].consensus_prediction, "a", "{weights:?}");
+            assert_eq!(pooled["noul"].consensus_prediction, yes);
+        }
+        let served = pool_decision("p", 0.5, &[(0.25, &runs[0]), (0.75, &runs[1])], &questions);
+        assert_eq!(served.answers["which"].choice.as_deref(), Some("a"));
+        assert_eq!(served.answers["noul"].noul, Some(0.4999));
+        assert_eq!(served.answers["noul"].probabilities["true"], 0.4999);
     }
 
     #[test]

@@ -6,6 +6,7 @@
 use lemmata::model::Checkpoint;
 use lemmata::model::native::native_available;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -172,8 +173,8 @@ fn fit(backend: &str, dir: &Dir, file: &str, extra: &[&str]) -> Output {
     lemmata(backend, &[&args[..], extra].concat())
 }
 
-/// The ids of the rows of `file` that the profile in `dir` flags.
-fn flagged(backend: &str, dir: &Dir, file: &str) -> Vec<String> {
+/// The rows of `file` that the profile in `dir` flags, by id, with their anomaly scores.
+fn flagged(backend: &str, dir: &Dir, file: &str) -> BTreeMap<String, f64> {
     let profile = dir.path("ood.json");
     let args = [
         "ood",
@@ -186,15 +187,18 @@ fn flagged(backend: &str, dir: &Dir, file: &str) -> Vec<String> {
         "json",
     ];
     let out: Value = serde_json::from_str(&ok(&lemmata(backend, &args))).unwrap();
-    let ids: Vec<String> = out["items"]
+    let flagged: BTreeMap<String, f64> = out["items"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|e| e["is_ood"] == true)
-        .map(|e| e["item_id"].as_str().unwrap().to_string())
+        .map(|e| {
+            let id = e["item_id"].as_str().unwrap().to_string();
+            (id, e["anomaly_score"].as_f64().unwrap())
+        })
         .collect();
-    assert_eq!(out["ood_count"], json!(ids.len()));
-    ids
+    assert_eq!(out["ood_count"], json!(flagged.len()));
+    flagged
 }
 
 fn with_backends(test: impl Fn(&str)) {
@@ -221,7 +225,7 @@ fn fpr_holds_for_tickets_that_the_fit_did_not_see() {
             ));
             let pool = dir.pool("new.jsonl", known..known + new);
             let (foreign, tickets): (Vec<_>, Vec<_>) = flagged(backend, &dir, &pool)
-                .into_iter()
+                .into_keys()
                 .partition(|id| id.starts_with('x'));
             let found = format!("{backend} --fpr {fpr}: {tickets:?} of {new}, and {foreign:?}");
             eprintln!("{found}");
@@ -246,13 +250,12 @@ fn teacher_select_flags_the_rows_that_ood_score_flags() {
         let known = dir.tickets("splits/train.jsonl", 0..40);
         ok(&fit(backend, &dir, &known, &["--question", "dept"]));
         let pool = dir.pool("pool.jsonl", 100..112);
-        let mut expected = flagged(backend, &dir, &pool);
-        expected.sort();
+        let expected = flagged(backend, &dir, &pool);
         assert!(expected.len() >= 4, "{backend}: {expected:?}");
 
         let (splits, profile) = (dir.path("splits"), dir.path("ood.json"));
         let queue = dir.path("queue.jsonl");
-        let anomalies = |schema: &str| -> Vec<String> {
+        let check = |schema: &str| {
             let select = [
                 "teacher",
                 "select",
@@ -270,28 +273,33 @@ fn teacher_select_flags_the_rows_that_ood_score_flags() {
                 &queue,
             ];
             ok(&lemmata(backend, &select));
-            let mut ids: Vec<String> = std::fs::read_to_string(&queue)
+            let anomalies: BTreeMap<String, f64> = std::fs::read_to_string(&queue)
                 .unwrap()
                 .lines()
-                .map(|line| serde_json::from_str::<Value>(line).unwrap())
-                .filter(|row| {
-                    row["escalation_reasons"]
-                        .to_string()
-                        .contains("ood_anomaly")
+                .filter_map(|line| {
+                    let row: Value = serde_json::from_str(line).unwrap();
+                    let mut reasons = row["escalation_reasons"].as_array().unwrap().iter();
+                    let score = reasons
+                        .find_map(|reason| reason.as_str().unwrap().strip_prefix("ood_anomaly="))?;
+                    let id = row["id"].as_str().unwrap().to_string();
+                    Some((id, score.parse().unwrap()))
                 })
-                .map(|row| row["id"].as_str().unwrap().to_string())
                 .collect();
-            ids.sort();
-            ids
+            let context = format!("{backend}, {schema}: {anomalies:?}, want {expected:?}");
+            eprintln!("{context}");
+            assert!(anomalies.keys().eq(expected.keys()), "{context}");
+            for (id, score) in &anomalies {
+                assert!((score - expected[id]).abs() < 1e-3, "{context}");
+            }
         };
-        assert_eq!(anomalies(&dir.path("schema.json")), expected, "{backend}");
+        check(&dir.path("schema.json"));
 
         // The energy is that of the profile's question, whatever the schema asks under its name.
         let other = dir.path("other.json");
         let mut schema: Value = serde_json::from_str(SCHEMA).unwrap();
         schema["dept"]["criteria"] = json!({"billing": null, "sales": null});
         std::fs::write(&other, schema.to_string()).unwrap();
-        assert_eq!(anomalies(&other), expected, "{backend}, another question");
+        check(&other);
     });
 }
 
@@ -338,19 +346,32 @@ fn every_spelling_of_a_yes_is_one_class() {
         json!("True"),
         json!("1.0"),
     ];
-    let rows: Vec<Value> = (0..40)
-        .map(|i| {
-            let label = if i % 2 == 0 {
-                yes[i / 2 % yes.len()].clone()
-            } else {
-                json!("no")
-            };
-            json!({"id": i.to_string(), "text": ticket(i).0, "ground_truth": {"urgent": label}})
-        })
-        .collect();
-    let rows = dir.write("rows.jsonl", &rows);
-    let said = ok(&fit("mock", &dir, &rows, &["--question", "urgent"]));
-    assert!(said.contains("(2 classes)"), "{said}");
+    let fit_labels = |name: &str, label: &dyn Fn(usize) -> Value| {
+        let row = |i: usize| {
+            let labels = json!({"urgent": label(i)});
+            json!({"id": i.to_string(), "text": ticket(i).0, "ground_truth": labels})
+        };
+        let rows = dir.write(name, &(0..40).map(row).collect::<Vec<_>>());
+        ok(&fit("mock", &dir, &rows, &["--question", "urgent"]));
+    };
+    let read = |name: &str| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.path(name)).unwrap()).unwrap()
+    };
+    fit_labels("spelled.jsonl", &|i| match i % 2 {
+        0 => yes[i / 2 % yes.len()].clone(),
+        _ => json!("no"),
+    });
+    // A second name for the profile. The next fit replaces the file, and does not write into it.
+    std::fs::hard_link(dir.path("ood.json"), dir.path("first.json")).unwrap();
+    fit_labels("plain.jsonl", &|i| json!(i % 2 == 0));
+    let (spelled, plain) = (read("first.json"), read("ood.json"));
+    assert_eq!(
+        (&spelled["name"], &plain["name"]),
+        (&json!("spelled"), &json!("plain"))
+    );
+    assert_eq!(plain["space"]["centroids"].as_object().unwrap().len(), 2);
+    // An unreadable label takes the class that the model picks, which moves the centroids.
+    assert_eq!(spelled["space"], plain["space"]);
 }
 
 #[test]
