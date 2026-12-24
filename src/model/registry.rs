@@ -290,7 +290,7 @@ pub fn inspect_model_directory(dir: &Path) -> Result<DynamicModelSpec> {
 }
 
 /// Scan all distinct registered checkpoint directories under `models/` plus any custom
-/// subdirectories containing `config.json`.
+/// subdirectories containing `config.json`, `hf:` downloads (`models/hf/`) included.
 pub fn scan_registered_models() -> Vec<DynamicModelSpec> {
     let canonical_dirs = [
         "models/laya",
@@ -317,7 +317,7 @@ pub fn scan_registered_models() -> Vec<DynamicModelSpec> {
         }
     }
 
-    if let Ok(entries) = std::fs::read_dir("models") {
+    for entries in ["models", "models/hf"].iter().flat_map(std::fs::read_dir) {
         let mut extra_paths: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())

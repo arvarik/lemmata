@@ -188,15 +188,7 @@ impl DirectModel {
                 base_dir.display()
             );
         }
-        let embeddings = match model_type {
-            "modernbert" => "embeddings.tok_embeddings.weight",
-            "deberta-v2" => "embeddings.word_embeddings.weight",
-            "eurobert" => "embed_tokens.weight",
-            "neobert" => "encoder.weight",
-            other => bail!(
-                "Direct classifiers run on modernbert, deberta-v2, eurobert or neobert encoders, not {other}"
-            ),
-        };
+        let embeddings = embeddings_tensor(model_type)?;
 
         let tokenizer = load_tokenizer(&base_dir.join("tokenizer.json"))?;
         let tok_cfg = read_json(&base_dir.join("tokenizer_config.json"))?;
@@ -506,6 +498,30 @@ fn encoder_weights(
     Ok((vb.rename_f(move |name| format!("{prefix}{name}")), None))
 }
 
+/// The bare name of the token embeddings in an encoder of this type.
+fn embeddings_tensor(model_type: &str) -> Result<&'static str> {
+    Ok(match model_type {
+        "modernbert" => "embeddings.tok_embeddings.weight",
+        "deberta-v2" => "embeddings.word_embeddings.weight",
+        "eurobert" => "embed_tokens.weight",
+        "neobert" => "encoder.weight",
+        other => bail!(
+            "Direct classifiers run on modernbert, deberta-v2, eurobert or neobert encoders, not {other}"
+        ),
+    })
+}
+
+/// The prefix under which `base_dir`'s model.safetensors keeps the encoder that a direct
+/// classifier's adapter was trained on.
+pub(super) fn encoder_prefix(base_dir: &Path) -> Result<String> {
+    let cfg = read_json(&base_dir.join("config.json"))?;
+    let model_type = cfg["model_type"].as_str().unwrap_or("unknown");
+    tensor_prefix(
+        &base_dir.join("model.safetensors"),
+        embeddings_tensor(model_type)?,
+    )
+}
+
 /// The prefix of the encoder's tensor names in `file`: empty when they are bare, else what comes
 /// before the `embeddings` tensor's bare name, such as `model.`.
 fn tensor_prefix(file: &Path, embeddings: &str) -> Result<String> {
@@ -737,6 +753,56 @@ mod tests {
         for (b, p) in bare.iter().zip(&prefixed) {
             assert!((b - p).abs() < 1e-6, "{bare:?} != {prefixed:?}");
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // `finetune merge` read the encoder's tensors under the base file's `model.` names, which a
+    // direct adapter does not use, and left the heads out of the merged directory.
+    #[test]
+    fn a_merged_direct_classifier_answers_like_its_base_and_adapter() {
+        let tmp = temp_dir("merge");
+        let (base, adapter) = (tmp.join("base"), tmp.join("adapter"));
+        tiny_eurobert(&base);
+        write_heads(&adapter, &base, &one_choice(), false);
+        let key = "base_model.model.layers.1.self_attn.q_proj";
+        let half = |shape: (usize, usize)| {
+            (Tensor::ones(shape, DType::F32, &Device::Cpu).unwrap() * 0.5).unwrap()
+        };
+        let lora = HashMap::from([
+            (format!("{key}.lora_A.weight"), half((2, 16))),
+            (format!("{key}.lora_B.weight"), half((16, 2))),
+        ]);
+        save(&lora, adapter.join("adapter_model.safetensors"));
+        let text = |v: Value| v.to_string();
+        let cfg = text(json!({"peft_type": "LORA", "r": 2, "lora_alpha": 4.0}));
+        std::fs::write(adapter.join("adapter_config.json"), cfg).unwrap();
+        // Six tokens a window, so the merged model must cut the text as training did.
+        let manifest = text(json!({
+            "manifest_version": "1", "run_id": "ft_x", "status": "completed",
+            "base_model": {"checkpoint_slug": "eurobert", "max_len": 6},
+            "method": {"mode": "lora"}, "chunking": {"strategy": "sliding-window", "max_windows": 2},
+        }));
+        std::fs::write(adapter.join("training_manifest.json"), manifest).unwrap();
+        std::fs::write(adapter.join("lemmata_calibration.json"), "{}").unwrap();
+
+        let state = "w4 w9 w13 w5 w21 w7 w8 w6 w11 w17 w12 w20";
+        let want = logits(&DirectModel::load(&base, &adapter).unwrap(), state);
+        let stock = tmp.join("stock");
+        write_heads(&stock, &base, &one_choice(), false);
+        assert_ne!(
+            want,
+            logits(&DirectModel::load(&base, &stock).unwrap(), state)
+        );
+
+        let merged = tmp.join("merged");
+        crate::model::merge_adapter_to_dir(&base, &adapter, &merged, false).unwrap();
+        let spec = crate::model::ModelSpec::resolve(merged.to_str().unwrap(), None).unwrap();
+        assert_eq!(spec.base_weights_dir(), merged);
+        let got = logits(&DirectModel::load(&merged, &merged).unwrap(), state);
+        for (g, w) in got.iter().zip(&want) {
+            assert!((g - w).abs() < 1e-5, "{got:?} != {want:?}");
+        }
+        assert!(merged.join("lemmata_calibration.json").exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
