@@ -570,9 +570,9 @@ impl HierarchicalRouter {
     pub fn format_csv(results: &[HierarchicalDecisionResult]) -> String {
         let mut out = String::new();
         out.push_str("id,input_snippet,coarse_intent,coarse_conf,fine_intent,fine_conf,path,compound_conf,status,escalated,latency_ms,path_score\n");
+        let quoted = |text: &str| text.replace('"', "\"\"").replace('\n', " ");
         for (i, r) in results.iter().enumerate() {
             let id = r.item_id.clone().unwrap_or_else(|| format!("item_{}", i));
-            let clean_snip = r.input_text.replace('\"', "\"\"").replace('\n', " ");
             let coarse_opt = r
                 .steps
                 .first()
@@ -590,13 +590,13 @@ impl HierarchicalRouter {
 
             out.push_str(&format!(
                 "\"{}\",\"{}\",\"{}\",{:.4},\"{}\",{:.4},\"{}\",{:.4},\"{}\",{},{:.2},{:.4}\n",
-                id,
-                clean_snip,
-                coarse_opt,
+                quoted(&id),
+                quoted(&r.input_text),
+                quoted(coarse_opt),
                 coarse_conf,
-                fine_opt,
+                quoted(fine_opt),
                 fine_conf,
-                r.formatted_path,
+                quoted(&r.formatted_path),
                 r.compound_confidence,
                 r.status,
                 r.escalated,
@@ -1216,7 +1216,7 @@ mod tests {
     #[test]
     fn test_hierarchical_formatters_cache_hit_fallback() {
         let res = HierarchicalDecisionResult {
-            item_id: Some("cached_1".into()),
+            item_id: Some("5\" screen".into()),
             input_text: "Need payment assistance".into(),
             path: vec!["billing".into(), "invoices".into()],
             formatted_path: "billing -> invoices".into(),
@@ -1240,5 +1240,6 @@ mod tests {
         let csv = HierarchicalRouter::format_csv(&[res]);
         assert!(csv.contains("\"billing\""));
         assert!(csv.contains("\"invoices\""));
+        assert!(csv.contains("\n\"5\"\" screen\",\"Need"), "{csv}");
     }
 }

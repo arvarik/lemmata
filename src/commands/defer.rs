@@ -1,6 +1,6 @@
 //! `lemmata defer`.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use comfy_table::{Cell, Color, Table};
 
 use lemmata::cli::{DeferArgs, DeferCommands, OutputFormat};
@@ -173,8 +173,10 @@ pub fn handle_defer(args: DeferArgs) -> Result<()> {
             let name = model_name(&config);
             let risk_threshold = match (&run_args.policy, run_args.risk_threshold) {
                 (Some(path), _) => {
+                    let cannot_read = || format!("Cannot read the policy {}", path.display());
+                    let file = std::fs::File::open(path).with_context(cannot_read)?;
                     let policy: lemmata::engine::DeferPolicy =
-                        serde_json::from_reader(std::fs::File::open(path)?)?;
+                        serde_json::from_reader(file).with_context(cannot_read)?;
                     let fitted_for = &policy.checkpoint;
                     // Lemmata 0.1.6 named only the repo of the base, also for an adapter.
                     let (is_same, name) = match (&config.ensemble, &config.worker) {

@@ -45,7 +45,7 @@ Every mock result has a `mock:` model id, so simulated decisions cannot pass for
 
 | `--device` (or `LEMMATA_DEVICE`) | Behavior |
 |---|---|
-| `auto` (default) | The Metal GPU (macOS), else an NVIDIA GPU (CUDA build), else the CPU |
+| `auto` (default) | The Metal GPU (macOS), else an NVIDIA GPU (CUDA build), else the CPU. The CUDA build says so when it takes the CPU |
 | `cpu` | The CPU |
 | `metal` | The Metal GPU. Fails when none is present |
 | `cuda` | An NVIDIA GPU (`LEMMATA_CUDA_ORDINAL` picks one, default 0). Fails without the CUDA 12 build or a GPU |
@@ -280,7 +280,7 @@ lemmata classify --file data/customer_support.jsonl --schema schema/questions.js
 - **What is sent.** One request per item, with its text and the questions of the schema, never the labels. `explain` sends one request per word of the text, and `taxonomy` one per question on its way down. The first request is a fixed question without your text. The key goes only to that server, and lemmata follows no redirect.
 - **What it costs.** A request that fails in a way that can pass is sent again, at most 4 times in all, and a server can bill each one. `bench` asks each item 10 times by default (`--iterations`), after 3 warm-up passes. lemmata does not know the server's prices: the costs in the ledger and in `defer` are the time at `--gpu-hourly-usd`, and `climb --budget-usd` counts trainings only.
 - **Which model answered.** No server proves which weights it runs. Receipts and reports name the model `remote:<server>:<model>:<revision>` and say `remote_unverified`. `--cache` saves answers for a later run only when you state a revision (the third part of `-c`).
-- **What is refused.** All that needs the weights: `probe`, `ood`, `dataset doctor`, `finetune`, `models`, and `--adapter`. Also a choice with several labels, `http://` to another machine (`--remote-allow-http` allows it), and a server that a climb plan, a ledger, or an ensemble file names (`--remote-allow-in-files` allows it). A reply that is incomplete, or whose `choice` or `noul` contradicts its probabilities, is an error, never a result. lemmata computes a score from the probabilities, so it can differ from the server's `score`.
+- **What is refused.** All that needs the weights: `probe`, `ood`, `dataset doctor`, `finetune`, `models`, and `--adapter`. Also a choice with several labels, `--chunk-strategy`, `--hypothesis-template`, `http://` to another machine (`--remote-allow-http` allows it), and a server that a climb plan, a ledger, or an ensemble file names (`--remote-allow-in-files` allows it). A reply that is incomplete, or whose `choice` or `noul` contradicts its probabilities, is an error, never a result. lemmata computes a score from the probabilities, so it can differ from the server's `score`.
 - `--remote-concurrency` (4) is the number of requests at the same time, and `--remote-timeout` (120) is the seconds for one request.
 
 ### Classify (`lemmata classify`)
@@ -698,7 +698,7 @@ lemmata finetune run --split-dir splits --schema schema/questions.json -c englis
 
 More flags of `finetune prepare` and `finetune run`:
 - `--device cuda|mps|cpu` picks the device to train on (default: `auto`, which takes CUDA, then the GPU of an Apple Silicon Mac, then the CPU). `--cpu` is the same as `--device cpu`, and `LEMMATA_DEVICE` does not change it. When a batch does not fit into the memory of the GPU, `train.py` halves it and accumulates the gradients.
-- `--lr-head` sets the learning rate of the decision heads (default: 1e-4, scaled as `--lr` scales the encoder's rate).
+- `--lr-head` sets the learning rate of the decision heads (default: 1e-4, and 1e-3 for the new heads of `--direct-head`, scaled as `--lr` scales the encoder's rate). New heads need a few hundred steps, so give `--epochs 12` when you have only a few hundred rows.
 - `--metrics-out FILE` writes the final metrics as JSON, `--tensorboard DIR` logs for TensorBoard, and `--wandb PROJECT[/RUN]` sends metrics and settings to Weights & Biases (with `WANDB_API_KEY`). They are off by default, and work on this machine only.
 - `train.py` writes its progress as JSON lines to `<out>/artifacts/events.jsonl`.
 - `finetune run` shows that progress on stderr: bars on a terminal, and JSON lines anywhere else (`--progress auto`, `jsonl`, or `none`). At the end, `training_report.html` and `training_report.md` beside `artifacts/` show the loss and validation curves, the metrics before and after training, and the settings.

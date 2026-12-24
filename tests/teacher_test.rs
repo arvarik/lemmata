@@ -1129,13 +1129,28 @@ with open("seen.jsonl", "a") as log:
     assert!(stderr.contains("0.50") || stderr.contains("50"), "{stderr}");
     assert!(!dir.join("bad.jsonl").exists());
 
-    // The two runs that labelled are in the ledger with their audit accuracy; the refused one is not.
+    // A gold label with a typo judges nobody, and the audit says so.
+    let rows = [
+        gold("v1", "billing invoice refund please", "billing"),
+        gold("v5", "invoice of last month", "biling"),
+    ];
+    write_jsonl(&dir.join("val.jsonl"), &rows);
+    let out = label("python3 keyword_teacher.py", "typo.jsonl");
+    ok(&out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("1 gold labels are not in the schema"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("item 'v5', question 'dept'"), "{stderr}");
+
+    // The runs that labelled are in the ledger with their audit accuracy; the refused one is not.
     let ledger = read_jsonl(&dir.join("runs/ledger.jsonl"));
     let audits: Vec<&Value> = ledger
         .iter()
         .map(|r| &r["config"]["audit_accuracy"])
         .collect();
-    assert_eq!(audits, [&json!(1.0), &json!(1.0)]);
+    assert_eq!(audits, [&json!(1.0), &json!(1.0), &json!(1.0)]);
 }
 
 #[test]

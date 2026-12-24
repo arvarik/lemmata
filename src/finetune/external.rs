@@ -1370,7 +1370,10 @@ pub fn run_external(
     ext: &ExternalOptions,
     progress: ProgressMode,
 ) -> Result<RunOutcome> {
+    // Free again before the bridge starts, which takes it for the whole training.
+    let lock = super::lock_artifacts(&prepare.out_dir)?;
     let prepared = prepare_external(prepare, ext)?;
+    drop(lock);
     for warning in &prepared.warnings {
         println!("⚠️  {warning}");
     }

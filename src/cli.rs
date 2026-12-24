@@ -2527,7 +2527,8 @@ pub struct FinetuneRunArgs {
     #[arg(long)]
     pub eval_steps: Option<usize>,
 
-    /// Stop after this many validations without improvement (default: train.py's, 3)
+    /// Stop after this many validations without improvement (default: train.py's, 3). New heads
+    /// (`--direct-head`) count them from a third of the steps on
     #[arg(long)]
     pub patience: Option<usize>,
 
@@ -2674,8 +2675,8 @@ pub struct FinetunePrepareArgs {
     #[arg(long)]
     pub lr: Option<f64>,
 
-    /// Learning rate of the decision heads (default: 1e-4, times what `--lr` multiplies the
-    /// encoder's default by)
+    /// Learning rate of the decision heads (default: 1e-4, and 1e-3 for the new heads of
+    /// `--direct-head`, times what `--lr` multiplies the encoder's default by)
     #[arg(long)]
     pub lr_head: Option<f64>,
 

@@ -167,10 +167,12 @@ pub fn peft_defaults_for(
                 "{ckpt} is a Laya checkpoint with its own joint decision head; direct heads need a bare encoder (modernbert, deberta-v3, eurobert, neobert, minilm-nli, or an hf:<org>/<repo> encoder)"
             );
         }
-        // The encoder layers the native paradigm adapts; the base's own head is not used.
+        // The encoder layers the native paradigm adapts. The base's own head is not used, and the new
+        // ones start random, so they learn ten times as fast as a pretrained head.
         return Ok(ParadigmPeftDefaults {
             paradigm: "direct_classifier",
             modules_to_save: Vec::new(),
+            default_lr_head: 1.0e-3,
             ..peft_defaults_for(ckpt, false, false)?
         });
     }
@@ -798,6 +800,7 @@ pub fn write_bundle(
         create_tar: tar,
         ..opts
     };
+    let _lock = lock_artifacts(&opts.out_dir)?;
     let report = match &ext {
         Some(ext) => external::prepare_external(&opts, ext)?,
         None => prepare_bundle(&opts)?,
@@ -2385,7 +2388,7 @@ fn lock_artifacts(out: &Path) -> Result<Option<File>> {
     };
     if let Err(TryLockError::WouldBlock) = lock.try_lock() {
         bail!(
-            "Another train.py still writes to {}. Wait until it ends, or stop it, or give this run another --out.",
+            "Another training still writes to {}. Wait until it ends, or stop it, or give this run another --out.",
             dir.display()
         );
     }
@@ -2893,6 +2896,13 @@ mod tests {
             assert_eq!(d.paradigm, "direct_classifier");
             assert_eq!(d.target_modules, py[ckpt.model_type()], "{ckpt}");
             assert!(d.modules_to_save.is_empty(), "{ckpt}");
+            let native = peft_defaults_for(ckpt, false, false).unwrap();
+            assert_eq!(
+                (d.default_lr_head, native.default_lr_head),
+                (1e-3, 1e-4),
+                "{ckpt}"
+            );
+            assert_eq!(d.default_lr_lora, native.default_lr_lora, "{ckpt}");
         }
         // The BERT family is one checkpoint with the layer names of its five types.
         let types = crate::model::bert::MODEL_TYPES;
@@ -2907,6 +2917,8 @@ mod tests {
         let laya = peft_defaults_for(Checkpoint::English, false, true).unwrap_err();
         assert!(laya.to_string().contains("Laya"), "{laya}");
         assert_eq!(Checkpoint::Multilingual.model_type(), "laya");
+        let laya = peft_defaults_for(Checkpoint::Multilingual, false, false).unwrap();
+        assert_eq!((laya.default_lr_lora, laya.default_lr_head), (1.5e-4, 1e-4));
         assert_eq!(
             peft_defaults_for(Checkpoint::EuroBert, false, false)
                 .unwrap()

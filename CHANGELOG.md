@@ -149,6 +149,7 @@ The old names work until v0.3, with the same flags and exit codes. Each one prin
 - **The run ledger has the val metrics of every fine-tune**, also without `--auto-eval`. `eval_source` says who measured them: `train_py_val` or `candle_val`.
 - `--lr` also moves the learning rate of the heads, which keeps its ratio to the encoder's. Give `--lr-head 1e-4` for the old rate.
 - A fine-tune in which no validation was better than the base model's says so at its end.
+- **New heads (`--direct-head`, or a base encoder without a task head) learn on small data sets.** They start with a learning rate of 1e-3 instead of 1e-4. The val loss that picks the best weights is now the loss after calibration, because new heads get too confident while they still learn. Early stopping waits for a third of the steps. The other heads train as before.
 - **`climb run --budget-usd` is one budget for all climbs with the same ledger.** Every edit of the schema, the splits, or `--max-len` opened a new one before.
 
 ### Fixed
@@ -159,8 +160,11 @@ The old names work until v0.3, with the same flags and exit codes. Each one prin
 - **After a fine-tune, the ECE limited the temperature of scores and label sets**, which have no ECE. `train.py` now fits them on their loss alone and leaves them out of the mean ECE, as `calibrate` does.
 - **`train.py` counted another answer for a score than `eval`**: the most probable level, and not the one nearest to the mean. So the accuracy and the macro-F1 on the val split differed. Early stopping reads the loss, so no training changes.
 - **A fine-tune of a Laya model on the CPU measured another model than the one it saved.** In evaluation without mixed precision, PyTorch left out the LoRA of the decision head. So the val metrics, the best step, early stopping, and the temperatures were wrong. Train such an adapter again.
+- **lemmata ran on the CPU without a message when the GPU did not open**, for example a full one. The CUDA build says it now, with the reason.
 - **On a full GPU, the error said to download the model.** It now says that the GPU has no memory left, and what to do.
-- **Two `train.py` in one directory mixed their checkpoints.** The second one now stops with a message, and `finetune run` stops before it changes the bundle or the events of the first one.
+- **Two `train.py` in one directory mixed their checkpoints.** The second one now stops with a message, and `finetune run` and `finetune prepare` stop before they change the bundle or the events of the first one.
+- **Some mistakes in the input had no message.** `--stdin` names a line that starts with `{` and is not JSON, because all of that line is then the text. `teacher label --audit-val` counts the gold labels that the schema does not have. `climb board` says when its runs were scored on different val files.
+- **`taxonomy run --format csv` wrote a broken row** for an id or an option with a quote in it.
 - **The files of an adapter named the folder of the base model on the training machine.** They name its Hub repository now.
 - **`finetune verify`, `finetune prepare`, `eval`, `compare --paired`, and `dataset verify` crashed on a SHA-256 in a manifest that was not ASCII text.** They now say that it is not the right one.
 - **A training on the CPU stopped when another program had filled the GPU.** PyTorch opened the GPU for it too. It does not now.

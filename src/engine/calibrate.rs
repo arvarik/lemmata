@@ -554,7 +554,7 @@ impl CalibrationTuner {
                 .iter()
                 .filter_map(|b| Some((metric(b)?, b.sample_count as f64)));
             let (sum, n) = values.fold((0.0, 0.0), |(sum, n), (v, k)| (sum + v * k, n + k));
-            (n > 0.0).then(|| sum / n)
+            (n > 0.0).then_some(sum / n)
         };
         let avg_raw_ece = average(|b| b.raw_ece);
         let avg_cal_ece = average(|b| b.calibrated_ece);

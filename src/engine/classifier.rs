@@ -1040,6 +1040,13 @@ impl LayaClassifier {
         if self.config.probe.is_some() {
             bail!("A probe reads the embeddings of a local model, and {remote} is on a server.");
         }
+        if self.config.hypothesis_template.is_some()
+            || self.config.chunk_strategy != crate::model::ChunkStrategy::default()
+        {
+            bail!(
+                "{remote} is on a server, which words and cuts the input itself, so --hypothesis-template and --chunk-strategy cannot apply to it. Leave them out."
+            );
+        }
         let plans = items
             .iter()
             .map(|item| self.plan(&item.state, questions))

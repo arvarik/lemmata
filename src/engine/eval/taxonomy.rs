@@ -91,13 +91,13 @@ impl TaxonomyMetrics {
                 kept_correct += usize::from(answer.judged.correct);
             }
         }
-        let ratio = |a: usize, b: usize| (b > 0).then(|| a as f64 / b as f64);
+        let ratio = |a: usize, b: usize| (b > 0).then_some(a as f64 / b as f64);
         let n = judged.len();
         sums.hierarchical_precision = ratio(shared_labels, predicted_labels);
         sums.hierarchical_recall = ratio(shared_labels, gold_labels);
         sums.hierarchical_f1 = ratio(2 * shared_labels, predicted_labels + gold_labels);
         sums.exact_match = ratio(correct, n);
-        sums.avg_path_score = (n > 0).then(|| score / n as f64);
+        sums.avg_path_score = (n > 0).then_some(score / n as f64);
         sums.escalation_rate = ratio(n - kept, n);
         sums.kept_accuracy = ratio(kept_correct, kept);
         sums.depths = (1..)

@@ -479,6 +479,17 @@ fn a_column_called_like_a_question_is_a_label_in_every_reader() {
     }
     let without = FileSource::new(&csv).read_items().unwrap();
     assert_eq!(without[0].state_text(), r#"{"text":"one","Dept":"Sales"}"#);
+    // A cut JSON line is text, as any line that is no record, and lemmata says so.
+    let out = lemmata(
+        &[&classify[..], &["--stdin"]].concat(),
+        "plain\n{\"text\": \"one\n",
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("stdin: 1 line(s) start with `{`"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("is line 2"), "{stderr}");
 
     // A question called `label`: its answers were also the answers of every question without one.
     std::fs::write(&csv, "id,text,label,vip\n1,one,yes,\n").unwrap();

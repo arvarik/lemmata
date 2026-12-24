@@ -277,7 +277,7 @@ impl ExtractQuestion {
         items: &[(&ExtractAnswer, Map<String, Value>)],
     ) -> Map<String, Value> {
         let share =
-            |right: usize| metric((!items.is_empty()).then(|| right as f64 / items.len() as f64));
+            |right: usize| metric((!items.is_empty()).then_some(right as f64 / items.len() as f64));
         let same = |item: &(&ExtractAnswer, Map<String, Value>), name: &String| {
             item.0.record[name] == item.1[name]
         };
@@ -301,7 +301,7 @@ impl ExtractQuestion {
                 either += usize::from(p) + usize::from(g);
             }
         }
-        let f1 = (either > 0).then(|| 2.0 * both as f64 / either as f64);
+        let f1 = (either > 0).then_some(2.0 * both as f64 / either as f64);
         out.insert("null_f1".into(), metric(f1));
         out
     }

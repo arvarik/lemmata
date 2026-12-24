@@ -1725,7 +1725,7 @@ fn finetune_prepare_writes_direct_heads_hf_bases_and_long_context_options() {
         bm["run_id"].as_str().unwrap().to_string(),
         id("id_rank", &|o| o.rank = 8),
         id("id_lr", &|o| o.lr = Some(1e-4)),
-        id("id_lr_head", &|o| o.lr_head = Some(1e-3)),
+        id("id_lr_head", &|o| o.lr_head = Some(3e-3)),
         id("id_epochs", &|o| o.epochs = 2),
         id("id_len", &|o| o.max_len = Some(512)),
         id("id_chunk", &|o| o.chunk_strategy = ChunkStrategy::HeadTail),
@@ -1737,15 +1737,15 @@ fn finetune_prepare_writes_direct_heads_hf_bases_and_long_context_options() {
     ]
     .into();
     assert_eq!(ids.len(), 12, "{ids:?}");
-    // Without --lr-head, the heads' rate moves with --lr.
+    // Without --lr-head, the heads' rate moves with --lr. This base gets new heads.
     let lr_head = |out: &str, lr: Option<f64>| {
         let mut o = opts(out);
         o.lr = lr;
         manifest(&o)["hyperparameters"]["lr_head"].as_f64().unwrap()
     };
     let default = manifest(&opts("lr_default"))["hyperparameters"]["lr_lora"].as_f64();
-    assert_eq!(lr_head("lr_head_default", None), 1e-4);
-    assert_eq!(lr_head("lr_head_double", default.map(|lr| lr * 2.0)), 2e-4);
+    assert_eq!(lr_head("lr_head_default", None), 1e-3);
+    assert_eq!(lr_head("lr_head_double", default.map(|lr| lr * 2.0)), 2e-3);
 
     // train.py accepts the bundle, class weights included.
     let bundle_dir = hf_opts.out_dir.join("bundle");
