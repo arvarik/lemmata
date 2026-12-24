@@ -577,9 +577,10 @@ fn a_missing_checkpoint_is_not_verified_by_a_subfolder() {
 #[test]
 fn the_inventory_lists_hf_downloads() {
     let tmp = super::tmp("inventory");
+    // Its config.json names the model it was tuned from.
     write_json(
         tmp.join("models/hf/acme--enc/config.json"),
-        &json!({"model_type": "modernbert", "_name_or_path": "acme/enc"}),
+        &json!({"model_type": "modernbert", "_name_or_path": "other/parent"}),
     );
     let out = Command::new(env!("CARGO_BIN_EXE_lemmata"))
         .args(["info", "--inventory", "--json"])

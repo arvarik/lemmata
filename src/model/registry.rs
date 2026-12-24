@@ -333,8 +333,13 @@ pub fn scan_registered_models() -> Vec<DynamicModelSpec> {
         for p in extra_paths {
             let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
             if visited.insert(key)
-                && let Ok(spec) = inspect_model_directory(&p)
+                && let Ok(mut spec) = inspect_model_directory(&p)
             {
+                // An hf: download's directory names its repository, and its config.json often
+                // names the model it was tuned from.
+                if let Ok(repo) = p.strip_prefix("models/hf") {
+                    spec.model_id = repo.to_string_lossy().replacen("--", "/", 1);
+                }
                 specs.push(spec);
             }
         }
