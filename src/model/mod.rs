@@ -31,6 +31,5 @@ pub use registry::{
 pub use safetensors::{SafetensorsReport, inspect_safetensors, safetensors_header_sha256};
 pub use schema::{
     DecisionAnswer, DecisionResult, Evidence, HierarchicalNode, HierarchicalSchema,
-    HierarchicalValidationReport, Question, QuestionType, clean_email_body, email_questions,
-    estimate_tokens,
+    HierarchicalValidationReport, Question, QuestionType, clean_email_body, estimate_tokens,
 };

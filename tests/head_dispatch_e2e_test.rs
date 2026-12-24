@@ -2,7 +2,7 @@ use lemmata::engine::LayaClassifier;
 use lemmata::model::head_dispatch::{
     HeadParadigm, head_paradigm_for, render_nli_hypothesis, score_head_paradigm_adjustment,
 };
-use lemmata::model::{Checkpoint, Question, QuestionType, email_questions};
+use lemmata::model::{Checkpoint, Question, QuestionType};
 
 #[test]
 fn test_head_paradigm_mapping_all_checkpoints() {
@@ -42,8 +42,15 @@ fn test_head_paradigm_mapping_all_checkpoints() {
 
 #[test]
 fn test_render_nli_hypothesis_templates() {
-    let questions = email_questions();
-    let cat_q = &questions["category"];
+    let cat_q = &Question {
+        qtype: QuestionType::Choice,
+        instructions: "Which team should handle the email in `body`?".into(),
+        criteria: Some(serde_json::json!({
+            "billing": "invoices, payments, refunds",
+            "technical": "bugs, outages, integrations"
+        })),
+        hypothesis_template: None,
+    };
 
     // 1. Default template fallback
     let default_hyp = render_nli_hypothesis(cat_q, "billing: invoices, payments, refunds", None);

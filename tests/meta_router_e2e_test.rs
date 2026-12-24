@@ -4,7 +4,7 @@ use lemmata::datasource::DataItem;
 use lemmata::model::meta_router::{
     MetaRouteDecision, route_auto_best, summarize_route_distribution,
 };
-use lemmata::model::{Checkpoint, Question, email_questions};
+use lemmata::model::{Checkpoint, Question};
 
 fn pure_choice_schema(k: usize) -> BTreeMap<String, Question> {
     let labels: Vec<String> = (0..k).map(|i| format!("class_{i}")).collect();
@@ -12,6 +12,11 @@ fn pure_choice_schema(k: usize) -> BTreeMap<String, Question> {
         "topic".to_string(),
         Question::new_choice("Classify the primary topic", labels),
     )])
+}
+
+/// A choice, a score, and a noul question.
+fn typed_schema() -> BTreeMap<String, Question> {
+    lemmata::load_questions_from_file("schema/questions.json".as_ref()).unwrap()
 }
 
 #[test]
@@ -49,7 +54,7 @@ fn test_meta_router_euro_and_russian_long_context() {
     assert_eq!(dec_fr.script, "latin_extended");
 
     // Same long European text WITH typed heads (Score/Noul) -> falls back to Multilingual RLCD
-    let typed_questions = email_questions();
+    let typed_questions = typed_schema();
     let dec_fr_typed = route_auto_best(&fr_long, &typed_questions);
     assert_eq!(dec_fr_typed.selected, Checkpoint::Multilingual);
     assert_eq!(dec_fr_typed.reason, "latin_extended");
@@ -58,7 +63,7 @@ fn test_meta_router_euro_and_russian_long_context() {
 #[test]
 fn test_meta_router_english_long_and_medium_contexts() {
     let choice_q = pure_choice_schema(4);
-    let typed_q = email_questions();
+    let typed_q = typed_schema();
 
     // > 1,500 tokens English log -> ModernBertZeroShot (8k RoPE context)
     let long_log =
@@ -106,7 +111,7 @@ fn test_meta_router_structured_json_cardinality_and_short_nli() {
     assert_eq!(dec_short_nli.max_label_cardinality, 3);
 
     // Short multi-head (Choice + Score + Noul) English prompt -> English RLCD
-    let typed_q = email_questions();
+    let typed_q = typed_schema();
     let dec_multi_head = route_auto_best(short_en, &typed_q);
     assert_eq!(dec_multi_head.selected, Checkpoint::English);
     assert_eq!(dec_multi_head.reason, "multi_head_english_rlcd");
