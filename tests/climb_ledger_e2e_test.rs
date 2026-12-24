@@ -163,7 +163,9 @@ fn defer_fit_appends_one_record_and_never_a_test_split() {
         "{c}"
     );
     let effective = 0.75 * (15.0 / 18.0) + 0.25 * 0.98;
-    assert!(close(&r["metrics"]["accuracy"], effective), "{r}");
+    assert!(close(&c["effective_accuracy"], effective), "{c}");
+    // System 1 alone is right on 16 of the 24.
+    assert!(close(&r["metrics"]["accuracy"], 16.0 / 24.0), "{r}");
     let total = c["system1_cost_per_1k_usd"].as_f64().unwrap() + 1.25;
     assert!(close(&c["total_cost_per_1k_usd"], total), "{c}");
     assert!(
@@ -518,6 +520,8 @@ fn climb_fine_tunes_like_finetune_run_and_stops_before_the_budget() {
             {"id": "eurobert_tp512", "finetune": {"checkpoint": "eurobert", "max_len": 512}},
             {"id": "eurobert_tp1k", "finetune": {"checkpoint": "eurobert", "max_len": 1024}}]}]),
     );
+    // It trains for real: on the CPU, unless LEMMATA_TEST_DEVICE is cuda.
+    let cuda = std::env::var("LEMMATA_TEST_DEVICE").is_ok_and(|d| d == "cuda");
     // The first fits in $10.001; the second does not, after the first's seconds of training.
     let run = |extra: &[&str]| {
         let mut args = vec![
@@ -528,8 +532,8 @@ fn climb_fine_tunes_like_finetune_run_and_stops_before_the_budget() {
             "--budget-usd",
             "10.001",
             "--smoke-test",
-            "--cpu",
         ];
+        args.extend((!cuda).then_some("--cpu"));
         args.extend(extra);
         lemmata(&dir, &args)
     };
