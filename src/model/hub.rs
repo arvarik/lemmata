@@ -16,6 +16,8 @@
 //! # Ok(()) }
 //! ```
 //!
+//! [`Hub::push`] is the only call that writes to the Hub.
+//!
 //! What the network sends is untrusted. File names, sizes, and redirects are checked here, text
 //! from a server is not shown as it came, and the access token goes to the endpoint's own
 //! origin only.
@@ -24,12 +26,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use indicatif::{HumanBytes, ProgressBar, ProgressFinish, ProgressStyle};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -38,6 +40,7 @@ use ureq::http::{HeaderValue, Response, Uri};
 use super::adapter::{AdapterConfig, detect_checkpoint_family, sha256_file};
 use super::direct::{HEAD_CONFIG, HEAD_WEIGHTS};
 use super::downloader::HfRepo;
+use crate::engine::dataset::sha256_hex;
 
 /// The largest JSON document read into memory: an API answer, a config, or a shard index.
 const JSON_LIMIT: u64 = 16 << 20;
@@ -52,16 +55,19 @@ const LONGEST_WAIT: Duration = Duration::from_secs(60);
 const LOCK_FILE: &str = ".lemmata.lock";
 
 const INDEX: &str = "model.safetensors.index.json";
+/// The questions of a fine-tune, which `lemmata models push` publishes with it.
+pub const SCHEMA: &str = "schema.json";
 const ADAPTER_WEIGHTS: &str = "adapter_model.safetensors";
 
 /// The files that lemmata or `train.py` reads by name from a checkpoint folder. A plan adds
 /// `tokenizer/*`, the shards of an index, and the files that a composite config.json names.
-const CHECKPOINT_FILES: [&str; 19] = [
+const CHECKPOINT_FILES: [&str; 20] = [
     "config.json",
     "encoder/config.json",
     "rl_agent_config.json",
     "gliclass_config.json",
     "training_manifest.json",
+    SCHEMA,
     "MODEL_MANIFEST.json",
     "lemmata_calibration.json",
     "model.safetensors",
@@ -152,7 +158,9 @@ impl SourceRecord {
     pub fn load(dir: &Path) -> Option<Self> {
         let raw = std::fs::read(dir.join(Self::FILE)).ok()?;
         let record: Self = serde_json::from_slice(&raw).ok()?;
-        (record.schema_version == 1 && is_hex(&record.revision, 40)).then_some(record)
+        // A model's folder can come from anyone, and paths are made from this name.
+        let is_safe = record.subfolder.is_empty() || check_name(&record.subfolder).is_ok();
+        (record.schema_version == 1 && is_hex(&record.revision, 40) && is_safe).then_some(record)
     }
 }
 
@@ -167,10 +175,93 @@ pub struct SearchHit {
     pub tags: Vec<String>,
 }
 
+/// What the Hub says about a repo at one commit.
+#[derive(Debug, Clone, Serialize)]
+pub struct RepoInfo {
+    pub repo_id: String,
+    pub commit: String,
+    pub private: bool,
+    /// Its owner asks for an agreement or an approval before a download.
+    pub gated: bool,
+    pub license: Option<String>,
+    pub pipeline_tag: Option<String>,
+    pub downloads: u64,
+    pub likes: u64,
+    pub last_modified: Option<String>,
+    pub tags: Vec<String>,
+    /// Every file of the repo, with its size.
+    pub files: Vec<PlanFile>,
+}
+
+/// One file for [`Hub::push`].
+#[derive(Debug)]
+pub struct Upload {
+    /// Path in the repo.
+    pub name: String,
+    pub content: Content,
+    /// Leave the repo's own file of this name as it is. For a generated model card.
+    pub keep_theirs: bool,
+}
+
+#[derive(Debug)]
+pub enum Content {
+    File(PathBuf),
+    Bytes(Vec<u8>),
+}
+
+impl Content {
+    pub fn size(&self) -> std::io::Result<u64> {
+        match self {
+            Self::File(path) => path.metadata().map(|m| m.len()),
+            Self::Bytes(bytes) => Ok(bytes.len() as u64),
+        }
+    }
+
+    /// `len` bytes from byte `from`.
+    fn part(&self, from: u64, len: u64) -> std::io::Result<Box<dyn Read + '_>> {
+        Ok(match self {
+            Self::File(path) => {
+                let mut file = File::open(path)?;
+                file.seek(SeekFrom::Start(from))?;
+                Box::new(file.take(len))
+            }
+            Self::Bytes(bytes) => Box::new(bytes[from as usize..].take(len)),
+        })
+    }
+}
+
+/// What [`Hub::push`] did.
+#[derive(Debug, Clone, Serialize)]
+pub struct Pushed {
+    pub repo_id: String,
+    pub commit: String,
+    pub private: bool,
+    /// The files in the commit: all of them, except a `keep_theirs` file that the repo had.
+    pub files: Vec<String>,
+}
+
 #[derive(Deserialize)]
 struct ModelInfo {
     sha: String,
     siblings: Vec<Sibling>,
+    /// Missing means public, so that a push which must stay private stops.
+    #[serde(default)]
+    private: bool,
+    /// `false`, `"auto"`, or `"manual"`.
+    #[serde(default)]
+    gated: Value,
+    pipeline_tag: Option<String>,
+    #[serde(default)]
+    downloads: u64,
+    #[serde(default)]
+    likes: u64,
+    #[serde(rename = "lastModified")]
+    last_modified: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    /// The YAML header of the repo's README.md.
+    #[serde(rename = "cardData", default)]
+    card: Value,
 }
 
 #[derive(Deserialize)]
@@ -282,17 +373,7 @@ impl Hub {
             check_name(subfolder)?;
             what = format!("{what}/{subfolder}");
         }
-        let url = format!(
-            "{}/api/models/{}/revision/{}?blobs=true",
-            self.endpoint,
-            repo.repo_id(),
-            encode(revision)
-        );
-        let at = format!("{repo} at revision '{revision}'");
-        let info: ModelInfo = parse(&at, &self.json(&url, &at)?)?;
-        if !is_hex(&info.sha, 40) {
-            bail!("{at}: the Hub did not name a commit");
-        }
+        let info = self.model_info(repo, revision)?;
         let listed = list_folder(info.siblings, subfolder).with_context(|| what.clone())?;
         if listed.is_empty() {
             bail!("{repo} has no files in '{subfolder}' at revision '{revision}'");
@@ -305,84 +386,47 @@ impl Hub {
             files: Vec::new(),
         };
         let read = |name: &str| self.json(&self.file_url(&plan, name), &format!("{what}: {name}"));
-
-        let mut names: BTreeSet<String> = listed
-            .keys()
-            .filter(|name| {
-                CHECKPOINT_FILES.contains(&name.as_str())
-                    || Path::new(name).parent() == Some(Path::new("tokenizer"))
-                    || raw && !name.contains('/')
-            })
-            .filter(|name| fetchable(name) && *name != SourceRecord::FILE)
-            .cloned()
-            .collect();
-        if !names.contains("model.safetensors") && listed.contains_key(INDEX) {
-            names.insert(INDEX.to_string());
-        }
-        // A file that another file names: it must be there, or the model is incomplete.
-        let named = |by: &str, name: &str| -> Result<String> {
-            check_name(name).with_context(|| format!("{what}: {by}"))?;
-            if !fetchable(name) {
-                bail!(
-                    "{what}: {by} names {name}, and lemmata downloads only safetensors weights, JSON, and tokenizer files"
-                );
-            }
-            if !listed.contains_key(name) {
-                bail!(
-                    "{what}: {by} names {name}, which the repo does not have, so its upload is incomplete"
-                );
-            }
-            Ok(name.to_string())
-        };
-
-        let config = match listed.contains_key("config.json") {
-            true => read("config.json")?,
-            false => b"{}".to_vec(),
-        };
-        let parsed: Value = parse(&format!("{what}: config.json"), &config)?;
-        for key in COMPOSITE_KEYS {
-            let mut values = Vec::new();
-            strings_in(&parsed[key], &mut values);
-            // Other models use these keys for values such as "resnet50".
-            for name in values.into_iter().filter(|v| known_extension(v)) {
-                names.insert(named("config.json", name)?);
-            }
-        }
-        if !raw {
-            check_runnable(&what, &names, &config, &read)?;
-        }
-
-        let indexes: Vec<String> = names
-            .iter()
-            .filter(|name| name.ends_with(".safetensors.index.json"))
-            .cloned()
-            .collect();
-        for index in indexes {
-            let doc: Value = parse(&format!("{what}: {index}"), &read(&index)?)?;
-            let shards: Option<BTreeSet<&str>> = doc["weight_map"]
-                .as_object()
-                .and_then(|map| map.values().map(Value::as_str).collect());
-            // Shard names are relative to the index.
-            let folder = index.rsplit_once('/').map_or("", |(folder, _)| folder);
-            for shard in shards.with_context(|| format!("{what}: {index} has no weight_map"))? {
-                let name = match folder {
-                    "" => shard.to_string(),
-                    _ => format!("{folder}/{shard}"),
-                };
-                names.insert(named(&index, &name)?);
-            }
-        }
-
-        // macOS and Windows would write names that differ only in case to one file.
-        let mut seen = HashSet::from([SourceRecord::FILE.to_string()]);
-        if let Some(name) = names.iter().find(|n| !seen.insert(n.to_lowercase())) {
-            bail!("{what}: the name {name} is taken by another file of the download");
-        }
-        plan.files = names.iter().map(|name| listed[name].clone()).collect();
-        if plan.files.is_empty() {
-            bail!("{what} has no file that lemmata downloads (safetensors, JSON, tokenizer files)");
-        }
+        let check = (!raw).then_some(". `--raw` downloads it anyway");
+        plan.files = choose(&what, &listed, check, &read)?;
         Ok(plan)
+    }
+
+    /// The API's record of `repo` at `revision`, with a size for every file.
+    fn model_info(&self, repo: &HfRepo, revision: &str) -> Result<ModelInfo> {
+        let url = format!(
+            "{}/api/models/{}/revision/{}?blobs=true",
+            self.endpoint,
+            repo.repo_id(),
+            encode(revision)
+        );
+        let at = format!("{repo} at revision '{revision}'");
+        let info: ModelInfo = parse(&at, &self.json(&url, &at)?)?;
+        if !is_hex(&info.sha, 40) {
+            bail!("{at}: the Hub did not name a commit");
+        }
+        Ok(info)
+    }
+
+    /// What the Hub says about `repo` at `revision` (a branch, tag, or commit). No file is read.
+    pub fn info(&self, repo: &HfRepo, revision: &str) -> Result<RepoInfo> {
+        let info = self.model_info(repo, revision)?;
+        let license = match info.card["license"].as_str() {
+            Some("other") => info.card["license_name"].as_str().or(Some("other")),
+            license => license,
+        };
+        Ok(RepoInfo {
+            repo_id: repo.repo_id(),
+            commit: info.sha,
+            private: info.private,
+            gated: !matches!(info.gated, Value::Null | Value::Bool(false)),
+            license: license.map(printable),
+            pipeline_tag: info.pipeline_tag.as_deref().map(printable),
+            downloads: info.downloads,
+            likes: info.likes,
+            last_modified: info.last_modified.as_deref().map(printable),
+            tags: info.tags.iter().map(|tag| printable(tag)).collect(),
+            files: list_folder(info.siblings, "")?.into_values().collect(),
+        })
     }
 
     /// Download `plan` into `target`, and write its `lemmata_source.json`.
@@ -402,79 +446,12 @@ impl Hub {
                 );
             }
         }
-        std::fs::create_dir_all(target)
-            .with_context(|| format!("Cannot create {}", target.display()))?;
-        let root = target.canonicalize()?;
-        let _lock = lock(&root)?;
-
-        let repo_id = plan.repo.repo_id();
-        let old = SourceRecord::load(&root);
-        let same = old.as_ref().filter(|r| {
-            r.repo_id == repo_id && r.subfolder == plan.subfolder && r.revision == plan.commit
-        });
-        let progress = Progress::new(plan.total_bytes());
-        let mut files = same.map(|r| r.files.clone()).unwrap_or_default();
-        let mut missing = Vec::new();
-        for file in &plan.files {
-            let path = local_path(&root, &file.name)?;
-            match in_place(file, &path, same, &progress)? {
-                Some(sha256) => {
-                    progress.finish(file);
-                    files.insert(file.name.clone(), sha256);
-                }
-                None => missing.push((file, path)),
-            }
-        }
-        if let (Some(same), true) = (same, missing.is_empty()) {
-            return Ok(same.clone());
-        }
-
-        let mut verified = Vec::new();
-        for (file, path) in missing {
-            if let Some(folder) = path.parent() {
-                std::fs::create_dir_all(folder)
-                    .with_context(|| format!("Cannot create {}", folder.display()))?;
-            }
-            let (part, sha256) = match self.reuse_cached(plan, file, &path, &progress)? {
-                Some(found) => found,
-                None => self.fetch(plan, file, &path, &progress)?,
-            };
-            progress.finish(file);
-            files.insert(file.name.clone(), sha256);
-            verified.push((part, path));
-        }
-
-        // The switch to the new version. There is no record while it is going on, so a crash here
-        // shows as an incomplete directory. Files that only the old version had are deleted: a
-        // loader would pick a stale model.safetensors over new shards.
-        let record_path = root.join(SourceRecord::FILE);
-        remove_if_there(&record_path)?;
-        for name in old.iter().flat_map(|old| old.files.keys()) {
-            if !files.contains_key(name)
-                && let Ok(path) = local_path(&root, name)
-            {
-                remove_if_there(&path)?;
-            }
-        }
-        for (part, path) in verified {
-            rename(&part, &path)?;
-        }
-        let record = SourceRecord {
-            schema_version: 1,
-            repo_id,
-            subfolder: plan.subfolder.clone(),
-            revision: plan.commit.clone(),
-            downloaded_at_utc: crate::engine::metrics::format_utc_iso8601(),
-            files,
-        };
-        let part = with_suffix(&record_path, ".part");
-        remove_if_there(&part)?;
-        let mut out =
-            File::create(&part).with_context(|| format!("Cannot write {}", part.display()))?;
-        out.write_all(serde_json::to_string_pretty(&record)?.as_bytes())?;
-        out.sync_all()?;
-        rename(&part, &record_path)?;
-        Ok(record)
+        install(plan, target, &|file, path, progress| match self
+            .reuse_cached(plan, file, path, progress)?
+        {
+            Some(found) => Ok(found),
+            None => self.fetch(plan, file, path, progress),
+        })
     }
 
     /// Models on the Hub that match `query` and carry every tag of `tags`, most downloaded first.
@@ -513,6 +490,349 @@ impl Hub {
                 tags: f.tags.iter().map(|t| printable(t)).collect(),
             })
             .collect())
+    }
+
+    /// The snapshot of `repo` at `revision` (a branch, tag, or commit) in the user's Hugging Face
+    /// cache, and its commit. Sends nothing.
+    pub fn cached(&self, repo: &HfRepo, revision: &str) -> Option<(PathBuf, String)> {
+        check_name(revision).ok()?;
+        self.caches.iter().find_map(|cache| {
+            let home = cache.join(format!("models--{}--{}", repo.org, repo.repo));
+            let commit = match is_hex(revision, 40) {
+                true => revision.to_string(),
+                false => std::fs::read_to_string(home.join("refs").join(revision)).ok()?,
+            };
+            let commit = commit.trim();
+            let snapshot = home.join("snapshots").join(commit);
+            (is_hex(commit, 40) && snapshot.is_dir()).then(|| (snapshot, commit.to_string()))
+        })
+    }
+
+    /// Commit `files` to the model repo `repo`, and create it when it does not exist.
+    ///
+    /// A new repo is private unless `public`. Its visibility is read back before a file is sent, and
+    /// a public repo is refused unless `public`. The visibility of a repo that exists never changes,
+    /// and no file is deleted: a repo with model files that `files` lacks is refused, because a
+    /// loader would mix two models.
+    pub fn push(&self, repo: &HfRepo, files: &[Upload], public: bool) -> Result<Pushed> {
+        if !self.has_token() {
+            bail!(
+                "Publishing needs a Hugging Face token with write access. Set HF_TOKEN, or run `hf auth login`"
+            );
+        }
+        let what = "your Hugging Face token";
+        let me: Value = parse(
+            what,
+            &self.json(&format!("{}/api/whoami-v2", self.endpoint), what)?,
+        )?;
+        if me.pointer("/auth/accessToken/role") == Some(&json!("read")) {
+            bail!(
+                "Your Hugging Face token can only read. Make one with write access, and set HF_TOKEN to it"
+            );
+        }
+
+        let api = format!("{}/api/models/{}", self.endpoint, repo.repo_id());
+        if !self.is_there(repo, &api)? {
+            let new = json!({"name": repo.repo, "organization": repo.org, "type": "model",
+                             "visibility": if public { "public" } else { "private" }});
+            let url = format!("{}/api/repos/create", self.endpoint);
+            self.post(&url, &format!("create {repo}"), "application/json", &new)?;
+        }
+        let there = self.info(repo, "main")?;
+        if !there.private && !public {
+            bail!(
+                "{repo} is public, so nothing was sent. Pass --public to publish there, or choose another repo"
+            );
+        }
+        let theirs = |name: &str| there.files.iter().any(|f| f.name == name);
+        let files: Vec<&Upload> = files
+            .iter()
+            .filter(|f| !(f.keep_theirs && theirs(&f.name)))
+            .collect();
+        let of_a_model = |name: &str| {
+            CHECKPOINT_FILES.contains(&name) || name.ends_with(".safetensors") || name == INDEX
+        };
+        let stale = there
+            .files
+            .iter()
+            .find(|old| of_a_model(&old.name) && !files.iter().any(|f| f.name == old.name));
+        if let Some(old) = stale {
+            bail!(
+                "{repo} holds {}, which this push does not have, so the repo would mix two models. Nothing was sent. Add that file, push to another repo, or delete the file on the Hub",
+                old.name
+            );
+        }
+
+        let mut sizes = Vec::new();
+        for file in &files {
+            check_name(&file.name)?;
+            sizes.push(
+                file.content
+                    .size()
+                    .with_context(|| format!("Cannot read {}", file.name))?,
+            );
+        }
+        let in_lfs = self.upload_modes(&api, &files, &sizes)?;
+        let mut lines = vec![json!({"key": "header", "value": {
+            "summary": format!("Upload with lemmata {}", env!("CARGO_PKG_VERSION")), "description": ""}})];
+        let mut large = Vec::new();
+        for ((file, &size), in_lfs) in files.iter().zip(&sizes).zip(in_lfs) {
+            if in_lfs {
+                let oid = match &file.content {
+                    Content::File(path) => sha256_file(path)?,
+                    Content::Bytes(bytes) => sha256_hex(bytes),
+                };
+                lines.push(json!({"key": "lfsFile", "value":
+                    {"path": file.name, "algo": "sha256", "oid": oid, "size": size}}));
+                large.push((*file, size, oid));
+            } else {
+                let mut bytes = Vec::new();
+                file.content.part(0, size)?.read_to_end(&mut bytes)?;
+                lines.push(json!({"key": "file", "value":
+                    {"content": base64(&bytes), "path": file.name, "encoding": "base64"}}));
+            }
+        }
+        self.upload_large(repo, &large)?;
+
+        // Sent once: when the answer to a commit is lost, a second one would be a duplicate.
+        let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let what = format!("commit to {repo}");
+        let done = self
+            .post_once(
+                &format!("{api}/commit/main"),
+                &what,
+                "application/x-ndjson",
+                body.as_bytes(),
+            )
+            .map_err(|(Fail::Stop(e) | Fail::Retry(e, _))| {
+                e.context("The commit failed. Run the command again: large files that are there are not sent twice")
+            })?;
+        let commit = done["commitOid"].as_str().filter(|c| is_hex(c, 40));
+        Ok(Pushed {
+            repo_id: repo.repo_id(),
+            commit: commit
+                .with_context(|| format!("{what}: the Hub did not name the commit"))?
+                .to_string(),
+            private: there.private,
+            files: files.iter().map(|f| f.name.clone()).collect(),
+        })
+    }
+
+    fn is_there(&self, repo: &HfRepo, api: &str) -> Result<bool> {
+        let what = repo.to_string();
+        retry(&|line| eprintln!("{line}"), || {
+            let res = self.get(api, &what, 0)?;
+            match res.status().as_u16() {
+                200 => Ok(true),
+                404 => Ok(false),
+                _ => Err(self.refused(&what, &res)),
+            }
+        })
+    }
+
+    /// Whether each file goes to LFS storage, which the Hub decides, or into the commit itself.
+    fn upload_modes(&self, api: &str, files: &[&Upload], sizes: &[u64]) -> Result<Vec<bool>> {
+        let mut asked = Vec::new();
+        for (file, size) in files.iter().zip(sizes) {
+            let mut sample = Vec::new();
+            file.content.part(0, 512)?.read_to_end(&mut sample)?;
+            asked.push(json!({"path": file.name, "sample": base64(&sample), "size": size}));
+        }
+        let answer = self.post(
+            &format!("{api}/preupload/main"),
+            "ask how to upload",
+            "application/json",
+            &json!({"files": asked}),
+        )?;
+        let modes = answer["files"].as_array().map_or(&[][..], Vec::as_slice);
+        files
+            .iter()
+            .zip(sizes)
+            .map(|(file, &size)| {
+                let mode = modes.iter().find(|m| m["path"] == file.name.as_str());
+                let mode = mode
+                    .with_context(|| format!("The Hub does not say how to upload {}", file.name))?;
+                if mode["shouldIgnore"] == true {
+                    bail!(
+                        "The .gitignore of the repo leaves out {}, so the model there would be incomplete",
+                        file.name
+                    );
+                }
+                // The commit holds its files in memory, and storage takes no empty file.
+                Ok(size > 0 && (mode["uploadMode"] != "regular" || size > 10 << 20))
+            })
+            .collect()
+    }
+
+    /// Send the files that go to LFS storage. The Hub gives a signed URL for each one that it does
+    /// not have, and no token goes there.
+    fn upload_large(&self, repo: &HfRepo, files: &[(&Upload, u64, String)]) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        const LFS: &str = "application/vnd.git-lfs+json";
+        let objects: Vec<Value> = files
+            .iter()
+            .map(|(_, size, oid)| json!({"oid": oid, "size": size}))
+            .collect();
+        let url = format!(
+            "{}/{}.git/info/lfs/objects/batch",
+            self.endpoint,
+            repo.repo_id()
+        );
+        let batch = json!({"operation": "upload", "transfers": ["basic", "multipart"],
+                           "objects": objects, "hash_algo": "sha256", "ref": {"name": "main"}});
+        let answer = self.post(&url, "ask where to upload", LFS, &batch)?;
+        let progress = Progress::new(files.iter().map(|(_, size, _)| size).sum());
+        for (file, size, oid) in files {
+            let (name, size) = (&file.name, *size);
+            let shown = PlanFile {
+                name: name.clone(),
+                size,
+                sha256: None,
+            };
+            let object = answer["objects"]
+                .as_array()
+                .and_then(|all| all.iter().find(|o| o["oid"] == oid.as_str()))
+                .filter(|o| o["error"].is_null())
+                .with_context(|| format!("The Hub does not say where to upload {name}"))?;
+            let upload = &object["actions"]["upload"];
+            // Without an action, the Hub has the file.
+            if !upload.is_null() {
+                let to = self.upload_url(name, &upload["href"])?;
+                // A number, or a number as text.
+                let part_size = match &upload["header"]["chunk_size"] {
+                    Value::String(n) => n.parse().ok(),
+                    n => n.as_u64(),
+                };
+                match part_size.filter(|&n| n > 0) {
+                    None => {
+                        self.put(&to, file, 0, size, &shown, &progress)?;
+                    }
+                    Some(part_size) => {
+                        let mut parts = Vec::new();
+                        for n in 1..=size.div_ceil(part_size) {
+                            let to = self.upload_url(name, &upload["header"][n.to_string()])?;
+                            let from = (n - 1) * part_size;
+                            let len = part_size.min(size - from);
+                            let etag = self.put(&to, file, from, len, &shown, &progress)?;
+                            parts.push(json!({"partNumber": n, "etag": etag}));
+                        }
+                        self.post(&to, name, LFS, &json!({"oid": oid, "parts": parts}))?;
+                    }
+                }
+                let verify = &object["actions"]["verify"]["href"];
+                if !verify.is_null() {
+                    let to = self.upload_url(name, verify)?;
+                    let body = json!({"oid": oid, "size": size});
+                    self.post(&to, name, "application/json", &body)?;
+                }
+            }
+            progress.finish(&shown);
+        }
+        Ok(())
+    }
+
+    /// A URL that the Hub gives for an upload. It must be as safe as a redirect.
+    fn upload_url(&self, name: &str, href: &Value) -> Result<String> {
+        let endpoint: Uri = self.endpoint.parse().context("HF_ENDPOINT")?;
+        href.as_str()
+            .and_then(|href| redirect_target(&endpoint, href))
+            .map(|url| url.to_string())
+            .with_context(|| format!("{name}: the Hub gives no safe URL to upload to"))
+    }
+
+    /// PUT `len` bytes of `file` from byte `from`, without the token. Returns the `ETag`.
+    fn put(
+        &self,
+        url: &str,
+        file: &Upload,
+        from: u64,
+        len: u64,
+        shown: &PlanFile,
+        progress: &Progress,
+    ) -> Result<String> {
+        retry(&|line| progress.say(line), || {
+            let cannot_read = || format!("Cannot read {}", file.name);
+            let content = file.content.part(from, len).with_context(cannot_read)?;
+            let mut body = Counted {
+                content,
+                sent: from,
+                at: &|sent| progress.at(shown, sent),
+            };
+            let res = self
+                .agent
+                .put(url)
+                .header("Content-Length", len)
+                .send(ureq::SendBody::from_reader(&mut body))
+                .map_err(|e| unreachable_server(&file.name, e))?;
+            match res.status().as_u16() {
+                200..=299 => Ok(header(&res, "etag").to_string()),
+                // The storage server never sees the token, so this is not about the user's rights.
+                status @ (400..=407 | 409..=428) => Err(Fail::Stop(anyhow!(
+                    "{}: the storage server refused it (HTTP {status}). An upload URL works for a limited time, so run the command again",
+                    file.name
+                ))),
+                _ => Err(self.refused(&file.name, &res)),
+            }
+        })
+    }
+
+    /// [`Self::post_once`] with JSON, sent again when that may help.
+    fn post(&self, url: &str, what: &str, kind: &str, body: &Value) -> Result<Value> {
+        retry(&|line| eprintln!("{line}"), || {
+            self.post_once(url, what, kind, body.to_string().as_bytes())
+        })
+    }
+
+    /// POST `body`, with the token when `url` has the endpoint's own origin. Redirects are refused.
+    fn post_once(&self, url: &str, what: &str, kind: &str, body: &[u8]) -> Result<Value, Fail> {
+        let endpoint: Uri = self.endpoint.parse().context("HF_ENDPOINT")?;
+        let to: Uri = url
+            .parse()
+            .map_err(|_| anyhow!("{what}: not a valid URL"))?;
+        let mut request = self
+            .agent
+            .post(to.clone())
+            .header("Content-Type", kind)
+            .header(
+                "Accept",
+                if kind.contains("lfs") {
+                    kind
+                } else {
+                    "application/json"
+                },
+            );
+        if let Some(auth) = &self.auth
+            && origin(&to) == origin(&endpoint)
+        {
+            request = request.header("Authorization", auth.clone());
+        }
+        let mut res = request
+            .send(body)
+            .map_err(|e| unreachable_server(what, e))?;
+        match res.status().as_u16() {
+            200..=299 => {}
+            status @ (401 | 403) => {
+                return Err(Fail::Stop(anyhow!(
+                    "{what}: the Hub refused your token (HTTP {status}). It needs write access to this repo and its organization"
+                )));
+            }
+            status @ (400 | 409 | 413 | 422) => {
+                let said: String = printable(header(&res, "x-error-message"))
+                    .chars()
+                    .take(300)
+                    .collect();
+                return Err(Fail::Stop(anyhow!(
+                    "{what}: the Hub refused it (HTTP {status}), and says {said:?}"
+                )));
+            }
+            _ => return Err(self.refused(what, &res)),
+        }
+        let answer = res.body_mut().with_config().limit(JSON_LIMIT).read_to_vec();
+        let answer = answer.map_err(|e| unreachable_server(what, e))?;
+        // A storage server may answer with no body, or with XML.
+        Ok(serde_json::from_slice(&answer).unwrap_or(Value::Null))
     }
 
     fn file_url(&self, plan: &Plan, name: &str) -> String {
@@ -649,14 +969,7 @@ impl Hub {
 
         // Not `.part`: a resumed download appends to that one.
         let copy = with_suffix(path, ".cached");
-        remove_if_there(&copy)?;
-        // Not `std::fs::copy`: `hf` keeps its cache read-only, and that would copy the permissions.
-        let copied = || -> std::io::Result<()> {
-            let mut out = File::create(&copy)?;
-            std::io::copy(&mut File::open(&cached)?, &mut out)?;
-            out.sync_all()
-        };
-        if copied().is_ok() && sha256_file(&copy)? == *sha256 {
+        if copy_bytes(&cached, &copy).is_ok() && sha256_file(&copy)? == *sha256 {
             progress.say(&format!("{}: reused from {}", file.name, cached.display()));
             return Ok(Some((copy, sha256.clone())));
         }
@@ -785,6 +1098,177 @@ impl Hub {
     }
 }
 
+/// The files in `listed` that make up the checkpoint `what`: by name, or because a config or a shard
+/// index names them. `read` gives the content of one. With `check`, a model that lemmata cannot run
+/// is refused, and the error ends with that text. Without it, every other data file at the top is
+/// taken too.
+fn choose(
+    what: &str,
+    listed: &BTreeMap<String, PlanFile>,
+    check: Option<&str>,
+    read: &dyn Fn(&str) -> Result<Vec<u8>>,
+) -> Result<Vec<PlanFile>> {
+    let mut names: BTreeSet<String> = listed
+        .keys()
+        .filter(|name| {
+            CHECKPOINT_FILES.contains(&name.as_str())
+                || Path::new(name).parent() == Some(Path::new("tokenizer"))
+                || check.is_none() && !name.contains('/')
+        })
+        .filter(|name| fetchable(name) && *name != SourceRecord::FILE)
+        .cloned()
+        .collect();
+    if !names.contains("model.safetensors") && listed.contains_key(INDEX) {
+        names.insert(INDEX.to_string());
+    }
+    // A file that another file names: it must be there, or the model is incomplete.
+    let named = |by: &str, name: &str| -> Result<String> {
+        check_name(name).with_context(|| format!("{what}: {by}"))?;
+        if !fetchable(name) {
+            bail!(
+                "{what}: {by} names {name}, and lemmata downloads only safetensors weights, JSON, and tokenizer files"
+            );
+        }
+        if !listed.contains_key(name) {
+            bail!("{what}: {by} names {name}, which the model does not have, so it is incomplete");
+        }
+        Ok(name.to_string())
+    };
+
+    let config = match listed.contains_key("config.json") {
+        true => read("config.json")?,
+        false => b"{}".to_vec(),
+    };
+    let parsed: Value = parse(&format!("{what}: config.json"), &config)?;
+    for key in COMPOSITE_KEYS {
+        let mut values = Vec::new();
+        strings_in(&parsed[key], &mut values);
+        // Other models use these keys for values such as "resnet50".
+        for name in values.into_iter().filter(|v| known_extension(v)) {
+            names.insert(named("config.json", name)?);
+        }
+    }
+    if let Some(hint) = check {
+        check_runnable(what, &names, &config, read, hint)?;
+    }
+
+    let indexes: Vec<String> = names
+        .iter()
+        .filter(|name| name.ends_with(".safetensors.index.json"))
+        .cloned()
+        .collect();
+    for index in indexes {
+        let doc: Value = parse(&format!("{what}: {index}"), &read(&index)?)?;
+        let shards: Option<BTreeSet<&str>> = doc["weight_map"]
+            .as_object()
+            .and_then(|map| map.values().map(Value::as_str).collect());
+        // Shard names are relative to the index.
+        let folder = index.rsplit_once('/').map_or("", |(folder, _)| folder);
+        for shard in shards.with_context(|| format!("{what}: {index} has no weight_map"))? {
+            let name = match folder {
+                "" => shard.to_string(),
+                _ => format!("{folder}/{shard}"),
+            };
+            names.insert(named(&index, &name)?);
+        }
+    }
+
+    // macOS and Windows would write names that differ only in case to one file.
+    let mut seen = HashSet::from([SourceRecord::FILE.to_string()]);
+    if let Some(name) = names.iter().find(|n| !seen.insert(n.to_lowercase())) {
+        bail!("{what}: the name {name} is taken by another file of the download");
+    }
+    if names.is_empty() {
+        bail!("{what} has no file that lemmata reads (safetensors, JSON, tokenizer files)");
+    }
+    Ok(names.iter().map(|name| listed[name].clone()).collect())
+}
+
+/// Stages one file of a plan beside its path, and returns the staged path and its SHA-256.
+type Obtain<'a> = &'a dyn Fn(&PlanFile, &Path, &Progress) -> Result<(PathBuf, String)>;
+
+/// Bring the files of `plan` into `target`, and write its `lemmata_source.json`. See
+/// [`Hub::download`].
+fn install(plan: &Plan, target: &Path, obtain: Obtain) -> Result<SourceRecord> {
+    std::fs::create_dir_all(target)
+        .with_context(|| format!("Cannot create {}", target.display()))?;
+    let root = target.canonicalize()?;
+    let _lock = lock(&root)?;
+
+    let repo_id = plan.repo.repo_id();
+    let old = SourceRecord::load(&root);
+    let same = old.as_ref().filter(|r| {
+        r.repo_id == repo_id && r.subfolder == plan.subfolder && r.revision == plan.commit
+    });
+    let progress = Progress::new(plan.total_bytes());
+    let mut files = same.map(|r| r.files.clone()).unwrap_or_default();
+    let mut missing = Vec::new();
+    for file in &plan.files {
+        let path = local_path(&root, &file.name)?;
+        match in_place(file, &path, same, &progress)? {
+            Some(sha256) => {
+                progress.finish(file);
+                files.insert(file.name.clone(), sha256);
+            }
+            None => missing.push((file, path)),
+        }
+    }
+    if let (Some(same), true) = (same, missing.is_empty()) {
+        return Ok(same.clone());
+    }
+
+    let mut verified: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (file, path) in missing {
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)
+                .with_context(|| format!("Cannot create {}", folder.display()))?;
+        }
+        let (part, sha256) = obtain(file, &path, &progress).inspect_err(|_| {
+            // The start of a download can go on later. A copy starts again, so it only takes space.
+            for (copy, _) in &verified {
+                if copy.extension().is_some_and(|e| e == "cached") {
+                    let _ = std::fs::remove_file(copy);
+                }
+            }
+        })?;
+        progress.finish(file);
+        files.insert(file.name.clone(), sha256);
+        verified.push((part, path));
+    }
+
+    // The switch to the new version. There is no record while it is going on, so a crash here
+    // shows as an incomplete directory. Files that only the old version had are deleted: a
+    // loader would pick a stale model.safetensors over new shards.
+    let record_path = root.join(SourceRecord::FILE);
+    remove_if_there(&record_path)?;
+    for name in old.iter().flat_map(|old| old.files.keys()) {
+        if !files.contains_key(name)
+            && let Ok(path) = local_path(&root, name)
+        {
+            remove_if_there(&path)?;
+        }
+    }
+    for (part, path) in verified {
+        rename(&part, &path)?;
+    }
+    let record = SourceRecord {
+        schema_version: 1,
+        repo_id,
+        subfolder: plan.subfolder.clone(),
+        revision: plan.commit.clone(),
+        downloaded_at_utc: crate::engine::metrics::format_utc_iso8601(),
+        files,
+    };
+    let part = with_suffix(&record_path, ".part");
+    remove_if_there(&part)?;
+    let mut out =
+        File::create(&part).with_context(|| format!("Cannot write {}", part.display()))?;
+    out.write_all(serde_json::to_string_pretty(&record)?.as_bytes())?;
+    out.sync_all()?;
+    rename(&part, &record_path)?;
+    Ok(record)
+}
+
 /// Run `attempt` until it works, stops, or has failed [`ATTEMPTS`] times.
 fn retry<T>(say: &dyn Fn(&str), mut attempt: impl FnMut() -> Result<T, Fail>) -> Result<T> {
     let mut wait = FIRST_WAIT;
@@ -826,12 +1310,145 @@ fn unreachable_server(what: &str, e: ureq::Error) -> Fail {
     }
 }
 
+/// Every file below the folder `dir`, by its path in it. File symlinks count, as in a Hugging Face
+/// cache, and folder symlinks do not.
+pub fn folder_files(dir: &Path) -> Result<BTreeMap<String, PlanFile>> {
+    let mut files = BTreeMap::new();
+    let mut folders = vec![String::new()];
+    while let Some(folder) = folders.pop() {
+        let path = dir.join(&folder);
+        let entries = std::fs::read_dir(&path).and_then(Iterator::collect::<Result<Vec<_>, _>>);
+        for entry in entries.with_context(|| format!("Cannot read {}", path.display()))? {
+            let name = format!("{folder}{}", entry.file_name().to_string_lossy());
+            if entry.file_type()?.is_dir() {
+                folders.push(format!("{name}/"));
+            } else if let Ok(meta) = entry.path().metadata()
+                && meta.is_file()
+            {
+                // The Hugging Face cache names the target of a large file by its SHA-256.
+                let blob = std::fs::read_link(entry.path()).ok();
+                let blob = blob.and_then(|to| Some(to.file_name()?.to_str()?.to_string()));
+                let file = PlanFile {
+                    name: name.clone(),
+                    size: meta.len(),
+                    sha256: blob.filter(|name| is_hex(name, 64)),
+                };
+                files.insert(name, file);
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// The files of the folder `dir` that [`Hub::plan`] would take from a repo that holds the same ones
+/// (`all`, from [`folder_files`]), after the same checks.
+pub fn checkpoint_files(dir: &Path, all: &BTreeMap<String, PlanFile>) -> Result<Vec<PlanFile>> {
+    choose(&dir.display().to_string(), all, Some(""), &|name| {
+        let mut bytes = Vec::new();
+        File::open(dir.join(name))
+            .and_then(|file| file.take(JSON_LIMIT + 1).read_to_end(&mut bytes))
+            .with_context(|| format!("Cannot read {}", dir.join(name).display()))?;
+        if bytes.len() as u64 > JSON_LIMIT {
+            bail!(
+                "{name} is larger than the {} that lemmata reads",
+                HumanBytes(JSON_LIMIT)
+            );
+        }
+        Ok(bytes)
+    })
+}
+
+/// The repo, the folder in it, and the commit that the files in `dir` came from: what lemmata
+/// recorded, or the place of `dir` in a Hugging Face cache.
+pub fn source_of(dir: &Path) -> Option<(HfRepo, String, String)> {
+    let repo = |id: &str| HfRepo::parse(&format!("hf:{id}")).ok().flatten();
+    if let Some(record) = SourceRecord::load(dir) {
+        return Some((repo(&record.repo_id)?, record.subfolder, record.revision));
+    }
+    // `models--<org>--<repo>/snapshots/<commit>/<folder>`
+    let path = std::path::absolute(dir).ok()?;
+    let parts: Vec<&str> = path.iter().filter_map(|part| part.to_str()).collect();
+    let (at, id) = parts
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(at, part)| Some((at, part.strip_prefix("models--")?)))?;
+    let [_, "snapshots", commit, folder @ ..] = &parts[at..] else {
+        return None;
+    };
+    let folder = folder.join("/");
+    let is_safe = folder.is_empty() || check_name(&folder).is_ok();
+    (is_safe && is_hex(commit, 40)).then_some((
+        repo(&id.replacen("--", "/", 1))?,
+        folder,
+        commit.to_string(),
+    ))
+}
+
+/// Copy the files of `plan` from the folder `from` into `target`, and write its
+/// `lemmata_source.json`. Sends nothing, and only reads `from`. Never a link: lemmata writes into
+/// its model directories in place, and `from` belongs to the user or to the Hugging Face cache.
+pub fn import(plan: &Plan, from: &Path, target: &Path) -> Result<SourceRecord> {
+    super::home::refuse_hf_cache(target)?;
+    if !is_hex(&plan.commit, 40) {
+        bail!(
+            "'{}' is not a commit. Give all 40 characters of the one that the files came from",
+            plan.commit
+        );
+    }
+    install(plan, target, &|file, path, progress| {
+        let copy = with_suffix(path, ".cached");
+        copy_bytes(&from.join(&file.name), &copy)
+            .with_context(|| format!("Cannot copy {} to {}", file.name, copy.display()))?;
+        let sha256 = sha256_file(&copy)?;
+        if file.sha256.as_ref().is_some_and(|want| *want != sha256) {
+            remove_if_there(&copy)?;
+            progress.bar.finish_and_clear();
+            bail!(
+                "{} in {} is damaged: it does not have the SHA-256 that was recorded when it was downloaded. Download the model again",
+                file.name,
+                from.display()
+            );
+        }
+        Ok((copy, sha256))
+    })
+}
+
+/// Not `std::fs::copy`, which copies the permissions too: `hf` keeps its cache read-only.
+fn copy_bytes(from: &Path, to: &Path) -> std::io::Result<()> {
+    if let Err(e) = std::fs::remove_file(to)
+        && e.kind() != ErrorKind::NotFound
+    {
+        return Err(e);
+    }
+    let mut out = File::create(to)?;
+    std::io::copy(&mut File::open(from)?, &mut out)?;
+    out.sync_all()
+}
+
+/// A body that reports how far it is read.
+struct Counted<'a> {
+    content: Box<dyn Read + 'a>,
+    sent: u64,
+    at: &'a dyn Fn(u64),
+}
+
+impl Read for Counted<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.content.read(buffer)?;
+        self.sent += n as u64;
+        (self.at)(self.sent);
+        Ok(n)
+    }
+}
+
 /// Refuse a checkpoint that lemmata cannot run while only its small configs are here.
 fn check_runnable(
     what: &str,
     names: &BTreeSet<String>,
     config: &[u8],
     read: &dyn Fn(&str) -> Result<Vec<u8>>,
+    hint: &str,
 ) -> Result<()> {
     let has = |name: &str| names.contains(name);
     let base = names.iter().any(|name| {
@@ -895,10 +1512,7 @@ fn check_runnable(
     checked.map_err(|e| {
         // The message names the temporary directory, and may quote the config.
         let why = format!("{e:#}").replace(&*dir.to_string_lossy(), what);
-        anyhow!(
-            "lemmata cannot run this model: {}. `--raw` downloads it anyway",
-            printable(&why)
-        )
+        anyhow!("lemmata cannot run this model: {}{hint}", printable(&why))
     })?;
     if base && !names.iter().any(|name| name.ends_with("tokenizer.json")) {
         bail!("{what} has no tokenizer.json, and lemmata needs a fast tokenizer file");
@@ -1183,6 +1797,22 @@ fn encode(text: &str) -> String {
                 out.push(b as char)
             }
             _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for group in bytes.chunks(3) {
+        let byte = |i: usize| u32::from(*group.get(i).unwrap_or(&0));
+        let bits = byte(0) << 16 | byte(1) << 8 | byte(2);
+        for digit in 0..4 {
+            out.push(match digit <= group.len() {
+                true => DIGITS[(bits >> (18 - 6 * digit) & 63) as usize] as char,
+                false => '=',
+            });
         }
     }
     out
