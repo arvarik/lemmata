@@ -462,6 +462,31 @@ fn a_training_manifest_that_cannot_be_read_is_an_error() {
     on_base().unwrap();
 }
 
+// It was downloaded in full, and then no `-c` could use it.
+#[test]
+fn a_repo_in_the_layout_of_laya_needs_no_config_at_its_root() {
+    let host = Host::new("layout");
+    laya(
+        &host.path("work/models/hf/acme--laya-ft"),
+        "encoder.embeddings.weight",
+    );
+    let out = host.json(
+        &[],
+        &[
+            "classify",
+            "-c",
+            "hf:acme/laya-ft",
+            "--text",
+            "Refund me",
+            "-s",
+            SCHEMA,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(out[0][1]["answers"]["department"].is_object(), "{out}");
+}
+
 // Weights without a config cannot be used, and they hid the complete copy.
 #[test]
 fn lone_weights_do_not_hide_a_complete_checkpoint() {

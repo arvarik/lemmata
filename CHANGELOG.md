@@ -84,6 +84,7 @@ The old names work until v0.3, with the same flags, stdout, and exit code. Each 
 - **lemmata could change files in the Hugging Face cache** through a link in a model directory, with `finetune merge` or `calibrate --persist-to-model`. Other projects read that cache. lemmata now replaces a file and never writes through a link, and it refuses a target directory in that cache.
 - **A model outside `models/` took its temperatures from `./models/laya`.** They come from the model's own directory.
 - **A probe was used when nothing could tell whether it was fitted on that model.** That is an error now.
+- **A Hugging Face repo in the layout of Laya, without a `config.json` at its root**, was downloaded in full, and then no `-c` could use it.
 - **A `model.safetensors` alone in `./models` hid a complete copy in the user's cache.** Weights count only beside a config or the record of their download.
 - **An error message could send control characters of a downloaded file to the terminal.** They are left out.
 

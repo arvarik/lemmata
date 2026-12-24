@@ -63,10 +63,14 @@ impl HfRepo {
         home::checkpoint_dir(&self.local_subdir())
     }
 
-    /// Check that `dir` holds what lemmata's native loaders read from this repo: config.json,
-    /// tokenizer.json, and one model.safetensors.
+    /// Check that `dir` holds what lemmata's native loaders read from this repo: config.json (in
+    /// Laya's layout rl_agent_config.json and encoder/config.json), tokenizer.json, and one
+    /// model.safetensors.
     pub fn verify_download(&self, dir: &Path) -> Result<()> {
-        if !dir.join("config.json").exists() {
+        let is_laya = ["rl_agent_config.json", "encoder/config.json"]
+            .iter()
+            .all(|name| dir.join(name).exists());
+        if !dir.join("config.json").exists() && !is_laya {
             bail!(
                 "{self} is not in {} (no config.json). Run `lemmata models download {self}`.",
                 dir.display()
