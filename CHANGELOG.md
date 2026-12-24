@@ -25,6 +25,7 @@ The first part of 0.2: one evaluation engine for the commands that score answers
 - **An ensemble answers yes at a probability of exactly 0.5**, as every other command does, and a tie goes to the first option of the schema. Its latency is the sum of its members' times in every path, because they run one after the other.
 
 ### Fixed
+- **The minimum Rust version is 1.94.** `Cargo.toml` said 1.89, but `candle-core` 0.11.1 does not compile on x86-64 before 1.94.
 - **A truncated `trained_inputs.sha256.bin` passed the leakage check.** A file cut to 0, 8, or 16 bytes read as a filter that knows no trained row, so `finetune verify` printed PASS on test rows that the model had trained on. It is an error now.
 
 ### Removed
