@@ -173,7 +173,7 @@ fn a_run_leaves_the_directory_of_a_running_training_alone() {
         ("prepare", "--epochs 1"),
     ] {
         let said = finetune(&dir, action, "run", flags);
-        assert!(said.contains("Another train.py still writes"), "{said}");
+        assert!(said.contains("Another training still writes"), "{said}");
         assert!(
             events.exists() && !dir.join("run/bundle").exists(),
             "{said}"

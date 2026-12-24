@@ -2388,7 +2388,7 @@ fn lock_artifacts(out: &Path) -> Result<Option<File>> {
     };
     if let Err(TryLockError::WouldBlock) = lock.try_lock() {
         bail!(
-            "Another train.py still writes to {}. Wait until it ends, or stop it, or give this run another --out.",
+            "Another training still writes to {}. Wait until it ends, or stop it, or give this run another --out.",
             dir.display()
         );
     }

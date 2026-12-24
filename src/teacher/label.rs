@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::datasource::DataItem;
 use crate::engine::cache::{uv_run, write_script};
-use crate::engine::eval::InvalidLabel;
+use crate::engine::eval::{InvalidLabel, QuestionJudge};
 use crate::engine::metrics::{cohens_kappa, label_warning};
 use crate::engine::{
     DeterministicRng, TrainedInputsFilter, choice_labels, compute_item_set_digest,
@@ -560,11 +560,15 @@ fn audit(
                 continue;
             };
             let Some(gold) = canonical_label(q, label) else {
-                unknown.push(InvalidLabel {
-                    item_id: item.id.clone(),
-                    question_id: qid.clone(),
-                    reason: format!("{label} is not in the schema"),
-                });
+                // `eval` takes some labels that no teacher gives: no option, an option's text, 2.5.
+                if let Err(reason) = QuestionJudge::new(qid, q, &BTreeMap::new()).gold(Some(label))
+                {
+                    unknown.push(InvalidLabel {
+                        item_id: item.id.clone(),
+                        question_id: qid.clone(),
+                        reason,
+                    });
+                }
                 continue;
             };
             let said = gated
