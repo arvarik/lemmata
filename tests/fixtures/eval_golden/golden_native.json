@@ -163,7 +163,7 @@
   "compare/laya.arena.top_disagreements[1]": {"item_question":"bill_04:severity","confidence_spread":0.1358,"predictions":{"convaiinnovations/laya":"2 (32%)","convaiinnovations/laya-multilingual":"1 (46%)"}},
   "compare/laya.arena.top_disagreements[2]": {"item_question":"bill_05:severity","confidence_spread":0.0297,"predictions":{"convaiinnovations/laya":"3 (57%)","convaiinnovations/laya-multilingual":"2 (54%)"}},
   "compare/laya.slices": [["bill","tech"],[{"checkpoint":"convaiinnovations/laya-multilingual","slice_accuracies":{"bill":0.6667,"tech":0.6667},"overall_accuracy":0.6667},{"checkpoint":"convaiinnovations/laya","slice_accuracies":{"bill":0.6667,"tech":0.6667},"overall_accuracy":0.6667}]],
-  "experiment/laya": {"base_label":"base","candidate_label":"candidate","active_regime":"raw","verdict":"INCONCLUSIVE"},
+  "experiment/laya": {"base_label":"base","candidate_label":"candidate","active_regime":"raw","verdict":"INCONCLUSIVE","candidates_compared":1,"confidence":0.8},
   "experiment/laya.verdict_reasons": ["insufficient statistical power (N=5 items, and a promotion needs at least 10): ΔAcc=+0.00%, ΔNLL=-0.3851. Score more labelled test data"],
   "experiment/laya.provenance": {"verified":true,"leakage_detected":false,"leakage_overridden":false,"test_item_set_digest":"2e361cb893ddc249efc9072bf97e4bb286df4e705f057cbb123a63593f2f5231","test_state_merkle_sha256":"7f2721b041efd4fcb89052b29d9a7926c7acf9763245b0c45793b41d7bccb093"},
   "experiment/laya.raw_comparison": {"regime":"raw","total_items":6,"total_groups":6,"evaluated_units":5,"total_decisions":15},

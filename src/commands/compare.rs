@@ -1,5 +1,7 @@
 //! `lemmata compare` and `lemmata experiment`.
 
+use std::path::Path;
+
 use anyhow::{Result, bail};
 
 use lemmata::cli::{CompareArgs, ExperimentArgs, ExperimentFormat};
@@ -11,10 +13,8 @@ use lemmata::engine::{
 use lemmata::model::ModelSpec;
 use lemmata::{load_questions_from_file, resolve_data_source};
 
-use super::{
-    chunk_strategy_arg, ensure_parent_dir, load_questions_or_inline, load_schema_or_default,
-    log_status,
-};
+use super::eval::keep_inputs;
+use super::{chunk_strategy_arg, load_questions_or_inline, load_schema_or_default, log_status};
 
 pub fn handle_compare(args: CompareArgs) -> Result<()> {
     let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
@@ -72,7 +72,7 @@ pub fn handle_compare(args: CompareArgs) -> Result<()> {
 }
 
 fn normalize_candidate_arg(raw: &str) -> String {
-    let p = std::path::Path::new(raw.trim());
+    let p = Path::new(raw.trim());
     if p.is_dir() {
         let nested = p.join("artifacts");
         if nested.is_dir()
@@ -97,7 +97,7 @@ fn resolve_experiment_candidate(
     Option<ConsensusEngine>,
 )> {
     let norm = normalize_candidate_arg(raw);
-    let p = std::path::Path::new(&norm);
+    let p = Path::new(&norm);
     if ConsensusEngine::is_ensemble_file(p) {
         let engine = ConsensusEngine::load(p)?;
         let first = engine.members()[0].clone();
@@ -154,6 +154,30 @@ pub fn handle_experiment(args: ExperimentArgs) -> Result<()> {
             .map(|d| d.join("dataset_manifest.json"))
             .filter(|p| p.exists())
     });
+
+    let read_by = |flag: &'static str, given: bool| if given { flag } else { "--split-dir" };
+    let mut inputs = vec![
+        (
+            read_by("--file", args.file.is_some()),
+            Some(test_path.as_path()),
+        ),
+        (
+            read_by("--cal-file", args.cal_file.is_some()),
+            cal_path.as_deref(),
+        ),
+        (
+            read_by("--dataset-manifest", args.dataset_manifest.is_some()),
+            dm_path.as_deref(),
+        ),
+        ("--schema", args.schema.as_deref()),
+    ];
+    // An ensemble candidate is a file.
+    inputs.extend(
+        args.candidate
+            .iter()
+            .map(|c| ("--candidate", Some(Path::new(c)))),
+    );
+    keep_inputs(&[("--output", args.output.as_deref())], &inputs)?;
 
     let mut resolved_candidates = Vec::with_capacity(args.candidate.len());
     for raw_c in &args.candidate {
@@ -272,58 +296,37 @@ pub fn handle_experiment(args: ExperimentArgs) -> Result<()> {
         )?;
         reports.push(report);
     }
+    PairedExperimentRunner::judge_together(&exp_cfg, &mut reports);
 
     let want_json = args.json || args.format == ExperimentFormat::Json;
-    if reports.len() == 1 {
-        let report = &reports[0];
-        if let Some(out_path) = &args.output {
-            PairedExperimentRunner::export_report(report, out_path)?;
-            log_status(
-                want_json,
-                format!("💾 Experiment report written to: {}", out_path.display()),
-            );
+    // Written before it is printed, because `| head` closes the pipe. A failure waits until the
+    // reports are printed, so that a wrong path does not lose them.
+    let written = args.output.as_deref().map(|path| {
+        PairedExperimentRunner::export_reports(&reports, path)?;
+        log_status(
+            want_json,
+            format!("💾 Experiment report written to: {}", path.display()),
+        );
+        anyhow::Ok(())
+    });
+    if want_json {
+        match reports.as_slice() {
+            [report] => println!("{}", PairedExperimentRunner::format_json(report)?),
+            reports => println!("{}", serde_json::to_string_pretty(reports)?),
         }
-        if want_json {
-            println!("{}", PairedExperimentRunner::format_json(report)?);
-        } else if args.format == ExperimentFormat::Md {
-            print!("{}", PairedExperimentRunner::format_markdown(report));
-        } else {
-            print!("{}", PairedExperimentRunner::format_table(report));
+    } else if args.format == ExperimentFormat::Md {
+        for (idx, r) in reports.iter().enumerate() {
+            if idx > 0 {
+                println!("\n---\n");
+            }
+            print!("{}", PairedExperimentRunner::format_markdown(r));
         }
     } else {
-        if let Some(out_path) = &args.output {
-            ensure_parent_dir(out_path)?;
-            let ext = out_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let body = if ext == "md" || ext == "markdown" {
-                reports
-                    .iter()
-                    .map(PairedExperimentRunner::format_markdown)
-                    .collect::<Vec<_>>()
-                    .join("\n---\n\n")
-            } else {
-                serde_json::to_string_pretty(&reports)?
-            };
-            std::fs::write(out_path, body)?;
-        }
-        if want_json {
-            println!("{}", serde_json::to_string_pretty(&reports)?);
-        } else if args.format == ExperimentFormat::Md {
-            for (idx, r) in reports.iter().enumerate() {
-                if idx > 0 {
-                    println!("\n---\n");
-                }
-                print!("{}", PairedExperimentRunner::format_markdown(r));
-            }
-        } else {
-            for r in &reports {
-                print!("{}", PairedExperimentRunner::format_table(r));
-            }
+        for r in &reports {
+            print!("{}", PairedExperimentRunner::format_table(r));
         }
     }
+    written.transpose()?;
 
     if args.fail_on_regression
         && let Some(reg) = reports

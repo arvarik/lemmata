@@ -871,6 +871,26 @@ fn paired_eval_enforces_five_layer_leakage_guard_and_tamper_detection() {
     assert!(ok_rep.provenance.verified);
     assert!(!ok_rep.provenance.leakage_detected);
 
+    // 1b. `--alpha 5` for 5 % would call every difference significant.
+    let err_alpha = PairedExperimentRunner::run_paired(
+        &PairedExperimentConfig {
+            alpha: 5.0,
+            ..Default::default()
+        },
+        &base,
+        &cand,
+        std::slice::from_ref(&clean_test_item),
+        None,
+        &schema,
+        Some(&test_path),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err_alpha.to_string().contains("strictly between 0 and 1"),
+        "{err_alpha}"
+    );
+
     // 2. Passing `train.jsonl` as test file is hard-rejected!
     let err_split = PairedExperimentRunner::run_paired(
         &PairedExperimentConfig::default(),
@@ -1186,6 +1206,9 @@ fn paired_eval_calibrates_overconfident_finetune_and_emits_promote_with_calibrat
         .selective_risk
         .as_ref()
         .expect("selective risk computed");
+    // 34 of 40 right does not certify 80 %, so the candidate defers every item. It would certify a
+    // lower target.
+    assert_eq!(sr.candidate_defer_threshold, None);
     let set_size = sr.conformal_set_size.as_ref().unwrap();
     let singletons = sr.conformal_singleton_rate.as_ref().unwrap();
     assert!(set_size.candidate <= set_size.base);
@@ -1205,8 +1228,19 @@ fn paired_eval_calibrates_overconfident_finetune_and_emits_promote_with_calibrat
     // Verify all 3 report formatters (`table`, `md`, `json`) and file export render cleanly
     let tmp = TempTestDir::new("export");
     let md_out = tmp.path.join("report.md");
+    std::fs::write(&md_out, "the last report").unwrap();
+    let last = std::fs::File::open(&md_out).unwrap();
     PairedExperimentRunner::export_report(&report, &md_out).unwrap();
-    assert!(md_out.exists());
+    // The new report took the place of the last one in one step. A crash leaves one of the two.
+    assert_eq!(std::io::read_to_string(last).unwrap(), "the last report");
+    let written = std::fs::read_to_string(&md_out).unwrap();
+    assert!(written.contains("## Aggregate Paired Metrics"));
+    let json_out = tmp.path.join("reports.json");
+    let two = [report.clone(), report.clone()];
+    PairedExperimentRunner::export_reports(&two, &json_out).unwrap();
+    let written = std::fs::read(&json_out).unwrap();
+    let two: Vec<serde_json::Value> = serde_json::from_slice(&written).unwrap();
+    assert_eq!(two.len(), 2);
     let tbl = PairedExperimentRunner::format_table(&report);
     let md = PairedExperimentRunner::format_markdown(&report);
     let js = PairedExperimentRunner::format_json(&report).unwrap();

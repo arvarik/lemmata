@@ -1220,6 +1220,7 @@ fn an_output_does_not_replace_an_input() {
     let report = ["report", "--file", &data, "--schema", &schema];
     let test = ["test", "--file", &data, "--schema", &schema];
     let test = [&test[..], &["--baseline", &baseline]].concat();
+    let paired = ["compare", "--paired", "-k", "multilingual", "-f", &data];
     for (command, output, target) in [
         (&test[..], "--predictions-out", &data),
         (&test, "--predictions-out", &baseline),
@@ -1227,6 +1228,7 @@ fn an_output_does_not_replace_an_input() {
         (&test, "--save-baseline", &path("./data.jsonl")),
         (&report, "--output", &link),
         (&report, "--predictions-out", &data),
+        (&paired, "--output", &link),
     ] {
         let (ok, _, errors) = run(&[command, &[output, target]].concat());
         let refused = format!("{output} would replace ");

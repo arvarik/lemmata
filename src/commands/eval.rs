@@ -19,7 +19,10 @@ use super::{
 
 /// Fail when the file of an output flag is one that the command reads, also by another path or
 /// through a link. A list holds a flag and its path.
-fn keep_inputs(outputs: &[(&str, Option<&Path>)], inputs: &[(&str, Option<&Path>)]) -> Result<()> {
+pub(super) fn keep_inputs(
+    outputs: &[(&str, Option<&Path>)],
+    inputs: &[(&str, Option<&Path>)],
+) -> Result<()> {
     let real = |path: Option<&Path>| path?.canonicalize().ok();
     for (output, path) in outputs {
         // A file that does not exist yet is no input.

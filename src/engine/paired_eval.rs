@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
+use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -19,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::datasource::DataItem;
 use crate::engine::ConsensusEngine;
-use crate::engine::cache::compute_schema_hash;
+use crate::engine::cache::{compute_schema_hash, replace_file};
 use crate::engine::calibrate::{
     MAX_TEMPERATURE, MIN_TEMPERATURE, ValidationSample, compute_bucket_metrics,
     golden_section_search, softmax,
@@ -1025,6 +1026,7 @@ pub struct MetricDeltaCi {
     /// `true` when `higher_is_better` (`accuracy`, `f1`, `coverage`), `false` when `lower_is_better` (`nll`, `ece`, `brier`, `aurc`, `mae`).
     pub higher_is_better: bool,
     /// Units with an answer that this metric covers: a Score MAE counts only those with a score.
+    /// An F1 that is a mean over questions counts those of the question with the fewest.
     #[serde(default)]
     pub units: usize,
 }
@@ -1044,7 +1046,7 @@ pub struct LabelDeltaRow {
 }
 
 /// Kind of prediction flip between `base` and `candidate`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FlipKind {
     Fixed,
@@ -1213,6 +1215,16 @@ impl PairedComparisonSummary {
         }
     }
 
+    /// The p-value of the accuracy, from a test over whole units: McNemar's mid-p when each unit has
+    /// one decision, else a permutation test. To choose among several candidates on the same items,
+    /// pass this of every candidate to [`holm_bonferroni`].
+    pub fn accuracy_p(&self) -> f64 {
+        match self.total_decisions == self.evaluated_units {
+            true => self.overall_mcnemar.p_mid,
+            false => self.accuracy.p_perm,
+        }
+    }
+
     /// Why the flip matrix's p-values are not the verdict's, when units hold several decisions.
     fn flip_matrix_note(&self) -> Option<String> {
         (1..self.total_decisions)
@@ -1254,6 +1266,13 @@ pub struct PairedExperimentReport {
     pub active_regime: String,
     pub verdict: ExperimentVerdict,
     pub verdict_reasons: Vec<String>,
+    /// How many candidates the run compared with the base. A promotion is corrected for all of
+    /// them. 0 in a report from before 0.2, which corrected for none.
+    #[serde(default)]
+    pub candidates_compared: usize,
+    /// Confidence level of the intervals. 0 in a report from before 0.2, which did not save it.
+    #[serde(default)]
+    pub confidence: f64,
     pub provenance: ProvenanceAuditReport,
     pub primary: PairedComparisonSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1262,6 +1281,24 @@ pub struct PairedExperimentReport {
     pub calibrated_comparison: Option<PairedComparisonSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latency: Option<PairedLatencyStats>,
+}
+
+impl PairedExperimentReport {
+    /// What the intervals are, as in `95% CI`.
+    fn interval(&self) -> String {
+        match (self.confidence * 1e4).round() / 1e2 {
+            0.0 => "CI".into(),
+            level => format!("{level}% CI"),
+        }
+    }
+
+    /// `, one of 5 candidates (…)`, or nothing for one alone.
+    fn among(&self) -> String {
+        match self.candidates_compared {
+            0 | 1 => String::new(),
+            k => format!(", one of {k} candidates (a promotion is Holm-adjusted for all of them)"),
+        }
+    }
 }
 
 /// Pre-computed calibration split bundle: `(cal_items, base_cal_results, candidate_cal_results)`.
@@ -1292,6 +1329,11 @@ impl PairedExperimentRunner {
         }
         if questions.is_empty() {
             bail!("Question schema cannot be empty for paired experimentation");
+        }
+        // At `--alpha 5`, every difference is significant.
+        let levels = [config.alpha, config.confidence, config.target_accuracy];
+        if !levels.iter().all(|level| *level > 0.0 && *level < 1.0) {
+            bail!("--alpha, --confidence, and --target-accuracy must be strictly between 0 and 1");
         }
 
         // 1. 5-layer provenance & train/test leakage guard, on every member of an ensemble
@@ -1415,9 +1457,10 @@ impl PairedExperimentRunner {
             ExperimentVerdict::Regressed => "❌ REGRESSED",
         };
         let mut out = format!(
-            "\n🧪 Lemmata Paired Experiment — {verdict_badge}\nBase      : {}\nCandidate : {}\nRegime    : {} ({} items, {} groups, {} decisions)\n",
+            "\n🧪 Lemmata Paired Experiment — {verdict_badge}\nBase      : {}\nCandidate : {}{}\nRegime    : {} ({} items, {} groups, {} decisions)\n",
             report.base_label,
             report.candidate_label,
+            report.among(),
             report.active_regime,
             p.total_items,
             p.total_groups,
@@ -1441,7 +1484,7 @@ impl PairedExperimentRunner {
                 Cell::new("Metric").fg(Color::Cyan),
                 Cell::new("Base").fg(Color::White),
                 Cell::new("Candidate").fg(Color::Green),
-                Cell::new("Delta [95% CI]").fg(Color::Yellow),
+                Cell::new(format!("Delta [{}]", report.interval())).fg(Color::Yellow),
                 Cell::new("p-value").fg(Color::Magenta),
             ]);
 
@@ -1540,18 +1583,13 @@ impl PairedExperimentRunner {
                 signed(qr.nll.as_ref().map(|m| m.delta))
             ));
             if !qr.labels.is_empty() {
+                let delta_f1 = format!("ΔF1 [{}]", report.interval());
                 let mut l_tbl = Table::new();
                 l_tbl
                     .load_style(comfy_table::presets::UTF8_FULL)
                     .set_content_arrangement(ContentArrangement::Dynamic)
                     .set_header(vec![
-                        "Label",
-                        "Support",
-                        "Base F1",
-                        "Cand F1",
-                        "ΔF1 [95% CI]",
-                        "+Fixed",
-                        "-Broken",
+                        "Label", "Support", "Base F1", "Cand F1", &delta_f1, "+Fixed", "-Broken",
                     ]);
                 for l in &qr.labels {
                     l_tbl.add_row(vec![
@@ -1635,13 +1673,14 @@ impl PairedExperimentRunner {
         let p = &report.primary;
         let esc = |s: &str| s.replace('|', "\\|");
         let mut md = format!(
-            "# Lemmata Paired Experiment: `{}` vs `{}`\n\n**Verdict:** `{}` (regime: `{}`, {} test items, {} groups)\n\n",
+            "# Lemmata Paired Experiment: `{}` vs `{}`\n\n**Verdict:** `{}` (regime: `{}`, {} test items, {} groups){}\n\n",
             esc(&report.base_label),
             esc(&report.candidate_label),
             report.verdict.as_str(),
             report.active_regime,
             p.total_items,
-            p.total_groups
+            p.total_groups,
+            report.among()
         );
         for reason in &report.verdict_reasons {
             md.push_str(&format!("- {}\n", reason));
@@ -1649,9 +1688,10 @@ impl PairedExperimentRunner {
         if let Some(w) = label_warning(&p.invalid_labels) {
             md.push_str(&format!("- ⚠️ {w}\n"));
         }
-        md.push_str(
-            "\n## Aggregate Paired Metrics\n\n| Metric | Base | Candidate | Delta [95% CI] | p_perm |\n|---|---:|---:|---:|---:|\n",
-        );
+        md.push_str(&format!(
+            "\n## Aggregate Paired Metrics\n\n| Metric | Base | Candidate | Delta [{}] | p_perm |\n|---|---:|---:|---:|---:|\n",
+            report.interval()
+        ));
 
         let add_md_row = |md: &mut String, name: &str, m: &MetricDeltaCi, pct: bool| {
             if pct {
@@ -1723,9 +1763,10 @@ impl PairedExperimentRunner {
                 signed(qr.nll.as_ref().map(|m| m.delta))
             ));
             if !qr.labels.is_empty() {
-                md.push_str(
-                    "\n| Label | Support | Base F1 | Cand F1 | ΔF1 [95% CI] | +Fixed | -Broken |\n|---|---:|---:|---:|---:|---:|---:|\n",
-                );
+                md.push_str(&format!(
+                    "\n| Label | Support | Base F1 | Cand F1 | ΔF1 [{}] | +Fixed | -Broken |\n|---|---:|---:|---:|---:|---:|---:|\n",
+                    report.interval()
+                ));
                 for l in &qr.labels {
                     md.push_str(&format!(
                         "| `{}` | {} | {:.3} | {:.3} | {:+.3} [{:+.3}, {:+.3}] | +{} | -{} |\n",
@@ -1766,7 +1807,44 @@ impl PairedExperimentRunner {
         Ok(serde_json::to_string_pretty(report)?)
     }
 
+    /// Give `reports` their verdicts: all the candidates that a run compared with one base on the
+    /// same items. With k candidates, luck has k chances to make one look better, so a promotion
+    /// needs a p-value that is Holm-adjusted over the metrics of all of them. A regression is
+    /// judged alone: a model is no better because others were tried too.
+    pub fn judge_together(config: &PairedExperimentConfig, reports: &mut [PairedExperimentReport]) {
+        let metrics: Vec<_> = reports.iter().map(|r| tested_metrics(&r.primary)).collect();
+        let raw: Vec<f64> = metrics.iter().flatten().map(|m| m.2).collect();
+        let mut of_all = holm_bonferroni(&raw).into_iter();
+        let mut verdict = |(report, metrics): (_, Vec<(_, _, f64)>)| {
+            let own: Vec<f64> = metrics.iter().map(|m| m.2).collect();
+            let adjusted = holm_bonferroni(&own).into_iter().zip(of_all.by_ref());
+            let tested: Vec<TestedMetric> = metrics
+                .into_iter()
+                .zip(adjusted)
+                .map(|((name, m, _), (p, p_of_all))| TestedMetric {
+                    name,
+                    m,
+                    p,
+                    p_of_all,
+                })
+                .collect();
+            determine_verdict(config, report, &tested, raw.len())
+        };
+        let verdicts: Vec<_> = reports.iter().zip(metrics).map(&mut verdict).collect();
+        let candidates = reports.len();
+        for (report, verdict) in reports.iter_mut().zip(verdicts) {
+            report.candidates_compared = candidates;
+            (report.verdict, report.verdict_reasons) = verdict;
+        }
+    }
+
     pub fn export_report(report: &PairedExperimentReport, path: &Path) -> Result<()> {
+        Self::export_reports(std::slice::from_ref(report), path)
+    }
+
+    /// Write the reports to `path`: Markdown for `.md`, else JSON, which is a list when there are
+    /// several.
+    pub fn export_reports(reports: &[PairedExperimentReport], path: &Path) -> Result<()> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1777,12 +1855,15 @@ impl PairedExperimentRunner {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let content = match ext.as_str() {
-            "md" | "markdown" => Self::format_markdown(report),
-            _ => Self::format_json(report)?,
+        let content = match (ext.as_str(), reports) {
+            ("md" | "markdown", _) => {
+                let texts: Vec<String> = reports.iter().map(Self::format_markdown).collect();
+                texts.join("\n---\n\n")
+            }
+            (_, [report]) => Self::format_json(report)?,
+            _ => serde_json::to_string_pretty(reports)?,
         };
-        std::fs::write(path, content)
-            .with_context(|| format!("Failed to write experiment report to {}", path.display()))
+        replace_file(path, |out| Ok(out.write_all(content.as_bytes())?))
     }
 }
 
@@ -2003,25 +2084,23 @@ fn pair_report(
     };
     let primary = calibrated_comparison.as_ref().or(raw_comparison.as_ref());
     let primary = primary.context("No comparison regime executed")?.clone();
-    let (verdict, verdict_reasons) = determine_verdict(
-        config,
-        raw_comparison.as_ref(),
-        calibrated_comparison.as_ref(),
-        &primary,
-    );
-    Ok(PairedExperimentReport {
+    let mut report = PairedExperimentReport {
         created_at: crate::engine::metrics::format_utc_iso8601(),
         base_label: base_label.to_string(),
         candidate_label: candidate_label.to_string(),
         active_regime: primary.regime.clone(),
-        verdict,
-        verdict_reasons,
+        verdict: ExperimentVerdict::Inconclusive,
+        verdict_reasons: Vec::new(),
+        candidates_compared: 1,
+        confidence: config.confidence,
         provenance,
         primary,
         raw_comparison,
         calibrated_comparison,
         latency,
-    })
+    };
+    PairedExperimentRunner::judge_together(config, std::slice::from_mut(&mut report));
+    Ok(report)
 }
 
 /// The raw logits of a one-label answer, one per label.
@@ -2537,7 +2616,14 @@ impl Resampler<'_> {
         weighted: bool,
     ) -> Option<MetricDeltaCi> {
         let end = questions.iter().map(|labels| labels.end).max()?;
-        let carriers = counts.iter().map(|c| c.unit);
+        // Each question weighs the same in the mean, so the mean is as uncertain as the question
+        // with the fewest units.
+        let units = |labels: &Range<usize>| -> HashSet<usize> {
+            let own = counts.iter().filter(|c| labels.contains(&c.label));
+            own.map(|c| c.unit).collect()
+        };
+        let units = questions.iter().map(units).filter(|u| !u.is_empty());
+        let carriers = units.min_by_key(HashSet::len)?.into_iter();
         self.compare(salt, true, carriers, |times, swapped| {
             let mut total = vec![[[0; 3]; 2]; end];
             for c in counts {
@@ -3095,10 +3181,11 @@ fn label_deltas(
 }
 
 fn flip_transitions(judge: &QuestionJudge, pairs: &[&Pair], top_k: usize) -> Vec<FlipTransition> {
-    let mut counts: BTreeMap<[String; 3], (usize, FlipKind)> = BTreeMap::new();
+    let mut counts: BTreeMap<([String; 3], FlipKind), usize> = BTreeMap::new();
     for p in pairs {
         let (base, cand) = (&p.base.judged, &p.cand.judged);
-        if base.predicted == cand.predicted {
+        // Two scores with the same rounded level can lie on two sides of the tolerance.
+        if base.predicted == cand.predicted && base.correct == cand.correct {
             continue;
         }
         let kind = match (base.correct, cand.correct) {
@@ -3107,12 +3194,12 @@ fn flip_transitions(judge: &QuestionJudge, pairs: &[&Pair], top_k: usize) -> Vec
             _ => FlipKind::ShiftedError,
         };
         let names = [&base.gold, &base.predicted, &cand.predicted].map(|l| label_names(judge, l));
-        counts.entry(names).or_insert((0, kind)).0 += 1;
+        *counts.entry((names, kind)).or_default() += 1;
     }
     let mut list: Vec<FlipTransition> = counts
         .into_iter()
         .map(
-            |([truth, base_pred, candidate_pred], (count, kind))| FlipTransition {
+            |(([truth, base_pred, candidate_pred], kind), count)| FlipTransition {
                 truth,
                 base_pred,
                 candidate_pred,
@@ -3126,12 +3213,14 @@ fn flip_transitions(judge: &QuestionJudge, pairs: &[&Pair], top_k: usize) -> Vec
     list
 }
 
-/// A metric that the verdict tests. Its p-value comes from a test over whole units, and is
-/// Holm-adjusted over all the metrics tested.
+/// A metric that the verdict tests. Its p-values come from a test over whole units.
 struct TestedMetric<'a> {
     name: &'static str,
     m: &'a MetricDeltaCi,
+    /// Holm-adjusted over the metrics of this candidate: it decides a regression.
     p: f64,
+    /// Holm-adjusted over the metrics of every candidate of the run: it decides a promotion.
+    p_of_all: f64,
 }
 
 impl TestedMetric<'_> {
@@ -3146,28 +3235,23 @@ impl TestedMetric<'_> {
         }
     }
 
-    fn describe(&self) -> String {
+    fn describe(&self, p: f64) -> String {
         let m = self.m;
         format!(
-            "{} {:.4} -> {:.4} ({:+.4}, CI [{:+.4}, {:+.4}], Holm-adjusted p = {:.4})",
-            self.name, m.base, m.candidate, m.delta, m.ci_low, m.ci_high, self.p
+            "{} {:.4} -> {:.4} ({:+.4}, CI [{:+.4}, {:+.4}], Holm-adjusted p = {p:.4})",
+            self.name, m.base, m.candidate, m.delta, m.ci_low, m.ci_high
         )
     }
 }
 
 const NLL: &str = "NLL";
 
-/// The metrics that decide the verdict: NLL, and those that say whether the answers got better.
-/// The decisions of one item are correlated, and so are the items of one leakage group. A test that
-/// counts them as independent finds significance in noise, so each test here moves whole units.
-fn tested_metrics(s: &PairedComparisonSummary) -> Vec<TestedMetric<'_>> {
-    // With one decision per unit, McNemar's test is a test over units, and an exact one.
-    let accuracy_p = if s.total_decisions == s.evaluated_units {
-        s.overall_mcnemar.p_mid
-    } else {
-        s.accuracy.p_perm
-    };
-    let mut tested = vec![("Accuracy", &s.accuracy, accuracy_p)];
+/// The metrics that decide the verdict, each with its p-value: NLL, and those that say whether the
+/// answers got better. The decisions of one item are correlated, and so are the items of one leakage
+/// group. A test that counts them as independent finds significance in noise, so each test here
+/// moves whole units.
+fn tested_metrics(s: &PairedComparisonSummary) -> Vec<(&'static str, &MetricDeltaCi, f64)> {
+    let mut tested = vec![("Accuracy", &s.accuracy, s.accuracy_p())];
     let optional = [
         (NLL, &s.nll),
         ("Macro-F1", &s.macro_f1),
@@ -3179,22 +3263,20 @@ fn tested_metrics(s: &PairedComparisonSummary) -> Vec<TestedMetric<'_>> {
             .into_iter()
             .filter_map(|(name, m)| m.as_ref().map(|m| (name, m, m.p_perm))),
     );
-    let raw: Vec<f64> = tested.iter().map(|t| t.2).collect();
     tested
-        .into_iter()
-        .zip(holm_bonferroni(&raw))
-        .map(|((name, m, _), p)| TestedMetric { name, m, p })
-        .collect()
 }
 
+/// The verdict on the candidate of `report`. The run made `tests` tests, on all its candidates.
 fn determine_verdict(
     config: &PairedExperimentConfig,
-    raw: Option<&PairedComparisonSummary>,
-    cal: Option<&PairedComparisonSummary>,
-    primary: &PairedComparisonSummary,
+    report: &PairedExperimentReport,
+    tested: &[TestedMetric],
+    tests: usize,
 ) -> (ExperimentVerdict, Vec<String>) {
     let alpha = config.alpha;
-    let tested = tested_metrics(primary);
+    let primary = &report.primary;
+    let raw = report.raw_comparison.as_ref();
+    let cal = report.calibrated_comparison.as_ref();
     let nll = tested.iter().find(|t| t.name == NLL);
     let quality = || tested.iter().filter(|t| t.name != NLL);
     let (units, unit_name) = (primary.evaluated_units, primary.unit_name());
@@ -3214,13 +3296,14 @@ fn determine_verdict(
         (gain < 0.0 && t.p < alpha) || (enough(t.m) && high < 0.0 && t.m.ci_method != "point")
     };
     // A promotion needs both: an adjusted p-value below alpha, and an interval clear of zero.
-    let better = |t: &TestedMetric| {
+    let better_at = |t: &TestedMetric, p: f64| {
         let (gain, low, _) = t.gain();
-        enough(t.m) && gain > 0.0 && low > 0.0 && t.p < alpha
+        enough(t.m) && gain > 0.0 && low > 0.0 && p < alpha
     };
+    let better = |t: &TestedMetric| better_at(t, t.p_of_all);
     let mut reasons: Vec<String> = quality()
         .filter(|t| worse(t))
-        .map(|t| format!("{} got worse", t.describe()))
+        .map(|t| format!("{} got worse", t.describe(t.p)))
         .collect();
     // A model that answers better may be less calibrated: that is for calibration to fix.
     if let Some(nll) = nll
@@ -3228,10 +3311,11 @@ fn determine_verdict(
         && nll.m.ci_low > 0.02
         && acc_delta <= 0.0
     {
-        reasons.push(format!("{} got worse", nll.describe()));
+        reasons.push(format!("{} got worse", nll.describe(nll.p)));
     }
-    // Better answers with worse confidence are for calibration to fix, unless it was tried.
-    let calibrate_first = cal.is_none() && quality().any(better);
+    // Better answers with worse confidence are for calibration to fix, unless it was tried. The
+    // other candidates do not count here either, or trying more of them would make this one worse.
+    let calibrate_first = cal.is_none() && quality().any(|t| better_at(t, t.p));
     if let Some(ece) = ece
         && enough(ece)
         && ece.delta > 0.05
@@ -3258,10 +3342,11 @@ fn determine_verdict(
         return (ExperimentVerdict::Inconclusive, reasons);
     }
 
-    reasons.extend(quality().filter(|t| better(t)).map(|t| t.describe()));
+    let describe = |t: &TestedMetric| t.describe(t.p_of_all);
+    reasons.extend(quality().filter(|t| better(t)).map(describe));
     let quality_gain = !reasons.is_empty();
     let calibration_gain = nll.filter(|t| better(t) && acc_delta >= 0.0);
-    reasons.extend(calibration_gain.map(|t| t.describe()));
+    reasons.extend(calibration_gain.map(describe));
 
     // Without an answer that ECE covers, there is no confidence to calibrate.
     let ece_delta = ece.map_or(0.0, |m| m.delta);
@@ -3319,19 +3404,15 @@ fn determine_verdict(
 
     reasons.push(format!(
         "Observed differences are within statistical noise over {units} {unit_name}: {}",
-        tested
-            .iter()
-            .map(TestedMetric::describe)
-            .collect::<Vec<_>>()
-            .join("; ")
+        tested.iter().map(describe).collect::<Vec<_>>().join("; ")
     ));
     // The smallest p-value that this many random sign flips can give, after Holm.
-    let metrics = tested.len() as f64;
-    if metrics / (config.permutations as f64 + 1.0) >= alpha {
+    let tests = tests as f64;
+    if tests / (config.permutations as f64 + 1.0) >= alpha {
         reasons.push(format!(
             "{} permutations are too few to show a gain at alpha = {alpha}: pass --permutations {} or more",
             config.permutations,
-            (metrics / alpha).ceil()
+            (tests / alpha).ceil()
         ));
     }
     (ExperimentVerdict::Inconclusive, reasons)

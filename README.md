@@ -311,7 +311,7 @@ lemmata compare --paired \
 
 The report has the accuracy change with a paired bootstrap interval, a McNemar test, and the changes in macro-F1, NLL, calibration, conformal sets, deferral, and latency. With a `cal` split, it compares the models as they are, and after each one is calibrated.
 
-The verdict is `PROMOTE` only when the answers get significantly better: accuracy, macro-F1, multi-label F1, or score error, tested over whole items (or leakage groups, when the split has them), with a Holm correction over these metrics and NLL. It needs at least 20 labelled units (`--min-eval-units`). When only NLL improves, the verdict is `INCONCLUSIVE`, unless you pass `--allow-calibration-only-promote`.
+The verdict is `PROMOTE` only when the answers get significantly better: accuracy, macro-F1, multi-label F1, or score error, tested over whole items (or leakage groups, when the split has them), with a Holm correction over these metrics and NLL. It needs at least 20 labelled units (`--min-eval-units`). With several `--candidate`, the correction covers all of them, so name every candidate that you try in one command. `REGRESSED` can come from fewer units, because the test holds for any number. When only NLL improves, the verdict is `INCONCLUSIVE`, unless you pass `--allow-calibration-only-promote`.
 
 ### Measure Speed (`lemmata bench`)
 Times one item at a time for the latency of a request, or with `--mode batched` all items for the throughput. It also shows the peak memory:

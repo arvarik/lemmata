@@ -1,13 +1,15 @@
 //! `lemmata report`: the speed of one model, and what the evaluation engine measures on its answers.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::benchmark::{BenchMode, BenchmarkRunner};
 use crate::datasource::DataItem;
+use crate::engine::cache::replace_file;
 use crate::engine::classifier::LayaClassifier;
 use crate::engine::eval::{
     CoverageLevel, EvalEngine, EvalOptions, EvalReport, Evaluation, LabelReport, Latency, Section,
@@ -569,11 +571,7 @@ impl StatsEngine {
             _ => Self::format_json(report)?,
         };
 
-        std::fs::write(destination, content).with_context(|| {
-            format!("Failed to export stats report to {}", destination.display())
-        })?;
-
-        Ok(())
+        replace_file(destination, |out| Ok(out.write_all(content.as_bytes())?))
     }
 }
 

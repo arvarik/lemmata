@@ -68,7 +68,12 @@ The old names work until v0.3, with the same flags, stdout, and exit code. Each 
 - **The minimum Rust version is 1.94.** `Cargo.toml` said 1.89, but `candle-core` 0.11.1 does not compile on x86-64 before 1.94.
 - **Every gate passed on an empty file.** `test` and `report` printed a warning and ended without an error when the data source had no items. They fail now.
 - **`test --baseline X --save-baseline X` saved a run that had failed its gates**, and the next run was compared with that one. A baseline is now saved only when every gate passes.
-- **`test --save-baseline` and `report --output` replaced an input file** when both paths were the same. They refuse the path of a file that the command reads.
+- **`test --save-baseline`, `report --output`, and `experiment --output` replaced an input file** when both paths were the same. They refuse the path of a file that the command reads.
+- **`experiment` could decide a verdict on a question with a few labels.** For macro-F1, the floor of `--min-eval-units` counted the items of all questions together, so a question with 4 labelled items could give `REGRESSED`, and one with 8 `PROMOTE`. The floor now holds for the question with the fewest.
+- **`experiment` with several `--candidate` did not correct for their number**, so each more equal model was one more chance of a false `PROMOTE`. A promotion now needs p-values that are corrected over all the candidates, and the report says how many there were (`candidates_compared`). A regression is still judged for each candidate alone.
+- **`experiment --alpha 5` called every difference significant.** `--alpha`, `--confidence`, and `--target-accuracy` must be between 0 and 1 now.
+- **`experiment --output` and `report --output` wrote over the old file in place**, so an interrupted run left a damaged file. The new file now replaces the old one when it is complete, and a path that cannot be written no longer loses the comparison.
+- **The report of `experiment` said "95% CI" with any `--confidence`.** Its list of flips also left out a score that went from right to wrong within one level, and counted two kinds of flips as one when their labels were the same.
 - **`lemmata ensemble` and `--ensemble` could give two answers to one question.** One picked the answer before the probabilities were rounded, and the other after it, so a near tie went to another option. Both report the same answer now.
 - **`test --slice-by` left out a slice without a judged answer** and did not say so. The table and the JSON (`slices_left_out`, `slice_items_left_out`) now count these slices and their items.
 - **`ood fit` wrote over the old profile in place**, so an interrupted run left a damaged file. The new profile now replaces the old one when it is complete.

@@ -2,11 +2,13 @@
 //! two of them as computed by hand.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use lemmata::datasource::DataItem;
 use lemmata::engine::{
-    CalibrationMode, ClassifierConfig, EvalEngine, EvalOptions, ExperimentRunner, LayaClassifier,
-    PairedExperimentConfig, PairedExperimentRunner,
+    CalibrationMode, ClassifierConfig, EvalEngine, EvalOptions, ExperimentRunner,
+    ExperimentVerdict, LayaClassifier, PairedExperimentConfig, PairedExperimentReport,
+    PairedExperimentRunner,
 };
 use lemmata::model::{Checkpoint, DecisionResult, ModelSpec, Question};
 use serde_json::{Value, json};
@@ -312,6 +314,136 @@ fn a_question_without_calibration_labels_keeps_its_temperature() {
     close(&nll("calibrated_comparison", "refund"), 0.0181);
 }
 
+/// Macro-F1 is a mean over the questions, so a question with few labels moves it as much as one
+/// with many. Its floor of 20 units holds for the question with the fewest.
+#[test]
+fn a_question_with_few_labels_does_not_decide_the_verdict() {
+    let questions: BTreeMap<String, Question> = ["often", "rare"]
+        .map(|id| {
+            (
+                id.to_string(),
+                Question::new_choice("Which?", names(["x", "y"])),
+            )
+        })
+        .into();
+    // `rare` has a label on the first items only. A model answers with the label or its opposite.
+    let rows = |n: usize, rare: usize, wrong: &dyn Fn(usize) -> [bool; 2]| -> Vec<Row> {
+        let row = |i: usize| {
+            let logits = |wrong: bool| match i.is_multiple_of(2) == wrong {
+                true => vec![0.0, 2.0],
+                false => vec![2.0, 0.0],
+            };
+            let label = json!(["x", "y"][i % 2]);
+            let rare = if i < rare { label.clone() } else { Value::Null };
+            (vec![label, rare], wrong(i).map(logits).to_vec())
+        };
+        (0..n).map(row).collect()
+    };
+    let verdict = |base: Vec<Row>, cand: Vec<Row>| {
+        let config = raw(1000, 1000);
+        let report = paired(&config, &model(&[]), &questions, [&base, &cand], None);
+        (report["verdict"].clone(), report["verdict_reasons"].clone())
+    };
+
+    // The candidate fixes 10 of 40 answers to `often`, and gets the 4 labelled answers to `rare`
+    // wrong: 10 against 4 is noise.
+    let base = rows(40, 4, &|i| [(20..30).contains(&i), false]);
+    let cand = rows(40, 4, &|i| [false, i < 4]);
+    let (worse, reasons) = verdict(base, cand);
+    assert_eq!(worse, "INCONCLUSIVE", "{reasons}");
+
+    // It fixes the 8 labelled answers to `rare`, and gets 6 of 100 answers to `often` wrong.
+    let base = rows(100, 8, &|i| [false, i < 8]);
+    let cand = rows(100, 8, &|i| [(20..26).contains(&i), false]);
+    let (better, reasons) = verdict(base, cand);
+    assert_eq!(better, "INCONCLUSIVE", "{reasons}");
+}
+
+/// 7 of 40 answers go from wrong to right, and none the other way: mid-p = 0.5^7 = 0.0078. Alone,
+/// the candidate has 3 tests (accuracy, NLL, macro-F1), and 3 * 0.0078 = 0.023 is significant. With
+/// 4 equal candidates beside it, luck had 15 chances, and 15 * 0.0078 = 0.117 is not.
+///
+/// A regression does not depend on what else was tried. 8 of 10 answers broken give 3 * 0.5^8 =
+/// 0.012. The better answers with probability 0.62 have a worse ECE (0.38 against 0.98 - 0.825 =
+/// 0.16), which is for calibration to fix and no regression.
+#[test]
+fn a_promotion_is_corrected_for_the_number_of_candidates() {
+    let question = Question::new_choice("Which?", names(["x", "y"]));
+    let questions = BTreeMap::from([("dept".to_string(), question)]);
+    let rows = |n: usize, wrong: usize, gap: f64| -> Vec<Row> {
+        let logits = |i: usize| match i < wrong {
+            true => vec![0.0, 4.0],
+            false => vec![gap, 0.0],
+        };
+        (0..n)
+            .map(|i| (vec![json!("x")], vec![logits(i)]))
+            .collect()
+    };
+    let config = PairedExperimentConfig {
+        confidence: 0.9,
+        ..raw(1000, 1000)
+    };
+    // The report on `cand`, beside `others` candidates that are equal to the base.
+    let judge = |base: &[Row], cand: &[Row], others: usize| {
+        let report = |cand: &[Row]| -> PairedExperimentReport {
+            let report = paired(&config, &model(&[]), &questions, [base, cand], None);
+            serde_json::from_value(report).unwrap()
+        };
+        let mut reports = vec![report(base); others + 1];
+        reports[0] = report(cand);
+        PairedExperimentRunner::judge_together(&config, &mut reports);
+        assert_eq!(reports[0].candidates_compared, others + 1);
+        reports.remove(0)
+    };
+
+    let (base, better, unsure) = (rows(40, 7, 4.0), rows(40, 0, 4.0), rows(40, 0, 0.5));
+    let alone = [&better, &unsure].map(|cand| judge(&base, cand, 0).verdict);
+    let expected = [
+        ExperimentVerdict::Promote,
+        ExperimentVerdict::PromoteWithCalibration,
+    ];
+    assert_eq!(alone, expected);
+    let among = [&better, &unsure].map(|cand| judge(&base, cand, 4));
+    for report in &among {
+        let why = &report.verdict_reasons;
+        assert_eq!(report.verdict, ExperimentVerdict::Inconclusive, "{why:?}");
+    }
+    let table = PairedExperimentRunner::format_table(&among[0]);
+    let markdown = PairedExperimentRunner::format_markdown(&among[0]);
+    for text in [table, markdown] {
+        assert!(text.contains("one of 5 candidates"), "{text}");
+        let interval = text.contains("Delta [90% CI]") && !text.contains("95%");
+        assert!(interval, "{text}");
+    }
+
+    let worse = judge(&rows(10, 0, 4.0), &rows(10, 8, 4.0), 4);
+    assert_eq!(worse.verdict, ExperimentVerdict::Regressed);
+}
+
+/// The gold score, 1.4, lies between two levels. Both 1.0 and 0.8 are level 1, but only 1.0 is
+/// within 0.5 of it.
+#[test]
+fn a_flip_within_one_level_is_listed() {
+    let question = Question::new_score("How urgent?", names(["low", "normal", "high"]));
+    let questions = BTreeMap::from([("urgency".to_string(), question)]);
+    let right = (vec![json!(1.4)], vec![vec![-20.0, 0.0, -20.0]]);
+    let wrong = (
+        vec![json!(1.4)],
+        vec![vec![0.2f64.ln(), 0.8f64.ln(), -20.0]],
+    );
+    let rows = |n: usize, m: usize| [vec![right.clone(); n], vec![wrong.clone(); m]].concat();
+    let (base, mut cand) = (rows(3, 2), rows(2, 3));
+    cand.reverse();
+    let report = paired(&raw(50, 50), &model(&[]), &questions, [&base, &cand], None);
+    let flips = &report["primary"]["questions"]["urgency"]["top_transitions"];
+    let kinds = [0, 1].map(|i| json!([flips[i]["kind"], flips[i]["count"]]));
+    assert_eq!(
+        kinds,
+        [json!(["broken", 3]), json!(["fixed", 2])],
+        "{flips}"
+    );
+}
+
 /// The models of the arena tests, on the keyword mock. EuroBERT and NeoBERT read "no crash" as a
 /// crash, and the multilingual model does not.
 const MODELS: [Checkpoint; 3] = [
@@ -377,12 +509,20 @@ fn compare_judges_an_answer_as_test_does() {
     assert_eq!(models[0]["ece"], Value::Null);
 }
 
-/// The time to load the weights is a number of its own, as in `bench`, and not in the latency.
+/// The time to load the weights is a number of its own, as in `bench`, and not in the latency. The
+/// mock loads nothing, so a long first text makes the first answer slow in its place. The load and
+/// the timed pass are two parts of the run. Counted twice, the load would not fit in it.
 #[test]
 fn compare_shows_the_load_of_the_weights_apart_from_the_latency() {
-    for model in arena(&rubrics(&[5]), &[("Fine.", json!(1))], &MODELS) {
-        assert!(model["cold_load_ms"].is_number(), "{model}");
-    }
+    let long = "Fine. ".repeat(100_000);
+    let mut rows = vec![("Fine.", json!(1)); 100];
+    rows[0].0 = &long;
+    let started = Instant::now();
+    let model = &arena(&rubrics(&[5]), &rows, &MODELS[..1])[0];
+    let run_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let ms = |key: &str| model[key].as_f64().unwrap();
+    let parts = ms("cold_load_ms") + ms("avg_latency_ms") * rows.len() as f64;
+    assert!(parts <= run_ms + 1.0, "{parts} ms of {run_ms} ms: {model}");
 }
 
 /// On "no crash" the first model answers level 1, and on an outage the last level. The second

@@ -1032,9 +1032,11 @@ fn test_stats_engine_export_file() {
     let tmp_dir = std::env::temp_dir();
     let pid = std::process::id();
     let json_path = tmp_dir.join(format!("lemmata_integration_stats_export_{pid}.json"));
-    let _ = std::fs::remove_file(&json_path);
+    std::fs::write(&json_path, "the last report").unwrap();
+    let last = std::fs::File::open(&json_path).unwrap();
     StatsEngine::export_report(&report, &json_path).unwrap();
-    assert!(json_path.exists());
+    // The new report took the place of the last one in one step. A crash leaves one of the two.
+    assert_eq!(std::io::read_to_string(last).unwrap(), "the last report");
     let json_content = std::fs::read_to_string(&json_path).unwrap();
     let decoded: SystemStatsReport = serde_json::from_str(&json_content).unwrap();
     assert_eq!(decoded.dataset_items, items.len());
