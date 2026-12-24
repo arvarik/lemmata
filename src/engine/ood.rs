@@ -1,312 +1,575 @@
-use anyhow::{Result, bail};
-use serde::{Deserialize, Serialize};
+//! Out-of-distribution (OOD) detection: does a text look like the items a profile was fitted on?
+//!
+//! Two signals come from the frozen model: the free energy of one question's logits, and the
+//! distance of the text's embedding to the nearest class of the fitted items. A text's score is the
+//! larger of the two, each in standard deviations above its in-distribution mean, so either signal
+//! can flag a text and neither can cancel the other. The threshold is a quantile of the scores that
+//! the fitted items get from fits that left them out, which is why `--fpr` also holds for new items.
+
 use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::datasource::DataItem;
 use crate::engine::attest::GuardAction;
 use crate::engine::classifier::LayaClassifier;
-use crate::engine::features::vectorize_text;
-use crate::engine::metrics::resolve_ground_truth_for_question;
-use crate::model::{DecisionResult, ModelSpec, Question};
+use crate::engine::dataset::DeterministicRng;
+use crate::engine::metrics::{
+    fnv1a64, parse_noul_ground_truth, parse_score_ground_truth, resolve_ground_truth_for_question,
+};
+use crate::engine::probe::probe_labels;
+use crate::model::{Checkpoint, DecisionResult, ModelSpec, Question, QuestionType, native};
 
-/// How this build computes energy. A profile fitted another way cannot be compared with it.
-pub const ENERGY_KIND: &str = "neg-logsumexp-raw-logits";
+/// The file format. Profiles whose distance read hashed words have no `kind`.
+pub const PROFILE_KIND: &str = "lemmata-ood-v2";
+/// Folds of the held-out scores. Up to this many items, each fold leaves out one item.
+const FOLDS: usize = 20;
+/// Items that shape the covariance. With 256 of 800 items, the Laya checkpoints told foreign text
+/// apart as well as with 512, and a profile stays at a few MB.
+const COVARIANCE_ITEMS: usize = 256;
 
-/// Out-of-distribution (OOD) detection profile fitted on in-distribution data.
+/// Mean and standard deviation of a signal over the in-distribution items.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Scale {
+    pub mean: f64,
+    pub std: f64,
+}
+
+impl Scale {
+    fn of(values: &[f64]) -> Self {
+        let n = values.len() as f64;
+        let mean = values.iter().sum::<f64>() / n;
+        let variance = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
+        Self {
+            mean,
+            std: variance.sqrt().max(1e-6),
+        }
+    }
+
+    fn z(&self, value: f64) -> f64 {
+        (value - self.mean) / self.std
+    }
+}
+
+/// A class of the in-distribution items.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Centroid {
+    /// The mean of the class's embeddings, scaled to length 1.
+    pub at: Vec<f32>,
+    /// `W at`, for [`EmbeddingSpace::nearest`].
+    mapped: Vec<f32>,
+}
+
+/// Where the in-distribution embeddings lie: a centroid per class, and one covariance `Σ` for how
+/// all items spread around their centroids.
+///
+/// There are fewer items than embedding dimensions, so the sample covariance has no inverse. `Σ` is
+/// shrunk towards a multiple of the identity, by the amount that Ledoit and Wolf (2004) estimate
+/// from the items. `map` holds the `W` of `Σ⁻¹ = (I - WᵀW) / ridge`, one row per item, in place of
+/// the inverse.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbeddingSpace {
+    pub centroids: BTreeMap<String, Centroid>,
+    ridge: f64,
+    map: Vec<Vec<f32>>,
+}
+
+impl EmbeddingSpace {
+    /// Fit `rows`, in random order: the class and the embedding (of length 1) of each item.
+    fn fit(rows: &[(&str, &[f32])]) -> Self {
+        let dim = rows[0].1.len();
+        let mut centroids: BTreeMap<&str, Vec<f32>> = BTreeMap::new();
+        for (class, x) in rows {
+            let sum = centroids.entry(class).or_insert_with(|| vec![0.0; dim]);
+            sum.iter_mut().zip(*x).for_each(|(s, v)| *s += v);
+        }
+        centroids.values_mut().for_each(|c| scale_to_one(c));
+
+        let residuals: Vec<Vec<f64>> = rows
+            .iter()
+            .take(COVARIANCE_ITEMS)
+            .map(|(class, x)| {
+                let centroid = &centroids[class];
+                x.iter()
+                    .zip(centroid)
+                    .map(|(v, c)| f64::from(v - c))
+                    .collect()
+            })
+            .collect();
+
+        // Ledoit-Wolf, from the residuals' dot products: with S the sample covariance and mu the
+        // mean of its eigenvalues, the shrinkage is the noise in S over |S - mu I|².
+        let n = residuals.len() as f64;
+        let (mut trace, mut fourth, mut square) = (0.0, 0.0, 0.0);
+        for (i, r) in residuals.iter().enumerate() {
+            let norm = dot(r, r);
+            trace += norm / n;
+            fourth += norm * norm / n;
+            let others: f64 = residuals[..i].iter().map(|o| dot(r, o).powi(2)).sum();
+            square += (norm * norm + 2.0 * others) / (n * n);
+        }
+        let mu = trace / dim as f64;
+        let from_identity = square - trace * mu;
+        let shrinkage = if from_identity > 0.0 {
+            ((fourth - square) / n / from_identity).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let ridge = (shrinkage * mu).max(1e-12);
+        let weight = (1.0 - shrinkage) / n;
+
+        // Σ = ridge I + weight Σ r rᵀ, inverted one residual at a time (Sherman-Morrison).
+        let mut map: Vec<Vec<f64>> = Vec::with_capacity(residuals.len());
+        for r in &residuals {
+            let mut u = r.clone();
+            for w in &map {
+                let along = dot(w, r);
+                u.iter_mut().zip(w).for_each(|(u, w)| *u -= along * w);
+            }
+            let scale = (weight / (ridge + weight * dot(&u, r))).sqrt();
+            u.iter_mut().for_each(|u| *u *= scale);
+            map.push(u);
+        }
+        let map: Vec<Vec<f32>> = map
+            .into_iter()
+            .map(|w| w.into_iter().map(|v| v as f32).collect())
+            .collect();
+        let centroids = centroids
+            .into_iter()
+            .map(|(class, at)| {
+                let mapped = apply(&map, &at);
+                (class.to_string(), Centroid { at, mapped })
+            })
+            .collect();
+        Self {
+            centroids,
+            ridge,
+            map,
+        }
+    }
+
+    /// The class with the nearest centroid, and the Mahalanobis distance to it.
+    fn nearest(&self, x: &[f32]) -> (f64, &str) {
+        let mapped = apply(&self.map, x);
+        self.centroids
+            .iter()
+            .map(|(class, c)| {
+                let square = (gap(x, &c.at) - gap(&mapped, &c.mapped)) / self.ridge;
+                // Rounding can put a distance of zero just below it. NaN is infinitely far.
+                let distance = if square.is_nan() {
+                    f64::INFINITY
+                } else {
+                    square.max(0.0).sqrt()
+                };
+                (distance, class.as_str())
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap_or((f64::INFINITY, "unknown"))
+    }
+
+    /// Whether every vector has the length that the others ask for, as in a file written whole.
+    fn is_whole(&self) -> bool {
+        let dim = self.map.first().map_or(0, Vec::len);
+        dim > 0
+            && self.ridge > 0.0
+            && !self.centroids.is_empty()
+            && self.map.iter().all(|w| w.len() == dim)
+            && self
+                .centroids
+                .values()
+                .all(|c| c.at.len() == dim && c.mapped.len() == self.map.len())
+    }
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+/// `map x`.
+fn apply(map: &[Vec<f32>], x: &[f32]) -> Vec<f32> {
+    map.iter()
+        .map(|w| {
+            let sum: f64 = w
+                .iter()
+                .zip(x)
+                .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                .sum();
+            sum as f32
+        })
+        .collect()
+}
+
+/// Squared Euclidean distance.
+fn gap(a: &[f32], b: &[f32]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2))
+        .sum()
+}
+
+fn scale_to_one(x: &mut [f32]) {
+    let norm = x
+        .iter()
+        .map(|v| f64::from(*v).powi(2))
+        .sum::<f64>()
+        .sqrt()
+        .max(1e-12);
+    x.iter_mut()
+        .for_each(|v| *v = (f64::from(*v) / norm) as f32);
+}
+
+/// What `lemmata ood fit` learned from in-distribution items.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OodProfile {
-    /// Energy definition used to fit this profile (see [`ENERGY_KIND`]).
-    #[serde(default)]
-    pub energy_kind: String,
+    /// File format ([`PROFILE_KIND`]).
+    pub kind: String,
     pub name: String,
-    pub question_id: String,
-    pub target_classes: Vec<String>,
-    pub centroids: BTreeMap<String, Vec<f64>>,
-    pub class_variances: BTreeMap<String, f64>,
-    pub mean_energy: f64,
-    pub std_energy: f64,
-    pub energy_threshold: f64,
-    pub distance_threshold: f64,
-    /// The model whose logits gave the energies (its display id). Empty in profiles from before
-    /// lemmata recorded it.
-    #[serde(default)]
+    /// Display id of the model that gave the logits and embeddings, with `mock:` in front when
+    /// they were simulated.
     pub model: String,
-    /// That model's weight fingerprint: another model's energies are not comparable.
-    #[serde(default)]
+    /// That model's weight fingerprint: another model's signals are not comparable.
     pub fingerprint: String,
-    /// The question whose logits give the energy, so `lemmata ood score` needs no schema.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub question: Option<Question>,
+    pub question_id: String,
+    /// The question whose logits give the energy.
+    pub question: Question,
+    /// The share of new in-distribution items that may be flagged.
+    pub fpr: f64,
+    /// How many items the profile was fitted on.
+    pub items: usize,
+    /// An item with a higher score is out of distribution.
+    pub threshold: f64,
+    pub energy: Scale,
+    /// Of the distances that the items got from fits without them.
+    pub distance: Scale,
+    pub space: EmbeddingSpace,
 }
 
 impl OodProfile {
     /// Refuse a model other than the one this profile was fitted with.
     pub fn ensure_model(&self, spec: &ModelSpec) -> Result<()> {
-        if self.fingerprint.is_empty() {
-            eprintln!(
-                "⚠️  OOD profile '{}' does not record its model, so lemmata cannot check that it was fitted with {}.",
-                self.name,
-                spec.display_model_id()
-            );
-        } else if !spec.is_recorded_as(&self.fingerprint)? {
+        let now = model_id(spec);
+        let simulated = |id: &str| id.starts_with("mock:");
+        if simulated(&self.model) != simulated(&now) || !spec.is_recorded_as(&self.fingerprint)? {
             bail!(
-                "OOD profile '{}' was fitted with {}, not {}: another model's energies are not comparable. Fit a profile for it with `lemmata ood fit`.",
+                "OOD profile '{}' was fitted with {}, not {now}: another model's energies and embeddings are not comparable. Fit a profile for it with `lemmata ood fit`.",
                 self.name,
-                self.model,
-                spec.display_model_id()
+                self.model
             );
         }
         Ok(())
     }
 }
 
-/// Evaluation report for a single input tested for OOD anomalies.
+/// The larger of two z-scores. NaN counts as infinitely far.
+fn larger(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::INFINITY
+    } else {
+        a.max(b)
+    }
+}
+
+/// `spec`'s display id, with `mock:` in front when this run simulates it.
+fn model_id(spec: &ModelSpec) -> String {
+    let id = spec.display_model_id();
+    if native::uses_native(spec.family, &spec.base_weights_dir()) {
+        id
+    } else {
+        format!("mock:{id}")
+    }
+}
+
+/// How one item compares with a profile.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OodEvaluation {
     pub item_id: String,
     pub is_ood: bool,
     pub free_energy: f64,
     pub energy_z_score: f64,
+    /// Distance of the item's embedding to the centroid of `closest_class`.
     pub mahalanobis_distance: f64,
+    #[serde(default)]
+    pub distance_z_score: f64,
+    /// The larger z-score on a scale from 0 to 1. The threshold is at 0.5.
     pub anomaly_score: f64,
     pub closest_class: String,
+    /// `escalate` past the threshold, `quarantine` about one standard deviation past it.
     pub action: GuardAction,
 }
 
-/// OOD detector combining energy on raw logits with a distance to class centroids of hashed
-/// word features (not model embeddings).
+/// Compares items with an [`OodProfile`].
 pub struct OodDetector {
     profile: OodProfile,
 }
 
 impl OodDetector {
     pub fn new(profile: OodProfile) -> Result<Self> {
-        if profile.energy_kind != ENERGY_KIND {
+        if profile.kind != PROFILE_KIND || !profile.space.is_whole() {
             bail!(
-                "OOD profile '{}' was fitted by an older lemmata that computed energy from probabilities. Refit it with `OodDetector::fit` or `lemmata calibrate --adaptive`.",
+                "OOD profile '{}' is damaged, or another version of lemmata wrote it. Fit it again with `lemmata ood fit`.",
                 profile.name
             );
         }
         Ok(Self { profile })
     }
 
+    /// Read the profile in `path`, which must be of the model `spec`.
+    pub fn load(path: &Path, spec: &ModelSpec) -> Result<Self> {
+        let shown = path.display();
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("Failed to read {shown}"))?;
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .with_context(|| format!("{shown} is not an OOD profile"))?;
+        if value.get("kind").is_none() && value.get("centroids").is_some() {
+            bail!(
+                "{shown} is from an older lemmata, which measured the distance on hashed words and flagged more items than --fpr asked for. Fit it again with `lemmata ood fit`."
+            );
+        }
+        let profile: OodProfile = serde_json::from_value(value).with_context(|| {
+            format!("{shown} is not an OOD profile. Write one with `lemmata ood fit`")
+        })?;
+        profile.ensure_model(spec)?;
+        Self::new(profile)
+    }
+
     pub fn profile(&self) -> &OodProfile {
         &self.profile
     }
 
-    /// Fit an OOD profile on a golden in-distribution baseline dataset.
-    ///
-    /// The energy threshold and the distance threshold each flag `fpr_rate` of the
-    /// in-distribution items (0.05 keeps 95% TPR).
+    /// Fit a profile on in-distribution `items`, labelled for `target_qid` or not. It flags about
+    /// `fpr` of new items like them.
     pub fn fit(
         name: impl Into<String>,
         items: &[DataItem],
         classifier: &LayaClassifier,
         questions: &BTreeMap<String, Question>,
         target_qid: &str,
-        fpr_rate: f64,
+        fpr: f64,
     ) -> Result<OodProfile> {
-        let q = questions.get(target_qid).ok_or_else(|| {
-            anyhow::anyhow!("Question '{}' not found in questions schema", target_qid)
-        })?;
-
-        let options = q.render_options();
-        if options.is_empty() {
-            bail!("Question '{}' has no candidate options", target_qid);
+        let q = questions
+            .get(target_qid)
+            .ok_or_else(|| anyhow::anyhow!("Question '{target_qid}' is not in the schema"))?;
+        let labels = probe_labels(q);
+        if labels.is_empty() {
+            bail!("Question '{target_qid}' has no options, so it has no logits to read");
         }
-
-        let mut class_features: BTreeMap<String, Vec<Vec<f64>>> = BTreeMap::new();
-        let mut all_features = Vec::with_capacity(items.len());
-        let mut energy_scores = Vec::with_capacity(items.len());
-        let batch_results = classifier.classify_batch(items, questions)?;
-
-        for (item, (_, res)) in items.iter().zip(batch_results.iter()) {
-            let text = item.state_text();
-
-            let feat = vectorize_text(&text);
-            let ans = res
-                .answers
-                .get(target_qid)
-                .ok_or_else(|| anyhow::anyhow!("No answer for '{}'", target_qid))?;
-
-            let assigned_class = resolve_ground_truth_for_question(
-                item.ground_truth.as_ref(),
-                target_qid,
-                q,
-                questions.len(),
-            )
-            .and_then(|v| match v {
-                serde_json::Value::String(s) => Some(s.clone()),
-                serde_json::Value::Bool(b) => Some(b.to_string()),
-                serde_json::Value::Number(n) => Some(n.to_string()),
-                _ => None,
-            })
-            .or_else(|| ans.choice.clone())
-            .unwrap_or_else(|| "unknown".into());
-
-            energy_scores.push(compute_free_energy(answer_logits(ans, target_qid)?));
-
-            all_features.push(feat.clone());
-            class_features.entry(assigned_class).or_default().push(feat);
-        }
-
-        if energy_scores.is_empty() {
-            bail!("Cannot fit OOD profile on empty dataset");
-        }
-
-        let n = energy_scores.len() as f64;
-        let mean_energy = energy_scores.iter().sum::<f64>() / n;
-        let var_energy = energy_scores
-            .iter()
-            .map(|e| (e - mean_energy).powi(2))
-            .sum::<f64>()
-            / n;
-        let std_energy = var_energy.sqrt().max(1e-4);
-
-        let mut centroids = BTreeMap::new();
-        let mut class_variances = BTreeMap::new();
-        let mut target_classes = Vec::new();
-
-        for (cls, feats) in class_features {
-            target_classes.push(cls.clone());
-            let count = feats.len() as f64;
-            let dim = feats[0].len();
-            let mut mean_vec = vec![0.0f64; dim];
-
-            for feat in &feats {
-                for (i, &val) in feat.iter().enumerate() {
-                    mean_vec[i] += val / count;
-                }
-            }
-
-            let norm = mean_vec.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-6);
-            for val in &mut mean_vec {
-                *val /= norm;
-            }
-
-            let avg_dist = feats
-                .iter()
-                .map(|feat| euclidean_distance(feat, &mean_vec))
-                .sum::<f64>()
-                / count;
-
-            centroids.insert(cls.clone(), mean_vec);
-            class_variances.insert(cls, avg_dist.max(1e-3));
-        }
-
-        // Empirical (1 - fpr_rate) quantiles of the in-distribution energies and distances.
-        let quantile = |mut values: Vec<f64>| {
-            values.sort_by(f64::total_cmp);
-            let rank = ((1.0 - fpr_rate.clamp(0.0, 1.0)) * n).ceil() as usize;
-            values[rank.clamp(1, values.len()) - 1]
-        };
-        let energy_threshold = quantile(energy_scores);
-        let distances = all_features
-            .iter()
-            .map(|f| nearest_class(&centroids, &class_variances, f).0)
-            .collect();
-        let distance_threshold = quantile(distances);
-
         let spec = classifier.config().model_spec();
+        if spec.family == Checkpoint::AutoRoute {
+            bail!(
+                "An OOD profile reads one model's logits and embeddings. Choose a checkpoint other than route."
+            );
+        }
+        let rank = threshold_rank(items.len(), fpr)?;
+
+        // One pass for the logits and one for the embedding. Laya, NLI, and masked-LM models score
+        // the text together with the question, so their scoring pass has no embedding of the text.
+        let only = BTreeMap::from([(target_qid.to_string(), q.clone())]);
+        let answers = classifier.classify_batch(items, &only)?;
+        let embeddings = embed(items, classifier)?;
+
+        // In a fixed random order: with rows that repeat a pattern, such as one topic in every 20th
+        // row, a fold would hold one topic only.
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        DeterministicRng::new(42).shuffle(&mut order);
+        let mut energies = Vec::with_capacity(items.len());
+        let mut rows: Vec<(&str, &[f32])> = Vec::with_capacity(items.len());
+        for i in order {
+            let logits = question_logits(&answers[i].1, target_qid)?;
+            energies.push(compute_free_energy(logits));
+            let truth = items[i].ground_truth.as_ref();
+            let label = resolve_ground_truth_for_question(truth, target_qid, q, questions.len())
+                .and_then(|value| label_index(value, q.qtype, &labels));
+            // An item without a label that names an option joins the class that the model picks.
+            let picked = || (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b]));
+            let class = label.or_else(picked).and_then(|i| labels.get(i));
+            rows.push((class.map_or("unknown", String::as_str), &embeddings[i]));
+        }
+
+        let distances = held_out_distances(&rows);
+        let (energy, distance) = (Scale::of(&energies), Scale::of(&distances));
+        let mut scores: Vec<f64> = energies
+            .iter()
+            .zip(&distances)
+            .map(|(&e, &d)| larger(energy.z(e), distance.z(d)))
+            .collect();
+        scores.sort_by(|a, b| b.total_cmp(a));
+        let threshold = scores[rank - 1];
+        let model = model_id(&spec);
+        if !threshold.is_finite() {
+            bail!("{model} gave logits or embeddings that are not finite numbers for these items");
+        }
         Ok(OodProfile {
-            model: spec.display_model_id(),
-            fingerprint: spec.portable_fingerprint()?,
-            question: Some(q.clone()),
-            energy_kind: ENERGY_KIND.to_string(),
+            kind: PROFILE_KIND.to_string(),
             name: name.into(),
+            model,
+            fingerprint: spec.portable_fingerprint()?,
             question_id: target_qid.to_string(),
-            target_classes,
-            centroids,
-            class_variances,
-            mean_energy,
-            std_energy,
-            energy_threshold,
-            distance_threshold,
+            question: q.clone(),
+            fpr,
+            items: items.len(),
+            threshold,
+            energy,
+            distance,
+            space: EmbeddingSpace::fit(&rows),
         })
     }
 
-    /// Evaluate an input item against the OOD profile using a pre-computed DecisionResult.
-    pub fn evaluate_with_decision(
-        &self,
-        item_id: &str,
-        text: &str,
-        res: &DecisionResult,
-    ) -> Result<OodEvaluation> {
-        let ans = res.answers.get(&self.profile.question_id).ok_or_else(|| {
-            anyhow::anyhow!("No answer for question '{}'", self.profile.question_id)
-        })?;
-
-        let feat = vectorize_text(text);
-        let energy = compute_free_energy(answer_logits(ans, &self.profile.question_id)?);
-        let energy_z = (energy - self.profile.mean_energy) / self.profile.std_energy;
-        let (min_dist, closest_class) = nearest_class(
-            &self.profile.centroids,
-            &self.profile.class_variances,
-            &feat,
-        );
-
-        let energy_factor = 1.0 / (1.0 + (-energy_z + 1.5).exp());
-        let dist_factor = 1.0 / (1.0 + (-(min_dist - self.profile.distance_threshold) * 2.0).exp());
-        let anomaly_score = (0.5 * energy_factor + 0.5 * dist_factor).clamp(0.0, 1.0);
-
-        let is_ood = anomaly_score.is_nan()
-            || anomaly_score >= 0.55
-            || energy >= self.profile.energy_threshold
-            // Strictly past it: the threshold is an in-distribution item's own distance.
-            || min_dist > self.profile.distance_threshold;
-
-        let action = if anomaly_score.is_nan()
-            || min_dist.is_nan()
-            || anomaly_score >= 0.75
-            || min_dist >= self.profile.distance_threshold * 1.5
-        {
-            GuardAction::Quarantine
-        } else if is_ood {
-            GuardAction::Escalate
-        } else {
-            GuardAction::Allow
-        };
-
-        Ok(OodEvaluation {
-            item_id: item_id.to_string(),
-            is_ood,
-            free_energy: (energy * 10000.0).round() / 10000.0,
-            energy_z_score: (energy_z * 10000.0).round() / 10000.0,
-            mahalanobis_distance: (min_dist * 10000.0).round() / 10000.0,
-            anomaly_score: (anomaly_score * 10000.0).round() / 10000.0,
-            closest_class: closest_class.to_string(),
-            action,
-        })
+    /// Whether the answers to `questions` hold the logits that the profile's energy is read from:
+    /// its question is among them, word for word.
+    pub fn reads(&self, questions: &BTreeMap<String, Question>) -> bool {
+        let json = |q: &Question| serde_json::to_string(q).ok();
+        questions
+            .get(&self.profile.question_id)
+            .is_some_and(|q| json(q) == json(&self.profile.question))
     }
 
-    /// Evaluate an input item against the OOD profile.
-    pub fn evaluate(
+    /// Compare items with the profile, given `classifier`'s own answers to questions that
+    /// [`Self::reads`] accepts. This adds one encoder pass per item, for its embedding.
+    pub fn evaluate_answered(
         &self,
-        item_id: &str,
-        text: &str,
+        items: &[DataItem],
+        answers: &[(String, DecisionResult)],
         classifier: &LayaClassifier,
-        questions: &BTreeMap<String, Question>,
-    ) -> Result<OodEvaluation> {
-        let state = serde_json::Value::String(text.to_string());
-        let res = classifier.classify(&state, questions)?;
-        self.evaluate_with_decision(item_id, text, &res)
+    ) -> Result<Vec<OodEvaluation>> {
+        items
+            .iter()
+            .zip(answers)
+            .zip(embed(items, classifier)?)
+            .map(|((item, (_, res)), x)| self.judge(&item.id, &x, res))
+            .collect()
     }
 
-    /// Evaluate a batch of items.
+    /// Compare items with the profile.
     pub fn evaluate_batch(
         &self,
         items: &[DataItem],
         classifier: &LayaClassifier,
-        questions: &BTreeMap<String, Question>,
     ) -> Result<Vec<OodEvaluation>> {
-        let batch_results = classifier.classify_batch(items, questions)?;
-        let mut results = Vec::with_capacity(items.len());
-        for (item, (_, res)) in items.iter().zip(batch_results.iter()) {
-            let text = item.state_text();
-            results.push(self.evaluate_with_decision(&item.id, &text, res)?);
-        }
-        Ok(results)
+        let p = &self.profile;
+        let only = BTreeMap::from([(p.question_id.clone(), p.question.clone())]);
+        let answers = classifier.classify_batch(items, &only)?;
+        self.evaluate_answered(items, &answers, classifier)
     }
+
+    fn judge(&self, id: &str, embedding: &[f32], res: &DecisionResult) -> Result<OodEvaluation> {
+        let p = &self.profile;
+        let dim = p.space.map[0].len();
+        if embedding.len() != dim {
+            bail!(
+                "OOD profile '{}' holds embeddings of length {dim}, and this model's have length {}. Fit it again with `lemmata ood fit`.",
+                p.name,
+                embedding.len()
+            );
+        }
+        let energy = compute_free_energy(question_logits(res, &p.question_id)?);
+        let (distance, class) = p.space.nearest(embedding);
+        let score = larger(p.energy.z(energy), p.distance.z(distance));
+        let anomaly = 1.0 / (1.0 + (p.threshold - score).exp());
+        let is_ood = score > p.threshold;
+        let round = |v: f64| (v * 10000.0).round() / 10000.0;
+        Ok(OodEvaluation {
+            item_id: id.to_string(),
+            is_ood,
+            free_energy: round(energy),
+            energy_z_score: round(p.energy.z(energy)),
+            mahalanobis_distance: round(distance),
+            distance_z_score: round(p.distance.z(distance)),
+            anomaly_score: round(anomaly),
+            closest_class: class.to_string(),
+            action: match is_ood {
+                true if anomaly >= 0.75 => GuardAction::Quarantine,
+                true => GuardAction::Escalate,
+                false => GuardAction::Allow,
+            },
+        })
+    }
+}
+
+/// Which of the items' held-out scores, from the highest, is the threshold for `fpr`. As in split
+/// conformal prediction, a new item from the same distribution is above the `k`-th highest of `n`
+/// scores with a probability of at most `k / (n + 1)`.
+fn threshold_rank(items: usize, fpr: f64) -> Result<usize> {
+    if !(fpr > 0.0 && fpr < 1.0) {
+        bail!("--fpr must be above 0 and below 1, not {fpr}");
+    }
+    // The margins absorb the rounding of products such as 20 * 0.05.
+    let needed = ((1.0 / fpr - 1.0 - 1e-9).ceil() as usize).max(2);
+    if items < needed {
+        let least = (1000.0 / (items + 1) as f64).ceil() / 1000.0;
+        let or = match items {
+            0 | 1 => String::new(),
+            _ => format!(", or pass --fpr {least} or more"),
+        };
+        bail!(
+            "--fpr {fpr} takes at least {needed} in-distribution items, and there are {items}. Add items{or}."
+        );
+    }
+    Ok((((items + 1) as f64 * fpr + 1e-6) as usize).clamp(1, items))
+}
+
+/// Each row's distance to the nearest class of a fit on the other folds. The rows that shape a
+/// centroid lie closer to it than new ones do, so distances from one fit would be too small.
+fn held_out_distances(rows: &[(&str, &[f32])]) -> Vec<f64> {
+    let folds = rows.len().min(FOLDS);
+    let spaces: Vec<EmbeddingSpace> = (0..folds)
+        .into_par_iter()
+        .map(|fold| {
+            let kept = rows.iter().enumerate().filter(|(i, _)| i % folds != fold);
+            EmbeddingSpace::fit(&kept.map(|(_, row)| *row).collect::<Vec<_>>())
+        })
+        .collect();
+    rows.par_iter()
+        .enumerate()
+        .map(|(i, (_, x))| spaces[i % folds].nearest(x).0)
+        .collect()
+}
+
+/// The option that a label names, or `None` when it names none: the shared label parser reads
+/// yes/no and score labels, and a choice matches in any case.
+fn label_index(value: &serde_json::Value, qtype: QuestionType, labels: &[String]) -> Option<usize> {
+    let named = match qtype {
+        QuestionType::Choice => value.as_str()?.trim().to_lowercase(),
+        QuestionType::Noul => parse_noul_ground_truth(value)?.to_string(),
+        QuestionType::Score => parse_score_ground_truth(value)?.to_string(),
+    };
+    labels.iter().position(|l| l.to_lowercase() == named)
+}
+
+/// Each item's embedding, scaled to length 1: the frozen encoder's, or a stand-in when the mock
+/// simulates the model.
+fn embed(items: &[DataItem], classifier: &LayaClassifier) -> Result<Vec<Vec<f32>>> {
+    let spec = classifier.config().model_spec();
+    let dir = spec.base_weights_dir();
+    let model = native::uses_native(spec.family, &dir)
+        .then(|| native::shared_with_adapter(spec.family, &dir, spec.adapter_dir.as_deref()))
+        .transpose()?;
+    native::map_items(items, |item| {
+        let text = item.state_text();
+        let mut x = match &model {
+            Some(model) => model.embed(&text, classifier.config().chunk_strategy)?,
+            None => mock_embedding(&text),
+        };
+        scale_to_one(&mut x);
+        Ok(x)
+    })
+    .into_iter()
+    .collect()
+}
+
+/// The mock backend's embedding, so that the commands run without weights: every word adds 1 or -1
+/// at one of 64 places, both picked by its hash.
+fn mock_embedding(text: &str) -> Vec<f32> {
+    let mut x = vec![0.0; 64];
+    for word in text.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
+        if !word.is_empty() {
+            let hash = fnv1a64(word.as_bytes());
+            x[(hash % 64) as usize] += if hash >> 63 == 0 { 1.0 } else { -1.0 };
+        }
+    }
+    x
 }
 
 /// Energy score of Liu et al. 2020, `E(x) = -logsumexp(z)` over raw logits with T = 1.
@@ -320,26 +583,12 @@ pub fn compute_free_energy(logits: &[f64]) -> f64 {
     -(max + logits.iter().map(|z| (z - max).exp()).sum::<f64>().ln())
 }
 
-fn answer_logits<'a>(ans: &'a crate::model::DecisionAnswer, qid: &str) -> Result<&'a [f64]> {
-    ans.logits.as_deref().ok_or_else(|| {
-        anyhow::anyhow!("The answer for '{qid}' has no raw logits, which energy scoring needs")
-    })
-}
-
-/// The class whose centroid is nearest `feat`, in units of that class's spread.
-fn nearest_class<'a>(
-    centroids: &'a BTreeMap<String, Vec<f64>>,
-    variances: &BTreeMap<String, f64>,
-    feat: &[f64],
-) -> (f64, &'a str) {
-    centroids
-        .iter()
-        .map(|(cls, c)| {
-            let variance = variances.get(cls).copied().unwrap_or(1.0);
-            (euclidean_distance(feat, c) / variance, cls.as_str())
-        })
-        .fold((f64::INFINITY, "unknown"), |best, d| {
-            if d.0 < best.0 { d } else { best }
+fn question_logits<'a>(res: &'a DecisionResult, qid: &str) -> Result<&'a [f64]> {
+    res.answers
+        .get(qid)
+        .and_then(|a| a.logits.as_deref())
+        .ok_or_else(|| {
+            anyhow::anyhow!("The answer for '{qid}' has no raw logits, which energy scoring needs")
         })
 }
 
@@ -354,120 +603,7 @@ pub fn euclidean_distance(a: &[f64], b: &[f64]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Checkpoint;
-
-    #[test]
-    fn test_ood_profile_fit_and_separation() {
-        let mut questions = BTreeMap::new();
-        questions.insert(
-            "dept".into(),
-            Question::new_choice("Department", vec!["billing".into(), "technical".into()]),
-        );
-
-        let id_items = vec![
-            DataItem::new(
-                "b1",
-                serde_json::json!({ "text": "Invoice refund billing payment charge" }),
-                "id",
-            ),
-            DataItem::new(
-                "b2",
-                serde_json::json!({ "text": "Payment credit card billing refund" }),
-                "id",
-            ),
-            DataItem::new(
-                "t1",
-                serde_json::json!({ "text": "Server crash bug exception stack trace" }),
-                "id",
-            ),
-            DataItem::new(
-                "t2",
-                serde_json::json!({ "text": "System error crash stack technical outage" }),
-                "id",
-            ),
-        ];
-
-        let classifier = LayaClassifier::with_checkpoint(Checkpoint::English);
-        let profile = OodDetector::fit(
-            "support_profile",
-            &id_items,
-            &classifier,
-            &questions,
-            "dept",
-            0.05,
-        )
-        .unwrap();
-
-        assert_eq!(profile.target_classes.len(), 2);
-        assert!(
-            profile.centroids.contains_key("billing")
-                || profile.centroids.contains_key("technical")
-        );
-
-        let detector = OodDetector::new(profile).unwrap();
-
-        // In-distribution test
-        let id_eval = detector
-            .evaluate(
-                "id_test",
-                "Invoice refund payment billing charge",
-                &classifier,
-                &questions,
-            )
-            .unwrap();
-        assert!(!id_eval.is_ood || id_eval.anomaly_score < 0.70);
-
-        // Completely out-of-distribution test (gibberish / alien text)
-        let ood_eval = detector
-            .evaluate(
-                "ood_test",
-                "zxqw kljpoiu 9823412 @#$%%^&*!@# kjashdkh",
-                &classifier,
-                &questions,
-            )
-            .unwrap();
-        assert!(ood_eval.mahalanobis_distance > 0.5);
-    }
-
-    #[test]
-    fn the_distance_threshold_is_fitted_like_the_energy_threshold() {
-        // Real tickets spread out within a class, so no text lies 1.65 class spreads away.
-        let questions =
-            crate::load_questions_from_file("schema/system1_benchmark_questions.json".as_ref())
-                .unwrap();
-        let read = |path: &str| {
-            crate::resolve_data_source("data".as_ref(), Some(path.as_ref()), false, None)
-                .unwrap()
-                .read_items()
-                .unwrap()
-        };
-        let items = read("data/system1_golden_benchmark.jsonl");
-        let classifier = LayaClassifier::with_checkpoint(Checkpoint::English);
-        let profile =
-            OodDetector::fit("p", &items, &classifier, &questions, "department", 0.05).unwrap();
-        let threshold = profile.distance_threshold;
-        let detector = OodDetector::new(profile).unwrap();
-        let distance = |text: &str| {
-            detector
-                .evaluate("x", text, &classifier, &questions)
-                .unwrap()
-                .mahalanobis_distance
-        };
-        // Held-out tickets from the same domain stay within it; text sharing no words lies past it.
-        for ticket in read("data/customer_support.jsonl") {
-            assert!(distance(&ticket.state_text()) <= threshold, "{}", ticket.id);
-        }
-        for text in [
-            "Preheat the oven to 220C, then knead the dough with olive oil, rosemary and sea salt.",
-            "1729 3141 2718 1618 6022 9109 6626 2998 1380 8314 5772 4669",
-        ] {
-            assert!(
-                distance(text) > threshold,
-                "{text}: {} vs {threshold}",
-                distance(text)
-            );
-        }
-    }
+    use serde_json::json;
 
     #[test]
     fn energy_uses_logits_not_probabilities() {
@@ -480,47 +616,84 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_records_its_model_and_refuses_another() {
-        let questions = BTreeMap::from([(
-            "dept".to_string(),
-            Question::new_choice("Department", vec!["billing".into(), "technical".into()]),
-        )]);
-        let items: Vec<DataItem> = (0..4)
-            .map(|i| {
-                DataItem::new(
-                    format!("i{i}"),
-                    serde_json::json!(format!("refund {i}")),
-                    "t",
-                )
-            })
+    fn the_distance_inverts_the_shrunk_covariance() {
+        // They spread mostly along one direction.
+        let rows = [
+            [0.9, 0.1, 0.3, 0.2],
+            [0.1, 0.9, 0.3, 0.1],
+            [0.7, 0.3, 0.3, 0.2],
+            [0.3, 0.7, 0.2, 0.2],
+            [0.8, 0.2, 0.4, 0.1],
+            [0.2, 0.8, 0.3, 0.3],
+            [0.6, 0.4, 0.3, 0.1],
+            [0.4, 0.6, 0.4, 0.2],
+        ]
+        .map(|x: [f32; 4]| ("a", x));
+        let rows: Vec<(&str, &[f32])> = rows.iter().map(|(c, x)| (*c, &x[..])).collect();
+        let space = EmbeddingSpace::fit(&rows);
+        let center = &space.centroids["a"].at;
+        let off = |x: &[f32]| -> Vec<f64> {
+            x.iter()
+                .zip(center)
+                .map(|(x, c)| f64::from(x - c))
+                .collect()
+        };
+        let residuals: Vec<Vec<f64>> = rows.iter().map(|(_, x)| off(x)).collect();
+        let mu = residuals.iter().map(|r| dot(r, r)).sum::<f64>() / 32.0;
+        let shrinkage = space.ridge / mu;
+        // What scikit-learn's `ledoit_wolf_shrinkage` gives for these residuals.
+        assert!((shrinkage - 0.248_550_7).abs() < 1e-6, "{shrinkage}");
+
+        // With y = Σ⁻¹ (x - c) as `nearest` applies it, Σ y must give x - c back.
+        let x = [0.2, 0.9, 0.1, 0.6];
+        let v = off(&x);
+        let map: Vec<Vec<f64>> = space
+            .map
+            .iter()
+            .map(|w| w.iter().map(|w| f64::from(*w)).collect())
             .collect();
-        let classifier = LayaClassifier::with_checkpoint(Checkpoint::English);
-        let profile = OodDetector::fit("p", &items, &classifier, &questions, "dept", 0.05).unwrap();
-        assert_eq!(profile.model, Checkpoint::English.repo_id());
-        // A SHA-256, after the version prefix if it has one.
-        let sha256 = profile.fingerprint.rsplit(':').next().unwrap();
-        assert_eq!(sha256.len(), 64);
-        assert_eq!(
-            profile.question.as_ref().map(|q| q.render_options()),
-            Some(questions["dept"].render_options())
-        );
-        let english = crate::model::ModelSpec::from_checkpoint(Checkpoint::English);
-        let multilingual = crate::model::ModelSpec::from_checkpoint(Checkpoint::Multilingual);
-        assert!(profile.ensure_model(&english).is_ok());
-        let err = profile.ensure_model(&multilingual).unwrap_err().to_string();
-        assert!(err.contains(Checkpoint::English.repo_id()), "{err}");
+        let mut y = v.clone();
+        for w in &map {
+            let along = dot(w, &v);
+            y.iter_mut().zip(w).for_each(|(y, w)| *y -= along * w);
+        }
+        y.iter_mut().for_each(|y| *y /= space.ridge);
+        for (i, expected) in v.iter().enumerate() {
+            let sample: f64 = residuals.iter().map(|r| r[i] * dot(r, &y)).sum::<f64>() / 8.0;
+            let back = space.ridge * y[i] + (1.0 - shrinkage) * sample;
+            assert!((back - expected).abs() < 1e-5, "{back} is not {expected}");
+        }
+        let (distance, class) = space.nearest(&x);
+        assert_eq!(class, "a");
+        assert!((distance - dot(&v, &y).sqrt()).abs() < 1e-4 * distance);
+    }
+    #[test]
+    fn the_rank_and_the_items_that_a_rate_takes() {
+        for (items, fpr, rank) in [
+            (19, 0.05, 1),
+            (20, 0.10, 2),
+            (99, 0.01, 1),
+            (316, 0.05, 15),
+            (2, 0.9999, 2),
+        ] {
+            assert_eq!(threshold_rank(items, fpr).unwrap(), rank, "{items} {fpr}");
+        }
+        for (items, fpr) in [(18, 0.05), (98, 0.01), (1, 0.6), (50, 0.0), (50, 1.0)] {
+            assert!(threshold_rank(items, fpr).is_err(), "{items} {fpr}");
+        }
     }
 
     #[test]
-    fn stale_profiles_are_rejected() {
-        let profile: OodProfile = serde_json::from_value(serde_json::json!({
-            "name": "old", "question_id": "dept", "target_classes": [], "centroids": {},
-            "class_variances": {}, "mean_energy": 0.0, "std_energy": 1.0,
-            "energy_threshold": 0.1, "distance_threshold": 1.65
-        }))
-        .unwrap();
-        // It loads (a profile from before lemmata recorded the model), then fails the energy check.
-        assert!(profile.fingerprint.is_empty() && profile.question.is_none());
-        assert!(OodDetector::new(profile).is_err());
+    fn a_label_in_any_spelling_names_its_option() {
+        let dept = ["Billing".to_string(), "sales".to_string()];
+        let level = ["0".to_string(), "1".to_string(), "2".to_string()];
+        for (value, qtype, options, index) in [
+            (json!(" billing "), QuestionType::Choice, &dept[..], Some(0)),
+            (json!("legal"), QuestionType::Choice, &dept[..], None),
+            (json!(2.0), QuestionType::Score, &level[..], Some(2)),
+            (json!("1"), QuestionType::Score, &level[..], Some(1)),
+        ] {
+            assert_eq!(label_index(&value, qtype, options), index, "{value}");
+        }
     }
 }

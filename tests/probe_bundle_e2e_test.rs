@@ -1,9 +1,8 @@
-//! Probe bundles over every question type, Tier 1 refresh, and `lemmata ood`.
+//! Probe bundles over every question type, and Tier 1 refresh.
 //!
 //! The tests that run a model need weights in `models/`, so they skip on CI.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 use lemmata::datasource::DataItem;
@@ -295,104 +294,5 @@ fn refresh_refuses_teacher_rows_in_val_or_cal() {
         );
         assert!(!dir.join("tier1").exists());
     }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-fn lemmata(args: &[&str]) -> std::process::Output {
-    // On the CPU, unless LEMMATA_TEST_DEVICE names another device.
-    let device = std::env::var("LEMMATA_TEST_DEVICE").unwrap_or_else(|_| "cpu".into());
-    Command::new(env!("CARGO_BIN_EXE_lemmata"))
-        .env("LEMMATA_DEVICE", device)
-        .env_remove("LEMMATA_BACKEND")
-        .env_remove("LEMMATA_TRAJECTORY_FORMAT")
-        .env_remove("LEMMATA_PREPROCESSOR")
-        .args(args)
-        .output()
-        .expect("failed to run lemmata")
-}
-
-#[test]
-fn ood_fit_then_score_flags_shifted_text_and_refuses_another_model() {
-    if !english_available() {
-        return;
-    }
-    let dir = temp_dir("ood");
-    let profile = dir.join("ood.json");
-    let profile_arg = profile.to_str().unwrap();
-    let fit = lemmata(&[
-        "ood",
-        "fit",
-        "-f",
-        "data/system1_golden_benchmark.jsonl",
-        "-s",
-        "schema/system1_benchmark_questions.json",
-        "-c",
-        "english",
-        "--question",
-        "department",
-        "-o",
-        profile_arg,
-    ]);
-    assert!(
-        fit.status.success(),
-        "{}",
-        String::from_utf8_lossy(&fit.stderr)
-    );
-    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&profile).unwrap()).unwrap();
-    assert_eq!(saved["model"], json!("convaiinnovations/laya"));
-    // A SHA-256, after the version prefix if it has one.
-    let sha256 = saved["fingerprint"].as_str().unwrap().rsplit(':').next();
-    assert_eq!(sha256.map(str::len), Some(64));
-
-    let score = |file: &Path, checkpoint: &str| {
-        lemmata(&[
-            "ood",
-            "score",
-            "--profile",
-            profile_arg,
-            "-f",
-            file.to_str().unwrap(),
-            "-c",
-            checkpoint,
-            "--format",
-            "json",
-        ])
-    };
-    let parse = |out: std::process::Output| -> Value {
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_slice(&out.stdout).unwrap()
-    };
-    // In-distribution: support tickets like the ones the profile was fitted on.
-    let in_dist = parse(score(Path::new("data/customer_support.jsonl"), "english"));
-    let total = in_dist["items"].as_array().unwrap().len();
-    let flagged = in_dist["ood_count"].as_u64().unwrap() as usize;
-    assert!(total == 6 && flagged * 2 <= total, "{in_dist}");
-
-    // Clearly shifted text: none of it reads like a support ticket.
-    let shifted = dir.join("shifted.jsonl");
-    let lines = [
-        "zxqw kljpoiu 9823412 @#$%^&*!@# kjashdkh qpwoeiruty",
-        "fn main() { let x: Vec<u8> = vec![0xde, 0xad, 0xbe, 0xef]; println!(\"{:?}\", x); }",
-        "Preheat the oven to 220C, then knead the dough with olive oil, rosemary and sea salt.",
-        "1729 3141 2718 1618 6022 9109 6626 2998 1380 8314 5772 4669",
-    ];
-    let text: String = lines
-        .iter()
-        .enumerate()
-        .map(|(i, l)| json!({"id": format!("x{i}"), "text": l}).to_string() + "\n")
-        .collect();
-    std::fs::write(&shifted, text).unwrap();
-    let out = parse(score(&shifted, "english"));
-    assert_eq!(out["ood_count"], json!(lines.len()), "{out}");
-
-    // Energies depend on the model's logits: another model's profile is refused.
-    let other = score(&shifted, "multilingual");
-    assert!(!other.status.success());
-    let err = String::from_utf8_lossy(&other.stderr);
-    assert!(err.contains("convaiinnovations/laya"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }

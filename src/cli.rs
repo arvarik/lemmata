@@ -1654,15 +1654,17 @@ pub struct OodFitArgs {
     #[arg(short, long)]
     pub schema: PathBuf,
 
-    /// Question whose logits give the energy (default: the schema's only question)
+    /// Question whose logits give the energy and whose labels name the classes (default: the
+    /// schema's only question)
     #[arg(short, long)]
     pub question: Option<String>,
 
-    /// Share of the in-distribution items that each threshold (energy, word-feature distance) flags
+    /// Share of new in-distribution items that may be flagged. A rate takes at least 1/rate - 1
+    /// items: 19 for 0.05, 99 for 0.01
     #[arg(long, default_value_t = 0.05)]
     pub fpr: f64,
 
-    /// Checkpoint whose logits the profile reads
+    /// Checkpoint whose logits and embeddings the profile reads
     #[arg(
         short,
         long,

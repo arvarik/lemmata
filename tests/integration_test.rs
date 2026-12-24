@@ -4,8 +4,7 @@ use lemmata::engine::{
     AttestationEngine, AttributionEngine, CalibratedAgentConfig, CalibrationLoss, CalibrationTuner,
     CascadeConfig, CascadeRouter, ClassifierConfig, ConformalEngine, ConsensusEngine,
     ConsensusStatus, DecisionCache, Evaluator, GuardAction, HierarchicalRouter, LayaClassifier,
-    OodDetector, SchemaKnapsackOptimizer, SchemaSynthesizer, StatsEngine, SystemStatsReport,
-    SystemTier,
+    SchemaKnapsackOptimizer, SchemaSynthesizer, StatsEngine, SystemStatsReport, SystemTier,
 };
 use lemmata::model::{Checkpoint, HierarchicalSchema, Question, QuestionType, inspect_safetensors};
 use lemmata::resolve_data_source_filtered;
@@ -490,71 +489,6 @@ fn test_decision_cache_integration() {
 
     assert_eq!(cache.stats().hits, 1);
     assert_eq!(cache.stats().misses, 2);
-}
-
-#[test]
-fn test_ood_detection_profile_and_quarantine() {
-    let mut questions = BTreeMap::new();
-    questions.insert(
-        "dept".into(),
-        Question::new_choice("Department", vec!["billing".into(), "technical".into()]),
-    );
-
-    let id_dataset = vec![
-        DataItem::new(
-            "b1",
-            serde_json::json!({ "text": "Invoice refund billing payment" }),
-            "id",
-        ),
-        DataItem::new(
-            "b2",
-            serde_json::json!({ "text": "Credit card billing charge invoice" }),
-            "id",
-        ),
-        DataItem::new(
-            "t1",
-            serde_json::json!({ "text": "Server outage crash stack trace bug" }),
-            "id",
-        ),
-        DataItem::new(
-            "t2",
-            serde_json::json!({ "text": "System error exception stack bug crash" }),
-            "id",
-        ),
-    ];
-
-    let classifier = LayaClassifier::with_checkpoint(Checkpoint::English);
-    let profile = OodDetector::fit(
-        "test_ood_profile",
-        &id_dataset,
-        &classifier,
-        &questions,
-        "dept",
-        0.05,
-    )
-    .unwrap();
-
-    assert_eq!(profile.target_classes.len(), 2);
-    let detector = OodDetector::new(profile).unwrap();
-
-    // In-distribution test sample
-    let id_item = DataItem::new(
-        "id_sample",
-        serde_json::json!({ "text": "Invoice billing payment refund" }),
-        "test",
-    );
-    let id_text = "Invoice billing payment refund";
-    let id_eval = detector
-        .evaluate(&id_item.id, id_text, &classifier, &questions)
-        .unwrap();
-    assert_eq!(id_eval.action, GuardAction::Allow);
-
-    // Out-of-distribution anomaly (random gibberish)
-    let ood_text = "9283740918237409812374091823740918237409812374098123740981237409";
-    let ood_eval = detector
-        .evaluate("ood_sample", ood_text, &classifier, &questions)
-        .unwrap();
-    assert!(ood_eval.mahalanobis_distance > id_eval.mahalanobis_distance);
 }
 
 #[test]

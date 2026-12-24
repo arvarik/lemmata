@@ -225,15 +225,15 @@ fn select_ranks_dedups_and_excludes_held_out_rows() {
     assert_eq!(ids(&read_jsonl(&dir.join("runs/top1.jsonl"))), ["dup_a"]);
 }
 
-/// `lemmata ood fit` on two gold rows with `checkpoint`, into `dir/ood.json`.
+/// `lemmata ood fit` on 20 gold rows with `checkpoint`, into `dir/ood.json`.
 fn fit_ood(dir: &Path, checkpoint: &str) {
-    write_jsonl(
-        &dir.join("ood_gold.jsonl"),
-        &[
-            gold("a", TRAIN_TEXT, "billing"),
-            gold("b", VAL_TEXT, "technical"),
-        ],
-    );
+    let rows: Vec<Value> = (0..20)
+        .map(|i| {
+            let (text, dept) = [(TRAIN_TEXT, "billing"), (VAL_TEXT, "technical")][i % 2];
+            gold(&format!("g{i}"), &format!("{text}, case {i}"), dept)
+        })
+        .collect();
+    write_jsonl(&dir.join("ood_gold.jsonl"), &rows);
     ok(&lemmata(
         dir,
         &[
@@ -277,7 +277,7 @@ fn select_refuses_an_ood_profile_fitted_with_another_model() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{err}");
     assert!(
-        err.contains("was fitted with convaiinnovations/laya-typed-decisions"),
+        err.contains("was fitted with mock:convaiinnovations/laya-typed-decisions"),
         "{err}"
     );
     assert!(!dir.join("queue.jsonl").exists());
