@@ -674,20 +674,26 @@ fn download_models(args: &ModelsDownloadArgs, json: bool) -> Result<()> {
         let (revision, folder) = (&args.revision, &args.subfolder);
         let plan = download(&repo, revision, folder, args.raw, &dir, args.dry_run)?;
         if !json {
-            println!(
-                "{}{model}: {} files, {}, at commit {} of {repo}, in {}",
-                if args.dry_run {
-                    "Would download "
-                } else {
-                    "✅ "
-                },
+            let what = format!(
+                "{model}: {} files, {}, at commit {}",
                 plan.files.len(),
                 HumanBytes(plan.total_bytes()),
-                &plan.commit[..8],
-                dir.display()
+                &plan.commit[..8]
             );
-            for file in plan.files.iter().filter(|_| args.dry_run) {
-                println!("  {:>12}  {}", HumanBytes(file.size).to_string(), file.name);
+            if args.dry_run {
+                println!("Would download {what} of {repo}, in {}", dir.display());
+                for file in &plan.files {
+                    println!("  {:>12}  {}", HumanBytes(file.size).to_string(), file.name);
+                }
+            } else if args.raw {
+                println!("✅ {what} of {repo}, in {}", dir.display());
+            } else {
+                // `ready` wants a config.json, and a folder in Laya's layout has none. The plan
+                // has checked that lemmata runs it.
+                let how = repo.ready(&dir).unwrap_or_else(|_| {
+                    format!("It is in {0}. Use it with `-c {0}`.", dir.display())
+                });
+                println!("✅ {what}\n   {how}");
             }
         }
         done.push(json!({"model": model, "repo_id": plan.repo.repo_id(), "subfolder": plan.subfolder,
@@ -729,7 +735,12 @@ fn import_model(args: &ModelsImportArgs, json: bool) -> Result<()> {
         };
         (typed.to_path_buf(), known)
     } else {
-        let (repo, ..) = hub_model(&args.source)?;
+        let (repo, ..) = hub_model(&args.source).with_context(|| {
+            format!(
+                "There is no folder {}, and no model has that name",
+                args.source
+            )
+        })?;
         let revision = args.revision.as_deref().unwrap_or("main");
         let (snapshot, commit) = Hub::from_env()?.cached(&repo, revision).with_context(|| {
             format!(
@@ -887,6 +898,12 @@ fn print_fields(fields: &[(&str, String)]) {
 const SCORING: &str = "classify, eval, report, bench, compare, explain, calibrate, conformal, defer, ensemble, probe, ood, teacher select";
 
 fn inspect_model(model: &str, json: bool) -> Result<()> {
+    // An installed `<org>/<repo>`, as the other commands take it. A folder of that name goes first.
+    let full_name = match hub_model(model) {
+        Ok((repo, dir, None)) if !Path::new(model).exists() && dir.exists() => repo.to_string(),
+        _ => model.to_string(),
+    };
+    let model = full_name.as_str();
     let is_hf = HfRepo::parse(model)?;
     let named = Checkpoint::from_str(model.trim());
     if named == Ok(Checkpoint::AutoRoute) {

@@ -144,7 +144,8 @@ pub struct ModelsPushArgs {
     #[arg(long, value_name = "FILE")]
     pub schema: Option<PathBuf>,
 
-    /// Create the repo as public, or publish to one that is public. Without it, both are refused
+    /// Create the repo as public, or publish to one that is public. Without it, a new repo is
+    /// private, and one that is public is refused
     #[arg(long)]
     pub public: bool,
 

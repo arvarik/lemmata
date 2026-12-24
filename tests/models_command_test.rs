@@ -676,6 +676,15 @@ fn an_unsafe_push_is_refused_before_a_file_is_sent() {
         ..new()
     };
     refused(surprise, TOKEN, &same, "is public, so nothing was sent");
+    // With --public, it is what the user asked for.
+    let (hub, _storage) = hub_with(new());
+    let user = User::new("public", &hub);
+    fine_tune(&user.path("ft"));
+    let done = user.json(&["push", "ft", "--repo", "org/new", "--public", "--yes"]);
+    assert_eq!(done["access"], "public");
+    let asked = hub.take();
+    let create = asked.iter().find(|r| r.what.ends_with("/create"));
+    assert_eq!(create.unwrap().json()["visibility"], "public");
 
     // A repo that would hold a mix of two models, or a part of one.
     let other = Repo {
@@ -810,6 +819,11 @@ fn a_folder_without_a_record_needs_a_name_and_a_commit() {
         (&json!("org/a"), &json!(COMMIT))
     );
 
+    let missing = user.models(&["import", "no/such/folder"]).unwrap_err();
+    assert!(
+        missing.contains("There is no folder no/such/folder"),
+        "{missing}"
+    );
     let missing = user.models(&["import", "hf:org/b"]).unwrap_err();
     assert!(
         missing.contains("cache does not have hf:org/b at 'main'"),
@@ -852,7 +866,8 @@ fn inspect_shows_what_a_model_is_and_which_commands_take_it() {
     );
     assert_eq!(works(&model), [true, true, false, false]);
 
-    let model = user.json(&["inspect", "hf:org/base"]);
+    let model = user.json(&["inspect", "org/base"]);
+    assert_eq!(model["model"], "hf:org/base");
     assert_eq!(model["head"], Value::Null);
     assert_eq!(works(&model), [false, true, false, false]);
 
@@ -995,6 +1010,26 @@ fn download_plans_first_and_keeps_two_models_apart() {
     let done = user.json(&["download", "hf:org/model"]);
     assert_eq!(done["models"][0]["revision"], COMMIT);
     assert_eq!(tree(&home)[WEIGHTS], nli()[WEIGHTS]);
+    let text = user.models(&["download", "org/model"]).unwrap();
+    assert!(text.contains("Use it with `-c hf:org/model`"), "{text}");
+
+    // A folder of a repo, in Laya's layout.
+    let mut laya = nli();
+    for (from, to) in [
+        ("config.json", "m/encoder/config.json"),
+        ("tokenizer.json", "m/tokenizer/tokenizer.json"),
+        (WEIGHTS, "m/model.safetensors"),
+    ] {
+        let body = laya.remove(from).unwrap();
+        laya.insert(to, body);
+    }
+    laya.insert("m/rl_agent_config.json", b"{}".to_vec());
+    let user_of_laya = User::new("folder-of-a-repo", &hub_of(laya));
+    let download = ["download", "org/model", "--subfolder", "m"];
+    let text = user_of_laya.models(&download).unwrap();
+    let dir = user_of_laya.path("models/hf/org--model/m");
+    let use_it = format!("Use it with `-c {}`", dir.display());
+    assert!(text.contains(&use_it), "{text}");
 
     // One directory holds one model, and lemmata reads no shards.
     let mut other = nli();

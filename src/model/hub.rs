@@ -340,6 +340,7 @@ impl Hub {
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_recv_response(Some(Duration::from_secs(60)))
             .timeout_per_read(Some(Duration::from_secs(60)))
+            .timeout_per_write(Some(Duration::from_secs(60)))
             .build()
             .new_agent();
         Ok(Self {
@@ -386,7 +387,7 @@ impl Hub {
             files: Vec::new(),
         };
         let read = |name: &str| self.json(&self.file_url(&plan, name), &format!("{what}: {name}"));
-        let check = (!raw).then_some(". `--raw` downloads it anyway");
+        let check = (!raw).then_some(". `lemmata models download --raw` downloads it anyway");
         plan.files = choose(&what, &listed, check, &read)?;
         Ok(plan)
     }
