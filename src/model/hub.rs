@@ -1247,11 +1247,13 @@ fn install(plan: &Plan, target: &Path, obtain: Obtain) -> Result<SourceRecord> {
         .filter_map(|name| Some((local_path(&root, name).ok()?, name.as_str())))
         .collect();
     let edits = edited(&root, &old_files, &files, &verified, &dropped)?;
-    let new_weights = verified
-        .iter()
-        .map(|(.., name)| *name)
-        .chain(dropped.iter().map(|(_, name)| *name))
-        .any(|name| name.ends_with(".safetensors") && old_files.get(name) != files.get(name));
+    // Without a record, new weights can be here already, from a switch that stopped in the middle.
+    let new_weights = old_files.is_empty()
+        || verified
+            .iter()
+            .map(|(.., name)| *name)
+            .chain(dropped.iter().map(|(_, name)| *name))
+            .any(|name| name.ends_with(".safetensors") && old_files.get(name) != files.get(name));
 
     // The switch to the new version. There is no record while it is going on, so a crash here
     // shows as an incomplete directory.

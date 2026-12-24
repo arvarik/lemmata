@@ -225,6 +225,8 @@ fn from_base64(text: &str) -> Vec<u8> {
     out
 }
 
+type Files = BTreeMap<String, Vec<u8>>;
+
 /// The Hub with the public repo `org/model`, which has these files.
 fn hub_of(files: BTreeMap<&'static str, Vec<u8>>) -> Server {
     let files = files.into_iter().map(|(name, body)| (name.into(), body));
@@ -232,7 +234,7 @@ fn hub_of(files: BTreeMap<&'static str, Vec<u8>>) -> Server {
 }
 
 /// The same, with a commit and files that the test can change.
-fn hub_at(repo: Arc<Mutex<(String, BTreeMap<String, Vec<u8>>)>>) -> Server {
+fn hub_at(repo: Arc<Mutex<(String, Files)>>) -> Server {
     Server::start(move |r| {
         let (commit, files) = &*repo.lock().unwrap();
         if r.what.starts_with("GET /api/models/org/model/revision/") {
@@ -339,7 +341,7 @@ fn read_json(path: &Path) -> Value {
 }
 
 /// Every file below `dir`, except the lock.
-fn tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+fn tree(dir: &Path) -> Files {
     let mut found = BTreeMap::new();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let (path, name) = (entry.path(), entry.file_name().into_string().unwrap());
@@ -960,7 +962,7 @@ fn an_update_keeps_what_the_user_changed() {
         "tokenizer_config.json",
     ];
     // A new commit of the repo, downloaded over the old one. Returns the messages.
-    let update = |commit: char, edit: &dyn Fn(&mut BTreeMap<String, Vec<u8>>)| -> String {
+    let update = |commit: char, edit: &dyn Fn(&mut Files)| -> String {
         let mut files = shipped.clone();
         files.insert(settings.into(), format!("{{\"v\": \"{commit}\"}}").into());
         edit(&mut files);
@@ -1011,7 +1013,7 @@ fn an_update_keeps_what_the_user_changed() {
     assert_eq!(tree(&dir)[calibration], mine);
 
     // New weights: the temperatures do not fit them.
-    let new_weights = |files: &mut BTreeMap<String, Vec<u8>>| {
+    let new_weights = |files: &mut Files| {
         let weights = safetensors("base_model.model.x.lora_A.weight", &[75_001]);
         let mut doc: Value = serde_json::from_slice(&files[manifest]).unwrap();
         doc["artifacts"]["adapter_safetensors_sha256"] = sha256_hex(&weights).into();
@@ -1035,6 +1037,15 @@ fn an_update_keeps_what_the_user_changed() {
         };
         assert_eq!(&tree(&dir)[calibration], want, "{name}");
     }
+
+    // An update that stopped in the middle left no record. Nothing says which weights the
+    // temperatures were fitted on, so they do not stay.
+    let mine = calibrate(4.5);
+    std::fs::remove_file(dir.join("lemmata_source.json")).unwrap();
+    update('d', &new_weights);
+    let now = tree(&dir);
+    assert_eq!(now[calibration], shipped[calibration]);
+    assert_eq!(now["lemmata_calibration.json.before-update-2"], mine);
 }
 
 /// The Hugging Face CLI keeps the commit and the hash of each file beside it.
