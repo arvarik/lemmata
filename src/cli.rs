@@ -506,7 +506,12 @@ impl Args for CompareCommand {
                 continue;
             }
             let needed = arg.is_required_set();
-            let arg = arg.clone().required(false).requires("paired");
+            // clap skips `requires` when a flag is given that conflicts with --paired.
+            let arg = arg
+                .clone()
+                .required(false)
+                .requires("paired")
+                .conflicts_with_all(["checkpoints", "data_dir", "top_disagreements"]);
             let arg = arg.help_heading("With --paired");
             cmd = cmd.arg(match needed {
                 true => arg.required_if_eq("paired", "true"),

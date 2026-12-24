@@ -256,6 +256,14 @@ fn compare_paired_is_what_experiment_was() {
             "{mixed}: {stderr}"
         );
     }
+    // A gate or an output file that only --paired has is never dropped in silence.
+    for mixed in [
+        "compare -c english -f rows.jsonl --fail-on-regression",
+        "compare --data-dir . --output x.json",
+        "compare --top-disagreements 3 -f rows.jsonl --base english",
+    ] {
+        assert_eq!(run(&dir, mixed).0, 2, "{mixed}");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

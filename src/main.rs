@@ -44,6 +44,13 @@ fn checkpoint_given(mut args: &clap::ArgMatches) -> bool {
 }
 
 fn main() -> Result<()> {
+    // Without this variable, candle reads /proc/cpuinfo again for each matrix product on the CPU.
+    // For the small ones of a probe, that takes longer than the product.
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        let threads = candle_core::utils::get_num_threads().to_string();
+        // SAFETY: no other thread runs yet.
+        unsafe { std::env::set_var("RAYON_NUM_THREADS", threads) };
+    }
     let args = Cli::command().try_get_matches().unwrap_or_else(|error| {
         let Some(notice) = commands::removal_notice(&error) else {
             error.exit()
