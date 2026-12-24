@@ -21,8 +21,7 @@ pub use checkpoint::{Checkpoint, DecisionModel};
 pub use chunking::{ChunkStrategy, chunk_text_for_window, pool_window_logits};
 pub use downloader::{Downloader, HfCli, HfRepo, VerificationReport};
 pub use head_dispatch::{
-    HeadParadigm, head_paradigm_for, render_mlm_verbalizer_prompt, render_nli_hypothesis,
-    score_head_paradigm_adjustment,
+    HeadParadigm, head_paradigm_for, render_nli_hypothesis, score_head_paradigm_adjustment,
 };
 pub use meta_router::{MetaRouteDecision, route_auto_best, summarize_route_distribution};
 pub use registry::{

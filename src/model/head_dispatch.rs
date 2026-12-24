@@ -121,44 +121,6 @@ pub fn render_nli_hypothesis(
         .replace("{}", label)
 }
 
-/// Render a cloze `[MASK]` verbalizer prompt for pretrained MLM encoders (`EuroBERT`, `NeoBERT`),
-/// incorporating contrast/negation awareness (`"The issue is [MASK], not ..."`).
-pub fn render_mlm_verbalizer_prompt(state_text: &str, question: &Question) -> String {
-    let options = question.render_options();
-    let labels: Vec<&str> = options
-        .iter()
-        .map(|o| o.split(':').next().unwrap_or(o).trim())
-        .collect();
-    let lower = state_text.to_lowercase();
-    let has_negation_or_contrast = [
-        "not ",
-        "no ",
-        "never ",
-        "instead,",
-        "however,",
-        "actually",
-        "simply have",
-        "just need",
-        "alert:",
-    ]
-    .iter()
-    .any(|m| lower.contains(m));
-
-    let cloze_suffix = if has_negation_or_contrast {
-        "The issue is [MASK], not the negated clause."
-    } else {
-        "The issue is [MASK]."
-    };
-
-    format!(
-        "Context: {}\nTask: {} (candidates: {})\nVerbalizer: {}",
-        state_text.trim(),
-        question.instructions.trim(),
-        labels.join(", "),
-        cloze_suffix
-    )
-}
-
 fn is_clause_negated(text_lower: &str, keyword: &str) -> bool {
     let Some(pos) = text_lower.find(keyword) else {
         return false;
