@@ -771,12 +771,12 @@ fn an_ensemble_fitted_on_val_is_no_candidate() {
     let dir = workdir("climb_val_ensemble");
     let fit = [
         "ensemble",
-        "splits/val.jsonl",
         "-c",
         "english,multilingual",
         "-s",
         "schema.json",
         "--fit-weights",
+        "splits/val.jsonl",
         "--export-ensemble",
         "val_ensemble.json",
         "--no-ledger",
@@ -784,7 +784,7 @@ fn an_ensemble_fitted_on_val_is_no_candidate() {
     ok(&run(&dir, &fit));
     let candidates = json!([{"id": "e", "eval": "val_ensemble.json"}]);
     plan(&dir, json!([{"name": "b", "candidates": candidates}]));
-    refused(&run(&dir, &["climb", "run"]), &["fit", "val"]);
+    refused(&run(&dir, &["climb", "run"]), &["leaked data", "fit on"]);
     assert!(of_kind(&dir, "climb").is_empty(), "it was scored");
 }
 

@@ -1004,8 +1004,14 @@ fn serving_warns_when_items_are_transformed_unlike_training() {
     std::fs::create_dir_all(&model).unwrap();
     std::fs::write(model.join("rl_agent_config.json"), "{}").unwrap();
     std::fs::write(model.join("config.json"), r#"{"vocab_size": 1000}"#).unwrap();
-    let manifest = r#"{"run_id": "r", "preprocessor": {"trajectory_format": "turns", "max_tool_chars": 2000}}"#;
-    std::fs::write(model.join("training_manifest.json"), manifest).unwrap();
+    let manifest = serde_json::json!({
+        "manifest_version": lemmata::model::TRAINING_MANIFEST_VERSION,
+        "run_id": "r", "status": "completed",
+        "base_model": {"checkpoint_slug": "english", "repo_id": "convaiinnovations/laya"},
+        "method": {"mode": "full"}, "artifacts": {},
+        "preprocessor": {"trajectory_format": "turns", "max_tool_chars": 2000},
+    });
+    std::fs::write(model.join("training_manifest.json"), manifest.to_string()).unwrap();
     let classify = |extra: &[&str]| {
         let out = Command::new(bin)
             .env("LEMMATA_BACKEND", "mock")

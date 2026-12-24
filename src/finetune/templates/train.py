@@ -1,6 +1,6 @@
 #!/usr/bin/env -S uv run --script
 # /// script
-# requires-python = ">=3.11"
+# requires-python = ">=3.11,<3.15"  # torch 2.13 crashes on 3.15 while it loads weights
 # dependencies = [
 #   "torch>=2.13.0,<3",
 #   "transformers>=5.27.1,<6",

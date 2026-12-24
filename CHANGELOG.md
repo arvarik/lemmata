@@ -53,6 +53,7 @@ This release fixes silent wrong results, wasted GPU and API money, and integrity
 - **A probe's temperature was fitted on as few as one answer** by `probe refresh`. It needs 30.
 
 ### Fixed: wasted money
+- **`train.py` crashed with exit 139 on a host whose newest Python is 3.15.** PyTorch 2.13 fails there while it loads weights. `uv` now picks Python 3.11 to 3.14.
 - **`climb` found an impossible fine-tune only after it had trained.** Every fine-tune is checked before the first one starts, and `--method full` can be scored.
 - **`--budget-usd` did not count the GPU time of interrupted attempts.**
 - **A crash after the training made `--resume` train, and bill, the finished run again.**
