@@ -397,6 +397,13 @@ if [ "$1" = -json ]; then printf '[%s,\n%s]\n' "$a" "$b"; else printf '%s\n' "$a
         assert!(!ok);
         assert!(err.contains("Parquet magic bytes not found"), "{err}");
         assert!(!err.contains("was available"), "{err}");
+
+        // DuckDB says why in its first line, and `python3` says it in its last.
+        let duckdb = "Invalid Input Error: No magic bytes found at end of file\n\nLINE 1: SELECT 1\n    ^^^\nhint: more";
+        program(&bin, "python3", "exit 42");
+        program(&bin, "duckdb", &format!("printf '{duckdb}\n' >&2; exit 1"));
+        let (ok, _, _, err) = import(&dir, &path);
+        assert!(!ok && err.contains("No magic bytes found"), "{err}");
     }
 }
 

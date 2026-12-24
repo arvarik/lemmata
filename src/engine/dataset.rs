@@ -1393,10 +1393,10 @@ fn run_parquet_bridge(bin: &str, args: &[&str]) -> Result<Option<ParsedRawFile>>
         return Ok(None);
     }
     if !status.success() {
-        // The reason comes last, as in a Python traceback.
+        // Python says why in its last line, and DuckDB in the first of its last four.
         let text = String::from_utf8_lossy(&messages);
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-        let last = lines[lines.len().saturating_sub(3)..].join(" ");
+        let last = lines[lines.len().saturating_sub(5)..].join(" ");
         bail!("{status}: {last}");
     }
     Ok(Some((rows, class_labels)))

@@ -60,3 +60,36 @@ impl DataSource for StdinSource {
         read_lines(io::stdin().lock(), Some(questions))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A line with a `source_uri` was taken as it is, so a `label` in it was lost.
+    #[test]
+    fn stdin_follows_the_label_rule_of_a_file() {
+        let input = r#"{"id":"a","state":"hi","source_uri":"a.jsonl","label":true}
+
+{"text":"hi","target_vip":true,"target_audience":"teens","gt_other":1}
+plain text"#;
+        let questions = BTreeMap::from([("vip".to_string(), Question::new_noul("VIP?"))]);
+        let items = read_lines(input.as_bytes(), Some(&questions)).unwrap();
+        let seen: Vec<_> = items
+            .iter()
+            .map(|i| (i.id.as_str(), i.state_text(), i.ground_truth.clone()))
+            .collect();
+        let gt = |v| Some(serde_json::from_value(v).unwrap());
+        assert_eq!(
+            seen,
+            [
+                ("a", "hi".into(), gt(serde_json::json!({"vip": true}))),
+                (
+                    "stdin:2",
+                    r#"{"text":"hi","target_audience":"teens"}"#.into(),
+                    gt(serde_json::json!({"vip": true, "other": 1}))
+                ),
+                ("stdin:3", "plain text".into(), None),
+            ]
+        );
+    }
+}
