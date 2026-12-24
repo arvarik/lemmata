@@ -244,6 +244,11 @@ fn gold_labels_outside_the_schema_are_reported_and_not_scored() {
     for bad in [json!(["billing", "sales"]), json!({"a": 1})] {
         assert!(gold(&described, bad).is_err());
     }
+    // `--labels "billing: refunds"` keeps both parts in the label. A first part names one label.
+    let inline = labels(&["billing: refunds", "tech: bugs", "tech: outages"]);
+    assert_eq!(gold(&inline, json!("Billing")), Ok(vec![0]));
+    assert_eq!(gold(&inline, json!("tech: outages")), Ok(vec![2]));
+    assert!(gold(&inline, json!("tech")).is_err());
     for bad in [
         json!(3),
         json!(-1),

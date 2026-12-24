@@ -99,6 +99,22 @@ impl QuestionJudge {
                 index.entry(name.trim().to_lowercase()).or_insert(i);
             }
         }
+        // `--labels "billing: refunds"` makes one label of both parts, and data then has `billing`.
+        // A first part that two labels share names neither.
+        let mut first_parts: HashMap<String, Option<usize>> = HashMap::new();
+        for (i, label) in labels.iter().enumerate() {
+            if let Some((first, _)) = label.split_once(':') {
+                first_parts
+                    .entry(first.trim().to_lowercase())
+                    .and_modify(|i| *i = None)
+                    .or_insert(Some(i));
+            }
+        }
+        for (first, i) in first_parts {
+            if let Some(i) = i {
+                index.entry(first).or_insert(i);
+            }
+        }
         let weight = |key: &str| cost_weights.get(key).copied();
         Self {
             qtype: question.qtype,
