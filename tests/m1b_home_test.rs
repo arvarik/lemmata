@@ -56,6 +56,15 @@ impl Host {
     fn json(&self, env: &[(&str, &Path)], args: &[&str]) -> Value {
         serde_json::from_str(&self.lemmata(env, args).unwrap()).unwrap()
     }
+
+    /// How sure the model is of each department for one text. The latency beside it always differs.
+    fn probabilities(&self, env: &[(&str, &Path)], model: &[&str]) -> Value {
+        let text = ["classify", "--text", "Refund my invoice", "-s", SCHEMA];
+        let out = self.json(env, &[&text[..], &["--format", "json"], model].concat());
+        let answer = &out[0][1]["answers"]["department"]["probabilities"];
+        assert!(answer.is_object(), "{out}");
+        answer.clone()
+    }
 }
 
 impl Drop for Host {
@@ -208,14 +217,7 @@ fn temperatures_come_from_the_directory_of_the_model() {
     let host = Host::new("temperatures");
     let shared = host.path("shared");
     laya(&shared.join("laya"), "x");
-    let probabilities = || {
-        let args = ["classify", "-s", SCHEMA, "--text", "Refund my invoice"];
-        let env: [(&str, &Path); 1] = [("LEMMATA_MODELS_DIR", &shared)];
-        let out = host.json(&env, &[&args[..], &["--format", "json"]].concat());
-        let answer = &out[0][1]["answers"]["department"]["probabilities"];
-        assert!(answer.is_object(), "{out}");
-        answer.clone()
-    };
+    let probabilities = || host.probabilities(&[("LEMMATA_MODELS_DIR", &shared)], &[]);
     let stock = probabilities();
     // This file was read for every `english`, wherever its weights were.
     let flat = r#"{"temperature_by_options": {"choice:3-5": 9.0}}"#;
@@ -234,26 +236,17 @@ fn a_model_in_the_hugging_face_cache_is_calibrated_in_the_users_store() {
     let host = Host::new("store");
     let model = host.path("home/.cache/huggingface/hub/models--acme--enc/snapshots/0");
     laya(&model, "x");
-    let model = model.to_str().unwrap();
-    let on_model = |args: &[&str]| {
-        let args = [args, &["-c", model, "-s", SCHEMA]].concat();
-        host.lemmata(&[], &args).unwrap()
-    };
-    let classify = [
-        "classify",
-        "--text",
-        "Refund my invoice",
-        "--format",
-        "json",
-    ];
-    let before = on_model(&classify);
+    let named = ["-c", model.to_str().unwrap()];
+    let before = host.probabilities(&[], &named);
     let data = concat!(env!("CARGO_MANIFEST_DIR"), "/data/customer_support.jsonl");
-    let calibrate = ["calibrate", "-v", data, "--min-bucket-samples", "2"];
-    on_model(&[&calibrate[..], &["--persist-to-model"]].concat());
-    assert!(!Path::new(model).join("lemmata_calibration.json").exists());
+    let calibrate = ["calibrate", "-v", data, "-s", SCHEMA, "--persist-to-model"];
+    let few = ["--min-bucket-samples", "2"];
+    host.lemmata(&[], &[&calibrate[..], &few, &named].concat())
+        .unwrap();
+    assert!(!model.join("lemmata_calibration.json").exists());
     let store = host.path("home/.config/lemmata/calibrations");
     assert_eq!(std::fs::read_dir(store).unwrap().count(), 1);
-    assert_ne!(on_model(&classify), before);
+    assert_ne!(host.probabilities(&[], &named), before);
 }
 
 // A GPU host got the newest commit of a built-in checkpoint, and looked for a folder that the
