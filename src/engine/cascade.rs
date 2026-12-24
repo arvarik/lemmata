@@ -12,8 +12,9 @@ use std::collections::BTreeMap;
 
 use crate::datasource::DataItem;
 use crate::engine::classifier::LayaClassifier;
-use crate::engine::metrics;
-use crate::model::{DecisionAnswer, DecisionResult, Question, QuestionType};
+use crate::engine::eval::{JudgedAnswer, Predictions};
+use crate::engine::metrics::label_warning;
+use crate::model::{DecisionAnswer, DecisionResult, Question};
 
 /// Where an item goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,7 +79,8 @@ pub struct DeferPoint {
     pub kept_correct: usize,
     /// Share of the labelled items that System 1 keeps.
     pub coverage: f64,
-    pub kept_accuracy: f64,
+    /// `None` when the threshold keeps no item.
+    pub kept_accuracy: Option<f64>,
     /// One-sided Clopper-Pearson lower bound on the accuracy of kept items.
     pub accuracy_lower_bound: f64,
     pub deferral_cost_per_1000: f64,
@@ -134,18 +136,7 @@ impl CascadeRouter {
     /// 1 minus the smallest top-option probability across the questions: an item is only as safe
     /// as its least certain answer. An answer without option probabilities uses its confidence.
     pub fn risk(result: &DecisionResult) -> f64 {
-        if result.answers.is_empty() {
-            return 1.0;
-        }
-        let least_certain = result
-            .answers
-            .values()
-            .map(top_probability)
-            .fold(1.0, f64::min);
-        let raw = (1.0 - least_certain).clamp(0.0, 1.0);
-        // Round to 1e-6 so IEEE-754 representation drift (`1.0 - 0.85 = 0.15000000000000002`)
-        // matches `RISK_GRID` thresholds identically in both `fit_samples` and `route`.
-        (raw * 1_000_000.0).round() / 1_000_000.0
+        risk_of(result.answers.values())
     }
 
     /// Build a keep-or-defer decision from an already-computed `DecisionResult`.
@@ -208,7 +199,16 @@ impl CascadeRouter {
             bail!("Cannot fit a deferral threshold on an empty dataset");
         }
         let results = classifier.classify_batch(items, questions)?;
-        let samples = collect_samples(items, questions, &results)?;
+        let predictions = Predictions::from_results(classifier, items, questions, &results, None)?;
+        let (judged, invalid) = predictions.judged()?;
+        if let Some(warning) = label_warning(&invalid) {
+            eprintln!("⚠️  {warning}");
+        }
+        let samples = defer_samples(&predictions, &judged).into_iter().flatten();
+        let samples: Vec<(f64, bool)> = samples.collect();
+        if samples.is_empty() {
+            bail!("No labelled items with ground truth found. `defer fit` needs labelled data");
+        }
         let cfg = classifier.config();
         let name = cfg.ensemble.as_ref().map_or_else(
             || cfg.checkpoint.repo_id().to_string(),
@@ -254,11 +254,8 @@ pub fn fit_samples(
                     kept: kept.len(),
                     kept_correct,
                     coverage,
-                    kept_accuracy: if kept.is_empty() {
-                        0.0
-                    } else {
-                        kept_correct as f64 / kept.len() as f64
-                    },
+                    kept_accuracy: (!kept.is_empty())
+                        .then(|| kept_correct as f64 / kept.len() as f64),
                     accuracy_lower_bound: lower_bound,
                     deferral_cost_per_1000: (1.0 - coverage) * 1000.0 * system2_cost,
                     certified: !kept.is_empty() && lower_bound >= target_accuracy,
@@ -277,7 +274,7 @@ pub fn fit_samples(
                 confidence,
                 labelled_items: n,
                 coverage: p.coverage,
-                kept_accuracy: p.kept_accuracy,
+                kept_accuracy: p.kept_correct as f64 / p.kept as f64,
                 accuracy_lower_bound: p.accuracy_lower_bound,
                 deferral_rate: 1.0 - p.coverage,
                 deferral_cost_per_1000: p.deferral_cost_per_1000,
@@ -305,63 +302,30 @@ fn top_probability(answer: &DecisionAnswer) -> f64 {
     answer.confidence
 }
 
-/// (risk, every question correct) for each item with ground truth.
-fn collect_samples(
-    items: &[DataItem],
-    questions: &BTreeMap<String, Question>,
-    results: &[(String, DecisionResult)],
-) -> Result<Vec<(f64, bool)>> {
-    let mut samples = Vec::new();
-    for (item, (_, res)) in items.iter().zip(results.iter()) {
-        let Some(gt) = item.ground_truth.as_ref().filter(|gt| !gt.is_empty()) else {
-            continue;
-        };
-        let mut correct = true;
-        let mut matched_any = false;
-        for (qid, question) in questions {
-            let Some(val) = metrics::resolve_ground_truth_for_question(
-                Some(gt),
-                qid,
-                question,
-                questions.len(),
-            )
-            .filter(|v| metrics::is_ground_truth_for(question.qtype, v)) else {
-                continue;
-            };
-            matched_any = true;
-            let matches = res
-                .answers
-                .get(qid)
-                .is_some_and(|ans| match question.qtype {
-                    QuestionType::Choice => {
-                        let picked = metrics::predicted_label_set(ans);
-                        match metrics::extract_multi_label_targets(val) {
-                            Some(all) => picked == all,
-                            None => val
-                                .as_str()
-                                .is_some_and(|s| picked.contains(&s.trim().to_lowercase())),
-                        }
-                    }
-                    QuestionType::Score => metrics::parse_score_ground_truth(val)
-                        .zip(ans.score)
-                        .is_some_and(|(e, s)| (e - s).abs() < 0.5),
-                    QuestionType::Noul => metrics::parse_noul_ground_truth(val)
-                        .zip(ans.noul)
-                        .is_some_and(|(e, p)| e == (p >= 0.5)),
-                });
-            if !matches {
-                correct = false;
-                break;
-            }
-        }
-        if matched_any {
-            samples.push((CascadeRouter::risk(res), correct));
-        }
+/// [`CascadeRouter::risk`] of one item's answers. Without an answer, nothing is certain.
+fn risk_of<'a>(answers: impl Iterator<Item = &'a DecisionAnswer>) -> f64 {
+    let least_certain = answers.map(top_probability).reduce(f64::min).unwrap_or(0.0);
+    let raw = (1.0 - least_certain).clamp(0.0, 1.0);
+    // Round to 1e-6 so IEEE-754 representation drift (`1.0 - 0.85 = 0.15000000000000002`)
+    // matches `RISK_GRID` thresholds identically in both `fit_samples` and `route`.
+    (raw * 1_000_000.0).round() / 1_000_000.0
+}
+
+/// The risk of each row of `predictions`, and whether all its `judged` answers are right: `None`
+/// for a row without one. The risk takes the answers without a label too, because `defer run`
+/// decides on every answer, and a threshold holds only for the risk that it was fitted on.
+pub(crate) fn defer_samples(
+    predictions: &Predictions,
+    judged: &[JudgedAnswer],
+) -> Vec<Option<(f64, bool)>> {
+    let mut right = vec![None; predictions.rows.len()];
+    for answer in judged {
+        let right = &mut right[answer.row];
+        *right = Some(right.unwrap_or(true) && answer.judged.correct);
     }
-    if samples.is_empty() {
-        bail!("No labelled items with ground truth found. `defer fit` needs labelled data");
-    }
-    Ok(samples)
+    let rows = predictions.rows.iter().zip(right);
+    rows.map(|(row, right)| Some((risk_of(row.answers.values().map(|p| &p.answer)), right?)))
+        .collect()
 }
 
 fn ln_factorials(n: usize) -> Vec<f64> {
@@ -446,6 +410,39 @@ mod tests {
         assert!((binomial_lower_bound(20, 20, 0.05) - 0.05f64.powf(1.0 / 20.0)).abs() < 1e-6);
         assert_eq!(binomial_lower_bound(0, 10, 0.05), 0.0);
         assert_eq!(binomial_lower_bound(0, 0, 0.05), 0.0);
+    }
+
+    #[test]
+    fn a_sample_has_the_risk_that_defer_run_sees() {
+        // `a` is labelled, and right at 0.9. `b` has no label, but `defer run` keeps or defers the
+        // item by its 0.6: the risk is 0.4, not 0.1.
+        let questions = BTreeMap::from(
+            ["a", "b"].map(|qid| (qid.to_string(), Question::new_noul("Is it so?"))),
+        );
+        let noul = |p: f64| {
+            serde_json::json!({
+                "type": "noul", "noul": p, "confidence": 0.0,
+                "probabilities": {"false": 1.0 - p, "true": p},
+            })
+        };
+        let result: DecisionResult = serde_json::from_value(serde_json::json!({
+            "model": "m", "answers": {"a": noul(0.9), "b": noul(0.6)},
+            "input_tokens": 0, "latency_ms": 0.0,
+        }))
+        .unwrap();
+        let item = |id: &str| DataItem::new(id, serde_json::json!({"text": id}), "test");
+        let items = [
+            item("labelled")
+                .with_ground_truth(BTreeMap::from([("a".into(), serde_json::json!(true))])),
+            item("unlabelled"),
+        ];
+        let results = ["labelled", "unlabelled"].map(|id| (id.to_string(), result.clone()));
+        let classifier = LayaClassifier::with_checkpoint(Checkpoint::English);
+        let predictions =
+            Predictions::from_results(&classifier, &items, &questions, &results, None).unwrap();
+        let samples = defer_samples(&predictions, &predictions.judged().unwrap().0);
+        assert_eq!(samples, [Some((0.4, true)), None]);
+        assert_eq!(CascadeRouter::risk(&result), 0.4);
     }
 
     #[test]

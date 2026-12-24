@@ -29,8 +29,8 @@
 //! | Noul answer | true when `p >= 0.5` | `calibrate` takes false on a tie |
 //! | Two options with equal probability | the first option of the schema wins | |
 //! | Score answer is right | `abs(score - y) < 0.5` | `calibrate` takes the most likely level |
-//! | Label set is right | the selected set equals the true set | `teacher_audit`: two or more true labels are always wrong, because the teacher may give only one. `experiment`: ignores a true label that is no option. One true label as text: `defer` accepts any set that has it, and `probe_refresh` compares only the first selected label |
-//! | A label that the question cannot read: no option, no level of a Score, neither yes nor no | left out of every metric, counted, and reported in one warning | No option: the answer is wrong for `defer` and `probe_refresh`, and not covered for `conformal`. Above the last level: `calibrate` takes the last level, and so does `experiment` for NLL and Brier |
+//! | Label set is right | the selected set equals the true set | `teacher_audit`: two or more true labels are always wrong, because the teacher may give only one. `experiment`: ignores a true label that is no option. One true label as text: `probe_refresh` compares only the first selected label |
+//! | A label that the question cannot read: no option, no level of a Score, neither yes nor no | left out of every metric, counted, and reported in one warning | No option: the answer is wrong for `probe_refresh`. Above the last level: `calibrate` takes the last level, and so does `experiment` for NLL and Brier |
 //! | A rate without a decision to score | `None`: `null` in JSON, `N/A` in a table | `compare`: ECE 0.0, and an accuracy of 0.0 in the slice table |
 //! | ECE and ACE | one-label Choice and Noul decisions, by the probability of the answer without cost weights | `experiment` takes Scores and label sets when there is no other decision |
 //! | NLL | every type, without cost weights, and with 5e-5 as the lowest p. A Score takes the level nearest to its label. A label set takes the mean over its labels | `experiment`: no lowest p, and the weighted Noul probability. `calibrate`: 1e-12 as the lowest p, and it weights the rows |
@@ -51,7 +51,6 @@
 //! - Risk of an item: 1 minus the smallest confidence of its answers. `defer` takes all answers and
 //!   the largest option probability. `experiment` takes the labelled answers and the probability of
 //!   the answer.
-//! - Accuracy when no item is kept: 0.0.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

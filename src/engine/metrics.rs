@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::engine::eval::InvalidLabel;
 use crate::model::{DecisionAnswer, Question, QuestionType};
 
 /// The lowest probability that a log loss takes. Answers give probabilities with 4 decimals, so a 0
@@ -211,6 +212,19 @@ pub fn resolve_ground_truth_for_question<'a>(
         QuestionType::Score => parse_score_ground_truth(default_val).map(|_| default_val),
         QuestionType::Noul => parse_noul_ground_truth(default_val).map(|_| default_val),
     }
+}
+
+/// One sentence about the gold labels that the schema does not have. No metric counts their answers.
+/// `None` without any.
+pub fn label_warning(invalid: &[InvalidLabel]) -> Option<String> {
+    let first = invalid.first()?;
+    Some(format!(
+        "{} gold labels are not in the schema, and their answers are not judged. The first: item '{}', question '{}': {}.",
+        invalid.len(),
+        first.item_id,
+        first.question_id,
+        first.reason
+    ))
 }
 
 /// Deterministic 64-bit FNV-1a hash function.

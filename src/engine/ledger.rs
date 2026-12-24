@@ -437,7 +437,7 @@ impl LedgerRecord {
             model_spec,
         );
         // No item's risk is above the last threshold tested, so that point keeps them all.
-        rec.metrics.accuracy = fit.points.last().map(|all| all.kept_accuracy);
+        rec.metrics.accuracy = fit.points.last().and_then(|all| all.kept_accuracy);
         rec.metrics.p50_ms = Some(interpolated_percentile(&lat, 0.50));
         rec.metrics.p95_ms = Some(interpolated_percentile(&lat, 0.95));
         rec.config = config;

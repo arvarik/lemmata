@@ -81,7 +81,10 @@ fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
                 Cell::new(format!("{:.3}", p.threshold)),
                 Cell::new(p.kept),
                 Cell::new(format!("{:.1}%", p.coverage * 100.0)),
-                Cell::new(format!("{:.1}%", p.kept_accuracy * 100.0)),
+                Cell::new(
+                    p.kept_accuracy
+                        .map_or("N/A".into(), |a| format!("{:.1}%", a * 100.0)),
+                ),
                 Cell::new(format!("{:.1}%", p.accuracy_lower_bound * 100.0)),
                 Cell::new(format!("${:.2}", p.deferral_cost_per_1000)),
                 Cell::new(status),
