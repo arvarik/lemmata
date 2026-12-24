@@ -254,6 +254,11 @@ impl OodProfile {
         let now = model_id(spec);
         let simulated = |id: &str| id.starts_with("mock:");
         if simulated(&self.model) != simulated(&now) || !spec.is_recorded_as(&self.fingerprint)? {
+            // The name of a built-in checkpoint stays when its weights change.
+            let now = match self.model == now {
+                true => "the weights that it has now".to_string(),
+                false => now,
+            };
             bail!(
                 "OOD profile '{}' was fitted with {}, not {now}: another model's energies and embeddings are not comparable. Fit a profile for it with `lemmata ood fit`.",
                 self.name,

@@ -441,25 +441,34 @@ impl ModelSpec {
     /// `DecisionResult.model` and signed `DecisionReceipt`s bind cryptographically to the exact
     /// base header, adapter weights, and calibration.
     pub fn display_model_id(&self) -> String {
+        self.display_id_over(self.recorded_weights().as_deref())
+    }
+
+    /// [`Self::display_model_id`] of lemmata 0.1.6, without the SHA-256 of the base weights.
+    pub(crate) fn display_model_id_v016(&self) -> String {
+        self.display_id_over(None)
+    }
+
+    fn display_id_over(&self, weights: Option<&str>) -> String {
         if !self.is_custom_or_adapted() {
             return self.family.repo_id().to_string();
         }
         let whole = self
             .fingerprint_v1()
-            .and_then(|v1| self.fingerprint_v2(&v1, true));
+            .and_then(|v1| self.fingerprint_v2(&v1, weights, true));
         self.display_id_with(whole.ok().as_deref())
     }
 
     fn display_id_with(&self, fingerprint: Option<&str>) -> String {
-        if !self.is_custom_or_adapted() {
-            return self.family.repo_id().to_string();
-        }
         let short_sha = fingerprint
             .map(|fp| {
                 let digits = if fp.starts_with("v2:") { 15 } else { 12 };
                 format!("@{}", &fp[..digits.min(fp.len())])
             })
             .unwrap_or_default();
+        if !self.is_custom_or_adapted() {
+            return format!("{}{short_sha}", self.family.repo_id());
+        }
         let active_dir = self.active_config_dir();
         if let Some(manifest) = TrainingManifest::load_opt(&active_dir)
             && !manifest.run_id.is_empty()
@@ -499,42 +508,92 @@ impl ModelSpec {
         }
     }
 
-    /// Machine-independent SHA-256 fingerprint over the base's safetensors header, the adapter
-    /// weights, a direct classifier's heads, and `training_manifest.json`. `v2:` names what it
-    /// covers. To check one that a file recorded, call [`Self::is_recorded_as`].
+    /// Machine-independent SHA-256 fingerprint over the base's safetensors header and the SHA-256
+    /// that its download recorded, the adapter weights, a direct classifier's heads, and
+    /// `training_manifest.json`. To check one that a file recorded, call [`Self::is_recorded_as`].
     ///
     /// Probes and OOD profiles record it. They read embeddings, so it leaves out the calibration
     /// that `calibrate --persist-to-model` replaces. Policies and ensembles weigh calibrated
     /// probabilities, and record [`Self::display_model_id`], which covers it.
     pub fn portable_fingerprint(&self) -> Result<String> {
-        self.fingerprint_v2(&self.fingerprint_v1()?, false)
+        let weights = self.recorded_weights();
+        self.fingerprint_v2(&self.fingerprint_v1()?, weights.as_deref(), false)
+    }
+
+    /// The fingerprint that models with one shape of base weights share. It does not depend on
+    /// how the weights came here.
+    pub(crate) fn shape_fingerprint(&self) -> Result<String> {
+        self.fingerprint_v2(&self.fingerprint_v1()?, None, false)
     }
 
     /// Whether `recorded`, a fingerprint or a model id that a file kept, is this model's. Files
-    /// from lemmata 0.1.5 and older hold fingerprints that leave the training manifest out. Those
-    /// still count, with one notice per process.
+    /// from older versions, or from a model that no download recorded, hold ones that leave the
+    /// training manifest or the SHA-256 of the base weights out. Those still count, with one
+    /// notice per process.
     pub fn is_recorded_as(&self, recorded: &str) -> Result<bool> {
-        let v1 = self.fingerprint_v1()?;
-        let id = self.display_id_with(Some(&self.fingerprint_v2(&v1, true)?));
-        if recorded == id || recorded == self.fingerprint_v2(&v1, false)? {
+        let is_built_in = !self.is_custom_or_adapted();
+        if is_built_in && recorded == self.family.repo_id() {
             return Ok(true);
         }
-        if recorded != v1 && recorded != self.display_id_with(Some(&v1)) {
-            return Ok(false);
+        let v1 = self.fingerprint_v1()?;
+        let is_over = |weights: Option<&str>| -> Result<bool> {
+            let id = self.fingerprint_v2(&v1, weights, !is_built_in)?;
+            Ok(recorded == self.display_id_with(Some(&id))
+                || recorded == self.fingerprint_v2(&v1, weights, false)?)
+        };
+        let weights = self.recorded_weights();
+        if is_over(weights.as_deref())? {
+            return Ok(true);
+        }
+        let is_older = recorded == v1
+            || recorded == self.display_id_with(Some(&v1))
+            || (weights.is_some() && is_over(None)?);
+        if !is_older {
+            // A copy without the record of the download: only the weights themselves tell.
+            let read = |dir: &Path| sha256_file(&dir.join("model.safetensors")).ok();
+            return match weights.is_none().then(|| self.base_weights_sha256(read)) {
+                Some(Some(sha)) => is_over(Some(&sha)),
+                _ => Ok(false),
+            };
         }
         static NOTICE: Once = Once::new();
         NOTICE.call_once(|| {
             eprintln!(
-                "ℹ️  A file names {} by the fingerprint of lemmata 0.1.5 or older, which does not cover training_manifest.json. It still matches. Fit that file again to record the current fingerprint.",
-                id
+                "ℹ️  A file names {} by an older fingerprint, which does not cover its training manifest or the content of its base weights. It still matches. If the model changed since, fit that file again.",
+                self.display_model_id()
             );
         });
         Ok(true)
     }
 
-    fn fingerprint_v2(&self, v1: &str, with_calibration: bool) -> Result<String> {
+    /// The SHA-256 of the base weights, from the record of their download.
+    fn recorded_weights(&self) -> Option<String> {
+        self.base_weights_sha256(super::home::recorded_weights)
+    }
+
+    /// What `sha256` says of the directory of the base weights. `route` scores with two models.
+    fn base_weights_sha256(&self, sha256: impl Fn(&Path) -> Option<String>) -> Option<String> {
+        match (self.family, &self.model_dir) {
+            (Checkpoint::AutoRoute, None) => [Checkpoint::English, Checkpoint::Multilingual]
+                .iter()
+                .map(|part| sha256(&part.local_dir()))
+                .collect(),
+            _ => sha256(&self.base_weights_dir()),
+        }
+    }
+
+    fn fingerprint_v2(
+        &self,
+        v1: &str,
+        weights: Option<&str>,
+        with_calibration: bool,
+    ) -> Result<String> {
         let mut h = Sha256::new();
         h.update(v1.as_bytes());
+        if let Some(sha) = weights {
+            h.update(b"|base_sha:");
+            h.update(sha.as_bytes());
+        }
         let path = self.active_config_dir().join("training_manifest.json");
         if path.exists() {
             let mut text = std::fs::read_to_string(&path)?;

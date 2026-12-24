@@ -187,7 +187,7 @@ fn weights_written(dir: &Path) -> Vec<SystemTime> {
 fn warn_of_new_weights(dir: &Path, before: &[SystemTime]) {
     if !before.is_empty() && weights_written(dir) != before {
         eprintln!(
-            "⚠️  {} has new weights. Temperatures that were fitted on the old ones do not fit them: run `lemmata calibrate --persist-to-model` again.",
+            "⚠️  {} has new weights. Temperatures, probes, OOD profiles, defer policies, and ensembles that were fitted on the old ones do not fit them. Fit them again (for temperatures: `lemmata calibrate --persist-to-model`).",
             dir.display()
         );
     }

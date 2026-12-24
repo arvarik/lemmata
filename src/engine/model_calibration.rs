@@ -114,7 +114,7 @@ fn stored_profile(store: &Path, spec: &ModelSpec) -> Result<Option<PathBuf>> {
 
 /// The model's fingerprint, as a file name. Of the base weights it covers only the header.
 fn shape_id(spec: &ModelSpec) -> Result<String> {
-    Ok(spec.portable_fingerprint()?.replace(':', "-"))
+    Ok(spec.shape_fingerprint()?.replace(':', "-"))
 }
 
 /// The name of the file of `spec` in the store. Two models of one shape have one fingerprint, so

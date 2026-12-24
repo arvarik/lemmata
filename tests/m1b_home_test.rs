@@ -3,10 +3,14 @@
 use std::collections::HashMap;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
+use std::time::{Duration, SystemTime};
 
 use candle_core::{DType, Device, Tensor};
-use lemmata::engine::{CalibratedAgentConfig, save_checkpoint_calibration_at};
+use lemmata::engine::{
+    CalibratedAgentConfig, LayaClassifier, file_sha256_hex, fingerprint,
+    save_checkpoint_calibration_at,
+};
 use lemmata::model::{
     Checkpoint, Downloader, HfCli, HfRepo, ModelSpec, TRAINING_MANIFEST_VERSION,
     merge_adapter_to_dir, safetensors_header_sha256,
@@ -32,20 +36,24 @@ impl Host {
         self.0.join(name)
     }
 
-    /// The output of a lemmata command on the mock backend, or its error message.
-    fn lemmata(&self, env: &[(&str, &Path)], args: &[&str]) -> Result<String, String> {
+    /// Run a lemmata command on the mock backend.
+    fn run(&self, env: &[(&str, &Path)], args: &[&str]) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_lemmata"));
         for name in ["LEMMATA_MODELS_DIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"] {
             cmd.env_remove(name);
         }
-        let out = cmd
-            .env("HOME", self.path("home"))
+        cmd.env("HOME", self.path("home"))
             .env("LEMMATA_BACKEND", "mock")
             .envs(env.iter().copied())
             .args(args)
             .current_dir(self.path("work"))
             .output()
-            .unwrap();
+            .unwrap()
+    }
+
+    /// The output of a lemmata command, or its error message.
+    fn lemmata(&self, env: &[(&str, &Path)], args: &[&str]) -> Result<String, String> {
+        let out = self.run(env, args);
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         match out.status.success() {
             true => Ok(text(&out.stdout)),
@@ -460,6 +468,144 @@ fn a_training_manifest_that_cannot_be_read_is_an_error() {
     // A file of that name from another tool says nothing about this model.
     write(&lora.join("training_manifest.json"), r#"{"epochs": 3}"#);
     on_base().unwrap();
+}
+
+/// Install a Laya checkpoint whose weights hold `value`. All of them have one header, as a model
+/// and its retrained successor do. A download also records the SHA-256 of its files.
+fn install(dir: &Path, value: f32, recorded: bool) {
+    laya(dir, "x");
+    let weights = dir.join("model.safetensors");
+    let tensor = Tensor::new(&[value], &Device::Cpu).unwrap();
+    candle_core::safetensors::save(&HashMap::from([("x", tensor)]), &weights).unwrap();
+    let record = dir.join("lemmata_source.json");
+    let _ = std::fs::remove_file(&record);
+    if recorded {
+        let files = json!({"model.safetensors": file_sha256_hex(&weights).unwrap()});
+        let source = json!({"schema_version": 1, "repo_id": "convaiinnovations/laya",
+            "revision": "c".repeat(40), "downloaded_at_utc": "", "files": files});
+        write(&record, &source.to_string());
+    }
+}
+
+// Only the header of the weights counted, and a retrained model has the header of the old one. So
+// `--cache` gave the answers of the old weights, and a probe that was fitted on them still loaded.
+#[test]
+fn new_weights_with_the_old_header_are_another_model() {
+    let host = Host::new("weights");
+    let dir = host.path("m");
+    let spec = ModelSpec {
+        family: Checkpoint::English,
+        model_dir: Some(dir.clone()),
+        adapter_dir: None,
+    };
+    // What a probe, a policy, and the answer cache keep of the model.
+    let ids = || {
+        [
+            spec.portable_fingerprint().unwrap(),
+            spec.display_model_id(),
+            fingerprint(&LayaClassifier::with_model_spec(&spec)).unwrap(),
+        ]
+    };
+    let still_valid = |ids: &[String; 3]| {
+        let [probe, policy] = [0, 1].map(|i| spec.is_recorded_as(&ids[i]).unwrap());
+        assert_eq!(probe, policy, "{ids:?}");
+        probe
+    };
+    install(&dir, 1.0, false);
+    let unrecorded = ids();
+    install(&dir, 1.0, true);
+    let old = ids();
+    assert!(still_valid(&unrecorded), "the weights did not change");
+
+    install(&dir, 2.0, true);
+    let new = ids();
+    for (i, id) in new.iter().enumerate() {
+        assert_ne!(*id, old[i]);
+    }
+    assert!(!still_valid(&old) && still_valid(&new));
+
+    // A copy without the record of the download is the same model, and other weights are not.
+    install(&dir, 2.0, false);
+    assert!(!still_valid(&old) && still_valid(&new));
+    // Weights that were written after the record are not the ones that it names.
+    install(&dir, 2.0, true);
+    install_over(&dir, 1.0);
+    assert!(still_valid(&old) && !still_valid(&new));
+    assert_ne!(ids()[2], new[2]);
+}
+
+/// Replace the weights by hand, a minute after their download.
+fn install_over(dir: &Path, value: f32) {
+    let weights = dir.join("model.safetensors");
+    let tensor = Tensor::new(&[value], &Device::Cpu).unwrap();
+    candle_core::safetensors::save(&HashMap::from([("x", tensor)]), &weights).unwrap();
+    let file = std::fs::File::options().append(true).open(&weights);
+    let later = SystemTime::now() + Duration::from_secs(60);
+    file.unwrap().set_modified(later).unwrap();
+}
+
+// The name of a built-in checkpoint has no fingerprint, so an update of one was never seen.
+#[test]
+fn a_policy_and_an_ensemble_name_the_weights_of_a_built_in_checkpoint() {
+    let host = Host::new("built_in");
+    let home = host.path("shared");
+    let env = [("LEMMATA_MODELS_DIR", &*home)];
+    let multilingual = home.join("laya/multilingual");
+    let data = concat!(env!("CARGO_MANIFEST_DIR"), "/data/customer_support.jsonl");
+    install(&home.join("laya"), 1.0, true);
+    install(&multilingual, 1.0, true);
+
+    let on = ["-c", "multilingual", "-v", data, "-s", SCHEMA];
+    let fit = ["defer", "fit", "--export-policy", "policy.json"];
+    let easy = ["--target-accuracy", "0.01", "--confidence", "0.5"];
+    host.lemmata(&env, &[&fit[..], &easy, &on].concat())
+        .unwrap();
+    let members = "english,multilingual";
+    let export = ["ensemble", "-c", members, "--export-ensemble", "pool.json"];
+    host.lemmata(
+        &env,
+        &[&export[..], &["--file", data, "-s", SCHEMA]].concat(),
+    )
+    .unwrap();
+
+    let defer = || {
+        let run = ["defer", "run", "--policy", "policy.json", "--file", data];
+        let out = host.run(
+            &env,
+            &[&run[..], &["-c", "multilingual", "-s", SCHEMA]].concat(),
+        );
+        assert!(out.status.success());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let classify = ["classify", "--ensemble", "pool.json", "-s", SCHEMA];
+    let pool = || host.lemmata(&env, &[&classify[..], &["--text", "Refund me"]].concat());
+    let warning = "Its accuracy bound does not carry over";
+    assert!(!defer().contains(warning), "{}", defer());
+    pool().unwrap();
+
+    // Files of lemmata 0.1.6 name only the repo. They stay valid.
+    let new_files = ["policy.json", "pool.json"].map(|name| {
+        let path = host.path("work").join(name);
+        let text = read(&path);
+        let mut old: Value = serde_json::from_str(&text).unwrap();
+        for id in ["/checkpoint", "/member_ids/0", "/member_ids/1"] {
+            if let Some(id) = old.pointer_mut(id) {
+                *id = id.as_str().unwrap().split('@').next().unwrap().into();
+            }
+        }
+        write(&path, &old.to_string());
+        (path, text)
+    });
+    assert!(!defer().contains(warning), "{}", defer());
+    pool().unwrap();
+
+    for (path, text) in &new_files {
+        write(path, text);
+    }
+    install(&multilingual, 2.0, true);
+    assert!(defer().contains(warning), "{}", defer());
+    let error = pool().unwrap_err();
+    assert!(error.contains("multilingual changed since"), "{error}");
 }
 
 // The directory that was typed had the text of the default, so it was ignored.

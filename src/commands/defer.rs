@@ -7,7 +7,7 @@ use lemmata::cli::{DeferArgs, DeferCommands, OutputFormat};
 use lemmata::datasource::trajectory::prepare_file_items;
 use lemmata::datasource::{DataSource, FileSource};
 use lemmata::engine::ledger::{LedgerRecord, Rates, record_run};
-use lemmata::engine::{CascadeConfig, CascadeRouter, LayaClassifier};
+use lemmata::engine::{CascadeConfig, CascadeRouter, LayaClassifier, model_provenance_id};
 use lemmata::{load_questions_from_file, resolve_data_source};
 
 use super::{
@@ -143,13 +143,20 @@ pub fn handle_defer(args: DeferArgs) -> Result<()> {
                 (Some(path), _) => {
                     let policy: lemmata::engine::DeferPolicy =
                         serde_json::from_reader(std::fs::File::open(path)?)?;
-                    let same_checkpoint = config.ensemble.is_none()
-                        && (policy.checkpoint == config.checkpoint.repo_id()
-                            || config.model_spec().is_recorded_as(&policy.checkpoint)?);
-                    if policy.checkpoint != name && !same_checkpoint {
+                    let fitted_for = &policy.checkpoint;
+                    // Lemmata 0.1.6 named only the repo of the base, also for an adapter.
+                    let (is_same, name) = match &config.ensemble {
+                        Some(pool) => (pool.is_recorded_as(fitted_for), name),
+                        None => {
+                            let spec = config.model_spec();
+                            let is_same = fitted_for == config.checkpoint.repo_id()
+                                || spec.is_recorded_as(fitted_for)?;
+                            (is_same, model_provenance_id(&spec)?)
+                        }
+                    };
+                    if !is_same {
                         eprintln!(
-                            "⚠️  The policy was fitted for {}, not {name}. Its accuracy bound does not carry over.",
-                            policy.checkpoint
+                            "⚠️  The policy was fitted for {fitted_for}, not {name}. Its accuracy bound does not carry over."
                         );
                     }
                     policy.threshold

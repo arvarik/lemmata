@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use crate::datasource::DataItem;
+use crate::engine::attest::model_provenance_id;
 use crate::engine::classifier::LayaClassifier;
 use crate::engine::eval::{JudgedAnswer, Predictions};
 use crate::engine::metrics::label_warning;
@@ -210,10 +211,10 @@ impl CascadeRouter {
             bail!("No labelled items with ground truth found. `defer fit` needs labelled data");
         }
         let cfg = classifier.config();
-        let name = cfg.ensemble.as_ref().map_or_else(
-            || cfg.checkpoint.repo_id().to_string(),
-            |ensemble| ensemble.id(),
-        );
+        let name = match &cfg.ensemble {
+            Some(ensemble) => ensemble.id(),
+            None => model_provenance_id(&cfg.model_spec())?,
+        };
         Ok(DeferFit {
             latencies_ms: results.iter().map(|(_, r)| r.latency_ms).collect(),
             ..fit_samples(&samples, target_accuracy, confidence, system2_cost, &name)

@@ -121,6 +121,16 @@ pub fn hf_cli_record(dir: &Path, name: &str) -> Option<(String, Option<String>)>
     Some((commit, lines.next().filter(|text| is_hex(text, 64))))
 }
 
+/// The SHA-256 of `model.safetensors` in `dir`, from the record of its download. `None` without a
+/// record, or when the weights were written after it, so that it does not describe them.
+pub fn recorded_weights(dir: &Path) -> Option<String> {
+    let written = |name: &str| dir.join(name).metadata().ok()?.modified().ok();
+    if written(WEIGHTS[0])? > written(SourceRecord::FILE)? {
+        return None;
+    }
+    SourceRecord::load(dir)?.files.remove(WEIGHTS[0])
+}
+
 /// Refuse to write into `dir` when it is in a Hugging Face cache (see [`in_hf_cache`]).
 pub fn refuse_hf_cache(dir: &Path) -> Result<()> {
     if in_hf_cache(dir) {
