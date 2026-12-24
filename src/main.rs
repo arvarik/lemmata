@@ -25,7 +25,7 @@ use commands::{
     explain::handle_explain,
     finetune::handle_finetune,
     gpu::handle_gpu,
-    guide::{handle_guide, handle_learn},
+    guide::handle_guide,
     models::{handle_download, handle_info, handle_inspect, handle_models},
     ood::handle_ood,
     probe::{handle_probe_fit, handle_probe_refresh},
@@ -44,7 +44,13 @@ fn checkpoint_given(mut args: &clap::ArgMatches) -> bool {
 }
 
 fn main() -> Result<()> {
-    let args = Cli::command().get_matches();
+    let args = Cli::command().try_get_matches().unwrap_or_else(|error| {
+        let Some(notice) = commands::removal_notice(&error) else {
+            error.exit()
+        };
+        eprintln!("error: {notice}");
+        std::process::exit(2)
+    });
     let cli = Cli::from_arg_matches(&args).unwrap_or_else(|e| e.exit());
     lemmata::model::adapter::set_checkpoint_given(checkpoint_given(&args));
     lemmata::model::adapter::set_allow_base_mismatch(cli.allow_base_mismatch);
@@ -129,7 +135,6 @@ fn run(cli: Cli) -> Result<()> {
         }
         Commands::Teacher(args) => handle_teacher(args, cli.max_len),
         Commands::Climb(args) => handle_climb(args),
-        Commands::Learn(args) => handle_learn(args),
         Commands::Guide(args) => handle_guide(args),
         Commands::Completions(args) => handle_completions(args),
     }

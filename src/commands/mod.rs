@@ -38,6 +38,34 @@ pub fn deprecated(old: &str, new: &str) {
     eprintln!("deprecated: use {new}. v0.3 removes 'lemmata {old}'");
 }
 
+/// What replaces a command or a flag of 0.1 that `error` says does not exist. v0.3 removes this.
+pub fn removal_notice(error: &clap::Error) -> Option<&'static str> {
+    use clap::error::ContextKind;
+    let text = |kind| error.get(kind).map(ToString::to_string).unwrap_or_default();
+    // "Usage: lemmata classify [OPTIONS] [TEXT]"
+    let usage = text(ContextKind::Usage);
+    let command = usage.split_whitespace().nth(2).unwrap_or_default();
+    let unknown = text(ContextKind::InvalidSubcommand) + &text(ContextKind::InvalidArg);
+    Some(match (command, unknown.as_str()) {
+        (_, "learn" | "educate" | "tutorial" | "course") => {
+            "removed in v0.2: use 'lemmata guide' for workflow recipes, and 'lemmata guide --samples DIR' for sample data"
+        }
+        ("classify", "--url" | "-u") => {
+            "removed in v0.2: extract the text of the page with another tool, such as trafilatura, and pass it with '--text \"$(...)\"'. '--stdin' reads one item per line"
+        }
+        ("classify", "--taxonomy" | "--beam" | "--path-threshold") => {
+            "removed in v0.2: use 'lemmata taxonomy run --schema ...'"
+        }
+        (_, "--shortlist-k") => {
+            "removed in v0.2: Laya scores a long option list in rounds by itself. For a tree of labels, use 'lemmata taxonomy run'"
+        }
+        ("calibrate", "--adaptive" | "--adaptive-gamma") => {
+            "removed in v0.2: 'lemmata calibrate' fits a temperature per question type and option count. Add '--fit-label-bias' to also fit the bias of each label"
+        }
+        _ => return None,
+    })
+}
+
 fn log_status(quiet: bool, msg: impl std::fmt::Display) {
     if quiet {
         eprintln!("{msg}");

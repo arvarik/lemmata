@@ -323,3 +323,44 @@ fn eval_has_what_test_and_report_had() {
     assert!(code == 2 && stderr.contains("--format"), "{stderr}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_removed_flag_names_its_replacement() {
+    let dir = workspace("removed");
+    for (line, replacement) in [
+        ("classify --url http://localhost/", "--text"),
+        ("classify -u http://localhost/", "--text"),
+        (
+            "run --taxonomy q.json --text refund",
+            "'lemmata taxonomy run --schema",
+        ),
+        ("classify refund --beam 1", "'lemmata taxonomy run --schema"),
+        ("classify refund --shortlist-k 8", "'lemmata taxonomy run'"),
+        (
+            "test -f rows.jsonl --shortlist-k 8",
+            "'lemmata taxonomy run'",
+        ),
+        (
+            "experiment -k english --shortlist-k=8",
+            "'lemmata taxonomy run'",
+        ),
+        ("calibrate --adaptive", "--fit-label-bias"),
+        ("tune --adaptive-gamma 0.1", "--fit-label-bias"),
+    ] {
+        let (code, stdout, stderr) = run(&dir, line);
+        assert_eq!((code, stdout.as_str()), (2, ""), "{line}");
+        assert!(
+            stderr.starts_with("error: removed in v0.2: ") && stderr.contains(replacement),
+            "{line}: {stderr}"
+        );
+    }
+    // clap still answers for a flag that never was, or that another command has.
+    for line in ["classify --urls x", "taxonomy show -s q.json --beam 1"] {
+        let (code, _, stderr) = run(&dir, line);
+        assert!(
+            code == 2 && stderr.contains("unexpected argument"),
+            "{line}: {stderr}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

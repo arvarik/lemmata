@@ -1,14 +1,8 @@
-//! `lemmata guide`, and the notice for the removed `lemmata learn`.
+//! `lemmata guide`.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 
-use lemmata::cli::{GuideArgs, LearnArgs};
-
-pub fn handle_learn(_: LearnArgs) -> Result<()> {
-    bail!(
-        "`lemmata learn` was removed in v0.2. Use `lemmata guide` for workflow recipes, and `lemmata guide --samples DIR` for sample data and schemas."
-    )
-}
+use lemmata::cli::GuideArgs;
 
 pub fn handle_guide(args: GuideArgs) -> Result<()> {
     if let Some(dir) = &args.samples {

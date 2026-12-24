@@ -417,10 +417,10 @@ lemmata taxonomy show --schema schema/banking_hierarchy.json
 # 2. Validate token budgets across all coarse and fine nodes
 lemmata taxonomy validate --schema schema/banking_hierarchy.json
 
-# 3. Classify inputs through the taxonomy (also via `lemmata taxonomy run`)
-lemmata classify \
+# 3. Classify inputs through the taxonomy
+lemmata taxonomy run \
   --file data/banking_tickets.jsonl \
-  --taxonomy schema/banking_hierarchy.json \
+  --schema schema/banking_hierarchy.json \
   --beam 2 \
   --path-threshold 0.50 \
   --format table

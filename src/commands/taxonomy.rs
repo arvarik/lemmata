@@ -10,7 +10,7 @@ use lemmata::resolve_data_source;
 
 use super::{parse_checkpoint, resolve_model_spec};
 
-pub fn run_taxonomy_classification(
+fn run_taxonomy_classification(
     schema_path: &std::path::Path,
     source: Box<dyn DataSource>,
     spec: &ModelSpec,
@@ -20,13 +20,9 @@ pub fn run_taxonomy_classification(
     escalate_only: bool,
     format: OutputFormat,
     output: Option<&std::path::Path>,
-    limit: Option<usize>,
 ) -> Result<()> {
     let schema = HierarchicalSchema::load_from_file(schema_path)?;
-    let mut items = source.read_items()?;
-    if let Some(limit) = limit {
-        items.truncate(limit);
-    }
+    let items = source.read_items()?;
     if items.is_empty() {
         eprintln!("⚠️  No data items found to classify.");
         return Ok(());
@@ -99,7 +95,6 @@ pub fn handle_taxonomy(args: lemmata::cli::TaxonomyArgs) -> Result<()> {
                 run_args.escalate_only,
                 run_args.format,
                 run_args.output.as_deref(),
-                None,
             )
         }
         TaxonomyCommands::Show(tree_args) => {

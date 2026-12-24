@@ -267,14 +267,6 @@ pub enum Commands {
     )]
     Climb(ClimbArgs),
 
-    /// Removed. Use `lemmata guide` for workflow recipes, and `lemmata guide --samples DIR` for sample data
-    #[command(
-        hide = true,
-        disable_help_flag = true,
-        aliases = ["educate", "tutorial", "course"]
-    )]
-    Learn(LearnArgs),
-
     /// Practical end-to-end CLI workflow recipes and quickstart cookbook
     #[command(
         visible_alias = "cookbook",
@@ -397,7 +389,7 @@ pub struct ClassifyArgs {
 
     /// Score with an ensemble file from `lemmata ensemble --export-ensemble`, in place of -c and
     /// --adapter. Its members are served as they were trained
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "taxonomy", "probe", "config", "temperature", "chunk_strategy", "hypothesis_template", "multi_label", "multi_label_threshold"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "probe", "config", "temperature", "chunk_strategy", "hypothesis_template", "multi_label", "multi_label_threshold"])]
     pub ensemble: Option<PathBuf>,
 
     /// Temperature scaling factor
@@ -446,7 +438,7 @@ pub struct ClassifyArgs {
     pub cache_stats: bool,
 
     /// Append one signed, hash-chained receipt per decision to this JSONL file. Check it with `lemmata attest verify`
-    #[arg(long, conflicts_with = "taxonomy")]
+    #[arg(long)]
     pub receipts: Option<PathBuf>,
 
     /// HMAC-SHA256 key that signs the receipts. Prefer the LEMMATA_ATTEST_KEY environment variable: a key on the command line stays in shell history
@@ -460,18 +452,6 @@ pub struct ClassifyArgs {
     /// Do not recursively traverse subdirectories
     #[arg(long)]
     pub no_recursive: bool,
-
-    /// Path to a taxonomy schema (coarse labels, then fine labels), as for `lemmata taxonomy run`
-    #[arg(long)]
-    pub taxonomy: Option<PathBuf>,
-
-    /// With --taxonomy: escalate an item when its best path probability is below this value
-    #[arg(long, default_value_t = 0.50, requires = "taxonomy")]
-    pub path_threshold: f64,
-
-    /// With --taxonomy: how many top options to follow at each level (1 is greedy top-down)
-    #[arg(long, default_value_t = 2, requires = "taxonomy")]
-    pub beam: usize,
 
     /// Custom NLI hypothesis or MLM verbalizer template (e.g. "This support ticket is about {label}.")
     #[arg(long)]
@@ -1518,13 +1498,6 @@ pub enum ReportFormat {
     Csv,
     /// Markdown, for a PR description or a model card
     Md,
-}
-
-/// Any arguments, so that `lemmata learn` can always say what replaced it.
-#[derive(Args, Debug)]
-pub struct LearnArgs {
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    pub args: Vec<String>,
 }
 
 #[derive(Args, Debug)]

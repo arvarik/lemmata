@@ -513,8 +513,8 @@ fn test_learn_names_its_replacement() {
     ] {
         let out = run(args);
         let err = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(1), "{args}: {err}");
-        for part in ["removed", "`lemmata guide`", "--samples"] {
+        assert_eq!(out.status.code(), Some(2), "{args}: {err}");
+        for part in ["error: removed", "'lemmata guide'", "--samples"] {
             assert!(err.contains(part), "{args}: {err}");
         }
     }

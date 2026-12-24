@@ -9,10 +9,9 @@ use lemmata::datasource::DataItem;
 use lemmata::engine::{AttestationEngine, DecisionCache, LayaClassifier, compute_schema_hash};
 use lemmata::{create_inline_question, load_questions_from_file, resolve_data_source_filtered};
 
-use super::taxonomy::run_taxonomy_classification;
 use super::{
     apply_calibrated_config, chunk_strategy_arg, ensure_parent_dir, load_probe, model_name,
-    open_output_writer, resolve_model_spec, scoring_model,
+    open_output_writer, scoring_model,
 };
 
 /// Append one signed receipt per decision to `path`, continuing the hash chain of the receipts
@@ -76,22 +75,6 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
         args.extensions.as_deref(),
         args.no_recursive,
     )?;
-
-    if let Some(hier_path) = &args.taxonomy {
-        let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
-        return run_taxonomy_classification(
-            hier_path,
-            source,
-            &spec,
-            args.beam,
-            args.path_threshold,
-            args.cache,
-            args.escalate_only,
-            args.format,
-            args.output.as_deref(),
-            args.limit,
-        );
-    }
 
     let (_, mut config) = scoring_model(
         &args.checkpoint,
