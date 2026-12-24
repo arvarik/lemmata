@@ -375,7 +375,7 @@ pub struct ClassifyArgs {
 
     /// Score with an ensemble file from `lemmata ensemble --export-ensemble`, in place of -c and
     /// --adapter. Its members are served as they were trained
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "taxonomy", "probe", "config", "temperature", "chunk_strategy", "hypothesis_template", "shortlist_k", "multi_label", "multi_label_threshold"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "taxonomy", "probe", "config", "temperature", "chunk_strategy", "hypothesis_template", "multi_label", "multi_label_threshold"])]
     pub ensemble: Option<PathBuf>,
 
     /// Temperature scaling factor
@@ -459,10 +459,6 @@ pub struct ClassifyArgs {
     /// truncate-prefix, head-tail, or sliding-window
     #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
-
-    /// Keep only the top-k options by lexical match (hashed word features and a synonym table) before model scoring (0 = disabled)
-    #[arg(long, default_value_t = 0)]
-    pub shortlist_k: usize,
 
     /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
     /// zero-shot scoring for its question

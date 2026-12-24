@@ -215,7 +215,6 @@ fn test_arena_and_slice_matrix_with_options() {
         &SliceBy::AutoPrefix,
         ChunkStrategy::HeadTail,
         Some("This ticket is about {label} ({description})."),
-        4,
     )
     .unwrap();
     assert!(slices.contains(&"long".to_string()));

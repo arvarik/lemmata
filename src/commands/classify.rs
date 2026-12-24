@@ -120,7 +120,6 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
     if let Some(s) = chunk_strategy {
         config.chunk_strategy = s;
     }
-    config.shortlist_k = args.shortlist_k;
     config.probe = load_probe(args.probe.as_deref())?;
     if (args.temperature - 1.0).abs() > 1e-6 {
         config.temperature = args.temperature;

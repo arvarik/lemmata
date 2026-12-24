@@ -20,7 +20,6 @@ pub mod model_calibration;
 pub mod ood;
 pub mod paired_eval;
 pub mod probe;
-pub mod shortlist;
 pub mod slicing;
 pub mod stats;
 pub mod synthesis;
@@ -92,7 +91,6 @@ pub use probe::{
     RefreshOptions, RefreshReport, ValMetrics, choice_labels, fit_probe, fit_probe_bundle,
     fit_probe_with_spec, is_teacher_row, probe_labels, refresh, sample_weight,
 };
-pub use shortlist::{ShortlistResult, expand_shortlisted_logits, shortlist_options};
 pub use slicing::{
     ArenaSliceRow, SliceBy, SliceMetricEntry, compute_arena_slice_matrix, evaluate_slices,
     evaluate_slices_with_results, extract_item_slice, print_arena_slice_matrix, print_slice_report,

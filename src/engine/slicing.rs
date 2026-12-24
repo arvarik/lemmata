@@ -209,11 +209,10 @@ pub fn compute_arena_slice_matrix(
         mode,
         crate::model::ChunkStrategy::default(),
         None,
-        0,
     )
 }
 
-/// Compute a Checkpoint × Slice accuracy matrix with configurable chunking strategy, hypothesis template, and bi-encoder shortlisting.
+/// Compute a Checkpoint × Slice accuracy matrix with configurable chunking strategy and hypothesis template.
 pub fn compute_arena_slice_matrix_with_options(
     items: &[DataItem],
     questions: &BTreeMap<String, Question>,
@@ -221,7 +220,6 @@ pub fn compute_arena_slice_matrix_with_options(
     mode: &SliceBy,
     chunk_strategy: crate::model::ChunkStrategy,
     hypothesis_template: Option<&str>,
-    shortlist_k: usize,
 ) -> Result<(Vec<String>, Vec<ArenaSliceRow>)> {
     if items.is_empty() {
         bail!("No items provided for arena slice matrix");
@@ -238,9 +236,7 @@ pub fn compute_arena_slice_matrix_with_options(
     let mut rows = Vec::with_capacity(checkpoints.len());
 
     for &ckpt in checkpoints {
-        let mut cls = LayaClassifier::with_checkpoint(ckpt)
-            .with_chunk_strategy(chunk_strategy)
-            .with_shortlist_k(shortlist_k);
+        let mut cls = LayaClassifier::with_checkpoint(ckpt).with_chunk_strategy(chunk_strategy);
         if let Some(tpl) = hypothesis_template {
             cls = cls.with_hypothesis_template(tpl);
         }

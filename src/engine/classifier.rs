@@ -39,8 +39,6 @@ pub struct ClassifierConfig {
     pub hypothesis_template: Option<String>,
     #[serde(default)]
     pub chunk_strategy: crate::model::ChunkStrategy,
-    #[serde(default)]
-    pub shortlist_k: usize,
     /// Supervised probes (a bundle, or one probe file) that replace zero-shot scoring for their
     /// questions.
     #[serde(skip)]
@@ -102,7 +100,6 @@ impl ClassifierConfig {
             cost_weights: BTreeMap::new(),
             hypothesis_template: None,
             chunk_strategy: crate::model::ChunkStrategy::default(),
-            shortlist_k: 0,
             probe: None,
             ensemble: None,
         };
@@ -166,7 +163,6 @@ impl ClassifierConfig {
                 .and_then(|m| m.chunking)
                 .map(|c| c.strategy)
                 .unwrap_or_default(),
-            shortlist_k: 0,
             probe: None,
             ensemble: None,
         };
@@ -234,10 +230,8 @@ struct Plan {
     active_ckpt: Checkpoint,
     dir: std::path::PathBuf,
     native: bool,
-    /// Each question's options, and its lexical shortlist when one applies.
-    plans: Vec<(Vec<String>, Option<crate::engine::ShortlistResult>)>,
-    /// The options each question is scored over (the shortlist's, when there is one).
-    plan_options: Vec<Vec<String>>,
+    /// Each question's options.
+    options: Vec<Vec<String>>,
     /// Questions the native model scores in one batch: the unprobed ones, and the probed ones
     /// whose probe reads their zero-shot logits.
     batch_index: Vec<usize>,
@@ -281,11 +275,6 @@ impl LayaClassifier {
         self
     }
 
-    pub fn with_shortlist_k(mut self, k: usize) -> Self {
-        self.config.shortlist_k = k;
-        self
-    }
-
     pub fn config(&self) -> &ClassifierConfig {
         &self.config
     }
@@ -320,28 +309,6 @@ impl LayaClassifier {
         questions: &BTreeMap<String, Question>,
     ) -> (Checkpoint, &'static str) {
         if self.config.checkpoint == Checkpoint::AutoRoute {
-            if self.config.shortlist_k > 0 {
-                let adjusted: BTreeMap<String, Question> = questions
-                    .iter()
-                    .map(|(k, q)| {
-                        if q.qtype == QuestionType::Choice {
-                            let opts = q.render_options();
-                            if opts.len() > self.config.shortlist_k {
-                                let mut q2 = q.clone();
-                                q2.criteria = Some(serde_json::Value::Array(
-                                    opts.into_iter()
-                                        .take(self.config.shortlist_k)
-                                        .map(serde_json::Value::String)
-                                        .collect(),
-                                ));
-                                return (k.clone(), q2);
-                            }
-                        }
-                        (k.clone(), q.clone())
-                    })
-                    .collect();
-                return Self::route_auto(state_text, &adjusted);
-            }
             Self::route_auto(state_text, questions)
         } else {
             (self.config.checkpoint, "configured")
@@ -491,45 +458,13 @@ impl LayaClassifier {
         if native {
             crate::model::native::shared_with_adapter(active_ckpt, &dir, adir)?;
         }
-        // Each question's options, after the optional lexical shortlist.
-        let plans: Vec<(Vec<String>, Option<crate::engine::ShortlistResult>)> = questions
-            .values()
-            .map(|q| {
-                let options = q.render_options();
-                let shortlist = (self.config.shortlist_k > 0
-                    && q.qtype == QuestionType::Choice
-                    && options.len() > self.config.shortlist_k)
-                    .then(|| {
-                        crate::engine::shortlist_options(
-                            &state_text,
-                            q,
-                            &options,
-                            self.config.shortlist_k,
-                        )
-                    });
-                (options, shortlist)
-            })
-            .collect();
-        let eval_options = |(options, shortlist): &(
-            Vec<String>,
-            Option<crate::engine::ShortlistResult>,
-        )|
-         -> Vec<String> {
-            shortlist
-                .as_ref()
-                .map_or_else(|| options.clone(), |s| s.kept_options.clone())
-        };
-        let plan_options: Vec<Vec<String>> = plans.iter().map(eval_options).collect();
         // Native models score every question in one call (Laya batches them in one forward pass).
         // A probed question gets its scores from its probe, so the batch leaves it out unless the
-        // probe reads its zero-shot logits over every option.
+        // probe reads its zero-shot logits.
         let batch_index: Vec<usize> = questions
             .keys()
             .enumerate()
-            .filter(|&(i, qid)| {
-                self.probe_for(qid)
-                    .is_none_or(|p| p.uses_zero_shot() && plans[i].1.is_none())
-            })
+            .filter(|(_, qid)| self.probe_for(qid).is_none_or(|p| p.uses_zero_shot()))
             .map(|(i, _)| i)
             .collect();
         Ok(Plan {
@@ -537,8 +472,7 @@ impl LayaClassifier {
             active_ckpt,
             dir,
             native,
-            plans,
-            plan_options,
+            options: questions.values().map(Question::render_options).collect(),
             batch_index,
         })
     }
@@ -575,7 +509,7 @@ impl LayaClassifier {
                         state: &p.state_text,
                         question: all[i],
                         question_id: Some(ids[i]),
-                        options: &p.plan_options[i],
+                        options: &p.options[i],
                         strategy: self.config.chunk_strategy,
                         hypothesis_template: self.config.hypothesis_template.as_deref(),
                         multi_label: self.config.multi_label,
@@ -606,22 +540,17 @@ impl LayaClassifier {
     ) -> Result<DecisionResult> {
         let (state_text, active_ckpt, dir, native) =
             (&plan.state_text, plan.active_ckpt, &plan.dir, plan.native);
-        let (plans, plan_options) = (&plan.plans, &plan.plan_options);
         let mut total_tokens = 0;
         let mut answers = BTreeMap::new();
         // The text's embedding, computed once for all its probes.
         let mut embedding = None;
 
         for (i, (qid, q)) in questions.iter().enumerate() {
-            let (options, shortlist) = &plans[i];
+            let options = &plan.options[i];
             let k = options.len().max(2);
-            let eval_options: &[String] = &plan_options[i];
 
             let head_budget = active_ckpt.head_budget();
-            let est_option_tokens = eval_options
-                .iter()
-                .map(|o| estimate_tokens(o))
-                .sum::<usize>();
+            let est_option_tokens = options.iter().map(|o| estimate_tokens(o)).sum::<usize>();
 
             // Only Laya has a head budget. NLI and masked-LM models score each option on its own.
             let laya = Checkpoint::laya_checkpoints().contains(&active_ckpt);
@@ -658,22 +587,12 @@ impl LayaClassifier {
                 }
                 (None, Some(scored)) => scored,
                 (None, None) => {
-                    self.score_options(state_text, q, Some(qid), eval_options, active_ckpt, true)?
+                    self.score_options(state_text, q, Some(qid), options, active_ckpt, true)?
                 }
             };
             total_tokens += scored.input_tokens;
             let evidence = crate::model::chunking::top_evidence(scored.evidence, state_text, units);
-            let eval_logits = scored.logits;
-            // A probe scores every option, so there is nothing to expand.
-            let raw_logits = if let (None, Some(s)) = (probe, shortlist) {
-                crate::engine::expand_shortlisted_logits(
-                    &eval_logits,
-                    &s.kept_indices,
-                    options.len(),
-                )
-            } else {
-                eval_logits
-            };
+            let raw_logits = scored.logits;
             let logits_out = Some(
                 raw_logits
                     .iter()
