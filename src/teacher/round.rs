@@ -51,7 +51,7 @@ pub struct Gate {
 }
 
 /// `round_<k>/round.json`; round 0 is the starting system. Written after each step, so a rerun
-/// goes on after the last step done, and skips the round once `complete`.
+/// goes on after the last step done, and skips the round once `complete` with the tiers it asks for.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Round {
     pub round: u32,
@@ -85,6 +85,28 @@ impl Round {
             _ => "kept",
         }
     }
+
+    /// Whether a run with `--tier` has nothing left to do in this round.
+    fn done(&self, tier: Tier) -> bool {
+        self.complete
+            && (tier == Tier::Two || self.tier1.is_some())
+            && (tier == Tier::One || self.tier2.is_some())
+    }
+
+    /// Go on from the champion of the round before when this round's is worse: a rerun with
+    /// another `--tier` can have promoted a new one there.
+    fn rebase(&mut self, prev: &Round) {
+        let (holds, reason) = val_gate(&prev.val, &self.val, 0.0, 0.0, "system");
+        if holds {
+            return;
+        }
+        (self.system, self.val) = (prev.system.clone(), prev.val.clone());
+        for gate in [&mut self.tier1, &mut self.tier2].into_iter().flatten() {
+            if gate.promoted {
+                (gate.promoted, gate.reason) = (false, reason.clone());
+            }
+        }
+    }
 }
 
 struct Flywheel<'a> {
@@ -97,9 +119,10 @@ struct Flywheel<'a> {
     rates: Rates,
 }
 
-/// Run rounds 1 to `--rounds` after the starting system, skipping the complete ones. Stops early
-/// when the teacher budget is spent or the pool has no row left to queue. `Break` carries the
-/// checkpoints of Tier 2 training that was interrupted.
+/// Run rounds 1 to `--rounds` after the starting system, skipping the complete ones; one that
+/// lacks a tier of `--tier` runs it on the rows already labelled. Stops early when the teacher
+/// budget is spent or the pool has no row left to queue. `Break` carries the checkpoints of Tier 2
+/// training that was interrupted.
 pub fn run(a: &TeacherRoundArgs, max_len: Option<u32>) -> Result<ControlFlow<PathBuf, Vec<Round>>> {
     let questions = crate::load_questions_from_file(&a.schema)?;
     crate::datasource::trajectory::ensure_split_rewrite(&a.split_dir)?;
@@ -230,11 +253,18 @@ impl Flywheel<'_> {
         let dir = self.dir(k);
         let prev = done.last().context("round 0 comes first")?;
         let mut r = match self.load(k)? {
-            Some(r) if r.complete => {
+            Some(r) if r.done(a.tier) => {
                 println!("⏭  Round {k} is complete: skipped");
                 return Ok(ControlFlow::Continue(Some(r)));
             }
-            Some(r) => r,
+            Some(mut r) => {
+                if r.complete {
+                    println!("🔁 Round {k} never ran this --tier: it goes on with the rows it has");
+                    r.complete = false;
+                }
+                r.rebase(prev);
+                r
+            }
             None => {
                 let spent: f64 = done.iter().map(|r| r.teacher_cost_usd).sum();
                 if let Some(max) = a.max_teacher_usd
@@ -497,6 +527,11 @@ impl Flywheel<'_> {
         let mean_secs = latencies.iter().sum::<f64>() / latencies.len().max(1) as f64 / 1000.0;
         r.val = val;
         r.system.policy = None;
+        // A policy of the champion this round had before does not hold for a new one.
+        let path = self.dir(r.round).join(POLICY_FILE);
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
         r.cascade = match self.a.target_accuracy {
             None => LedgerCascade::keep_all(mean_secs, r.val.accuracy, &self.rates),
             Some(target) => {
@@ -509,7 +544,6 @@ impl Flywheel<'_> {
                     self.rates.system2_cost_per_call_usd,
                 )?;
                 if let Some(policy) = &fit.policy {
-                    let path = self.dir(r.round).join(POLICY_FILE);
                     std::fs::create_dir_all(self.dir(r.round))?;
                     write_json(&path, policy)?;
                     r.system.policy = Some(path);
@@ -747,6 +781,62 @@ mod tests {
             ("EuroBERT/EuroBERT-210m", true, None, Some(2048))
         );
         let _ = std::fs::remove_dir_all(adapter);
+    }
+
+    /// A complete round: its model, its val accuracy, and whether each tier that ran promoted.
+    fn record(model: &str, accuracy: f64, tier1: Option<bool>, tier2: Option<bool>) -> Round {
+        let val =
+            json!({"accuracy": accuracy, "macro_f1": accuracy, "nll": 1.0 - accuracy, "ece": 0.0});
+        let gate = |promoted: Option<bool>| {
+            promoted.map(|p| json!({"promoted": p, "reason": "", "candidate": val}))
+        };
+        serde_json::from_value(json!({
+            "round": 1, "complete": true, "inputs": "", "gold_rows": 2, "teacher_rows": 10,
+            "gold_sha256": "", "teacher_sha256": "", "teacher_cost_usd": 0.1,
+            "tier1": gate(tier1), "tier2": gate(tier2), "system": {"model": model}, "val": val,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_complete_round_is_done_only_with_the_tiers_it_ran() {
+        let done = |r: &Round| [Tier::One, Tier::Two, Tier::Both].map(|tier| r.done(tier));
+        let mut both = record("m", 0.8, Some(true), Some(false));
+        assert_eq!(done(&both), [true, true, true]);
+        both.complete = false;
+        assert_eq!(done(&both), [false, false, false]);
+        assert_eq!(
+            done(&record("m", 0.8, Some(false), None)),
+            [true, false, false]
+        );
+        assert_eq!(
+            done(&record("m", 0.8, None, Some(true))),
+            [false, true, false]
+        );
+    }
+
+    #[test]
+    fn a_round_goes_on_from_a_better_champion_of_the_round_before() {
+        // A rerun with --tier 2 promoted a fine-tune in the round before.
+        let prev = record("m+tier2", 0.9, Some(true), Some(true));
+        let mut worse = record("m", 0.8, Some(true), None);
+        worse.rebase(&prev);
+        assert_eq!(
+            (worse.system.model.as_str(), worse.val.accuracy),
+            ("m+tier2", 0.9)
+        );
+        let gate = worse.tier1.unwrap();
+        assert!(
+            !gate.promoted && gate.reason.contains("0.9000 -> 0.8000"),
+            "{}",
+            gate.reason
+        );
+        for accuracy in [0.9, 0.95] {
+            let mut holds = record("m", accuracy, Some(true), None);
+            holds.rebase(&prev);
+            assert_eq!(holds.system.model, "m");
+            assert!(holds.tier1.unwrap().promoted);
+        }
     }
 
     #[test]
