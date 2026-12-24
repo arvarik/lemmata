@@ -7,6 +7,7 @@ pub mod climb;
 pub mod conformal;
 pub mod consensus;
 pub mod dataset;
+pub mod eval;
 pub mod evaluator;
 pub mod experiment;
 pub mod explain;
@@ -54,6 +55,10 @@ pub use dataset::{
     normalize_state_for_leakage, normalize_template_for_grouping, parse_key_val_pairs,
     parse_value_map_specs, read_dataset_items, read_dataset_items_with, sha256_hex,
     sha256_u64_prefix, write_dataset_jsonl,
+};
+pub use eval::{
+    Baseline, EvalEngine, EvalOptions, EvalReport, Evaluation, GateReport, Gates, Judged,
+    Prediction, Predictions, QuestionJudge, check_gates, read_predictions, write_predictions,
 };
 pub use evaluator::{BaselineComparison, Evaluator};
 pub use experiment::{ArenaDisagreement, ExperimentRunner, ModelArenaEntry, ModelArenaReport};

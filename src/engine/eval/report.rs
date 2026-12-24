@@ -1,0 +1,832 @@
+//! What the predictions measure: over all answers, for each question, and for each slice.
+
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
+
+use anyhow::Result;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use super::judge::QuestionJudge;
+use super::predictions::{InvalidLabel, JudgedAnswer, Predictions};
+use crate::engine::dataset::DeterministicRng;
+use crate::engine::metrics::calculate_ece;
+use crate::engine::slicing::SliceBy;
+use crate::engine::stats::{ConfusedPair, interpolated_percentile};
+use crate::model::QuestionType;
+
+/// Confidence bins of ECE, ACE, and MCE.
+const BINS: usize = 10;
+
+/// Invalid gold labels, and confused pairs, that a report lists.
+const MAX_LISTED: usize = 10;
+
+/// A 95% interval, from its low end to its high end.
+pub type Interval = [f64; 2];
+
+/// What a report measures beside the metrics themselves.
+#[derive(Debug, Clone)]
+pub struct EvalOptions {
+    /// Resamples behind each bootstrap interval. 0 leaves these intervals out.
+    pub bootstrap_samples: usize,
+    pub seed: u64,
+    /// Also measure each slice of the items.
+    pub slice_by: Option<SliceBy>,
+}
+
+impl Default for EvalOptions {
+    fn default() -> Self {
+        Self {
+            bootstrap_samples: 1000,
+            seed: 42,
+            slice_by: None,
+        }
+    }
+}
+
+/// Everything that one evaluation measured. In JSON the overall metrics are at the top level,
+/// under the names that `lemmata test --json` gives them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalReport {
+    pub model: String,
+    pub model_fingerprint: String,
+    pub schema_sha256: String,
+    pub data_sha256: Option<String>,
+    pub items_sha256: String,
+    /// Items in the data, with or without gold labels.
+    pub items: usize,
+    /// Answers without a gold label. The metrics leave them out.
+    pub unlabelled: usize,
+    /// Answers whose gold label the schema does not have. The metrics leave them out too, so
+    /// correct these labels and evaluate again.
+    pub invalid_label_count: usize,
+    /// The first 10 of them.
+    pub invalid_labels: Vec<InvalidLabel>,
+    /// All judged answers together. Means over questions of different types mix their scales.
+    #[serde(flatten)]
+    pub overall: Metrics,
+    /// Share of the answers, with or without gold labels, that ask for escalation, 0 to 1.
+    pub act_escalate_rate: Option<f64>,
+    /// Mean of the items' latencies. On a GPU, an item takes its share of its batch.
+    pub avg_latency_ms: Option<f64>,
+    pub latency: Option<Latency>,
+    pub reliability: Vec<ReliabilityBin>,
+    pub risk_coverage: Vec<CoverageLevel>,
+    pub questions: BTreeMap<String, QuestionReport>,
+    pub slice_by: Option<SliceBy>,
+    pub slices: Vec<SliceReport>,
+    pub bootstrap_samples: usize,
+    pub bootstrap_seed: u64,
+    /// Groups of items that the bootstrap resamples. Items without a `leakage_group_id` are a
+    /// group each.
+    pub clusters: usize,
+}
+
+/// The metrics of a group of answers. All are about the judged answers: those with a gold label
+/// that the schema has. A metric that does not apply is `None` (`null`), never 0.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Metrics {
+    /// Judged answers.
+    pub sample_count: usize,
+    /// Share of the answers that equal their gold label, or their whole gold set, 0 to 1.
+    pub accuracy: Option<f64>,
+    /// Wilson interval of `accuracy`. It takes the answers as independent, which answers about
+    /// one item or one cluster are not.
+    pub accuracy_wilson95: Option<Interval>,
+    /// Bootstrap interval of `accuracy`, as all `_ci95` fields: percentiles over resamples of
+    /// whole clusters. `None` with fewer than 2 clusters.
+    pub accuracy_ci95: Option<Interval>,
+    /// F1 averaged over the labels that occur as gold labels, 0 to 1. Over several questions,
+    /// this is the mean of the questions' averages, as in `weighted_f1`, `roc_auc`, and `pr_auc`.
+    pub macro_f1: Option<f64>,
+    pub macro_f1_ci95: Option<Interval>,
+    /// As `macro_f1`, with each label weighted by its number of gold labels.
+    pub weighted_f1: Option<f64>,
+    pub weighted_f1_ci95: Option<Interval>,
+    /// Multi-label answers only: F1 over every label decision of every answer, 0 to 1.
+    pub micro_f1: Option<f64>,
+    /// Multi-label answers only: their `accuracy`.
+    pub exact_match: Option<f64>,
+    /// Mean partial credit, 0 to 1: see [`Judged::soft_accuracy`](super::Judged::soft_accuracy).
+    pub soft_accuracy: Option<f64>,
+    /// `score` answers only: mean distance to the gold level, in levels.
+    pub score_mae: Option<f64>,
+    /// Mean negative log-likelihood in nats, 0 to 9.9: see [`Judged::nll`](super::Judged::nll).
+    pub nll: Option<f64>,
+    pub nll_ci95: Option<Interval>,
+    /// Mean squared error of the probabilities. 0 to 2 for `choice` and `score`, 0 to 1 for
+    /// `noul` and multi-label answers: see [`Judged::brier`](super::Judged::brier).
+    pub brier_score: Option<f64>,
+    /// Expected calibration error, 0 to 1: the gap between confidence and accuracy, averaged over
+    /// 10 confidence bins of equal width. As `ace` and `mce`, it leaves out multi-label answers,
+    /// which have no one confidence.
+    pub ece: Option<f64>,
+    /// `ece` over 10 bins with an equal number of answers.
+    pub ace: Option<f64>,
+    /// The largest gap of a bin of `ece`.
+    pub mce: Option<f64>,
+    /// Mean of [`Judged::confidence`](super::Judged::confidence), 0 to 1.
+    pub avg_confidence: Option<f64>,
+    /// Area under the risk-coverage curve, 0 to 1: the error rate of the most confident answers,
+    /// averaged over every number of them. Lower is better.
+    pub aurc: Option<f64>,
+    /// `aurc` minus that of a perfect ranking, which puts every wrong answer last. At least 0.
+    pub excess_aurc: Option<f64>,
+    /// `noul` questions only: the probability that a true item scores above a false one.
+    /// `None` unless both occur, as `pr_auc`.
+    pub roc_auc: Option<f64>,
+    /// `noul` questions only: average precision of `true`, 0 to 1.
+    pub pr_auc: Option<f64>,
+}
+
+/// One question's metrics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestionReport {
+    #[serde(rename = "type")]
+    pub qtype: QuestionType,
+    pub unlabelled: usize,
+    pub invalid_label_count: usize,
+    #[serde(flatten)]
+    pub metrics: Metrics,
+    /// Every label of the schema, in schema order.
+    pub labels: Vec<LabelReport>,
+    /// Answers by gold label (row) and predicted label (column), in the order of `labels`.
+    /// `None` for multi-label answers.
+    pub confusion: Option<Vec<Vec<usize>>>,
+    /// The 10 most frequent mistakes in `confusion`.
+    pub confused_pairs: Vec<ConfusedPair>,
+    pub reliability: Vec<ReliabilityBin>,
+    pub risk_coverage: Vec<CoverageLevel>,
+    /// `noul` questions only.
+    pub thresholds: Option<Thresholds>,
+}
+
+/// How often a label is right. The ratios are 0 to 1, and `None` when they divide by 0.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LabelReport {
+    pub label: String,
+    /// Answers with this gold label.
+    pub support: usize,
+    /// Answers that predict this label.
+    pub predicted: usize,
+    /// Answers that do both.
+    pub correct: usize,
+    /// `correct / predicted`.
+    pub precision: Option<f64>,
+    /// `correct / support`.
+    pub recall: Option<f64>,
+    /// `2 * correct / (support + predicted)`.
+    pub f1: Option<f64>,
+}
+
+/// One slice's metrics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SliceReport {
+    pub slice: String,
+    #[serde(flatten)]
+    pub metrics: Metrics,
+}
+
+/// The answers with a confidence from `low` to `high`, `high` itself only in the last bin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReliabilityBin {
+    pub low: f64,
+    pub high: f64,
+    pub count: usize,
+    pub mean_confidence: Option<f64>,
+    pub accuracy: Option<f64>,
+    /// `mean_confidence - accuracy`: above 0, the model is too confident.
+    pub gap: Option<f64>,
+}
+
+/// What stays when only the most confident answers are kept.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoverageLevel {
+    /// Share of the answers to keep: 0.1, 0.2, and so on to 1.
+    pub coverage: f64,
+    /// Answers kept: `coverage` of them, rounded up.
+    pub count: usize,
+    /// The lowest confidence among them.
+    pub min_confidence: f64,
+    /// Their accuracy. Answers that tie with the last one kept count with their mean accuracy.
+    pub accuracy: f64,
+}
+
+/// A `noul` question answers `true` from a probability of 0.5. This is what that gives, and what
+/// the best thresholds on these answers would give.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Thresholds {
+    /// What a wrong `true` costs: the classifier's cost weight of `false`, else 1.
+    pub false_positive_cost: f64,
+    /// What a missed `true` costs: the classifier's cost weight of `true`, else 1.
+    pub false_negative_cost: f64,
+    pub at_half: OperatingPoint,
+    /// The threshold with the highest F1, and the highest of those on a tie. `None` without a
+    /// gold `true`.
+    pub best_f1: Option<OperatingPoint>,
+    /// The threshold with the lowest cost, and the highest of those on a tie. Above every
+    /// observed probability when it costs least never to answer `true`.
+    pub lowest_cost: OperatingPoint,
+}
+
+/// Quality of `true` when it takes a probability of at least `threshold`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperatingPoint {
+    pub threshold: f64,
+    pub precision: Option<f64>,
+    pub recall: Option<f64>,
+    pub f1: Option<f64>,
+    /// Mean cost of an answer, from the two costs in [`Thresholds`].
+    pub cost: f64,
+}
+
+/// Percentiles of the items' latencies.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Latency {
+    pub min_ms: f64,
+    pub p50_ms: f64,
+    pub p90_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+}
+
+impl Predictions {
+    /// Measure the predictions. It needs no model, and the same predictions and options always
+    /// give the same report.
+    pub fn report(&self, options: &EvalOptions) -> Result<EvalReport> {
+        let judges = self.judges();
+        let (judged, mut invalid) = self.judged()?;
+        let groups = Groups::new(self, &judges, options);
+
+        let mut by_question: BTreeMap<&str, Vec<&JudgedAnswer>> =
+            judges.keys().map(|qid| (*qid, Vec::new())).collect();
+        let mut by_slice: BTreeMap<&str, Vec<&JudgedAnswer>> = BTreeMap::new();
+        for answer in &judged {
+            by_question
+                .entry(answer.question_id)
+                .or_default()
+                .push(answer);
+            if let Some(by) = &options.slice_by {
+                let slice = self.rows[answer.row].slice(by);
+                by_slice.entry(slice).or_default().push(answer);
+            }
+        }
+
+        let questions = by_question
+            .par_iter()
+            .map(|(&qid, answers)| {
+                let count = invalid.iter().filter(|i| i.question_id == qid).count();
+                let (metrics, labels) = groups.measure(answers);
+                let labels = &labels[groups.labels[qid].clone()];
+                let mut question = question_report(&judges[qid], answers, metrics, labels);
+                question.invalid_label_count = count;
+                question.unlabelled = self.rows.len() - answers.len() - count;
+                (qid.to_string(), question)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let slices = by_slice
+            .par_iter()
+            .map(|(slice, answers)| SliceReport {
+                slice: slice.to_string(),
+                metrics: groups.measure(answers).0,
+            })
+            .collect();
+
+        let all: Vec<&JudgedAnswer> = judged.iter().collect();
+        let escalate: Vec<bool> = self
+            .rows
+            .iter()
+            .flat_map(|row| row.answers.values())
+            .filter_map(|p| Some(p.answer.act_probability? >= self.header.escalate_threshold))
+            .collect();
+        let mut latencies: Vec<f64> = self.rows.iter().map(|row| row.latency_ms).collect();
+        latencies.sort_by(f64::total_cmp);
+        let invalid_label_count = invalid.len();
+        invalid.truncate(MAX_LISTED);
+
+        let header = &self.header;
+        Ok(EvalReport {
+            model: header.model.clone(),
+            model_fingerprint: header.model_fingerprint.clone(),
+            schema_sha256: header.schema_sha256.clone(),
+            data_sha256: header.data_sha256.clone(),
+            items_sha256: header.items_sha256.clone(),
+            items: self.rows.len(),
+            unlabelled: questions.values().map(|q| q.unlabelled).sum(),
+            invalid_label_count,
+            invalid_labels: invalid,
+            overall: groups.measure(&all).0,
+            act_escalate_rate: mean(escalate.into_iter().map(f64::from)),
+            avg_latency_ms: mean(latencies.iter().copied()),
+            latency: (!latencies.is_empty()).then(|| Latency {
+                min_ms: latencies[0],
+                p50_ms: interpolated_percentile(&latencies, 0.50),
+                p90_ms: interpolated_percentile(&latencies, 0.90),
+                p95_ms: interpolated_percentile(&latencies, 0.95),
+                p99_ms: interpolated_percentile(&latencies, 0.99),
+                max_ms: latencies[latencies.len() - 1],
+            }),
+            reliability: reliability(&all),
+            risk_coverage: risk_coverage(&ranked(&all)),
+            questions,
+            slice_by: options.slice_by.clone(),
+            slices,
+            bootstrap_samples: options.bootstrap_samples,
+            bootstrap_seed: options.seed,
+            clusters: groups.cluster_count,
+        })
+    }
+}
+
+/// What it takes to measure any group of the judged answers.
+struct Groups<'a> {
+    /// Each question's labels in [`Counts::labels`].
+    labels: BTreeMap<&'a str, Range<usize>>,
+    /// Cluster of each row.
+    clusters: Vec<usize>,
+    cluster_count: usize,
+    options: &'a EvalOptions,
+}
+
+impl<'a> Groups<'a> {
+    fn new(
+        predictions: &'a Predictions,
+        judges: &BTreeMap<&'a str, QuestionJudge>,
+        options: &'a EvalOptions,
+    ) -> Self {
+        let mut end = 0;
+        let labels = judges
+            .iter()
+            .map(|(qid, judge)| {
+                let start = end;
+                end += judge.labels().len();
+                (*qid, start..end)
+            })
+            .collect();
+        let mut ids: HashMap<&str, usize> = HashMap::new();
+        let clusters = predictions
+            .rows
+            .iter()
+            .map(|row| {
+                let next = ids.len();
+                *ids.entry(&row.cluster).or_insert(next)
+            })
+            .collect();
+        Self {
+            labels,
+            clusters,
+            cluster_count: ids.len(),
+            options,
+        }
+    }
+
+    /// The metrics of `answers`, and the counts of every question's labels behind their F1.
+    fn measure(&self, answers: &[&JudgedAnswer]) -> (Metrics, Vec<LabelCounts>) {
+        let judged = || answers.iter().map(|a| &a.judged);
+        let sets = || judged().filter(|j| j.multi_label);
+        let single: Vec<&JudgedAnswer> = answers
+            .iter()
+            .copied()
+            .filter(|a| !a.judged.multi_label)
+            .collect();
+
+        let clusters = self.counts_by_cluster(answers);
+        let mut all = Counts::new(&self.labels);
+        clusters.iter().for_each(|c| all.add(c));
+        let [accuracy, macro_f1, weighted_f1, nll] = all.metrics(&self.labels);
+        let [accuracy_ci95, macro_f1_ci95, weighted_f1_ci95, nll_ci95] = self.intervals(&clusters);
+
+        let hits: usize = sets()
+            .map(|j| j.gold.iter().filter(|l| j.predicted.contains(l)).count())
+            .sum();
+        let labels: usize = sets().map(|j| j.gold.len() + j.predicted.len()).sum();
+
+        let ranked_answers = ranked(answers);
+        let aurc = mean(risks(&ranked_answers));
+        let right = judged().filter(|j| j.correct).count();
+        let perfect = (1..=answers.len()).map(|k| k.saturating_sub(right) as f64 / k as f64);
+
+        let curves: Vec<Curve> = self
+            .labels
+            .keys()
+            .filter_map(|qid| Curve::new(answers.iter().filter(|a| a.question_id == *qid)))
+            .collect();
+
+        let metrics = Metrics {
+            sample_count: answers.len(),
+            accuracy,
+            accuracy_wilson95: accuracy.map(|p| wilson(p, answers.len() as f64)),
+            accuracy_ci95,
+            macro_f1,
+            macro_f1_ci95,
+            weighted_f1,
+            weighted_f1_ci95,
+            micro_f1: ratio(2 * hits, labels),
+            exact_match: mean(sets().map(|j| f64::from(j.correct))),
+            soft_accuracy: mean(judged().map(|j| j.soft_accuracy)),
+            score_mae: mean(judged().filter_map(|j| j.score_error)),
+            nll,
+            nll_ci95,
+            brier_score: mean(judged().filter_map(|j| j.brier)),
+            ece: expected_calibration_error(&single),
+            ace: equal_mass_error(&ranked(&single)),
+            mce: reliability(&single)
+                .iter()
+                .filter_map(|b| b.gap)
+                .map(f64::abs)
+                .reduce(f64::max),
+            avg_confidence: mean(judged().map(|j| j.confidence)),
+            excess_aurc: aurc
+                .zip(mean(perfect))
+                .map(|(area, best)| (area - best).max(0.0)),
+            aurc,
+            roc_auc: mean(curves.iter().filter_map(Curve::roc_auc)),
+            pr_auc: mean(curves.iter().filter_map(Curve::pr_auc)),
+        };
+        (metrics, all.labels)
+    }
+
+    fn counts_by_cluster(&self, answers: &[&JudgedAnswer]) -> Vec<ClusterCounts> {
+        let mut index: HashMap<usize, usize> = HashMap::new();
+        let mut clusters: Vec<ClusterCounts> = Vec::new();
+        for answer in answers {
+            let i = *index.entry(self.clusters[answer.row]).or_insert_with(|| {
+                clusters.push(ClusterCounts::default());
+                clusters.len() - 1
+            });
+            let (cluster, judged) = (&mut clusters[i], &answer.judged);
+            cluster.answers += 1;
+            cluster.correct += u32::from(judged.correct);
+            if let Some(nll) = judged.nll {
+                cluster.nll_answers += 1;
+                cluster.nll += nll;
+            }
+            let first = self.labels[answer.question_id].start;
+            for &label in &judged.gold {
+                let hit = judged.predicted.contains(&label);
+                cluster.labels.push((first + label, [1, 0, u32::from(hit)]));
+            }
+            for &label in &judged.predicted {
+                cluster.labels.push((first + label, [0, 1, 0]));
+            }
+        }
+        clusters
+    }
+
+    /// Percentile intervals of [`Counts::metrics`] over resamples of the clusters. A resample adds
+    /// up the clusters' counts and judges nothing again.
+    fn intervals(&self, clusters: &[ClusterCounts]) -> [Option<Interval>; 4] {
+        if clusters.len() < 2 || self.options.bootstrap_samples == 0 {
+            return [None; 4];
+        }
+        let mut rng = DeterministicRng::new(self.options.seed);
+        let mut samples: [Vec<f64>; 4] = Default::default();
+        let mut resample = Counts::new(&self.labels);
+        for _ in 0..self.options.bootstrap_samples {
+            resample.clear();
+            for _ in 0..clusters.len() {
+                resample.add(&clusters[rng.gen_range(clusters.len())]);
+            }
+            for (values, value) in samples.iter_mut().zip(resample.metrics(&self.labels)) {
+                values.extend(value);
+            }
+        }
+        samples.map(|mut values| {
+            values.sort_by(f64::total_cmp);
+            let end = |q| interpolated_percentile(&values, q);
+            (!values.is_empty()).then(|| [end(0.025), end(0.975)])
+        })
+    }
+}
+
+/// Gold, predicted, and correct answers of one label.
+type LabelCounts = [u32; 3];
+
+/// What one cluster adds to [`Counts`].
+#[derive(Default)]
+struct ClusterCounts {
+    answers: u32,
+    correct: u32,
+    nll_answers: u32,
+    nll: f64,
+    labels: Vec<(usize, LabelCounts)>,
+}
+
+/// Sums over answers, from which accuracy, F1, and NLL follow.
+struct Counts {
+    answers: u32,
+    correct: u32,
+    nll_answers: u32,
+    nll: f64,
+    /// The labels of all questions, one question after the other.
+    labels: Vec<LabelCounts>,
+}
+
+impl Counts {
+    fn new(questions: &BTreeMap<&str, Range<usize>>) -> Self {
+        Self {
+            answers: 0,
+            correct: 0,
+            nll_answers: 0,
+            nll: 0.0,
+            labels: vec![[0; 3]; questions.values().map(|r| r.end).max().unwrap_or(0)],
+        }
+    }
+
+    fn clear(&mut self) {
+        (self.answers, self.correct, self.nll_answers, self.nll) = (0, 0, 0, 0.0);
+        self.labels.fill([0; 3]);
+    }
+
+    fn add(&mut self, cluster: &ClusterCounts) {
+        self.answers += cluster.answers;
+        self.correct += cluster.correct;
+        self.nll_answers += cluster.nll_answers;
+        self.nll += cluster.nll;
+        for &(label, counts) in &cluster.labels {
+            for (sum, count) in self.labels[label].iter_mut().zip(counts) {
+                *sum += count;
+            }
+        }
+    }
+
+    /// Accuracy, macro-F1, weighted F1, and NLL.
+    fn metrics(&self, questions: &BTreeMap<&str, Range<usize>>) -> [Option<f64>; 4] {
+        let (mut questions_with_f1, mut macro_sum, mut weighted_sum) = (0usize, 0.0, 0.0);
+        for range in questions.values() {
+            let (mut present, mut support_sum, mut f1_sum, mut f1_by_support) = (0, 0, 0.0, 0.0);
+            for &[support, predicted, correct] in &self.labels[range.clone()] {
+                if support > 0 {
+                    let f1 = f64::from(2 * correct) / f64::from(support + predicted);
+                    present += 1;
+                    support_sum += support;
+                    f1_sum += f1;
+                    f1_by_support += f1 * f64::from(support);
+                }
+            }
+            if present > 0 {
+                questions_with_f1 += 1;
+                macro_sum += f1_sum / f64::from(present);
+                weighted_sum += f1_by_support / f64::from(support_sum);
+            }
+        }
+        let over = |sum: f64, n: usize| (n > 0).then(|| sum / n as f64);
+        [
+            over(f64::from(self.correct), self.answers as usize),
+            over(macro_sum, questions_with_f1),
+            over(weighted_sum, questions_with_f1),
+            over(self.nll, self.nll_answers as usize),
+        ]
+    }
+}
+
+fn question_report(
+    judge: &QuestionJudge,
+    answers: &[&JudgedAnswer],
+    metrics: Metrics,
+    counts: &[LabelCounts],
+) -> QuestionReport {
+    let names = judge.labels();
+    let labels = names.iter().zip(counts).map(|(label, counts)| {
+        let [support, predicted, correct] = counts.map(|n| n as usize);
+        LabelReport {
+            label: label.clone(),
+            support,
+            predicted,
+            correct,
+            precision: ratio(correct, predicted),
+            recall: ratio(correct, support),
+            f1: ratio(2 * correct, support + predicted),
+        }
+    });
+    let confusion = answers.iter().all(|a| !a.judged.multi_label).then(|| {
+        let mut matrix = vec![vec![0; names.len()]; names.len()];
+        for answer in answers {
+            matrix[answer.judged.gold[0]][answer.judged.predicted[0]] += 1;
+        }
+        matrix
+    });
+    let mut confused_pairs: Vec<ConfusedPair> = confusion
+        .iter()
+        .flat_map(|matrix| matrix.iter().enumerate())
+        .flat_map(|(gold, row)| row.iter().enumerate().map(move |(p, n)| (gold, p, *n)))
+        .filter(|(gold, predicted, n)| gold != predicted && *n > 0)
+        .map(|(gold, predicted, count)| ConfusedPair {
+            truth: names[gold].clone(),
+            predicted: names[predicted].clone(),
+            count,
+        })
+        .collect();
+    confused_pairs.sort_by_key(|pair| std::cmp::Reverse(pair.count));
+    confused_pairs.truncate(MAX_LISTED);
+
+    QuestionReport {
+        qtype: judge.qtype(),
+        unlabelled: 0,
+        invalid_label_count: 0,
+        metrics,
+        labels: labels.collect(),
+        confusion,
+        confused_pairs,
+        reliability: reliability(answers),
+        risk_coverage: risk_coverage(&ranked(answers)),
+        thresholds: Curve::new(answers.iter()).map(|c| c.thresholds(judge.noul_costs())),
+    }
+}
+
+fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {
+    let (n, sum) = values.fold((0usize, 0.0), |(n, sum), v| (n + 1, sum + v));
+    (n > 0).then(|| sum / n as f64)
+}
+
+fn ratio(part: usize, whole: usize) -> Option<f64> {
+    (whole > 0).then(|| part as f64 / whole as f64)
+}
+
+/// The 95% Wilson score interval of a share `p` of `n`.
+fn wilson(p: f64, n: f64) -> Interval {
+    const Z: f64 = 1.959_963_984_540_054;
+    let z2 = Z * Z / n;
+    let centre = (p + z2 / 2.0) / (1.0 + z2);
+    let half = Z * (p * (1.0 - p) / n + z2 / (4.0 * n)).sqrt() / (1.0 + z2);
+    [(centre - half).max(0.0), (centre + half).min(1.0)]
+}
+
+fn expected_calibration_error(answers: &[&JudgedAnswer]) -> Option<f64> {
+    let confidence: Vec<f64> = answers.iter().map(|a| a.judged.confidence).collect();
+    let correct: Vec<bool> = answers.iter().map(|a| a.judged.correct).collect();
+    (!answers.is_empty()).then(|| calculate_ece(&confidence, &correct, BINS))
+}
+
+/// The bins of [`Metrics::ece`]. Empty for multi-label answers.
+fn reliability(answers: &[&JudgedAnswer]) -> Vec<ReliabilityBin> {
+    let edge = |b: usize| b as f64 / BINS as f64;
+    let mut bins: Vec<Vec<&JudgedAnswer>> = vec![Vec::new(); BINS];
+    for answer in answers.iter().filter(|a| !a.judged.multi_label) {
+        let bin = (1..BINS).filter(|b| answer.judged.confidence >= edge(*b));
+        bins[bin.count()].push(answer);
+    }
+    if bins.iter().all(Vec::is_empty) {
+        return Vec::new();
+    }
+    let bin = |(b, answers): (usize, Vec<&JudgedAnswer>)| {
+        let mean_confidence = mean(answers.iter().map(|a| a.judged.confidence));
+        let accuracy = mean(answers.iter().map(|a| f64::from(a.judged.correct)));
+        ReliabilityBin {
+            low: edge(b),
+            high: edge(b + 1),
+            count: answers.len(),
+            mean_confidence,
+            accuracy,
+            gap: mean_confidence.zip(accuracy).map(|(c, a)| c - a),
+        }
+    };
+    bins.into_iter().enumerate().map(bin).collect()
+}
+
+/// Confidence and correctness of the answers, most confident first. Answers with the same
+/// confidence have no order among them, so each takes the share of them that is correct.
+fn ranked(answers: &[&JudgedAnswer]) -> Vec<(f64, f64)> {
+    let mut ranked: Vec<(f64, f64)> = answers
+        .iter()
+        .map(|a| (a.judged.confidence, f64::from(a.judged.correct)))
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for tied in ranked.chunk_by_mut(|a, b| a.0 == b.0) {
+        let share = tied.iter().map(|t| t.1).sum::<f64>() / tied.len() as f64;
+        tied.iter_mut().for_each(|t| t.1 = share);
+    }
+    ranked
+}
+
+/// The error rate of the `k` most confident answers, for every `k` from 1.
+fn risks(ranked: &[(f64, f64)]) -> impl Iterator<Item = f64> {
+    ranked.iter().enumerate().scan(0.0, |wrong, (i, answer)| {
+        *wrong += 1.0 - answer.1;
+        Some(*wrong / (i + 1) as f64)
+    })
+}
+
+fn risk_coverage(ranked: &[(f64, f64)]) -> Vec<CoverageLevel> {
+    let risks: Vec<f64> = risks(ranked).collect();
+    let level = |tenth: usize| {
+        let count = (tenth * ranked.len()).div_ceil(10);
+        CoverageLevel {
+            coverage: tenth as f64 / 10.0,
+            count,
+            min_confidence: ranked[count - 1].0,
+            accuracy: 1.0 - risks[count - 1],
+        }
+    };
+    match ranked.is_empty() {
+        true => Vec::new(),
+        false => (1..=10).map(level).collect(),
+    }
+}
+
+fn equal_mass_error(ranked: &[(f64, f64)]) -> Option<f64> {
+    let (n, bins) = (ranked.len(), BINS.min(ranked.len()));
+    let mut rest = ranked.iter().rev();
+    let gaps = (0..bins).map(|b| {
+        let size = n / bins + usize::from(b < n % bins);
+        let bin = rest.by_ref().take(size);
+        bin.map(|(confidence, correct)| confidence - correct)
+            .sum::<f64>()
+            .abs()
+    });
+    let sum: f64 = gaps.sum();
+    (n > 0).then(|| sum / n as f64)
+}
+
+/// Every threshold on the probability of `true` that one `noul` question's answers can tell apart.
+struct Curve {
+    /// Threshold, and the wrong and the right `true` answers from it on, from the highest.
+    points: Vec<(f64, usize, usize)>,
+    negatives: usize,
+    positives: usize,
+}
+
+impl Curve {
+    /// `None` when `answers` are not to a `noul` question.
+    fn new<'a>(answers: impl Iterator<Item = &'a &'a JudgedAnswer<'a>>) -> Option<Self> {
+        let mut scored: Vec<(f64, bool)> = answers
+            .filter_map(|a| Some((a.answer.noul?, a.judged.gold == [1])))
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let (mut wrong, mut right) = (0, 0);
+        let points = scored
+            .chunk_by(|a, b| a.0 == b.0)
+            .map(|tied| {
+                let positives = tied.iter().filter(|t| t.1).count();
+                right += positives;
+                wrong += tied.len() - positives;
+                (tied[0].0, wrong, right)
+            })
+            .collect();
+        (!scored.is_empty()).then_some(Self {
+            points,
+            negatives: wrong,
+            positives: right,
+        })
+    }
+
+    /// The steps of the curve: false and true positives before and after each threshold.
+    fn steps(&self) -> impl Iterator<Item = ([f64; 2], [f64; 2])> {
+        let after = self.points.iter().map(|p| [p.1 as f64, p.2 as f64]);
+        std::iter::once([0.0; 2]).chain(after.clone()).zip(after)
+    }
+
+    fn has_both_classes(&self) -> bool {
+        self.negatives > 0 && self.positives > 0
+    }
+
+    fn roc_auc(&self) -> Option<f64> {
+        let area: f64 = self
+            .steps()
+            .map(|([fp0, tp0], [fp1, tp1])| (fp1 - fp0) * (tp0 + tp1) / 2.0)
+            .sum();
+        self.has_both_classes()
+            .then(|| area / (self.negatives as f64 * self.positives as f64))
+    }
+
+    fn pr_auc(&self) -> Option<f64> {
+        let area: f64 = self
+            .steps()
+            .map(|([_, tp0], [fp1, tp1])| (tp1 - tp0) * tp1 / (fp1 + tp1))
+            .sum();
+        self.has_both_classes()
+            .then(|| area / self.positives as f64)
+    }
+
+    fn thresholds(&self, [false_positive_cost, false_negative_cost]: [f64; 2]) -> Thresholds {
+        let at = |(threshold, wrong, right): (f64, usize, usize)| {
+            let missed = self.positives - right;
+            OperatingPoint {
+                threshold,
+                precision: ratio(right, wrong + right),
+                recall: ratio(right, self.positives),
+                f1: ratio(2 * right, self.positives + wrong + right),
+                cost: (false_positive_cost * wrong as f64 + false_negative_cost * missed as f64)
+                    / (self.negatives + self.positives) as f64,
+            }
+        };
+        let from_half = self.points.iter().rev().find(|p| p.0 >= 0.5);
+        // Probabilities have 4 decimals, so this is the next threshold above them all.
+        let never = (((self.points[0].0 + 1e-4) * 1e4).round() / 1e4, 0, 0);
+        let points = || self.points.iter().map(|p| at(*p));
+        let better = |a: OperatingPoint, b: OperatingPoint| if b.f1 > a.f1 { b } else { a };
+        let cheaper = |a: OperatingPoint, b: OperatingPoint| if b.cost < a.cost { b } else { a };
+        Thresholds {
+            false_positive_cost,
+            false_negative_cost,
+            at_half: at((
+                0.5,
+                from_half.map_or(0, |p| p.1),
+                from_half.map_or(0, |p| p.2),
+            )),
+            best_f1: points().reduce(better).filter(|_| self.positives > 0),
+            lowest_cost: points().fold(at(never), cheaper),
+        }
+    }
+}
