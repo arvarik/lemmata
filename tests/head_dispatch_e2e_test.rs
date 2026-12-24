@@ -1,9 +1,8 @@
 use lemmata::engine::LayaClassifier;
 use lemmata::model::head_dispatch::{
-    HeadParadigm, head_paradigm_for, render_mlm_verbalizer_prompt, render_nli_hypothesis,
-    score_head_paradigm_adjustment,
+    HeadParadigm, head_paradigm_for, render_nli_hypothesis, score_head_paradigm_adjustment,
 };
-use lemmata::model::{Checkpoint, Question, QuestionType, email_questions};
+use lemmata::model::{Checkpoint, Question, QuestionType};
 
 #[test]
 fn test_head_paradigm_mapping_all_checkpoints() {
@@ -43,8 +42,15 @@ fn test_head_paradigm_mapping_all_checkpoints() {
 
 #[test]
 fn test_render_nli_hypothesis_templates() {
-    let questions = email_questions();
-    let cat_q = &questions["category"];
+    let cat_q = &Question {
+        qtype: QuestionType::Choice,
+        instructions: "Which team should handle the email in `body`?".into(),
+        criteria: Some(serde_json::json!({
+            "billing": "invoices, payments, refunds",
+            "technical": "bugs, outages, integrations"
+        })),
+        hypothesis_template: None,
+    };
 
     // 1. Default template fallback
     let default_hyp = render_nli_hypothesis(cat_q, "billing: invoices, payments, refunds", None);
@@ -77,26 +83,6 @@ fn test_render_nli_hypothesis_templates() {
         override_hyp,
         "This example is technical: bugs, outages, integrations."
     );
-}
-
-#[test]
-fn test_render_mlm_verbalizer_prompt() {
-    let q = Question::new_choice(
-        "Which team should handle this request?",
-        vec!["billing".into(), "technical".into(), "security".into()],
-    );
-
-    let plain_prompt =
-        render_mlm_verbalizer_prompt("Please send a copy of our April invoice receipt.", &q);
-    assert!(plain_prompt.contains("[MASK]"));
-    assert!(plain_prompt.contains("The issue is [MASK]."));
-    assert!(plain_prompt.contains("billing, technical, security"));
-
-    let contrast_prompt = render_mlm_verbalizer_prompt(
-        "We were NOT charged twice; instead, our production database is crashing!",
-        &q,
-    );
-    assert!(contrast_prompt.contains("The issue is [MASK], not"));
 }
 
 #[test]

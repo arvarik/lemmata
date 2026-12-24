@@ -1,0 +1,413 @@
+//! A report as text. The terminal tables and the Markdown draw the same sections.
+
+use anyhow::Result;
+use comfy_table::{ContentArrangement, Table, presets};
+
+use super::predictions::InvalidLabel;
+use super::report::{EvalReport, Interval, Metrics, OperatingPoint, QuestionReport};
+use crate::engine::slicing::SliceBy;
+
+/// A question with more labels than this shows its most frequent mistakes, not its confusion
+/// matrix.
+const MAX_MATRIX_LABELS: usize = 15;
+
+/// Labels that such a question shows, the lowest F1 first.
+const MAX_LABEL_ROWS: usize = 10;
+
+/// The sections that the HTML page adds a chart to.
+pub(super) const RELIABILITY_TITLE: &str = "Reliability";
+pub(super) const COVERAGE_TITLE: &str = "Accuracy of the most confident answers";
+pub(super) fn thresholds_title(qid: &str) -> String {
+    format!("Thresholds of {qid}")
+}
+
+/// A title, lines of text, and a table.
+pub(crate) struct Section {
+    pub title: String,
+    pub notes: Vec<String>,
+    pub header: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    /// The first column of a confusion matrix, which goes to the last column.
+    pub matrix_from: Option<usize>,
+}
+
+impl Section {
+    pub fn new(title: impl Into<String>, header: &[&str], rows: Vec<Vec<String>>) -> Self {
+        Self {
+            title: title.into(),
+            notes: Vec::new(),
+            header: header.iter().map(|h| h.to_string()).collect(),
+            rows,
+            matrix_from: None,
+        }
+    }
+
+    /// Leave out those of `columns` in which nothing applies.
+    fn without_empty(mut self, columns: &[&str]) -> Self {
+        let is_empty = |i: usize| self.rows.iter().all(|row| row[i] == "N/A");
+        let header = self.header.iter().enumerate();
+        let keep: Vec<bool> = header
+            .map(|(i, name)| !columns.contains(&name.as_str()) || !is_empty(i))
+            .collect();
+        for row in self.rows.iter_mut().chain([&mut self.header]) {
+            let mut kept = keep.iter();
+            row.retain(|_| kept.next() == Some(&true));
+        }
+        self
+    }
+
+    pub fn to_table(&self) -> String {
+        let mut text = format!("{}\n", self.title);
+        for note in &self.notes {
+            text += &format!("  {note}\n");
+        }
+        if !self.rows.is_empty() {
+            let mut table = Table::new();
+            table
+                .load_style(presets::UTF8_FULL_CONDENSED)
+                .set_content_arrangement(ContentArrangement::Dynamic)
+                .set_header(&self.header)
+                .add_rows(&self.rows);
+            text += &format!("{table}\n");
+        }
+        text
+    }
+
+    pub fn to_markdown(&self) -> String {
+        let cell = |text: &String| text.replace('|', "\\|").replace(['\n', '\r'], " ");
+        let mut text = format!("## {}\n\n", cell(&self.title));
+        for note in &self.notes {
+            text += &format!("- {}\n", cell(note));
+        }
+        if !self.notes.is_empty() {
+            text += "\n";
+        }
+        if !self.rows.is_empty() {
+            let mut table = Table::new();
+            table
+                .load_style(presets::ASCII_MARKDOWN)
+                .set_header(self.header.iter().map(cell))
+                .add_rows(self.rows.iter().map(|row| row.iter().map(cell)));
+            text += &format!("{table}\n\n");
+        }
+        text
+    }
+}
+
+pub(crate) fn number(value: Option<f64>) -> String {
+    value.map_or("N/A".to_string(), |v| format!("{v:.4}"))
+}
+
+fn estimate(value: Option<f64>, interval: Option<Interval>) -> String {
+    match interval {
+        Some([low, high]) => format!("{} [{low:.4}, {high:.4}]", number(value)),
+        None => number(value),
+    }
+}
+
+impl EvalReport {
+    /// The report as tables for a terminal.
+    pub fn to_table(&self) -> String {
+        let sections: Vec<String> = self.sections().iter().map(Section::to_table).collect();
+        sections.join("\n")
+    }
+
+    pub fn to_markdown(&self) -> String {
+        self.sections().iter().map(Section::to_markdown).collect()
+    }
+
+    /// The report with every number and curve.
+    pub fn to_json(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    /// The gold labels that the schema does not have, in one sentence. The metrics leave out their
+    /// answers. `None` when the schema has them all.
+    pub fn label_warning(&self) -> Option<String> {
+        let labels = self.invalid_labels.iter();
+        let listed: Vec<String> = labels.map(InvalidLabel::to_string).collect();
+        let more = match self.invalid_label_count > listed.len() {
+            true => "The first are: ",
+            false => "",
+        };
+        (!listed.is_empty()).then(|| {
+            format!(
+                "{} gold labels are not in the schema, and their answers are not judged. {more}{}.",
+                self.invalid_label_count,
+                listed.join("; ")
+            )
+        })
+    }
+
+    pub(super) fn sections(&self) -> Vec<Section> {
+        let questions = self.questions.iter();
+        let questions = questions.map(|(qid, q)| (qid.as_str(), &q.metrics));
+        let groups: Vec<_> = [("all", &self.overall)]
+            .into_iter()
+            .chain(questions)
+            .collect();
+        let slices: Vec<_> = self
+            .slices
+            .iter()
+            .map(|s| (s.slice.as_str(), &s.metrics))
+            .collect();
+
+        let mut accuracy = accuracy_table(format!("Evaluation of {}", self.model), &groups);
+        accuracy.notes = self.notes();
+        let mut sections = vec![accuracy, probability_table("Probabilities".into(), &groups)];
+        if let Some(by) = &self.slice_by {
+            let by = match by {
+                SliceBy::AutoPrefix => "id prefix".to_string(),
+                SliceBy::Script => "script".to_string(),
+                SliceBy::LengthBucket => "length".to_string(),
+                SliceBy::Field(key) => key.clone(),
+            };
+            let mut accuracy = accuracy_table(format!("Slices by {by}"), &slices);
+            if let (Some(n @ 1..), Some(items)) = (self.slices_left_out, self.slice_items_left_out)
+            {
+                accuracy.notes = vec![format!(
+                    "Slices without a judged answer are left out: {n}, with {items} of {} items.",
+                    self.items
+                )];
+            }
+            sections.push(accuracy);
+            sections.push(probability_table(format!("Probabilities by {by}"), &slices));
+        }
+        for (qid, question) in &self.questions {
+            question_sections(qid, question, &mut sections);
+        }
+        sections.push(Section::new(
+            RELIABILITY_TITLE,
+            &[
+                "Confidence",
+                "Answers",
+                "Mean confidence",
+                "Accuracy",
+                "Gap",
+            ],
+            self.reliability
+                .iter()
+                .filter(|bin| bin.count > 0)
+                .map(|bin| {
+                    vec![
+                        format!("{:.1} to {:.1}", bin.low, bin.high),
+                        bin.count.to_string(),
+                        number(bin.mean_confidence),
+                        number(bin.accuracy),
+                        bin.gap.map_or("N/A".to_string(), |g| format!("{g:+.4}")),
+                    ]
+                })
+                .collect(),
+        ));
+        sections.push(Section::new(
+            COVERAGE_TITLE,
+            &["Coverage", "Answers", "Lowest probability", "Accuracy"],
+            self.risk_coverage
+                .iter()
+                .map(|level| {
+                    vec![
+                        format!("{:.0}%", level.coverage * 100.0),
+                        level.count.to_string(),
+                        number(Some(level.min_probability)),
+                        number(Some(level.accuracy)),
+                    ]
+                })
+                .collect(),
+        ));
+        sections.retain(|s| !s.rows.is_empty());
+        sections
+    }
+
+    fn notes(&self) -> Vec<String> {
+        let mut notes = vec![format!(
+            "{} items, {} judged answers, {} without a gold label.",
+            self.items, self.overall.sample_count, self.unlabelled
+        )];
+        if self.unanswered > 0 {
+            notes.push(format!(
+                "The model left {} questions without an answer. The metrics leave them out.",
+                self.unanswered
+            ));
+        }
+        notes.extend(self.label_warning());
+        if self.bootstrap_samples > 0 && self.clusters > 1 {
+            notes.push(format!(
+                "Intervals are 95% intervals from {} resamples of {} groups of items.",
+                self.bootstrap_samples, self.clusters
+            ));
+        }
+        if let (Some(mean), Some(l)) = (self.avg_latency_ms, &self.latency) {
+            notes.push(format!(
+                "Latency per item: mean {mean:.2} ms, p50 {:.2}, p95 {:.2}, p99 {:.2}.",
+                l.p50_ms, l.p95_ms, l.p99_ms
+            ));
+        }
+        if let Some(rate) = self.act_escalate_rate {
+            notes.push(format!("Escalated answers: {:.1}%.", rate * 100.0));
+        }
+        notes
+    }
+}
+
+fn accuracy_table(title: String, groups: &[(&str, &Metrics)]) -> Section {
+    let row = |(name, m): &(&str, &Metrics)| {
+        vec![
+            name.to_string(),
+            m.sample_count.to_string(),
+            estimate(m.accuracy, m.accuracy_ci95),
+            m.accuracy_wilson95
+                .map_or("N/A".to_string(), |[low, high]| {
+                    format!("[{low:.4}, {high:.4}]")
+                }),
+            estimate(m.macro_f1, m.macro_f1_ci95),
+            number(m.weighted_f1),
+            number(m.micro_f1),
+            number(m.exact_match),
+            number(m.soft_accuracy),
+            number(m.score_mae),
+        ]
+    };
+    let header = [
+        "Answers to",
+        "Judged",
+        "Accuracy",
+        "Wilson 95%",
+        "Macro-F1",
+        "Weighted F1",
+        "Micro-F1",
+        "Exact match",
+        "Soft accuracy",
+        "Score MAE",
+    ];
+    Section::new(title, &header, groups.iter().map(row).collect()).without_empty(&[
+        "Micro-F1",
+        "Exact match",
+        "Score MAE",
+    ])
+}
+
+fn probability_table(title: String, groups: &[(&str, &Metrics)]) -> Section {
+    let row = |(name, m): &(&str, &Metrics)| {
+        vec![
+            name.to_string(),
+            estimate(m.nll, m.nll_ci95),
+            number(m.brier_score),
+            number(m.ece),
+            number(m.ace),
+            number(m.mce),
+            number(m.avg_confidence),
+            number(m.aurc),
+            number(m.excess_aurc),
+            number(m.roc_auc),
+            number(m.pr_auc),
+        ]
+    };
+    let header = [
+        "Answers to",
+        "NLL",
+        "Brier",
+        "ECE",
+        "ACE",
+        "MCE",
+        "Confidence",
+        "AURC",
+        "Excess AURC",
+        "ROC-AUC",
+        "PR-AUC",
+    ];
+    Section::new(title, &header, groups.iter().map(row).collect())
+        .without_empty(&["ROC-AUC", "PR-AUC"])
+}
+
+/// The labels of a question with their confusion matrix, or its most frequent mistakes, and its
+/// thresholds.
+fn question_sections(qid: &str, question: &QuestionReport, sections: &mut Vec<Section>) {
+    if question.metrics.sample_count == 0 {
+        return;
+    }
+    let matrix = question
+        .confusion
+        .as_ref()
+        .filter(|m| m.len() <= MAX_MATRIX_LABELS);
+    let mut header = vec!["Gold label", "Answers", "Precision", "Recall", "F1"];
+    let predicted: Vec<String> = question
+        .labels
+        .iter()
+        .map(|l| format!("Predicted {}", l.label))
+        .collect();
+    let matrix_from = matrix.is_some().then_some(header.len());
+    if matrix.is_some() {
+        header.extend(predicted.iter().map(String::as_str));
+    }
+    let mut labels: Vec<_> = question.labels.iter().enumerate().collect();
+    let mut title = format!("Labels of {qid}");
+    if labels.len() > MAX_MATRIX_LABELS {
+        labels.retain(|(_, l)| l.support > 0);
+        labels
+            .sort_by(|(_, a), (_, b)| a.f1.partial_cmp(&b.f1).unwrap_or(std::cmp::Ordering::Equal));
+        labels.truncate(MAX_LABEL_ROWS);
+        title = format!("Labels of {qid} with the lowest F1");
+    }
+    let rows = labels.iter().map(|(i, l)| {
+        let mut row = vec![
+            l.label.clone(),
+            l.support.to_string(),
+            number(l.precision),
+            number(l.recall),
+            number(l.f1),
+        ];
+        row.extend(
+            matrix
+                .iter()
+                .flat_map(|m| m[*i].iter().map(usize::to_string)),
+        );
+        row
+    });
+    let mut section = Section::new(title, &header, rows.collect());
+    section.matrix_from = matrix_from;
+    sections.push(section);
+
+    if matrix.is_none() {
+        sections.push(Section::new(
+            format!("Most frequent mistakes of {qid}"),
+            &["Gold label", "Predicted", "Answers"],
+            question
+                .confused_pairs
+                .iter()
+                .map(|p| vec![p.truth.clone(), p.predicted.clone(), p.count.to_string()])
+                .collect(),
+        ));
+    }
+    if let Some(t) = &question.thresholds {
+        let row = |name: &str, point: &OperatingPoint| {
+            vec![
+                name.to_string(),
+                number(Some(point.threshold)),
+                number(point.precision),
+                number(point.recall),
+                number(point.f1),
+                number(Some(point.cost)),
+            ]
+        };
+        let mut rows = vec![row("used by the model", &t.at_half)];
+        rows.extend(t.best_f1.as_ref().map(|p| row("best F1", p)));
+        rows.push(row("lowest cost", &t.lowest_cost));
+        let mut section = Section::new(
+            thresholds_title(qid),
+            &[
+                "Threshold",
+                "true from",
+                "Precision",
+                "Recall",
+                "F1",
+                "Mean cost",
+            ],
+            rows,
+        );
+        section.notes.push(format!(
+            "A wrong true costs {}, and a missed true costs {}.",
+            t.false_positive_cost, t.false_negative_cost
+        ));
+        sections.push(section);
+    }
+}

@@ -6,9 +6,10 @@ use std::time::Instant;
 
 use crate::datasource::DataItem;
 use crate::engine::classifier::LayaClassifier;
-use crate::engine::features::vectorize_text;
-use crate::engine::metrics::calculate_ece;
-use crate::engine::ood::euclidean_distance;
+use crate::engine::eval::{InvalidLabel, QuestionJudge, number};
+use crate::engine::metrics::{
+    P_FLOOR, calculate_ece, label_warning, resolve_ground_truth_for_question,
+};
 use crate::model::{Checkpoint, Question, QuestionType};
 
 /// Lowest temperature lemmata fits or applies to a bucket.
@@ -26,7 +27,8 @@ pub enum CalibrationLoss {
     Nll,
     /// Strictly Proper Mean Squared Error of Probabilities
     Brier,
-    /// Expected Calibration Error across confidence bins
+    /// Expected Calibration Error across confidence bins. Scores and label sets have none, and are
+    /// fitted on their NLL.
     Ece,
 }
 
@@ -53,8 +55,16 @@ use comfy_table::Table;
 pub struct ValidationSample {
     pub raw_logits: Vec<f64>,
     pub target_index: usize,
-    pub target_label: String,
     pub option_weights: Vec<f64>,
+}
+
+/// The labelled answers that share one temperature.
+struct Bucket {
+    qtype: QuestionType,
+    /// The answers are sets of labels. Each label is a sample then, and else each answer.
+    is_set: bool,
+    answers: usize,
+    samples: Vec<ValidationSample>,
 }
 
 /// Parse cost weights from "label=weight,label2=weight2" or a JSON file path.
@@ -97,31 +107,24 @@ pub fn parse_cost_weights(spec: &str) -> Result<BTreeMap<String, f64>> {
     Ok(map)
 }
 
-/// Detailed calibration outcome for a single question bucket (e.g. choice:3-5).
+/// Detailed calibration outcome for a single question bucket (e.g. choice:3-5). Its metrics are
+/// those of `eval` ([`Judged`](crate::engine::Judged)).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BucketCalibrationReport {
     pub bucket: String,
+    /// Labelled answers.
     pub sample_count: usize,
     pub raw_temperature: f64,
-    pub raw_ece: f64,
+    /// `None` for scores and label sets: they have no one confidence.
+    pub raw_ece: Option<f64>,
     pub raw_nll: f64,
     pub raw_brier: f64,
     pub optimal_temperature: f64,
-    pub calibrated_ece: f64,
+    pub calibrated_ece: Option<f64>,
     pub calibrated_nll: f64,
     pub calibrated_brier: f64,
-    pub ece_improvement_pct: f64,
+    pub ece_improvement_pct: Option<f64>,
     pub iterations: usize,
-}
-
-/// 2026 Quantile-Adaptive Temperature Scaling (Q-ATS) profile for modulation under covariate shift.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QatsProfile {
-    pub enabled: bool,
-    pub gamma: f64,
-    pub mean_distance: f64,
-    pub std_distance: f64,
-    pub class_centroids: BTreeMap<String, Vec<f64>>,
 }
 
 /// Per-question calibration summary row.
@@ -130,8 +133,9 @@ pub struct QuestionCalibrationSummary {
     pub question_id: String,
     pub bucket_key: String,
     pub optimal_temperature: f64,
-    pub ece_before: f64,
-    pub ece_after: f64,
+    /// The ECE of the question's bucket. `None` when that has none.
+    pub ece_before: Option<f64>,
+    pub ece_after: Option<f64>,
 }
 
 /// Overall calibration run report across all buckets.
@@ -141,12 +145,11 @@ pub struct CalibrationReport {
     pub total_samples: usize,
     pub loss_function: CalibrationLoss,
     pub buckets: Vec<BucketCalibrationReport>,
-    pub average_raw_ece: f64,
-    pub average_calibrated_ece: f64,
-    pub overall_improvement_pct: f64,
+    /// Over the answers of the buckets with an ECE. `None` without any.
+    pub average_raw_ece: Option<f64>,
+    pub average_calibrated_ece: Option<f64>,
+    pub overall_improvement_pct: Option<f64>,
     pub tuning_duration_ms: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub qats_profile: Option<QatsProfile>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cost_weights: BTreeMap<String, f64>,
     #[serde(default)]
@@ -156,11 +159,11 @@ pub struct CalibrationReport {
     #[serde(default)]
     pub cost_reduction_pct: f64,
     #[serde(default)]
-    pub uncalibrated_ece: f64,
+    pub uncalibrated_ece: Option<f64>,
     #[serde(default)]
-    pub calibrated_ece: f64,
+    pub calibrated_ece: Option<f64>,
     #[serde(default)]
-    pub ece_reduction_pct: f64,
+    pub ece_reduction_pct: Option<f64>,
     #[serde(default)]
     pub uncalibrated_brier: f64,
     #[serde(default)]
@@ -176,9 +179,10 @@ pub struct CalibrationReport {
 pub struct CalibrationMetadata {
     pub dataset: String,
     pub samples_evaluated: usize,
-    pub raw_mean_ece: f64,
-    pub calibrated_mean_ece: f64,
-    pub improvement_pct: f64,
+    /// `None` when only scores and label sets were fitted. They have no ECE.
+    pub raw_mean_ece: Option<f64>,
+    pub calibrated_mean_ece: Option<f64>,
+    pub improvement_pct: Option<f64>,
     pub calibrated_at: String,
 }
 
@@ -190,8 +194,6 @@ pub struct CalibratedAgentConfig {
     pub temperature_by_options: BTreeMap<String, f64>,
     pub loss_function: String,
     pub metadata: CalibrationMetadata,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub qats: Option<QatsProfile>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cost_weights: BTreeMap<String, f64>,
 }
@@ -202,8 +204,6 @@ pub struct CalibrationTuner {
     model_spec: crate::model::ModelSpec,
     loss: CalibrationLoss,
     bins: usize,
-    enable_qats: bool,
-    qats_gamma: f64,
     cost_weights: BTreeMap<String, f64>,
     min_bucket_samples: usize,
 }
@@ -219,8 +219,6 @@ impl CalibrationTuner {
             model_spec: spec.clone(),
             loss: CalibrationLoss::Nll,
             bins: 10,
-            enable_qats: false,
-            qats_gamma: 0.30,
             cost_weights: BTreeMap::new(),
             min_bucket_samples: DEFAULT_MIN_BUCKET_SAMPLES,
         }
@@ -239,12 +237,6 @@ impl CalibrationTuner {
 
     pub fn with_bins(mut self, bins: usize) -> Self {
         self.bins = bins.max(2);
-        self
-    }
-
-    pub fn with_qats(mut self, enable: bool, gamma: f64) -> Self {
-        self.enable_qats = enable;
-        self.qats_gamma = gamma.clamp(0.01, 1.0);
         self
     }
 
@@ -290,165 +282,122 @@ impl CalibrationTuner {
         let start_time = Instant::now();
         let classifier = LayaClassifier::with_model_spec(&self.model_spec);
 
-        type ChoiceBiasEntry = (Vec<String>, String, Vec<(Vec<f64>, usize)>);
-        let mut bucket_samples: BTreeMap<String, Vec<ValidationSample>> = BTreeMap::new();
-        let mut choice_bias_inputs: BTreeMap<String, ChoiceBiasEntry> = BTreeMap::new();
-        let mut class_features: BTreeMap<String, Vec<Vec<f64>>> = BTreeMap::new();
-        let mut item_features: Vec<Vec<f64>> = Vec::new();
-        let mut total_samples_collected = 0;
-
-        let labeled_items: Vec<&DataItem> = items
+        let is_set =
+            |q: &Question| classifier.config().multi_label && q.qtype == QuestionType::Choice;
+        let judges: BTreeMap<&str, QuestionJudge> = questions
             .iter()
-            .filter(|it| it.ground_truth.is_some())
+            .map(|(qid, q)| (qid.as_str(), QuestionJudge::new(qid, q, &BTreeMap::new())))
             .collect();
-        let per_item_scored =
-            crate::model::native::map_items(&labeled_items, |&item| -> Result<_> {
-                let gt_map = item.ground_truth.as_ref().unwrap();
-                let state_text = item.state_text();
-                let feat_vec = self.enable_qats.then(|| vectorize_text(&state_text));
-                let mut item_qs = Vec::new();
 
-                for (qid, q) in questions {
-                    let Some(target_val) = super::metrics::resolve_ground_truth_for_question(
-                        Some(gt_map),
-                        qid,
-                        q,
-                        questions.len(),
-                    ) else {
-                        continue;
-                    };
-                    let options = q.render_options();
-                    let k = options.len().max(2);
-                    let bucket_key = classifier.get_temperature_bucket(q.qtype, k);
-                    let raw_logits =
-                        classifier.compute_question_logits(&state_text, qid, q, &options)?;
-
-                    let (target_idx, target_label, option_weights, choice_keys) = match q.qtype {
-                        QuestionType::Choice => {
-                            let keys: Vec<String> = if let Some(serde_json::Value::Object(map)) =
-                                &q.criteria
-                            {
-                                map.keys().cloned().collect()
-                            } else if let Some(serde_json::Value::Array(arr)) = &q.criteria {
-                                arr.iter()
-                                    .filter_map(|v| {
-                                        v.as_str().map(|s| {
-                                            s.split(':').next().unwrap_or(s).trim().to_string()
-                                        })
-                                    })
-                                    .collect()
-                            } else {
-                                options
-                                    .iter()
-                                    .map(|s| s.split(':').next().unwrap_or(s).trim().to_string())
-                                    .collect()
-                            };
-                            let target_str = target_val.as_str().unwrap_or("").trim();
-                            let opt_idx = keys
-                                .iter()
-                                .position(|k| k.eq_ignore_ascii_case(target_str))
-                                .or_else(|| {
-                                    options
-                                        .iter()
-                                        .position(|opt| opt.eq_ignore_ascii_case(target_str))
-                                });
-                            let weights: Vec<f64> = keys
-                                .iter()
-                                .map(|k| {
-                                    self.cost_weights
-                                        .get(&k.to_lowercase())
-                                        .copied()
-                                        .unwrap_or(1.0)
-                                })
-                                .collect();
-                            match opt_idx {
-                                Some(idx) => (idx, target_str.to_string(), weights, Some(keys)),
-                                None => continue,
-                            }
-                        }
-                        QuestionType::Score => {
-                            let Some(level) = super::metrics::parse_score_ground_truth(target_val)
-                            else {
-                                continue;
-                            };
-                            let clamped =
-                                (level.round() as usize).min(raw_logits.len().saturating_sub(1));
-                            (
-                                clamped,
-                                clamped.to_string(),
-                                vec![1.0; raw_logits.len()],
-                                None,
-                            )
-                        }
-                        QuestionType::Noul => {
-                            let Some(b) = super::metrics::parse_noul_ground_truth(target_val)
-                            else {
-                                continue;
-                            };
-                            let w_false = self.cost_weights.get("false").copied().unwrap_or(1.0);
-                            let w_true = self
-                                .cost_weights
-                                .get("true")
-                                .or_else(|| self.cost_weights.get(&qid.to_lowercase()))
-                                .copied()
-                                .unwrap_or(1.0);
-                            (
-                                usize::from(b),
-                                if b { "true" } else { "false" }.into(),
-                                vec![w_false, w_true],
-                                None,
-                            )
-                        }
-                    };
-
-                    item_qs.push((
-                        qid.clone(),
-                        bucket_key,
-                        choice_keys,
-                        ValidationSample {
-                            raw_logits,
-                            target_index: target_idx,
-                            target_label,
-                            option_weights,
-                        },
-                    ));
+        // The gold labels of each item, by question. One distribution over the labels gives a set
+        // of them no probability.
+        let mut labelled = Vec::new();
+        let (mut invalid, mut sets) = (Vec::new(), 0);
+        for item in items {
+            let mut labels = Vec::new();
+            for (qid, q) in questions {
+                let gt = item.ground_truth.as_ref();
+                let value = resolve_ground_truth_for_question(gt, qid, q, questions.len());
+                match judges[qid.as_str()].gold(value) {
+                    Ok(None) => {}
+                    Ok(Some(gold)) if is_set(q) || gold.labels.len() == 1 => {
+                        labels.push((qid.as_str(), gold.labels));
+                    }
+                    Ok(Some(_)) => sets += 1,
+                    Err(reason) => invalid.push(InvalidLabel {
+                        item_id: item.id.clone(),
+                        question_id: qid.clone(),
+                        reason,
+                    }),
                 }
-                Ok((feat_vec, item_qs))
-            })
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-
-        for (feat_vec, item_qs) in per_item_scored {
-            if let Some(ref fv) = feat_vec {
-                item_features.push(fv.clone());
             }
-            for (qid, bucket_key, choice_keys, sample) in item_qs {
-                if let Some(ref fv) = feat_vec
-                    && !sample.target_label.is_empty()
-                {
-                    class_features
-                        .entry(format!("{qid}:{}", sample.target_label))
-                        .or_default()
-                        .push(fv.clone());
-                }
-                if include_label_bias && let Some(keys) = choice_keys {
-                    let entry = choice_bias_inputs
-                        .entry(qid.clone())
-                        .or_insert_with(|| (keys, bucket_key.clone(), Vec::new()));
-                    entry
-                        .2
-                        .push((sample.raw_logits.clone(), sample.target_index));
-                }
-                bucket_samples.entry(bucket_key).or_default().push(sample);
-                total_samples_collected += 1;
+            if !labels.is_empty() {
+                labelled.push((item, labels));
             }
         }
-
-        if total_samples_collected == 0 {
+        if let Some(warning) = label_warning(&invalid) {
+            eprintln!("⚠️  {warning}");
+        }
+        if sets > 0 {
+            eprintln!(
+                "⚠️  {sets} gold labels are sets of labels. This model gives one label, so the fit leaves them out."
+            );
+        }
+        if labelled.is_empty() {
             bail!(
                 "No labeled ground-truth targets found in dataset. Ensure items specify 'ground_truth' fields."
             );
         }
+
+        let logits = crate::model::native::map_items(&labelled, |(item, labels)| {
+            let state_text = item.state_text();
+            let of_question = |(qid, _): &(&str, Vec<usize>)| {
+                let q = &questions[*qid];
+                classifier.compute_question_logits(&state_text, qid, q, &q.render_options())
+            };
+            labels.iter().map(of_question).collect::<Result<Vec<_>>>()
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+
+        let weight = |key: &str| self.cost_weights.get(&key.to_lowercase()).copied();
+        let bucket_of =
+            |q: &Question, k: usize| classifier.get_temperature_bucket(q.qtype, k.max(2));
+        let mut buckets: BTreeMap<String, Bucket> = BTreeMap::new();
+        let mut bias_inputs: BTreeMap<&str, Vec<(Vec<f64>, usize)>> = BTreeMap::new();
+        let answers = labelled.iter().zip(logits);
+        for ((qid, gold), logits) in answers.flat_map(|((_, l), z)| l.iter().zip(z)) {
+            let q = &questions[*qid];
+            let bucket = buckets
+                .entry(bucket_of(q, logits.len()))
+                .or_insert_with(|| Bucket {
+                    qtype: q.qtype,
+                    is_set: is_set(q),
+                    answers: 0,
+                    samples: Vec::new(),
+                });
+            bucket.answers += 1;
+            let mut add = |raw_logits, target_index, option_weights| {
+                bucket.samples.push(ValidationSample {
+                    raw_logits,
+                    target_index,
+                    option_weights,
+                })
+            };
+            match q.qtype {
+                // Each label has its own probability, sigmoid(z / T). That is softmax([0, z] / T)[1].
+                // train.py fits the temperature of a multi-label model in the same way.
+                QuestionType::Choice if is_set(q) => {
+                    for (i, z) in logits.into_iter().enumerate() {
+                        add(vec![0.0, z], usize::from(gold.contains(&i)), vec![1.0; 2]);
+                    }
+                }
+                QuestionType::Choice => {
+                    if include_label_bias {
+                        let of_question = bias_inputs.entry(*qid).or_default();
+                        of_question.push((logits.clone(), gold[0]));
+                    }
+                    let labels = judges[qid].labels().iter();
+                    add(
+                        logits,
+                        gold[0],
+                        labels.map(|l| weight(l).unwrap_or(1.0)).collect(),
+                    );
+                }
+                QuestionType::Score => {
+                    let weights = vec![1.0; logits.len()];
+                    add(logits, gold[0], weights);
+                }
+                // `true` comes first, because it wins a tie.
+                QuestionType::Noul => {
+                    let yes = weight("true").or_else(|| weight(qid)).unwrap_or(1.0);
+                    let no = weight("false").unwrap_or(1.0);
+                    let logits = logits.into_iter().rev().collect();
+                    add(logits, 1 - gold[0], vec![yes, no]);
+                }
+            }
+        }
+        let total_samples: usize = buckets.values().map(|b| b.answers).sum();
 
         let default_qtype_temps = if self.model_spec.is_custom_or_adapted() {
             [1.0, 1.0, 1.0]
@@ -491,11 +440,16 @@ impl CalibrationTuner {
         let mut raw_cost_sum = 0.0;
         let mut cal_cost_sum = 0.0;
 
-        for (bucket_name, samples) in &bucket_samples {
+        for (bucket_name, bucket) in &buckets {
+            let samples = &bucket.samples;
             let prior_t = baseline_temps.get(bucket_name).copied().unwrap_or(1.0);
-            let (raw_ece, raw_nll, raw_brier) = compute_bucket_metrics(samples, prior_t, self.bins);
+            let (raw_ece, raw_nll, raw_brier) = bucket.metrics(prior_t, self.bins);
+            let loss = match self.loss {
+                CalibrationLoss::Ece if raw_ece.is_none() => CalibrationLoss::Nll,
+                loss => loss,
+            };
 
-            let (optimal_t, iterations) = if samples.len() >= self.min_bucket_samples {
+            let (optimal_t, iterations) = if bucket.answers >= self.min_bucket_samples {
                 // Evaluate a log-spaced grid over the safe range to handle non-smooth ECE step plateaus
                 let grid_n = 40usize;
                 let ln_min = MIN_TEMPERATURE.ln();
@@ -510,7 +464,7 @@ impl CalibrationTuner {
                 let mut best_grid_idx = 0;
                 let mut best_grid_loss = f64::INFINITY;
                 for (i, &t) in grid.iter().enumerate() {
-                    let l = compute_bucket_loss(samples, t, self.loss, self.bins);
+                    let l = compute_bucket_loss(samples, t, loss, self.bins);
                     if l < best_grid_loss {
                         best_grid_loss = l;
                         best_grid_idx = i;
@@ -519,14 +473,14 @@ impl CalibrationTuner {
                 let lo = grid[best_grid_idx.saturating_sub(1)];
                 let hi = grid[(best_grid_idx + 1).min(grid.len() - 1)];
                 let (gss_t, _, iters) = golden_section_search(
-                    |t| compute_bucket_loss(samples, t, self.loss, self.bins),
+                    |t| compute_bucket_loss(samples, t, loss, self.bins),
                     lo,
                     hi,
                     1e-4,
                     30,
                 );
                 let (full_gss_t, _, _) = golden_section_search(
-                    |t| compute_bucket_loss(samples, t, self.loss, self.bins),
+                    |t| compute_bucket_loss(samples, t, loss, self.bins),
                     MIN_TEMPERATURE,
                     MAX_TEMPERATURE,
                     1e-4,
@@ -535,17 +489,17 @@ impl CalibrationTuner {
                 grid.push(gss_t);
                 grid.push(full_gss_t);
 
-                // Select candidate minimizing target loss without degrading raw ECE
+                // The lowest loss that does not make the ECE worse, where there is one
                 let mut best_t = prior_t;
                 let mut best_tuple = (
-                    compute_bucket_loss(samples, prior_t, self.loss, self.bins),
+                    compute_bucket_loss(samples, prior_t, loss, self.bins),
                     raw_ece,
                 );
                 for cand in grid {
                     let t_round = (cand * 1000.0).round() / 1000.0;
-                    let (c_ece, _, _) = compute_bucket_metrics(samples, t_round, self.bins);
-                    if c_ece <= raw_ece + 1e-9 {
-                        let c_loss = compute_bucket_loss(samples, t_round, self.loss, self.bins);
+                    let c_ece = bucket.metrics(t_round, self.bins).0;
+                    if c_ece.zip(raw_ece).is_none_or(|(c, raw)| c <= raw + 1e-9) {
+                        let c_loss = compute_bucket_loss(samples, t_round, loss, self.bins);
                         if c_loss < best_tuple.0 - 1e-9
                             || ((c_loss - best_tuple.0).abs() <= 1e-9 && c_ece < best_tuple.1)
                         {
@@ -558,26 +512,19 @@ impl CalibrationTuner {
             } else {
                 eprintln!(
                     "⚠️  Bucket {bucket_name} has {} labeled samples (minimum {}). It keeps its prior temperature.",
-                    samples.len(),
-                    self.min_bucket_samples
+                    bucket.answers, self.min_bucket_samples
                 );
                 (prior_t, 0)
             };
 
-            let (cal_ece, cal_nll, cal_brier) =
-                compute_bucket_metrics(samples, optimal_t, self.bins);
+            let (cal_ece, cal_nll, cal_brier) = bucket.metrics(optimal_t, self.bins);
             raw_cost_sum += compute_expected_asymmetric_cost(samples, prior_t, false);
             cal_cost_sum += compute_expected_asymmetric_cost(samples, optimal_t, true);
-            let improvement_pct = if raw_ece > 1e-6 {
-                ((raw_ece - cal_ece) / raw_ece) * 100.0
-            } else {
-                0.0
-            };
 
             fitted_temperatures.insert(bucket_name.clone(), optimal_t);
             bucket_reports.push(BucketCalibrationReport {
                 bucket: bucket_name.clone(),
-                sample_count: samples.len(),
+                sample_count: bucket.answers,
                 raw_temperature: prior_t,
                 raw_ece,
                 raw_nll,
@@ -586,7 +533,7 @@ impl CalibrationTuner {
                 calibrated_ece: cal_ece,
                 calibrated_nll: cal_nll,
                 calibrated_brier: cal_brier,
-                ece_improvement_pct: improvement_pct,
+                ece_improvement_pct: improvement_pct(raw_ece, cal_ece),
                 iterations,
             });
         }
@@ -595,117 +542,31 @@ impl CalibrationTuner {
             fitted_temperatures.entry(std_b.clone()).or_insert(def_t);
         }
 
-        let total_sample_weight: usize = bucket_reports.iter().map(|b| b.sample_count).sum();
-        let avg_raw_ece = if total_sample_weight > 0 {
-            bucket_reports
+        // Mean over the answers of the buckets that have the metric.
+        let average = |metric: fn(&BucketCalibrationReport) -> Option<f64>| {
+            let values = bucket_reports
                 .iter()
-                .map(|b| b.raw_ece * b.sample_count as f64)
-                .sum::<f64>()
-                / total_sample_weight as f64
-        } else {
-            0.0
+                .filter_map(|b| Some((metric(b)?, b.sample_count as f64)));
+            let (sum, n) = values.fold((0.0, 0.0), |(sum, n), (v, k)| (sum + v * k, n + k));
+            (n > 0.0).then(|| sum / n)
         };
-        let avg_cal_ece = if total_sample_weight > 0 {
-            bucket_reports
-                .iter()
-                .map(|b| b.calibrated_ece * b.sample_count as f64)
-                .sum::<f64>()
-                / total_sample_weight as f64
-        } else {
-            0.0
-        };
-        let overall_improvement = if avg_raw_ece > 1e-6 {
-            ((avg_raw_ece - avg_cal_ece) / avg_raw_ece) * 100.0
-        } else {
-            0.0
-        };
-
-        let qats_profile = if self.enable_qats && !class_features.is_empty() {
-            let mut centroids = BTreeMap::new();
-            for (cls, feats) in &class_features {
-                if feats.is_empty() {
-                    continue;
-                }
-                let dim = feats[0].len();
-                let mut mean = vec![0.0f64; dim];
-                for f in feats {
-                    for (i, &v) in f.iter().enumerate() {
-                        mean[i] += v / feats.len() as f64;
-                    }
-                }
-                let norm = mean.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-6);
-                for v in &mut mean {
-                    *v /= norm;
-                }
-                centroids.insert(cls.clone(), mean);
-            }
-
-            let distances: Vec<f64> = item_features
-                .iter()
-                .filter_map(|feat| {
-                    centroids
-                        .values()
-                        .map(|c| euclidean_distance(feat, c))
-                        .fold(f64::INFINITY, f64::min)
-                        .into()
-                })
-                .filter(|d: &f64| d.is_finite())
-                .collect();
-
-            let n_dist = distances.len() as f64;
-            let mean_d = if n_dist > 0.0 {
-                distances.iter().sum::<f64>() / n_dist
-            } else {
-                1.0
-            };
-            let var_d = if n_dist > 1.0 {
-                distances.iter().map(|d| (d - mean_d).powi(2)).sum::<f64>() / (n_dist - 1.0)
-            } else {
-                0.04
-            };
-
-            Some(QatsProfile {
-                enabled: true,
-                gamma: self.qats_gamma,
-                mean_distance: (mean_d * 1000.0).round() / 1000.0,
-                std_distance: (var_d.sqrt().max(0.01) * 1000.0).round() / 1000.0,
-                class_centroids: centroids,
-            })
-        } else {
-            None
-        };
-
+        let avg_raw_ece = average(|b| b.raw_ece);
+        let avg_cal_ece = average(|b| b.calibrated_ece);
+        let avg_raw_brier = average(|b| Some(b.raw_brier)).unwrap_or_default();
+        let avg_cal_brier = average(|b| Some(b.calibrated_brier)).unwrap_or_default();
+        let overall_improvement = improvement_pct(avg_raw_ece, avg_cal_ece);
         let tuning_duration_ms = start_time.elapsed().as_secs_f64() * 1000.0;
-        let avg_raw_brier = if total_sample_weight > 0 {
-            bucket_reports
-                .iter()
-                .map(|b| b.raw_brier * b.sample_count as f64)
-                .sum::<f64>()
-                / total_sample_weight as f64
-        } else {
-            0.0
-        };
-        let avg_cal_brier = if total_sample_weight > 0 {
-            bucket_reports
-                .iter()
-                .map(|b| b.calibrated_brier * b.sample_count as f64)
-                .sum::<f64>()
-                / total_sample_weight as f64
-        } else {
-            0.0
-        };
         let per_question: Vec<QuestionCalibrationSummary> = questions
             .iter()
             .map(|(qid, q)| {
-                let bkey =
-                    classifier.get_temperature_bucket(q.qtype, q.render_options().len().max(2));
+                let bkey = bucket_of(q, judges[qid.as_str()].labels().len());
                 let brep = bucket_reports.iter().find(|b| b.bucket == bkey);
                 QuestionCalibrationSummary {
                     question_id: qid.clone(),
-                    bucket_key: bkey.clone(),
                     optimal_temperature: fitted_temperatures.get(&bkey).copied().unwrap_or(1.0),
-                    ece_before: brep.map_or(avg_raw_ece, |b| b.raw_ece),
-                    ece_after: brep.map_or(avg_cal_ece, |b| b.calibrated_ece),
+                    ece_before: brep.and_then(|b| b.raw_ece),
+                    ece_after: brep.and_then(|b| b.calibrated_ece),
+                    bucket_key: bkey,
                 }
             })
             .collect();
@@ -715,49 +576,28 @@ impl CalibrationTuner {
                 weights: BTreeMap::new(),
                 questions: BTreeMap::new(),
             };
-            for (qid, (labels, bkey, raw_vec)) in choice_bias_inputs {
-                if raw_vec.is_empty() || labels.is_empty() {
-                    continue;
-                }
-                let t = fitted_temperatures
-                    .get(&bkey)
-                    .copied()
-                    .unwrap_or(1.0)
-                    .clamp(MIN_TEMPERATURE, MAX_TEMPERATURE);
-                let samples: Vec<(Vec<f64>, usize)> = raw_vec
-                    .into_iter()
-                    .map(|(raw_logits, target_idx)| {
-                        let scaled: Vec<f64> = raw_logits
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &z)| {
-                                let w = labels
-                                    .get(i)
-                                    .and_then(|l| self.cost_weights.get(&l.to_lowercase()))
-                                    .copied()
-                                    .unwrap_or(1.0)
-                                    .max(1e-9);
-                                z / t + w.ln()
-                            })
-                            .collect();
-                        let max_s = scaled.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                        let lse = max_s
-                            + scaled
-                                .iter()
-                                .map(|&v| (v - max_s).exp())
-                                .sum::<f64>()
-                                .max(1e-12)
-                                .ln();
-                        let log_p = scaled.into_iter().map(|v| v - lse).collect();
-                        (log_p, target_idx)
-                    })
+            for (qid, samples) in bias_inputs {
+                let labels = judges[qid].labels();
+                let t = fitted_temperatures[&bucket_of(&questions[qid], labels.len())];
+                // `classify` picks the best `p * weight`.
+                let weights: Vec<f64> = labels
+                    .iter()
+                    .map(|l| weight(l).unwrap_or(1.0).ln())
                     .collect();
-                record_label_bias_question(&mut fit, &qid, &labels, &samples);
+                let log_p = |logits: Vec<f64>| -> Vec<f64> {
+                    let z = logits.iter().zip(&weights);
+                    z.map(|(z, w)| z / t + w).collect()
+                };
+                let samples: Vec<(Vec<f64>, usize)> = samples
+                    .into_iter()
+                    .map(|(logits, target)| (log_p(logits), target))
+                    .collect();
+                record_label_bias_question(&mut fit, qid, labels, &samples);
             }
             fit
         });
 
-        let n_samp = total_samples_collected.max(1) as f64;
+        let n_samp = buckets.values().map(|b| b.samples.len()).sum::<usize>() as f64;
         let raw_expected_cost = ((raw_cost_sum / n_samp) * 10000.0).round() / 10000.0;
         let calibrated_expected_cost = ((cal_cost_sum / n_samp) * 10000.0).round() / 10000.0;
         let cost_reduction_pct = if raw_expected_cost > 1e-6 {
@@ -769,14 +609,13 @@ impl CalibrationTuner {
 
         let report = CalibrationReport {
             dataset_name: dataset_name.to_string(),
-            total_samples: total_samples_collected,
+            total_samples,
             loss_function: self.loss,
             buckets: bucket_reports,
             average_raw_ece: avg_raw_ece,
             average_calibrated_ece: avg_cal_ece,
             overall_improvement_pct: overall_improvement,
             tuning_duration_ms,
-            qats_profile: qats_profile.clone(),
             cost_weights: self.cost_weights.clone(),
             raw_expected_cost,
             calibrated_expected_cost,
@@ -797,13 +636,12 @@ impl CalibrationTuner {
             loss_function: format!("{:?}", self.loss).to_lowercase(),
             metadata: CalibrationMetadata {
                 dataset: dataset_name.to_string(),
-                samples_evaluated: total_samples_collected,
+                samples_evaluated: total_samples,
                 raw_mean_ece: avg_raw_ece,
                 calibrated_mean_ece: avg_cal_ece,
                 improvement_pct: overall_improvement,
                 calibrated_at: crate::engine::metrics::format_utc_iso8601(),
             },
-            qats: qats_profile,
             cost_weights: self.cost_weights.clone(),
         };
 
@@ -824,38 +662,38 @@ impl CalibrationTuner {
         table.set_header(vec![
             "Bucket",
             "Samples",
-            "Raw ECE",
             "Fitted Temp (T*)",
+            "Raw NLL",
+            "Calibrated NLL",
+            "Raw ECE",
             "Calibrated ECE",
-            "Improvement",
+            "ECE Improvement",
         ]);
+        let percent = |v: Option<f64>| v.map_or("N/A".to_string(), |v| format!("{v:+.1}%"));
         for b in &report.buckets {
             table.add_row(vec![
                 b.bucket.clone(),
                 b.sample_count.to_string(),
-                format!("{:.4}", b.raw_ece),
                 format!("{:.3}", b.optimal_temperature),
-                format!("{:.4}", b.calibrated_ece),
-                format!("{:+.1}%", b.ece_improvement_pct),
+                format!("{:.4}", b.raw_nll),
+                format!("{:.4}", b.calibrated_nll),
+                number(b.raw_ece),
+                number(b.calibrated_ece),
+                percent(b.ece_improvement_pct),
             ]);
         }
         table.add_row(vec![
             "Average".to_string(),
             report.total_samples.to_string(),
-            format!("{:.4}", report.average_raw_ece),
             "-".to_string(),
-            format!("{:.4}", report.average_calibrated_ece),
-            format!("{:+.1}%", report.overall_improvement_pct),
+            "-".to_string(),
+            "-".to_string(),
+            number(report.average_raw_ece),
+            number(report.average_calibrated_ece),
+            percent(report.overall_improvement_pct),
         ]);
         out.push_str(&table.to_string());
         out.push('\n');
-
-        if let Some(qats) = &report.qats_profile {
-            out.push_str(&format!(
-                "\n📡 2026 Q-ATS Profile:\n   • Adaptive scaling factor gamma: {:.2}\n   • In-distribution mean distance:  {:.3}\n   • Distance standard deviation:    {:.3}\n   • Tracked class centroids:        {}\n",
-                qats.gamma, qats.mean_distance, qats.std_distance, qats.class_centroids.len()
-            ));
-        }
 
         if !report.cost_weights.is_empty() {
             let weights_str: Vec<String> = report
@@ -889,6 +727,35 @@ impl CalibrationTuner {
     }
 }
 
+impl Bucket {
+    /// (ECE, NLL, Brier) of the answers at temperature `t`, as `eval` measures them.
+    fn metrics(&self, t: f64, bins: usize) -> (Option<f64>, f64, f64) {
+        let (ece, _, brier) = compute_bucket_metrics(&self.samples, t, bins);
+        let log_loss = |s: &ValidationSample| {
+            let p = softmax(&s.raw_logits, t);
+            -p[s.target_index].max(P_FLOOR).ln()
+        };
+        let nll = self.samples.iter().map(log_loss).sum::<f64>() / self.samples.len() as f64;
+        // A yes/no answer and a label of a set are one probability. Both options have its error.
+        let one_probability = self.is_set || self.qtype == QuestionType::Noul;
+        (
+            (!self.is_set && self.qtype != QuestionType::Score).then_some(ece),
+            nll,
+            if one_probability { brier / 2.0 } else { brier },
+        )
+    }
+}
+
+/// By how many percent the ECE fell. 0 when there was nothing to improve.
+fn improvement_pct(raw: Option<f64>, calibrated: Option<f64>) -> Option<f64> {
+    let (raw, calibrated) = (raw?, calibrated?);
+    Some(if raw > 1e-6 {
+        ((raw - calibrated) / raw) * 100.0
+    } else {
+        0.0
+    })
+}
+
 /// Compute scalar loss for a bucket at temperature T.
 fn compute_bucket_loss(
     samples: &[ValidationSample],
@@ -896,12 +763,29 @@ fn compute_bucket_loss(
     loss: CalibrationLoss,
     bins: usize,
 ) -> f64 {
-    let t_safe = t.max(0.01);
+    let (ece, nll, brier) = compute_bucket_metrics(samples, t, bins);
     match loss {
-        CalibrationLoss::Nll => compute_bucket_metrics(samples, t_safe, bins).1,
-        CalibrationLoss::Brier => compute_bucket_metrics(samples, t_safe, bins).2,
-        CalibrationLoss::Ece => compute_bucket_metrics(samples, t_safe, bins).0,
+        CalibrationLoss::Nll => nll,
+        CalibrationLoss::Brier => brier,
+        CalibrationLoss::Ece => ece,
     }
+}
+
+/// The probabilities of the options with these logits at temperature `t`.
+pub(crate) fn softmax(logits: &[f64], t: f64) -> Vec<f64> {
+    let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let e: Vec<f64> = logits
+        .iter()
+        .map(|z| ((z - max) / t.max(0.01)).exp())
+        .collect();
+    let sum: f64 = e.iter().sum();
+    e.into_iter().map(|e| e / sum).collect()
+}
+
+/// The option with the best `p * weight`. The first one wins a tie.
+fn best_option(probs: &[f64], weights: &[f64]) -> usize {
+    let value = |i: usize| probs[i] * weights.get(i).copied().unwrap_or(1.0);
+    (0..probs.len()).fold(0, |best, i| if value(i) > value(best) { i } else { best })
 }
 
 /// Compute expected asymmetric Bayes cost across samples at temperature T.
@@ -910,51 +794,28 @@ fn compute_expected_asymmetric_cost(
     t: f64,
     use_cost_rule: bool,
 ) -> f64 {
-    let t_safe = t.max(0.01);
-    let mut total_cost = 0.0;
-    for s in samples {
-        let max_z = s
-            .raw_logits
-            .iter()
-            .cloned()
-            .fold(f64::NEG_INFINITY, f64::max);
-        let exp_sum: f64 = s
-            .raw_logits
-            .iter()
-            .map(|&z| ((z - max_z) / t_safe).exp())
-            .sum();
-        let mut best_idx = 0;
-        let mut best_score = f64::NEG_INFINITY;
-        for (i, &z) in s.raw_logits.iter().enumerate() {
-            let p = ((z - max_z) / t_safe).exp() / exp_sum.max(1e-12);
-            let w = if use_cost_rule {
-                s.option_weights.get(i).copied().unwrap_or(1.0)
+    let cost = |s: &ValidationSample| {
+        let probs = softmax(&s.raw_logits, t);
+        let best = best_option(
+            &probs,
+            if use_cost_rule {
+                &s.option_weights
             } else {
-                1.0
-            };
-            if p * w > best_score {
-                best_score = p * w;
-                best_idx = i;
-            }
-        }
-        let target_w = s.option_weights.get(s.target_index).copied().unwrap_or(1.0);
+                &[]
+            },
+        );
         // Expected conditional risk + realized asymmetric penalty
-        let p_target = s
-            .raw_logits
-            .get(s.target_index)
-            .map(|&z| ((z - max_z) / t_safe).exp() / exp_sum.max(1e-12))
-            .unwrap_or(0.0);
-        let realized = if best_idx != s.target_index {
-            target_w
-        } else {
-            0.0
-        };
-        total_cost += 0.5 * realized + 0.5 * target_w * (1.0 - p_target);
-    }
-    total_cost
+        let target_w = s.option_weights.get(s.target_index).copied().unwrap_or(1.0);
+        let realized = f64::from(best != s.target_index) * target_w;
+        0.5 * realized + 0.5 * target_w * (1.0 - probs[s.target_index])
+    };
+    samples.iter().map(cost).sum()
 }
 
-/// Compute (ECE, NLL, Brier) metrics for a bucket at temperature T.
+/// (ECE, NLL, Brier) of the samples at temperature `t`, for a fit. The cost weights choose the
+/// answer that the ECE judges, and move no probability. The NLL has no floor like [`P_FLOOR`]: it
+/// would make unlike temperatures equal, and a search needs their order. The Brier score sums over
+/// the options.
 pub(crate) fn compute_bucket_metrics(
     samples: &[ValidationSample],
     t: f64,
@@ -963,61 +824,24 @@ pub(crate) fn compute_bucket_metrics(
     if samples.is_empty() {
         return (0.0, 0.0, 0.0);
     }
-    let t_safe = t.max(0.01);
-    let mut confs = Vec::with_capacity(samples.len());
-    let mut corr = Vec::with_capacity(samples.len());
-    let mut total_nll = 0.0;
-    let mut total_brier = 0.0;
-    let mut weight_sum = 0.0;
-
+    let (mut confidence, mut correct) = (Vec::new(), Vec::new());
+    let (mut nll, mut brier) = (0.0, 0.0);
     for s in samples {
-        let max_z = s
-            .raw_logits
-            .iter()
-            .cloned()
-            .fold(f64::NEG_INFINITY, f64::max);
-        let exp_sum: f64 = s
-            .raw_logits
-            .iter()
-            .map(|&z| ((z - max_z) / t_safe).exp())
-            .sum();
-        let probs: Vec<f64> = s
-            .raw_logits
-            .iter()
-            .map(|&z| ((z - max_z) / t_safe).exp() / exp_sum.max(1e-12))
-            .collect();
-
-        let mut best_idx = 0;
-        let mut best_weighted = -1.0;
-        for (i, &p) in probs.iter().enumerate() {
-            let w = s.option_weights.get(i).copied().unwrap_or(1.0);
-            if p * w > best_weighted {
-                best_weighted = p * w;
-                best_idx = i;
-            }
-        }
-
-        // Top-label ECE requires the predicted probability of the selected class `best_idx`.
-        let p_win = probs.get(best_idx).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-        confs.push(p_win);
-        corr.push(best_idx == s.target_index);
-
-        let sample_w = s.option_weights.get(s.target_index).copied().unwrap_or(1.0);
-        weight_sum += sample_w;
-        let target_p = probs.get(s.target_index).copied().unwrap_or(1e-12);
-        total_nll -= sample_w * target_p.max(1e-12).ln();
-
-        for (i, &p) in probs.iter().enumerate() {
-            let y = if i == s.target_index { 1.0 } else { 0.0 };
-            total_brier += sample_w * (p - y).powi(2);
+        let probs = softmax(&s.raw_logits, t);
+        let best = best_option(&probs, &s.option_weights);
+        confidence.push(probs[best]);
+        correct.push(best == s.target_index);
+        nll -= probs[s.target_index].max(1e-12).ln();
+        for (i, p) in probs.iter().enumerate() {
+            brier += (p - f64::from(i == s.target_index)).powi(2);
         }
     }
-
-    let ece = calculate_ece(&confs, &corr, bins);
-    let denom = weight_sum.max(1e-9);
-    let nll = total_nll / denom;
-    let brier = total_brier / denom;
-    (ece, nll, brier)
+    let n = samples.len() as f64;
+    (
+        calculate_ece(&confidence, &correct, bins),
+        nll / n,
+        brier / n,
+    )
 }
 
 /// 1D Golden-Section Search minimization algorithm.
@@ -1060,7 +884,11 @@ where
     (best_x, best_f, iter)
 }
 
-/// Result of [`fit_label_bias`].
+/// One log-bias per choice label that maximizes the likelihood of the labelled answers (vector
+/// scaling with a bias term, Guo et al. 2017), with L2 regularization. Zero-shot models favor some
+/// label words regardless of the text, and the bias removes that prior. The result goes into
+/// `cost_weights`, because `classify` picks `argmax p × w`, which is `p` shifted by `ln w`. Fit on
+/// held-out labelled data, not on the data you will test on.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LabelBiasFit {
     /// `exp(bias)` per lowercase choice label, for `cost_weights`.
@@ -1074,10 +902,7 @@ const LABEL_BIAS_L2: f64 = 0.01;
 
 fn softmax_with_bias(log_p: &[f64], bias: &[f64]) -> Vec<f64> {
     let z: Vec<f64> = log_p.iter().zip(bias).map(|(a, b)| a + b).collect();
-    let max = z.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let e: Vec<f64> = z.iter().map(|v| (v - max).exp()).collect();
-    let sum: f64 = e.iter().sum();
-    e.into_iter().map(|v| v / sum).collect()
+    softmax(&z, 1.0)
 }
 
 /// Gradient descent on the mean negative log-likelihood of `softmax(log_p + bias)`, plus L2.
@@ -1100,13 +925,6 @@ fn fit_bias(samples: &[(Vec<f64>, usize)], k: usize) -> Vec<f64> {
     bias.iter().map(|b| b - mean).collect()
 }
 
-fn argmax(v: &[f64]) -> usize {
-    v.iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map_or(0, |(i, _)| i)
-}
-
 fn record_label_bias_question(
     fit: &mut LabelBiasFit,
     qid: &str,
@@ -1123,7 +941,7 @@ fn record_label_bias_question(
     let accuracy = |b: &[f64]| {
         samples
             .iter()
-            .filter(|(log_p, t)| argmax(&softmax_with_bias(log_p, b)) == *t)
+            .filter(|(log_p, t)| best_option(&softmax_with_bias(log_p, b), &[]) == *t)
             .count() as f64
             / n
     };
@@ -1143,113 +961,6 @@ fn record_label_bias_question(
     }
 }
 
-/// Fit one log-bias per choice label that maximizes the likelihood of the labelled answers
-/// (vector scaling with a bias term, Guo et al. 2017), with L2 regularization. Zero-shot models
-/// favor some label words regardless of the text, and the bias removes that prior. The result
-/// goes into `cost_weights`, because `classify` picks `argmax p × w`, which is `p` shifted by
-/// `ln w`. Fit on held-out labelled data, not on the data you will test on.
-pub fn fit_label_bias(
-    classifier: &LayaClassifier,
-    items: &[DataItem],
-    questions: &BTreeMap<String, Question>,
-) -> Result<LabelBiasFit> {
-    let results = classifier.classify_batch(items, questions)?;
-    let mut fit = LabelBiasFit {
-        weights: BTreeMap::new(),
-        questions: BTreeMap::new(),
-    };
-    for (qid, q) in questions {
-        if q.qtype != QuestionType::Choice {
-            continue;
-        }
-        let option_keys: Vec<String> = q
-            .render_options()
-            .into_iter()
-            .map(|o| o.split(':').next().unwrap_or(&o).trim().to_string())
-            .collect();
-        let bkey = classifier.get_temperature_bucket(q.qtype, option_keys.len().max(2));
-        let temp = classifier
-            .config()
-            .temperature_by_options
-            .get(&bkey)
-            .copied()
-            .unwrap_or(classifier.config().temperature)
-            .clamp(MIN_TEMPERATURE, MAX_TEMPERATURE);
-
-        let mut labels: Vec<String> = Vec::new();
-        let mut samples: Vec<(Vec<f64>, usize)> = Vec::new();
-        for (item, (_, res)) in items.iter().zip(&results) {
-            let Some(ans) = res.answers.get(qid) else {
-                continue;
-            };
-            if labels.is_empty() {
-                labels = if ans
-                    .logits
-                    .as_ref()
-                    .is_some_and(|l| l.len() == option_keys.len())
-                {
-                    option_keys.clone()
-                } else {
-                    ans.probabilities.keys().cloned().collect()
-                };
-            }
-            let truth = crate::engine::metrics::resolve_ground_truth_for_question(
-                item.ground_truth.as_ref(),
-                qid,
-                q,
-                questions.len(),
-            )
-            .and_then(|v| v.as_str().map(|s| s.trim().to_lowercase()));
-            let Some(target) =
-                truth.and_then(|t| labels.iter().position(|l| l.to_lowercase() == t))
-            else {
-                continue;
-            };
-            let log_p: Vec<f64> =
-                if let Some(logits) = ans.logits.as_ref().filter(|l| l.len() == labels.len()) {
-                    let scaled: Vec<f64> = logits
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &z)| {
-                            let w = classifier
-                                .config()
-                                .cost_weights
-                                .get(&labels[i].to_lowercase())
-                                .copied()
-                                .unwrap_or(1.0)
-                                .max(1e-9);
-                            z / temp + w.ln()
-                        })
-                        .collect();
-                    let max_s = scaled.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let lse = max_s
-                        + scaled
-                            .iter()
-                            .map(|&v| (v - max_s).exp())
-                            .sum::<f64>()
-                            .max(1e-12)
-                            .ln();
-                    scaled.into_iter().map(|v| v - lse).collect()
-                } else {
-                    labels
-                        .iter()
-                        .map(|l| {
-                            ans.probabilities
-                                .get(l)
-                                .copied()
-                                .unwrap_or(0.0)
-                                .max(1e-6)
-                                .ln()
-                        })
-                        .collect()
-                };
-            samples.push((log_p, target));
-        }
-        record_label_bias_question(&mut fit, qid, &labels, &samples);
-    }
-    Ok(fit)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1266,15 +977,134 @@ mod tests {
                 (log_p, target)
             })
             .collect();
-        let before = samples.iter().filter(|(lp, t)| argmax(lp) == *t).count();
+        let before = samples
+            .iter()
+            .filter(|(lp, t)| best_option(lp, &[]) == *t)
+            .count();
         let bias = fit_bias(&samples, 2);
         let after = samples
             .iter()
-            .filter(|(lp, t)| argmax(&softmax_with_bias(lp, &bias)) == *t)
+            .filter(|(lp, t)| best_option(&softmax_with_bias(lp, &bias), &[]) == *t)
             .count();
         assert_eq!(before, 20);
         assert_eq!(after, 40);
         assert!(bias[1] > bias[0]);
+    }
+
+    /// Before the fit, `calibrate` measures the answers as `eval` does: the same labels count, and
+    /// the same metrics exist. The temperatures have 3 decimals here, and the answers of `eval` 4.
+    #[test]
+    fn the_metrics_before_the_fit_are_those_of_eval() {
+        let names = |labels: [&str; 3]| labels.map(String::from).to_vec();
+        let questions = BTreeMap::from([
+            (
+                "dept".to_string(),
+                Question::new_choice("Which team?", names(["billing", "technical", "sales"])),
+            ),
+            ("refund".to_string(), Question::new_noul("A refund?")),
+            (
+                "urgency".to_string(),
+                Question::new_score("How urgent?", names(["low", "normal", "critical"])),
+            ),
+        ]);
+        let items: Vec<DataItem> = [
+            (
+                "Refund my billing charge",
+                r#"{"dept": "billing", "refund": true, "urgency": 1}"#,
+            ),
+            (
+                "A critical technical error",
+                r#"{"dept": ["technical"], "refund": "no", "urgency": 2}"#,
+            ),
+            (
+                "Pricing for sales",
+                r#"{"dept": "Sales", "refund": 0, "urgency": "0"}"#,
+            ),
+            (
+                "Billing error, urgent refund",
+                r#"{"dept": "technical", "refund": true, "urgency": 1.5}"#,
+            ),
+            // Two labels, and three that the questions cannot read.
+            ("Billing and sales", r#"{"dept": ["billing", "sales"]}"#),
+            (
+                "Hello",
+                r#"{"dept": "legal", "refund": "maybe", "urgency": 3}"#,
+            ),
+        ]
+        .into_iter()
+        .map(|(text, labels)| {
+            DataItem::new(text, serde_json::json!({ "text": text }), "test")
+                .with_ground_truth(serde_json::from_str(labels).unwrap())
+        })
+        .collect();
+
+        let tuner = CalibrationTuner::new(Checkpoint::English);
+        let (report, _) = tuner.fit(&items, &questions, "test").unwrap();
+        let classifier = LayaClassifier::with_checkpoint(Checkpoint::English);
+        let eval = crate::engine::EvalEngine::new(&classifier, Default::default());
+        let eval = eval.evaluate(&items, &questions).unwrap().report;
+        assert_eq!(report.total_samples, 12);
+        for (qid, key) in [
+            ("dept", "choice:3-5"),
+            ("refund", "noul:2"),
+            ("urgency", "score:3-5"),
+        ] {
+            let bucket = report.buckets.iter().find(|b| b.bucket == key).unwrap();
+            let want = &eval.questions[qid].metrics;
+            let close = |a: Option<f64>, b: Option<f64>| match (a, b) {
+                (Some(a), Some(b)) => (a - b).abs() < 2e-3,
+                (a, b) => a == b,
+            };
+            assert_eq!(bucket.sample_count, 4, "{key}");
+            assert!(
+                close(bucket.raw_ece, want.ece),
+                "{key}: {bucket:?} {want:?}"
+            );
+            assert!(
+                close(Some(bucket.raw_brier), want.brier_score),
+                "{key}: {bucket:?} {want:?}"
+            );
+            // `eval` leaves the set out of the NLL too, because the answer to it is one label.
+            assert!(
+                close(Some(bucket.raw_nll), want.nll),
+                "{key}: {bucket:?} {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bucket_counts_one_probability_once() {
+        let bucket = |qtype, is_set, samples: &[([f64; 2], usize)]| Bucket {
+            qtype,
+            is_set,
+            answers: samples.len(),
+            samples: samples
+                .iter()
+                .map(|(logits, target)| ValidationSample {
+                    raw_logits: logits.to_vec(),
+                    target_index: *target,
+                    option_weights: vec![1.0; 2],
+                })
+                .collect(),
+        };
+        // `true` at 0.5, which is right. As two options, its Brier score would be 0.5.
+        let (ece, nll, brier) =
+            bucket(QuestionType::Noul, false, &[([0.0, 0.0], 0)]).metrics(1.0, 10);
+        assert_eq!((ece, brier), (Some(0.5), 0.25));
+        assert!((nll - 2f64.ln()).abs() < 1e-12);
+        // e^-40 is less than an answer can show, so it costs -ln(5e-5) = 9.9035.
+        let wrong = [([40.0, 0.0], 1)];
+        let (ece, nll, brier) = bucket(QuestionType::Score, false, &wrong).metrics(1.0, 10);
+        assert_eq!(ece, None);
+        assert!((nll - 9.9035).abs() < 1e-4 && (brier - 2.0).abs() < 1e-9);
+        // The fit still sees that a higher temperature is better.
+        let samples = bucket(QuestionType::Score, false, &wrong).samples;
+        let loss = |t: f64| compute_bucket_loss(&samples, t, CalibrationLoss::Nll, 10);
+        assert!((loss(1.5) - 40.0 / 1.5).abs() < 1e-9 && loss(1.0) > loss(1.5) + 0.9);
+        // One label of a set, with the probability sigmoid(0) = 0.5.
+        let (ece, _, brier) =
+            bucket(QuestionType::Choice, true, &[([0.0, 0.0], 1)]).metrics(1.0, 10);
+        assert_eq!((ece, brier), (None, 0.25));
     }
 
     #[test]
@@ -1291,7 +1121,6 @@ mod tests {
         let sample = ValidationSample {
             raw_logits: vec![2.0, 0.5, -0.5],
             target_index: 0,
-            target_label: "class_a".into(),
             option_weights: vec![1.0, 1.0, 1.0],
         };
         let (ece, nll, brier) = compute_bucket_metrics(&[sample], 1.0, 5);
@@ -1306,7 +1135,6 @@ mod tests {
             .map(|i| ValidationSample {
                 raw_logits: vec![logit_60, 0.0],
                 target_index: if i < 6 { 0 } else { 1 },
-                target_label: if i < 6 { "a".into() } else { "b".into() },
                 option_weights: vec![1.0, 1.0],
             })
             .collect();
@@ -1327,7 +1155,6 @@ mod tests {
         let sample = ValidationSample {
             raw_logits: vec![1.0, 0.7],
             target_index: 1,
-            target_label: "billing".into(),
             option_weights: vec![1.0, 5.0],
         };
         let raw_cost = compute_expected_asymmetric_cost(std::slice::from_ref(&sample), 1.0, false);

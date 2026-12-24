@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::datasource::DataItem;
-use crate::engine::guardrail::GuardAction;
 use crate::engine::metrics::{fnv1a64, format_utc_iso8601};
 use crate::model::{DecisionResult, ModelSpec, Question};
 
@@ -51,6 +50,17 @@ pub fn model_provenance_id(spec: &ModelSpec) -> Result<String> {
         return Ok(id);
     }
     Ok(format!("{id}@{}", &fp[..15.min(fp.len())]))
+}
+
+/// What a receipt or an out-of-distribution check says to do with an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuardAction {
+    Allow,
+    Block,
+    Escalate,
+    Quarantine,
+    Redact,
 }
 
 /// A tamper-evident decision receipt: a SHA-256 digest, an HMAC-SHA256 signature, and a hash

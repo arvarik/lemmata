@@ -1,19 +1,22 @@
+//! `lemmata report`: the speed of one model, and what the evaluation engine measures on its answers.
+
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
-use comfy_table::{Cell, Color, ContentArrangement, Table};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::benchmark::{BenchMode, BenchmarkRunner};
 use crate::datasource::DataItem;
 use crate::engine::classifier::LayaClassifier;
-use crate::engine::metrics::{
-    calculate_brier_score, calculate_ece, calculate_log_loss, resolve_ground_truth_for_question,
+use crate::engine::eval::{
+    CoverageLevel, EvalEngine, EvalOptions, EvalReport, Evaluation, LabelReport, Latency, Section,
+    number,
 };
-use crate::model::{Question, QuestionType};
+use crate::model::{DecisionAnswer, Question, QuestionType, native};
 
-/// Speed and latency statistics for single-item decisions and batches.
+/// How long the items of a timed run took. On a GPU with `--gpu-batch` above 1, an item takes its
+/// share of its batch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpeedStats {
     pub total_elapsed_secs: f64,
@@ -27,6 +30,25 @@ pub struct SpeedStats {
     pub latency_std_dev_ms: f64,
 }
 
+impl SpeedStats {
+    pub(crate) fn new(mut latencies_ms: Vec<f64>, elapsed_secs: f64) -> Self {
+        latencies_ms.sort_by(f64::total_cmp);
+        let avg = latencies_ms.iter().sum::<f64>() / latencies_ms.len().max(1) as f64;
+        let at = |q| interpolated_percentile(&latencies_ms, q);
+        Self {
+            total_elapsed_secs: elapsed_secs,
+            latency_min_ms: at(0.0),
+            latency_p50_ms: at(0.50),
+            latency_p90_ms: at(0.90),
+            latency_p95_ms: at(0.95),
+            latency_p99_ms: at(0.99),
+            latency_max_ms: at(1.0),
+            latency_avg_ms: avg,
+            latency_std_dev_ms: compute_std_dev(&latencies_ms, avg),
+        }
+    }
+}
+
 /// System throughput and hardware efficiency statistics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PerformanceStats {
@@ -37,22 +59,23 @@ pub struct PerformanceStats {
     pub avg_head_token_utilization_pct: f64,
 }
 
-/// Accuracy, calibration quality, and strictly proper scoring rules.
+/// The overall numbers of the [`EvalReport`], under the names that `lemmata report` gave them first.
+/// A metric that does not apply is `null`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccuracyStats {
     pub labeled_sample_count: usize,
     pub overall_accuracy: f64,
     pub soft_accuracy: f64,
-    pub expected_calibration_error: f64,
-    pub brier_score: f64,
-    /// Mean negative log probability of the true option (choice and noul questions).
+    pub expected_calibration_error: Option<f64>,
+    pub brier_score: Option<f64>,
+    /// Mean negative log probability of the true option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nll: Option<f64>,
     /// Area under the risk-coverage curve over all labelled decisions (lower is better).
     pub aurc: f64,
 }
 
-/// Precision, recall, and F1 for one label of a choice question.
+/// Precision, recall, and F1 for one label, as `probe refresh` counts them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LabelStats {
     pub label: String,
@@ -73,20 +96,17 @@ pub struct ConfusedPair {
     pub count: usize,
 }
 
-/// Accuracy over the most confident `coverage` share of the labelled items.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CoveragePoint {
-    pub coverage: f64,
-    pub accuracy: f64,
-}
-
-/// Epistemic and aleatoric uncertainty distributions.
+/// How sure the model is of its answers, with or without gold labels. All are 0 to 1.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UncertaintyStats {
     pub mean_confidence: f64,
+    /// Mean gap between an answer's two largest option probabilities.
     pub mean_top2_margin: f64,
+    /// Mean entropy of an answer's option probabilities, as a share of the highest possible.
     pub mean_entropy: f64,
-    pub act_escalate_rate: f64,
+    /// Share of the answers that ask for escalation. `null` when the model does not say, as an
+    /// ensemble.
+    pub act_escalate_rate: Option<f64>,
 }
 
 /// Granular evaluation breakdown for an individual question schema.
@@ -98,16 +118,15 @@ pub struct QuestionStats {
     pub est_head_tokens: usize,
     pub head_budget: usize,
     pub head_utilization_pct: f64,
+    /// Items with an answer to the question.
     pub evaluated_samples: usize,
     pub accuracy: Option<f64>,
     pub soft_accuracy: Option<f64>,
-    pub mean_confidence: f64,
-    pub mean_top2_margin: f64,
-    pub mean_entropy: f64,
-    pub act_escalate_rate: f64,
-    /// Per-label precision, recall, and F1 (choice questions with labels only).
+    #[serde(flatten)]
+    pub uncertainty: UncertaintyStats,
+    /// Precision, recall, and F1 of every label in the schema.
     #[serde(default)]
-    pub labels: Vec<LabelStats>,
+    pub labels: Vec<LabelReport>,
     /// F1 averaged over the labels that occur in the data.
     pub macro_f1: Option<f64>,
     /// F1 averaged over the labels, weighted by support.
@@ -117,12 +136,12 @@ pub struct QuestionStats {
     pub confused_pairs: Vec<ConfusedPair>,
     /// Area under the risk-coverage curve (lower is better).
     pub aurc: Option<f64>,
-    /// Accuracy at 10%, 20%, ..., 100% coverage, most confident items first.
+    /// Accuracy at 10%, 20%, ..., 100% coverage, highest probability first.
     #[serde(default)]
-    pub risk_coverage: Vec<CoveragePoint>,
+    pub risk_coverage: Vec<CoverageLevel>,
 }
 
-/// Comprehensive, unified system statistics report.
+/// The JSON of `lemmata report`, which the run ledger reads too.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemStatsReport {
     pub checkpoint: String,
@@ -132,375 +151,104 @@ pub struct SystemStatsReport {
     pub warmup_runs: usize,
     pub speed: SpeedStats,
     pub performance: PerformanceStats,
+    /// `None` without gold labels.
     pub accuracy: Option<AccuracyStats>,
     pub uncertainty: UncertaintyStats,
     pub questions: BTreeMap<String, QuestionStats>,
+    /// Everything that `lemmata test --json` prints. `accuracy` and `questions` repeat a part of it
+    /// under the older names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluation: Option<EvalReport>,
 }
 
-/// Configuration options for the stats evaluation engine.
-#[derive(Debug, Clone)]
-pub struct StatsEngineConfig {
-    pub iterations: usize,
-    pub warmup_runs: usize,
-    pub escalate_threshold: f64,
-    pub ece_bins: usize,
-}
-
-impl Default for StatsEngineConfig {
-    fn default() -> Self {
-        Self {
-            iterations: 3,
-            warmup_runs: 2,
-            escalate_threshold: 0.50,
-            ece_bins: 10,
-        }
-    }
-}
-
-/// Unified system evaluation and benchmarking engine for Laya models.
+/// Times one model and evaluates the answers of the last pass.
 pub struct StatsEngine {
     classifier: LayaClassifier,
-    config: StatsEngineConfig,
+    iterations: usize,
+    warmup_runs: usize,
 }
 
 impl StatsEngine {
     pub fn new(classifier: LayaClassifier) -> Self {
         Self {
             classifier,
-            config: StatsEngineConfig::default(),
+            iterations: 3,
+            warmup_runs: 2,
         }
     }
 
-    pub fn with_config(mut self, config: StatsEngineConfig) -> Self {
-        self.config = config;
-        self
-    }
-
     pub fn with_iterations(mut self, iterations: usize) -> Self {
-        self.config.iterations = iterations.max(1);
+        self.iterations = iterations.max(1);
         self
     }
 
     pub fn with_warmup(mut self, warmup: usize) -> Self {
-        self.config.warmup_runs = warmup;
+        self.warmup_runs = warmup;
         self
     }
 
-    pub fn with_escalate_threshold(mut self, threshold: f64) -> Self {
-        self.config.escalate_threshold = threshold;
-        self
-    }
-
-    /// Evaluates speed, system performance, calibration, and classification accuracy.
     pub fn evaluate(
         &self,
         items: &[DataItem],
         questions: &BTreeMap<String, Question>,
     ) -> Result<SystemStatsReport> {
-        if items.is_empty() {
-            bail!("No items provided for system statistics evaluation");
-        }
-        if questions.is_empty() {
-            bail!("No question schema provided for system statistics evaluation");
-        }
+        Ok(self.evaluate_file(items, questions, None)?.0)
+    }
 
-        let checkpoint = self.classifier.config().checkpoint;
-        let head_budget = checkpoint.head_budget();
-        let total_items = items.len();
+    /// [`Self::evaluate`] with the evaluation behind it. `data_file` is where the items come from.
+    pub fn evaluate_file(
+        &self,
+        items: &[DataItem],
+        questions: &BTreeMap<String, Question>,
+        data_file: Option<&Path>,
+    ) -> Result<(SystemStatsReport, Evaluation)> {
+        let mode = match native::runs_on_gpu() && native::batch_size() > 1 {
+            true => BenchMode::Batched,
+            false => BenchMode::Sequential,
+        };
+        let timed = BenchmarkRunner::new(&self.classifier)
+            .with_mode(mode)
+            .with_warmup(self.warmup_runs)
+            .run(items, questions, self.iterations)?;
 
-        // 1. Calculate question head token utilization
-        let mut question_token_utils = BTreeMap::new();
-        let mut total_head_util_sum = 0.0;
+        let mut engine = EvalEngine::new(&self.classifier, EvalOptions::default());
+        if let Some(path) = data_file {
+            engine = engine.with_data_file(path)?;
+        }
+        let mut evaluation = engine.evaluate_results(items, questions, &timed.answers)?;
+        // The latency of every pass, not only of the last one.
+        let speed = timed.speed;
+        evaluation.report.avg_latency_ms = Some(speed.latency_avg_ms);
+        evaluation.report.latency = Some(Latency {
+            min_ms: speed.latency_min_ms,
+            p50_ms: speed.latency_p50_ms,
+            p90_ms: speed.latency_p90_ms,
+            p95_ms: speed.latency_p95_ms,
+            p99_ms: speed.latency_p99_ms,
+            max_ms: speed.latency_max_ms,
+        });
+
+        let config = self.classifier.config();
+        let head_budget = config.checkpoint.head_budget();
+        let answers = |qid: Option<&str>| {
+            let rows = evaluation.predictions.rows.iter();
+            let answers: Vec<&DecisionAnswer> = rows
+                .flat_map(|row| &row.answers)
+                .filter(|(id, _)| qid.is_none_or(|qid| qid == id.as_str()))
+                .map(|(_, p)| &p.answer)
+                .collect();
+            answers
+        };
+        let mut question_stats = BTreeMap::new();
         for (qid, q) in questions {
             let options = q.render_options();
-            let est_tokens: usize = options
+            let est_head_tokens: usize = options
                 .iter()
                 .map(|o| crate::model::estimate_tokens(o) + 1)
                 .sum();
-            let util_pct = (est_tokens as f64 / head_budget as f64 * 100.0).clamp(0.0, 200.0);
-            total_head_util_sum += util_pct;
-            question_token_utils.insert(qid.clone(), (options.len(), est_tokens, util_pct));
-        }
-        let avg_head_token_utilization_pct = total_head_util_sum / questions.len() as f64;
-
-        // 2. Warmup phase: run warmup iterations to hot-cache memory and CPU pipelines
-        for _ in 0..self.config.warmup_runs {
-            for item in items.iter().take(5) {
-                self.classifier.classify(&item.state, questions)?;
-            }
-        }
-
-        // 3. Speed & Performance benchmarking phase
-        let mut latencies_ms = Vec::with_capacity(total_items * self.config.iterations);
-        let start_total = Instant::now();
-        let mut last_decisions = Vec::with_capacity(total_items);
-
-        for iter_idx in 0..self.config.iterations {
-            let is_last = iter_idx + 1 == self.config.iterations;
-            for item in items {
-                let t0 = Instant::now();
-                let decision = self.classifier.classify(&item.state, questions)?;
-                latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-                if is_last {
-                    last_decisions.push(decision);
-                }
-            }
-        }
-
-        let total_measured_elapsed_secs = start_total.elapsed().as_secs_f64();
-        let total_items_processed = total_items * self.config.iterations;
-        let total_decisions_evaluated = total_items_processed * questions.len();
-
-        latencies_ms.retain(|v| v.is_finite());
-        latencies_ms.sort_by(|a, b| a.total_cmp(b));
-
-        let latency_min_ms = *latencies_ms.first().unwrap_or(&0.0);
-        let latency_max_ms = *latencies_ms.last().unwrap_or(&0.0);
-        let latency_avg_ms = if !latencies_ms.is_empty() {
-            latencies_ms.iter().sum::<f64>() / latencies_ms.len() as f64
-        } else {
-            0.0
-        };
-
-        let latency_p50_ms = interpolated_percentile(&latencies_ms, 0.50);
-        let latency_p90_ms = interpolated_percentile(&latencies_ms, 0.90);
-        let latency_p95_ms = interpolated_percentile(&latencies_ms, 0.95);
-        let latency_p99_ms = interpolated_percentile(&latencies_ms, 0.99);
-        let latency_std_dev_ms = compute_std_dev(&latencies_ms, latency_avg_ms);
-
-        let throughput_items_per_sec =
-            total_items_processed as f64 / total_measured_elapsed_secs.max(1e-9);
-        let throughput_decisions_per_sec =
-            total_decisions_evaluated as f64 / total_measured_elapsed_secs.max(1e-9);
-
-        // 4. Accuracy, Calibration, and Per-Question Quality Evaluation (Reusing last iteration decisions)
-        let mut overall_correct = 0;
-        let mut overall_evaluated = 0;
-        let mut overall_soft_acc_sum = 0.0;
-
-        let mut confidences_all = Vec::new();
-        let mut correctness_all = Vec::new();
-        let mut probs_all: Vec<Vec<f64>> = Vec::new();
-        let mut targets_all: Vec<usize> = Vec::new();
-
-        let mut confidence_sum = 0.0;
-        let mut entropy_sum = 0.0;
-        let mut margin_sum = 0.0;
-        let mut escalate_sum = 0;
-        let mut total_question_answers = 0;
-
-        #[derive(Default)]
-        struct QuestionAccumulator {
-            sample_count: usize,
-            gt_count: usize,
-            correct_count: usize,
-            soft_acc_sum: f64,
-            conf_sum: f64,
-            margin_sum: f64,
-            entropy_sum: f64,
-            escalate_count: usize,
-            confidence_correct: Vec<(f64, bool)>,
-            truth_predicted: Vec<(String, String)>,
-        }
-
-        let mut q_accumulators: BTreeMap<String, QuestionAccumulator> = questions
-            .keys()
-            .map(|qid| (qid.clone(), QuestionAccumulator::default()))
-            .collect();
-
-        for (item, decision) in items.iter().zip(last_decisions.iter()) {
-            let gt_map = item.ground_truth.as_ref();
-
-            for (qid, question) in questions {
-                if let Some(ans) = decision.answers.get(qid) {
-                    total_question_answers += 1;
-                    confidence_sum += ans.confidence;
-
-                    let k = ans.probabilities.len().max(2);
-                    let entropy: f64 = -ans
-                        .probabilities
-                        .values()
-                        .filter(|&&p| p > 1e-9)
-                        .map(|&p| p * p.ln())
-                        .sum::<f64>()
-                        / (k as f64).ln().max(1e-9);
-                    let norm_entropy = entropy.clamp(0.0, 1.0);
-                    entropy_sum += norm_entropy;
-
-                    let mut sorted_probs: Vec<f64> = ans.probabilities.values().copied().collect();
-                    sorted_probs
-                        .sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-                    let p_top1 = sorted_probs.first().copied().unwrap_or(1.0);
-                    let p_top2 = sorted_probs.get(1).copied().unwrap_or(0.0);
-                    let top2_margin = (p_top1 - p_top2).clamp(0.0, 1.0);
-                    margin_sum += top2_margin;
-
-                    let act_prob = ans.act_probability.unwrap_or(0.05 + 0.9 * norm_entropy);
-                    let is_escalated = act_prob >= self.config.escalate_threshold;
-                    if is_escalated {
-                        escalate_sum += 1;
-                    }
-
-                    let opt_gt =
-                        resolve_ground_truth_for_question(gt_map, qid, question, questions.len())
-                            .filter(|v| super::metrics::is_ground_truth_for(question.qtype, v));
-
-                    if let Some(acc) = q_accumulators.get_mut(qid) {
-                        acc.sample_count += 1;
-                        acc.conf_sum += ans.confidence;
-                        acc.margin_sum += top2_margin;
-                        acc.entropy_sum += norm_entropy;
-                        if is_escalated {
-                            acc.escalate_count += 1;
-                        }
-
-                        if let Some(target_val) = opt_gt {
-                            acc.gt_count += 1;
-                            overall_evaluated += 1;
-
-                            let (is_correct, soft_acc, include_in_ece) = match question.qtype {
-                                QuestionType::Choice => {
-                                    if let Some(target_set) =
-                                        super::metrics::extract_multi_label_targets(target_val)
-                                    {
-                                        let pred_set = super::metrics::predicted_label_set(ans);
-
-                                        // Record exact per-label TP / FN / FP into truth_predicted
-                                        for t in &target_set {
-                                            if pred_set.contains(t) {
-                                                acc.truth_predicted.push((t.clone(), t.clone()));
-                                            } else {
-                                                acc.truth_predicted
-                                                    .push((t.clone(), String::new()));
-                                            }
-                                        }
-                                        for p in &pred_set {
-                                            if !target_set.contains(p) {
-                                                acc.truth_predicted
-                                                    .push((String::new(), p.clone()));
-                                            }
-                                        }
-
-                                        let correct = pred_set == target_set;
-                                        let soft = if target_set.is_empty() {
-                                            1.0 - ans
-                                                .probabilities
-                                                .values()
-                                                .copied()
-                                                .fold(0.0, f64::max)
-                                        } else {
-                                            target_set
-                                                .iter()
-                                                .map(|t| {
-                                                    ans.probabilities
-                                                        .iter()
-                                                        .find(|(k, _)| k.eq_ignore_ascii_case(t))
-                                                        .map(|(_, &v)| v)
-                                                        .unwrap_or(0.0)
-                                                })
-                                                .sum::<f64>()
-                                                / target_set.len() as f64
-                                        };
-                                        (correct, soft, false)
-                                    } else {
-                                        let pred_str = ans.choice.as_deref().unwrap_or("");
-                                        let target_str = target_val.as_str().unwrap_or("").trim();
-                                        acc.truth_predicted.push((
-                                            target_str.to_lowercase(),
-                                            pred_str.to_lowercase(),
-                                        ));
-                                        let correct = pred_str.eq_ignore_ascii_case(target_str)
-                                            || ans.selected_labels.as_ref().is_some_and(|v| {
-                                                v.iter().any(|s| s.eq_ignore_ascii_case(target_str))
-                                            });
-                                        let soft = ans
-                                            .probabilities
-                                            .iter()
-                                            .find(|(k, _)| k.eq_ignore_ascii_case(target_str))
-                                            .map(|(_, &v)| v)
-                                            .unwrap_or(0.0);
-
-                                        let keys: Vec<&String> = ans.probabilities.keys().collect();
-                                        if let Some(t_idx) = keys
-                                            .iter()
-                                            .position(|k| k.eq_ignore_ascii_case(target_str))
-                                        {
-                                            probs_all.push(
-                                                keys.iter()
-                                                    .map(|k| {
-                                                        ans.probabilities
-                                                            .get(*k)
-                                                            .copied()
-                                                            .unwrap_or(0.0)
-                                                    })
-                                                    .collect(),
-                                            );
-                                            targets_all.push(t_idx);
-                                        }
-
-                                        (correct, soft, true)
-                                    }
-                                }
-                                QuestionType::Score => {
-                                    let pred_num = ans.score.unwrap_or(0.0);
-                                    let target_num =
-                                        super::metrics::parse_score_ground_truth(target_val)
-                                            .unwrap_or(0.0);
-                                    let err = (pred_num - target_num).abs();
-                                    (err < 0.5, 1.0 - (err / 5.0).min(1.0), true)
-                                }
-                                QuestionType::Noul => {
-                                    let target_bool =
-                                        super::metrics::parse_noul_ground_truth(target_val)
-                                            .unwrap_or(false);
-                                    let pred_prob = ans.noul.unwrap_or(0.0);
-                                    let pred_bool = pred_prob >= 0.5;
-                                    let correct = pred_bool == target_bool;
-                                    let soft = if target_bool {
-                                        pred_prob
-                                    } else {
-                                        1.0 - pred_prob
-                                    };
-
-                                    probs_all.push(vec![1.0 - pred_prob, pred_prob]);
-                                    targets_all.push(usize::from(target_bool));
-
-                                    (correct, soft, true)
-                                }
-                            };
-
-                            if is_correct {
-                                overall_correct += 1;
-                                acc.correct_count += 1;
-                            }
-                            if include_in_ece {
-                                confidences_all.push(super::metrics::winning_probability(ans));
-                                correctness_all.push(is_correct);
-                            }
-                            acc.confidence_correct.push((ans.confidence, is_correct));
-                            overall_soft_acc_sum += soft_acc;
-                            acc.soft_acc_sum += soft_acc;
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut questions_stats = BTreeMap::new();
-        for (qid, q) in questions {
-            let (options_count, est_head_tokens, head_util_pct) = question_token_utils
-                .get(qid)
-                .cloned()
-                .unwrap_or((2, 10, 5.0));
-
-            let acc = q_accumulators.get(qid).unwrap();
-            let count = acc.sample_count.max(1);
-            let gt_count = acc.gt_count;
-            let labels = label_stats(&acc.truth_predicted);
-            let (macro_f1, weighted_f1) = f1_averages(&labels);
-            let (aurc, risk_coverage) = risk_coverage(&acc.confidence_correct);
-
-            questions_stats.insert(
+            let answers = answers(Some(qid));
+            let measured = &evaluation.report.questions[qid];
+            question_stats.insert(
                 qid.clone(),
                 QuestionStats {
                     question_id: qid.clone(),
@@ -510,450 +258,145 @@ impl StatsEngine {
                         QuestionType::Noul => "noul",
                     }
                     .to_string(),
-                    options_count,
+                    options_count: options.len(),
                     est_head_tokens,
                     head_budget,
-                    head_utilization_pct: head_util_pct,
-                    evaluated_samples: acc.sample_count,
-                    accuracy: (gt_count > 0).then(|| acc.correct_count as f64 / gt_count as f64),
-                    soft_accuracy: (gt_count > 0).then(|| acc.soft_acc_sum / gt_count as f64),
-                    mean_confidence: acc.conf_sum / count as f64,
-                    mean_top2_margin: acc.margin_sum / count as f64,
-                    mean_entropy: acc.entropy_sum / count as f64,
-                    act_escalate_rate: acc.escalate_count as f64 / count as f64,
-                    labels,
-                    macro_f1,
-                    weighted_f1,
-                    confused_pairs: confused_pairs(&acc.truth_predicted, 5),
-                    aurc,
-                    risk_coverage,
+                    head_utilization_pct: (est_head_tokens as f64 / head_budget as f64 * 100.0)
+                        .clamp(0.0, 200.0),
+                    evaluated_samples: answers.len(),
+                    accuracy: measured.metrics.accuracy,
+                    soft_accuracy: measured.metrics.soft_accuracy,
+                    uncertainty: UncertaintyStats::new(&answers, config.escalate_threshold),
+                    labels: measured.labels.clone(),
+                    macro_f1: measured.metrics.macro_f1,
+                    weighted_f1: measured.metrics.weighted_f1,
+                    confused_pairs: measured.confused_pairs.clone(),
+                    aurc: measured.metrics.aurc,
+                    risk_coverage: measured.risk_coverage.clone(),
                 },
             );
         }
-
-        let accuracy_stats = (overall_evaluated > 0).then(|| AccuracyStats {
-            labeled_sample_count: overall_evaluated,
-            overall_accuracy: overall_correct as f64 / overall_evaluated as f64,
-            soft_accuracy: overall_soft_acc_sum / overall_evaluated as f64,
-            expected_calibration_error: calculate_ece(
-                &confidences_all,
-                &correctness_all,
-                self.config.ece_bins,
-            ),
-            brier_score: calculate_brier_score(&probs_all, &targets_all),
-            nll: calculate_log_loss(&probs_all, &targets_all),
-            aurc: risk_coverage(
-                &confidences_all
-                    .iter()
-                    .copied()
-                    .zip(correctness_all.iter().copied())
-                    .collect::<Vec<_>>(),
-            )
-            .0
-            .unwrap_or(0.0),
-        });
-
-        let denom = total_question_answers.max(1) as f64;
+        let head_utilization = question_stats.values().map(|q| q.head_utilization_pct);
+        let overall = &evaluation.report.overall;
         let report = SystemStatsReport {
-            checkpoint: self.classifier.config().ensemble.as_ref().map_or_else(
-                || checkpoint.repo_id().to_string(),
+            checkpoint: config.ensemble.as_ref().map_or_else(
+                || config.checkpoint.repo_id().to_string(),
                 |ensemble| ensemble.id(),
             ),
             head_budget,
-            dataset_items: total_items,
-            benchmark_iterations: self.config.iterations,
-            warmup_runs: self.config.warmup_runs,
-            speed: SpeedStats {
-                total_elapsed_secs: total_measured_elapsed_secs,
-                latency_min_ms,
-                latency_p50_ms,
-                latency_p90_ms,
-                latency_p95_ms,
-                latency_p99_ms,
-                latency_max_ms,
-                latency_avg_ms,
-                latency_std_dev_ms,
-            },
+            dataset_items: items.len(),
+            benchmark_iterations: self.iterations,
+            warmup_runs: self.warmup_runs,
+            speed,
             performance: PerformanceStats {
-                throughput_items_per_sec,
-                throughput_decisions_per_sec,
-                total_items_processed,
-                total_decisions_evaluated,
-                avg_head_token_utilization_pct,
+                throughput_items_per_sec: timed.throughput_items_per_sec,
+                throughput_decisions_per_sec: timed.throughput_questions_per_sec,
+                total_items_processed: timed.total_items,
+                total_decisions_evaluated: timed.total_questions,
+                avg_head_token_utilization_pct: head_utilization.sum::<f64>()
+                    / questions.len() as f64,
             },
-            accuracy: accuracy_stats,
-            uncertainty: UncertaintyStats {
-                mean_confidence: confidence_sum / denom,
-                mean_top2_margin: margin_sum / denom,
-                mean_entropy: entropy_sum / denom,
-                act_escalate_rate: escalate_sum as f64 / denom,
-            },
-            questions: questions_stats,
+            accuracy: overall.accuracy.map(|overall_accuracy| AccuracyStats {
+                labeled_sample_count: overall.sample_count,
+                overall_accuracy,
+                soft_accuracy: overall.soft_accuracy.unwrap_or_default(),
+                expected_calibration_error: overall.ece,
+                brier_score: overall.brier_score,
+                nll: overall.nll,
+                aurc: overall.aurc.unwrap_or_default(),
+            }),
+            uncertainty: UncertaintyStats::new(&answers(None), config.escalate_threshold),
+            questions: question_stats,
+            evaluation: Some(evaluation.report.clone()),
         };
-
-        Ok(report)
+        Ok((report, evaluation))
     }
 
-    /// Renders the statistics report as a formatted ANSI table.
+    /// The report as tables for a terminal.
     pub fn format_table(report: &SystemStatsReport) -> String {
-        let mut out = format!(
-            "\n📊 lemmata Evaluation Report\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\nModel Checkpoint : {} (Head Budget: {} tokens)\nDataset Workload : {} items, {} questions (Iterations: {}, Warmup: {})\n\n⚡ Speed & Latency Distribution\n",
-            report.checkpoint,
-            report.head_budget,
-            report.dataset_items,
-            report.questions.len(),
-            report.benchmark_iterations,
-            report.warmup_runs
-        );
-
-        let new_utf8_table = |headers: &[(&str, Color)]| {
-            let mut t = Table::new();
-            t.load_style(comfy_table::presets::UTF8_FULL)
-                .set_content_arrangement(ContentArrangement::Dynamic);
-            t.set_header(
-                headers
-                    .iter()
-                    .map(|(h, c)| Cell::new(*h).fg(*c))
-                    .collect::<Vec<_>>(),
-            );
-            t
-        };
-
-        let mut speed_table = new_utf8_table(&[
-            ("Latency Metric", Color::Cyan),
-            ("Duration (ms)", Color::Green),
-            ("Operational Reference / SLA", Color::DarkGrey),
-        ]);
-        for (label, val, note) in [
-            (
-                "P50 (Median Response)",
-                format!("{:.3} ms", report.speed.latency_p50_ms),
-                "Median latency per item".to_string(),
-            ),
-            (
-                "P90 Latency",
-                format!("{:.3} ms", report.speed.latency_p90_ms),
-                "90th percentile".to_string(),
-            ),
-            (
-                "P95 Latency",
-                format!("{:.3} ms", report.speed.latency_p95_ms),
-                "95th percentile".to_string(),
-            ),
-            (
-                "P99 Latency",
-                format!("{:.3} ms", report.speed.latency_p99_ms),
-                "99th percentile".to_string(),
-            ),
-            (
-                "Average (Mean)",
-                format!("{:.3} ms", report.speed.latency_avg_ms),
-                format!("Std Dev (σ): ±{:.3} ms", report.speed.latency_std_dev_ms),
-            ),
-            (
-                "Min / Max Bounds",
-                format!(
-                    "{:.3} / {:.3} ms",
-                    report.speed.latency_min_ms, report.speed.latency_max_ms
-                ),
-                "Fastest and slowest item".to_string(),
-            ),
-        ] {
-            speed_table.add_row(vec![Cell::new(label), Cell::new(val), Cell::new(note)]);
-        }
-        out.push_str(&speed_table.to_string());
-        out.push_str("\n\n🚀 System Throughput & Efficiency\n");
-
-        let mut perf_table = new_utf8_table(&[
-            ("Performance Metric", Color::Cyan),
-            ("Observed Value", Color::Green),
-            ("Efficiency Assessment", Color::DarkGrey),
-        ]);
-        perf_table.add_row(vec![
-            Cell::new("Ingestion Throughput"),
-            Cell::new(format!(
-                "{:.1} items/sec",
-                report.performance.throughput_items_per_sec
-            ))
-            .fg(Color::Green),
-            Cell::new(format!(
-                "{} items processed in {:.3}s",
-                report.performance.total_items_processed, report.speed.total_elapsed_secs
-            )),
-        ]);
-        perf_table.add_row(vec![
-            Cell::new("Decision Throughput"),
-            Cell::new(format!(
-                "{:.1} decisions/sec",
-                report.performance.throughput_decisions_per_sec
-            ))
-            .fg(Color::Green),
-            Cell::new(format!(
-                "{} total question decisions evaluated",
-                report.performance.total_decisions_evaluated
-            )),
-        ]);
-        perf_table.add_row(vec![
-            Cell::new("Head Token Utilization"),
-            Cell::new(format!(
-                "{:.1}%",
-                report.performance.avg_head_token_utilization_pct
-            )),
-            Cell::new(format!(
-                "Average across questions against {} token budget",
-                report.head_budget
-            )),
-        ]);
-        out.push_str(&perf_table.to_string());
-        out.push_str("\n\n🎯 Decision Accuracy, Calibration & Safety\n");
-
-        let mut acc_table = new_utf8_table(&[
-            ("Quality & Safety Metric", Color::Cyan),
-            ("Value", Color::Green),
-            ("Target Standard / Interpretation", Color::DarkGrey),
-        ]);
-        if let Some(acc) = &report.accuracy {
-            for (m, v, note) in [
-                (
-                    "Top-1 Exact Accuracy",
-                    format!("{:.2}%", acc.overall_accuracy * 100.0),
-                    format!(
-                        "Evaluated on {} ground-truth decisions",
-                        acc.labeled_sample_count
-                    ),
-                ),
-                (
-                    "Soft Accuracy (Target Prob)",
-                    format!("{:.2}%", acc.soft_accuracy * 100.0),
-                    "Average probability mass assigned to true target".to_string(),
-                ),
-                (
-                    "Expected Calibration Error (ECE)",
-                    format!("{:.4}", acc.expected_calibration_error),
-                    "Lower is better. 0 means confidence matches accuracy".to_string(),
-                ),
-                (
-                    "Brier Score",
-                    format!("{:.4}", acc.brier_score),
-                    "Strictly proper mean squared error (lower is better)".to_string(),
-                ),
-                (
-                    "AURC (Risk-Coverage Area)",
-                    format!("{:.4}", acc.aurc),
-                    "Mean error rate when the most confident items go first (lower is better)"
-                        .to_string(),
-                ),
-            ] {
-                acc_table.add_row(vec![Cell::new(m), Cell::new(v), Cell::new(note)]);
-            }
-        } else {
-            acc_table.add_row(vec![
-                Cell::new("Classification Accuracy"),
-                Cell::new("Ground Truth Not Provided").fg(Color::Yellow),
-                Cell::new("Provide dataset with ground_truth to evaluate accuracy & ECE"),
-            ]);
-        }
-        for (m, v, note) in [
-            (
-                "Mean Predicted Confidence",
-                format!("{:.2}%", report.uncertainty.mean_confidence * 100.0),
-                "Average chance-adjusted & negentropy decision confidence",
-            ),
-            (
-                "Mean Top-2 Margin Gap (Δ)",
-                format!("{:.3}", report.uncertainty.mean_top2_margin),
-                "Separation between top-1 and top-2 candidate choices",
-            ),
-            (
-                "Mean Normalized Entropy (H̃)",
-                format!("{:.3}", report.uncertainty.mean_entropy),
-                "Option distribution spread (0 = decisive, 1 = uniform)",
-            ),
-            (
-                "Supervisor Escalation Rate",
-                format!("{:.1}%", report.uncertainty.act_escalate_rate * 100.0),
-                "Percentage routed to human/System 2 by Act head",
-            ),
-        ] {
-            acc_table.add_row(vec![Cell::new(m), Cell::new(v), Cell::new(note)]);
-        }
-        out.push_str(&acc_table.to_string());
-        out.push_str("\n\n📋 Per-Question Schema Breakdown\n");
-
-        let mut q_table = Table::new();
-        q_table
-            .load_style(comfy_table::presets::UTF8_FULL)
-            .set_content_arrangement(ContentArrangement::Dynamic)
-            .set_header(vec![
-                "Question ID",
-                "Type",
-                "Options",
-                "Head Util",
-                "Accuracy",
-                "Confidence",
-                "Margin (Δ)",
-                "Entropy (H̃)",
-                "Escalate %",
-            ]);
-        for (qid, q_stat) in &report.questions {
-            q_table.add_row(vec![
-                qid.clone(),
-                q_stat.question_type.clone(),
-                q_stat.options_count.to_string(),
-                format!("{:.1}%", q_stat.head_utilization_pct),
-                q_stat
-                    .accuracy
-                    .map_or_else(|| "N/A".into(), |a| format!("{:.1}%", a * 100.0)),
-                format!("{:.1}%", q_stat.mean_confidence * 100.0),
-                format!("{:.3}", q_stat.mean_top2_margin),
-                format!("{:.3}", q_stat.mean_entropy),
-                format!("{:.1}%", q_stat.act_escalate_rate * 100.0),
-            ]);
-        }
-        out.push_str(&q_table.to_string());
-        out.push('\n');
-
-        for (qid, q) in &report.questions {
-            if q.labels.is_empty() {
-                continue;
-            }
-            out.push_str(&format!("\n🏷️  Per-Label Metrics: {qid}\n"));
-            let mut label_table = new_utf8_table(&[
-                ("Label", Color::Cyan),
-                ("Support", Color::White),
-                ("Predicted", Color::White),
-                ("Precision", Color::Green),
-                ("Recall", Color::Green),
-                ("F1", Color::Green),
-            ]);
-            for l in &q.labels {
-                label_table.add_row(vec![
-                    Cell::new(&l.label),
-                    Cell::new(l.support),
-                    Cell::new(l.predicted),
-                    Cell::new(format!("{:.3}", l.precision)),
-                    Cell::new(format!("{:.3}", l.recall)),
-                    Cell::new(format!("{:.3}", l.f1)),
-                ]);
-            }
-            out.push_str(&label_table.to_string());
-            out.push('\n');
-            if let (Some(m), Some(w)) = (q.macro_f1, q.weighted_f1) {
-                out.push_str(&format!("Macro-F1: {m:.3} | Weighted F1: {w:.3}\n"));
-            }
-            if !q.confused_pairs.is_empty() {
-                let pairs: Vec<String> = q
-                    .confused_pairs
-                    .iter()
-                    .map(|c| format!("{} -> {} ({})", c.truth, c.predicted, c.count))
-                    .collect();
-                out.push_str(&format!("Most confused: {}\n", pairs.join(", ")));
-            }
-            if let Some(aurc) = q.aurc {
-                let at = |c: f64| {
-                    q.risk_coverage
-                        .iter()
-                        .find(|p| (p.coverage - c).abs() < 1e-9)
-                        .map_or(0.0, |p| p.accuracy * 100.0)
-                };
-                out.push_str(&format!(
-                    "Accuracy at 50% / 80% / 100% coverage: {:.1}% / {:.1}% / {:.1}% | AURC: {aurc:.4}\n",
-                    at(0.5),
-                    at(0.8),
-                    at(1.0)
-                ));
-            }
-        }
-        out
+        let evaluation = report.evaluation.iter().map(EvalReport::to_table);
+        let speed = Self::sections(report);
+        let sections: Vec<String> = evaluation
+            .chain(speed.iter().map(Section::to_table))
+            .collect();
+        sections.join("\n")
     }
 
-    /// Renders the report as Markdown, for a PR description or a model card.
+    /// The report as Markdown, for a PR description or a model card.
     pub fn format_markdown(report: &SystemStatsReport) -> String {
-        let cell = |s: &str| s.replace('|', "\\|");
-        let mut md = format!(
-            "# lemmata report: {}\n\n{} items and {} questions, timed over {} passes after {} warmup passes.\n\n## Summary\n\n| Metric | Value |\n|---|---|\n",
-            report.checkpoint,
-            report.dataset_items,
-            report.questions.len(),
-            report.benchmark_iterations,
-            report.warmup_runs
-        );
-        if let Some(acc) = &report.accuracy {
-            md.push_str(&format!(
-                "| Accuracy | {:.2}% ({} labelled decisions) |\n| Soft accuracy | {:.2}% |\n| ECE | {:.4} |\n| Brier score | {:.4} |\n| AURC | {:.4} |\n",
-                acc.overall_accuracy * 100.0,
-                acc.labeled_sample_count,
-                acc.soft_accuracy * 100.0,
-                acc.expected_calibration_error,
-                acc.brier_score,
-                acc.aurc
-            ));
-        }
-        md.push_str(&format!(
-            "| Latency p50 / p95 / p99 | {:.2} / {:.2} / {:.2} ms |\n| Throughput | {:.1} items/s |\n| Escalation rate | {:.1}% |\n\n## Questions\n\n| Question | Type | Accuracy | Macro-F1 | AURC | Escalate |\n|---|---|---|---|---|---|\n",
-            report.speed.latency_p50_ms,
-            report.speed.latency_p95_ms,
-            report.speed.latency_p99_ms,
-            report.performance.throughput_items_per_sec,
-            report.uncertainty.act_escalate_rate * 100.0
-        ));
-        let opt = |v: Option<f64>, pct: bool| match v {
-            Some(x) if pct => format!("{:.1}%", x * 100.0),
-            Some(x) => format!("{x:.3}"),
-            None => "n/a".to_string(),
+        let evaluation = report.evaluation.iter().map(EvalReport::to_markdown);
+        let speed = Self::sections(report);
+        evaluation
+            .chain(speed.iter().map(Section::to_markdown))
+            .collect()
+    }
+
+    /// What `report` shows beside the evaluation: how sure the answers are, and the speed.
+    fn sections(report: &SystemStatsReport) -> [Section; 2] {
+        let percent =
+            |v: Option<f64>| v.map_or("N/A".to_string(), |v| format!("{:.1}%", v * 100.0));
+        let answers = |name: &str, kind: &str, head_pct: f64, u: &UncertaintyStats| {
+            vec![
+                name.to_string(),
+                kind.to_string(),
+                format!("{head_pct:.1}%"),
+                number(Some(u.mean_confidence)),
+                number(Some(u.mean_top2_margin)),
+                number(Some(u.mean_entropy)),
+                percent(u.act_escalate_rate),
+            ]
         };
-        for (qid, q) in &report.questions {
-            md.push_str(&format!(
-                "| `{}` | {} | {} | {} | {} | {:.1}% |\n",
-                cell(qid),
-                q.question_type,
-                opt(q.accuracy, true),
-                opt(q.macro_f1, false),
-                opt(q.aurc, false),
-                q.act_escalate_rate * 100.0
-            ));
-        }
-        for (qid, q) in &report.questions {
-            if q.labels.is_empty() {
-                continue;
-            }
-            md.push_str(&format!(
-                "\n### `{}`\n\n| Label | Support | Precision | Recall | F1 |\n|---|---|---|---|---|\n",
-                cell(qid)
-            ));
-            for l in &q.labels {
-                md.push_str(&format!(
-                    "| {} | {} | {:.3} | {:.3} | {:.3} |\n",
-                    cell(&l.label),
-                    l.support,
-                    l.precision,
-                    l.recall,
-                    l.f1
-                ));
-            }
-            if !q.confused_pairs.is_empty() {
-                md.push_str("\nMost confused (true label -> predicted):\n\n");
-                for c in &q.confused_pairs {
-                    md.push_str(&format!(
-                        "- {} -> {}: {}\n",
-                        cell(&c.truth),
-                        cell(&c.predicted),
-                        c.count
-                    ));
-                }
-            }
-            if !q.risk_coverage.is_empty() {
-                md.push_str("\n| Coverage | Accuracy |\n|---|---|\n");
-                for p in &q.risk_coverage {
-                    md.push_str(&format!(
-                        "| {:.0}% | {:.1}% |\n",
-                        p.coverage * 100.0,
-                        p.accuracy * 100.0
-                    ));
-                }
-            }
-        }
-        md
+        let head_pct = report.performance.avg_head_token_utilization_pct;
+        let mut rows = vec![answers("all", "", head_pct, &report.uncertainty)];
+        rows.extend(report.questions.iter().map(|(qid, q)| {
+            let kind = &q.question_type;
+            answers(qid, kind, q.head_utilization_pct, &q.uncertainty)
+        }));
+        let mut certainty = Section::new(
+            "How sure the answers are",
+            &[
+                "Answers to",
+                "Type",
+                "Head tokens",
+                "Confidence",
+                "Top-2 margin",
+                "Entropy",
+                "Escalated",
+            ],
+            rows,
+        );
+        certainty.notes.push(format!(
+            "Head tokens are the options' share of the {} tokens that the model's head reads.",
+            report.head_budget
+        ));
+
+        let (speed, performance) = (&report.speed, &report.performance);
+        let ms = |v: f64| format!("{v:.3} ms");
+        let rows = [
+            ("Latency p50", ms(speed.latency_p50_ms)),
+            ("Latency p90", ms(speed.latency_p90_ms)),
+            ("Latency p95", ms(speed.latency_p95_ms)),
+            ("Latency p99", ms(speed.latency_p99_ms)),
+            ("Latency, lowest", ms(speed.latency_min_ms)),
+            ("Latency, highest", ms(speed.latency_max_ms)),
+            ("Latency, mean", ms(speed.latency_avg_ms)),
+            ("Latency, standard deviation", ms(speed.latency_std_dev_ms)),
+            (
+                "Items per second",
+                format!("{:.1}", performance.throughput_items_per_sec),
+            ),
+            (
+                "Answers per second",
+                format!("{:.1}", performance.throughput_decisions_per_sec),
+            ),
+        ];
+        let rows = rows.map(|(name, value)| vec![name.to_string(), value]);
+        let mut speed = Section::new("Speed", &["Metric", "Value"], rows.to_vec());
+        speed.notes.push(format!(
+            "{} passes over {} items, after {} warm-up passes.",
+            report.benchmark_iterations, report.dataset_items, report.warmup_runs
+        ));
+        [certainty, speed]
     }
 
     /// Renders the statistics report as formatted JSON string.
@@ -963,13 +406,17 @@ impl StatsEngine {
 
     /// Renders a single-line or compact summary string suitable for logs or CI/CD pipelines.
     pub fn format_compact(report: &SystemStatsReport) -> String {
+        let short = |v: Option<f64>| v.map_or("N/A".to_string(), |v| format!("{v:.3}"));
+        let percent =
+            |v: Option<f64>| v.map_or("N/A".to_string(), |v| format!("{:.1}%", v * 100.0));
         let acc_str = if let Some(acc) = &report.accuracy {
             format!(
-                "ACC: {:.1}% (Soft: {:.1}%, ECE: {:.3}, Brier: {:.3}, AURC: {:.3})",
+                "ACC: {:.1}% (Soft: {:.1}%, ECE: {}, NLL: {}, Brier: {}, AURC: {:.3})",
                 acc.overall_accuracy * 100.0,
                 acc.soft_accuracy * 100.0,
-                acc.expected_calibration_error,
-                acc.brier_score,
+                short(acc.expected_calibration_error),
+                short(acc.nll),
+                short(acc.brier_score),
                 acc.aurc
             )
         } else {
@@ -977,7 +424,7 @@ impl StatsEngine {
         };
 
         format!(
-            "⚡ SPEED: {:.2}ms p50 (p95: {:.2}ms, avg: {:.2}ms) | 🚀 PERF: {:.1} items/s ({:.1} dec/s, {:.1}% head) | 🎯 {} | 🛡️ RISK: {:.1}% escalate (conf: {:.1}%)",
+            "⚡ SPEED: {:.2}ms p50 (p95: {:.2}ms, avg: {:.2}ms) | 🚀 PERF: {:.1} items/s ({:.1} dec/s, {:.1}% head) | 🎯 {} | 🛡️ RISK: {} escalate (conf: {:.1}%)",
             report.speed.latency_p50_ms,
             report.speed.latency_p95_ms,
             report.speed.latency_avg_ms,
@@ -985,161 +432,126 @@ impl StatsEngine {
             report.performance.throughput_decisions_per_sec,
             report.performance.avg_head_token_utilization_pct,
             acc_str,
-            report.uncertainty.act_escalate_rate * 100.0,
+            percent(report.uncertainty.act_escalate_rate),
             report.uncertainty.mean_confidence * 100.0
         )
     }
 
-    /// Renders key metrics as CSV rows.
-    pub fn format_csv(report: &SystemStatsReport) -> String {
-        let mut wtr = csv::Writer::from_writer(vec![]);
-        let _ = wtr.write_record(["category", "metric", "value", "unit"]);
-
-        let mut rows: Vec<(&str, &str, String, &str)> = vec![
-            (
-                "speed",
-                "latency_p50",
-                format!("{:.4}", report.speed.latency_p50_ms),
-                "ms",
-            ),
-            (
-                "speed",
-                "latency_p90",
-                format!("{:.4}", report.speed.latency_p90_ms),
-                "ms",
-            ),
-            (
-                "speed",
-                "latency_p95",
-                format!("{:.4}", report.speed.latency_p95_ms),
-                "ms",
-            ),
-            (
-                "speed",
-                "latency_p99",
-                format!("{:.4}", report.speed.latency_p99_ms),
-                "ms",
-            ),
-            (
-                "speed",
-                "latency_avg",
-                format!("{:.4}", report.speed.latency_avg_ms),
-                "ms",
-            ),
-            (
-                "speed",
-                "latency_min",
-                format!("{:.4}", report.speed.latency_min_ms),
-                "ms",
-            ),
-            (
-                "speed",
-                "latency_max",
-                format!("{:.4}", report.speed.latency_max_ms),
-                "ms",
-            ),
+    /// Renders key metrics as CSV rows. A metric that does not apply has no row.
+    pub fn format_csv(report: &SystemStatsReport) -> Result<String> {
+        let (speed, performance) = (&report.speed, &report.performance);
+        let (accuracy, uncertainty) = (report.accuracy.as_ref(), &report.uncertainty);
+        let overall = report.evaluation.as_ref().map(|e| &e.overall);
+        let rows = [
+            ("speed", "latency_p50", Some(speed.latency_p50_ms), "ms"),
+            ("speed", "latency_p90", Some(speed.latency_p90_ms), "ms"),
+            ("speed", "latency_p95", Some(speed.latency_p95_ms), "ms"),
+            ("speed", "latency_p99", Some(speed.latency_p99_ms), "ms"),
+            ("speed", "latency_avg", Some(speed.latency_avg_ms), "ms"),
+            ("speed", "latency_min", Some(speed.latency_min_ms), "ms"),
+            ("speed", "latency_max", Some(speed.latency_max_ms), "ms"),
             (
                 "speed",
                 "latency_std_dev",
-                format!("{:.4}", report.speed.latency_std_dev_ms),
+                Some(speed.latency_std_dev_ms),
                 "ms",
             ),
             (
                 "performance",
                 "throughput_items",
-                format!("{:.2}", report.performance.throughput_items_per_sec),
+                Some(performance.throughput_items_per_sec),
                 "items/sec",
             ),
             (
                 "performance",
                 "throughput_decisions",
-                format!("{:.2}", report.performance.throughput_decisions_per_sec),
+                Some(performance.throughput_decisions_per_sec),
                 "decisions/sec",
             ),
             (
                 "performance",
                 "head_token_utilization",
-                format!("{:.2}", report.performance.avg_head_token_utilization_pct),
+                Some(performance.avg_head_token_utilization_pct),
                 "%",
             ),
-        ];
-
-        if let Some(acc) = &report.accuracy {
-            rows.extend([
-                (
-                    "accuracy",
-                    "overall_accuracy",
-                    format!("{:.4}", acc.overall_accuracy),
-                    "ratio",
-                ),
-                (
-                    "accuracy",
-                    "soft_accuracy",
-                    format!("{:.4}", acc.soft_accuracy),
-                    "ratio",
-                ),
-                (
-                    "accuracy",
-                    "ece",
-                    format!("{:.4}", acc.expected_calibration_error),
-                    "error",
-                ),
-                (
-                    "accuracy",
-                    "brier_score",
-                    format!("{:.4}", acc.brier_score),
-                    "score",
-                ),
-                ("accuracy", "aurc", format!("{:.4}", acc.aurc), "area"),
-            ]);
-        }
-        rows.extend([
+            (
+                "accuracy",
+                "overall_accuracy",
+                accuracy.map(|a| a.overall_accuracy),
+                "ratio",
+            ),
+            (
+                "accuracy",
+                "soft_accuracy",
+                accuracy.map(|a| a.soft_accuracy),
+                "ratio",
+            ),
+            (
+                "accuracy",
+                "macro_f1",
+                overall.and_then(|o| o.macro_f1),
+                "ratio",
+            ),
+            ("accuracy", "nll", accuracy.and_then(|a| a.nll), "nats"),
+            (
+                "accuracy",
+                "ece",
+                accuracy.and_then(|a| a.expected_calibration_error),
+                "error",
+            ),
+            ("accuracy", "ace", overall.and_then(|o| o.ace), "error"),
+            ("accuracy", "mce", overall.and_then(|o| o.mce), "error"),
+            (
+                "accuracy",
+                "brier_score",
+                accuracy.and_then(|a| a.brier_score),
+                "score",
+            ),
+            ("accuracy", "aurc", accuracy.map(|a| a.aurc), "area"),
             (
                 "uncertainty",
                 "mean_confidence",
-                format!("{:.4}", report.uncertainty.mean_confidence),
+                Some(uncertainty.mean_confidence),
                 "ratio",
             ),
             (
                 "uncertainty",
                 "mean_top2_margin",
-                format!("{:.4}", report.uncertainty.mean_top2_margin),
+                Some(uncertainty.mean_top2_margin),
                 "margin",
             ),
             (
                 "uncertainty",
                 "mean_entropy",
-                format!("{:.4}", report.uncertainty.mean_entropy),
+                Some(uncertainty.mean_entropy),
                 "entropy",
             ),
             (
                 "uncertainty",
                 "act_escalate_rate",
-                format!("{:.4}", report.uncertainty.act_escalate_rate),
+                uncertainty.act_escalate_rate,
                 "ratio",
             ),
-        ]);
-
-        for (cat, met, val, unit) in rows {
-            let _ = wtr.write_record([cat, met, &val, unit]);
+        ];
+        let mut csv = csv::Writer::from_writer(Vec::new());
+        csv.write_record(["category", "metric", "value", "unit"])?;
+        let mut line = |category: &str, metric, value: Option<f64>, unit| match value {
+            Some(v) => csv.write_record([category, metric, &format!("{v:.4}"), unit]),
+            None => Ok(()),
+        };
+        for (category, metric, value, unit) in rows {
+            line(category, metric, value, unit)?;
         }
         for (qid, q) in &report.questions {
             let category = format!("question:{qid}");
-            for (metric, value) in [
-                ("macro_f1", q.macro_f1),
-                ("weighted_f1", q.weighted_f1),
-                ("aurc", q.aurc),
-            ] {
-                if let Some(v) = value {
-                    let _ =
-                        wtr.write_record([category.as_str(), metric, &format!("{v:.4}"), "ratio"]);
-                }
-            }
+            line(&category, "macro_f1", q.macro_f1, "ratio")?;
+            line(&category, "weighted_f1", q.weighted_f1, "ratio")?;
+            line(&category, "aurc", q.aurc, "ratio")?;
         }
-        String::from_utf8(wtr.into_inner().unwrap_or_default()).unwrap_or_default()
+        Ok(String::from_utf8(csv.into_inner()?)?)
     }
 
-    /// Exports the stats report to a destination file based on extension.
+    /// Write the report to `destination`: CSV for `.csv`, Markdown for `.md`, else JSON.
     pub fn export_report(report: &SystemStatsReport, destination: &Path) -> Result<()> {
         if let Some(parent) = destination.parent()
             && !parent.as_os_str().is_empty()
@@ -1152,7 +564,7 @@ impl StatsEngine {
             .and_then(|ext| ext.to_str())
             .map(str::to_ascii_lowercase);
         let content = match extension.as_deref() {
-            Some("csv") => Self::format_csv(report),
+            Some("csv") => Self::format_csv(report)?,
             Some("md") => Self::format_markdown(report),
             _ => Self::format_json(report)?,
         };
@@ -1163,6 +575,36 @@ impl StatsEngine {
 
         Ok(())
     }
+}
+
+impl UncertaintyStats {
+    fn new(answers: &[&DecisionAnswer], escalate_threshold: f64) -> Self {
+        let mean = |values: Vec<f64>| values.iter().sum::<f64>() / values.len().max(1) as f64;
+        let (margins, entropies) = answers.iter().map(|a| margin_and_entropy(a)).unzip();
+        let escalated: Vec<f64> = answers
+            .iter()
+            .filter_map(|a| Some(f64::from(a.act_probability? >= escalate_threshold)))
+            .collect();
+        Self {
+            mean_confidence: mean(answers.iter().map(|a| a.confidence).collect()),
+            mean_top2_margin: mean(margins),
+            mean_entropy: mean(entropies),
+            act_escalate_rate: (!escalated.is_empty()).then(|| mean(escalated)),
+        }
+    }
+}
+
+/// The gap between an answer's two largest option probabilities, and the entropy of all of them as
+/// a share of the highest possible.
+fn margin_and_entropy(answer: &DecisionAnswer) -> (f64, f64) {
+    let mut p: Vec<f64> = answer.probabilities.values().copied().collect();
+    p.sort_by(|a, b| b.total_cmp(a));
+    let top = |i: usize, missing| p.get(i).copied().unwrap_or(missing);
+    let entropy: f64 = p.iter().filter(|p| **p > 1e-9).map(|p| -p * p.ln()).sum();
+    (
+        (top(0, 1.0) - top(1, 0.0)).clamp(0.0, 1.0),
+        (entropy / (p.len().max(2) as f64).ln()).clamp(0.0, 1.0),
+    )
 }
 
 /// Compute interpolated percentile between ranks.
@@ -1229,59 +671,6 @@ pub(crate) fn f1_averages(labels: &[LabelStats]) -> (Option<f64>, Option<f64>) {
     let macro_f1 = present.iter().map(|l| l.f1).sum::<f64>() / present.len() as f64;
     let weighted = present.iter().map(|l| l.f1 * l.support as f64).sum::<f64>() / total as f64;
     (Some(macro_f1), Some(weighted))
-}
-
-/// The `k` most frequent mistakes, as (true label, predicted label) counts.
-fn confused_pairs(truth_predicted: &[(String, String)], k: usize) -> Vec<ConfusedPair> {
-    let mut counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
-    for (truth, predicted) in truth_predicted {
-        if !truth.is_empty() && !predicted.is_empty() && truth != predicted {
-            *counts.entry((truth, predicted)).or_default() += 1;
-        }
-    }
-    let mut pairs: Vec<ConfusedPair> = counts
-        .into_iter()
-        .map(|((truth, predicted), count)| ConfusedPair {
-            truth: truth.to_string(),
-            predicted: predicted.to_string(),
-            count,
-        })
-        .collect();
-    pairs.sort_by_key(|p| std::cmp::Reverse(p.count));
-    pairs.truncate(k);
-    pairs
-}
-
-/// Rank items by confidence, most confident first. Returns the area under the risk-coverage
-/// curve (the mean error rate over every coverage level from 1 item to all items, so 0 is
-/// perfect) and the accuracy at 10%, 20%, ..., 100% coverage.
-fn risk_coverage(confidence_correct: &[(f64, bool)]) -> (Option<f64>, Vec<CoveragePoint>) {
-    if confidence_correct.is_empty() {
-        return (None, Vec::new());
-    }
-    let mut ranked = confidence_correct.to_vec();
-    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let n = ranked.len();
-    let mut correct = 0;
-    let mut risk_sum = 0.0;
-    let mut accuracy_at = Vec::with_capacity(n);
-    for (k, &(_, is_correct)) in ranked.iter().enumerate() {
-        correct += usize::from(is_correct);
-        let accuracy = correct as f64 / (k + 1) as f64;
-        risk_sum += 1.0 - accuracy;
-        accuracy_at.push(accuracy);
-    }
-    let points = (1..=10)
-        .map(|tenth| {
-            let coverage = tenth as f64 / 10.0;
-            let k = ((coverage * n as f64).ceil() as usize).clamp(1, n);
-            CoveragePoint {
-                coverage,
-                accuracy: accuracy_at[k - 1],
-            }
-        })
-        .collect();
-    (Some(risk_sum / n as f64), points)
 }
 
 /// Compute sample standard deviation.
@@ -1365,34 +754,48 @@ mod tests {
         assert!(report.performance.throughput_items_per_sec > 0.0);
         assert!(report.performance.throughput_decisions_per_sec > 0.0);
 
-        assert!(report.accuracy.is_some());
+        // The older names repeat the evaluation's numbers.
+        let measured = report.evaluation.as_ref().unwrap();
         let acc = report.accuracy.as_ref().unwrap();
-        assert!(acc.overall_accuracy >= 0.0 && acc.overall_accuracy <= 1.0);
-        assert!(acc.soft_accuracy >= 0.0 && acc.soft_accuracy <= 1.0);
+        assert_eq!(Some(acc.overall_accuracy), measured.overall.accuracy);
+        assert_eq!(acc.expected_calibration_error, measured.overall.ece);
+        assert_eq!(acc.nll, measured.overall.nll);
         assert!(acc.nll.is_some_and(|v| v > 0.0), "{:?}", acc.nll);
+        let latency = measured.latency.as_ref().unwrap();
+        assert_eq!(latency.p95_ms, report.speed.latency_p95_ms);
+        let dept = &report.questions["dept"];
+        assert_eq!(dept.macro_f1, measured.questions["dept"].metrics.macro_f1);
+        assert_eq!(dept.labels.len(), 2);
 
-        // Check formatters
+        // Every format has the NLL, the speed, and the escalation.
         let table = StatsEngine::format_table(&report);
-        assert!(table.contains("Speed & Latency Distribution"));
-        assert!(table.contains("System Throughput & Efficiency"));
-        assert!(table.contains("Decision Accuracy, Calibration & Safety"));
-
-        let compact = StatsEngine::format_compact(&report);
-        assert!(compact.contains("SPEED:"));
-        assert!(compact.contains("PERF:"));
-        assert!(compact.contains("ACC:"));
-
-        let json = StatsEngine::format_json(&report).unwrap();
-        assert!(json.contains("throughput_items_per_sec"));
-
-        let csv = StatsEngine::format_csv(&report);
-        assert!(csv.contains("latency_p50"));
-
+        for text in ["NLL", "Speed", "Items per second", "Escalated"] {
+            assert!(table.contains(text), "{text}: {table}");
+        }
         let md = StatsEngine::format_markdown(&report);
-        assert!(md.contains("## Summary"));
-        assert!(md.contains("| Label | Support | Precision | Recall | F1 |"));
-        assert!(report.questions["dept"].macro_f1.is_some());
-        assert!(report.questions["dept"].aurc.is_some());
+        for text in ["NLL", "## Speed", "| Items per second", "Escalated"] {
+            assert!(md.contains(text), "{text}: {md}");
+        }
+        let compact = StatsEngine::format_compact(&report);
+        for text in ["SPEED:", "PERF:", "ACC:", "NLL:", "RISK:"] {
+            assert!(compact.contains(text), "{text}: {compact}");
+        }
+        let csv = StatsEngine::format_csv(&report).unwrap();
+        for text in ["speed,latency_p50,", "accuracy,nll,", "act_escalate_rate,"] {
+            assert!(csv.contains(text), "{text}: {csv}");
+        }
+
+        // A file of an earlier version has none of these fields.
+        let mut json = serde_json::to_value(&report).unwrap();
+        json.as_object_mut().unwrap().remove("evaluation");
+        let label = json["questions"]["dept"]["labels"][0].as_object_mut();
+        label.unwrap().remove("correct").unwrap();
+        let point = json["questions"]["dept"]["risk_coverage"][0].as_object_mut();
+        point
+            .unwrap()
+            .retain(|k, _| k == "coverage" || k == "accuracy");
+        let old: SystemStatsReport = serde_json::from_value(json).unwrap();
+        assert!(StatsEngine::format_table(&old).starts_with("How sure"));
     }
 
     #[test]
@@ -1409,30 +812,5 @@ mod tests {
         let (macro_f1, weighted) = f1_averages(&labels);
         assert!((macro_f1.unwrap() - (2.0 / 3.0 + 0.8) / 2.0).abs() < 1e-9);
         assert!((weighted.unwrap() - macro_f1.unwrap()).abs() < 1e-9);
-        let confused = confused_pairs(&pairs, 5);
-        assert_eq!(confused.len(), 1);
-        assert_eq!(
-            (confused[0].truth.as_str(), confused[0].predicted.as_str()),
-            ("a", "b")
-        );
-    }
-
-    #[test]
-    fn risk_coverage_ranks_by_confidence() {
-        // Ranked: correct, wrong, correct, correct. Accuracy at k = 1, 1/2, 2/3, 3/4.
-        let (aurc, points) = risk_coverage(&[(0.7, true), (0.9, true), (0.6, true), (0.8, false)]);
-        let expected = (0.0 + 0.5 + 1.0 / 3.0 + 0.25) / 4.0;
-        assert!((aurc.unwrap() - expected).abs() < 1e-9);
-        assert_eq!(points.len(), 10);
-        assert!(
-            (points[0].accuracy - 1.0).abs() < 1e-9,
-            "10% coverage is the top item"
-        );
-        assert!(
-            (points[4].accuracy - 0.5).abs() < 1e-9,
-            "50% coverage is the top 2"
-        );
-        assert!((points[9].accuracy - 0.75).abs() < 1e-9);
-        assert_eq!(risk_coverage(&[]).0, None);
     }
 }

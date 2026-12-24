@@ -243,8 +243,8 @@ pub fn item_transform() -> &'static ItemTransform {
     TRANSFORM.get_or_init(ItemTransform::default)
 }
 
-/// Apply the process-wide transform to items that no file holds (stdin, inline text, a web page)
-/// or that come from a whole directory. [`prepare_file_items`] is for the rows of one file.
+/// Apply the process-wide transform to items that no file holds (stdin, inline text) or that come
+/// from a whole directory. [`prepare_file_items`] is for the rows of one file.
 pub fn prepare_items(items: Vec<DataItem>) -> Result<Vec<DataItem>> {
     item_transform().apply(items)
 }

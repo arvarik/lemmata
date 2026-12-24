@@ -238,14 +238,13 @@ fn a_row_is_the_same_row_in_any_key_order() {
     let retyped = row(r#"{"body":{"a":"charged  TWICE","z":1},"subject":"Refund"}"#);
     let other = row(r#"{"body":{"a":"Refund","z":1},"subject":"Charged twice"}"#);
     for (trained, new) in [(&raw, &split), (&split, &raw)] {
-        let a = TrainedInputsFilter::from_items(trained);
-        let b = lemmata::finetune::TrainedInputsFilter::from_items(trained);
-        assert_eq!(a.check_overlap(new).exact_overlap_ids.len(), 1);
-        assert_eq!(b.check_items(new).exact_leaked_ids.len(), 1);
-        assert_eq!(a.check_overlap(&retyped).normalized_overlap_ids.len(), 1);
-        assert_eq!(b.check_items(&retyped).normalized_leaked_ids.len(), 1);
-        assert!(!a.check_overlap(&other).has_overlap());
-        assert!(!b.check_items(&other).has_leakage());
+        let filter = TrainedInputsFilter::from_items(trained);
+        assert_eq!(filter.check_overlap(new).exact_overlap_ids.len(), 1);
+        assert_eq!(
+            filter.check_overlap(&retyped).normalized_overlap_ids.len(),
+            1
+        );
+        assert!(!filter.check_overlap(&other).has_overlap());
     }
 }
 

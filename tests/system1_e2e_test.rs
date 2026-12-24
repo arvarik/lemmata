@@ -2,7 +2,7 @@ use lemmata::datasource::{DataItem, FileSource};
 use lemmata::engine::{ConsensusEngine, LayaClassifier};
 use lemmata::model::{
     Checkpoint, DecisionAnswer, DecisionModel, DecisionResult, Downloader, Question,
-    clean_email_body, email_questions, estimate_tokens, inspect_safetensors,
+    clean_email_body, estimate_tokens, inspect_safetensors,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -146,7 +146,7 @@ fn test_script_router_and_autoroute_multilingual_dispatch() {
 }
 
 #[test]
-fn test_clean_email_body_and_email_questions_parity() {
+fn test_clean_email_body_keeps_what_the_questions_need() {
     let raw_email = "Hi Billing Team,\r\n\r\n\
         We were double charged $499 on our latest invoice. Can you please refund this?\r\n\
         > Previous quoted line that should be stripped\r\n\r\n\
@@ -165,11 +165,34 @@ fn test_clean_email_body_and_email_questions_parity() {
     assert!(!cleaned.contains("CONFIDENTIALITY NOTICE"));
     assert!(!cleaned.contains("Old thread content"));
 
-    let eqs = email_questions();
-    assert_eq!(eqs.len(), 6);
+    let questions: BTreeMap<String, Question> = serde_json::from_value(serde_json::json!({
+        "category": {
+            "type": "choice",
+            "instructions": "Which team should handle the email in `body`?",
+            "criteria": {
+                "billing": "invoices, payments, refunds",
+                "technical": "bugs, outages, integrations",
+                "sales": "pricing, demos, new purchases",
+                "account": "login, access, profile changes",
+                "hr": "hiring, leave, payroll",
+                "other": "none of the above"
+            }
+        },
+        "is_spam": {
+            "type": "noul",
+            "instructions": "Is this email unsolicited spam or bulk marketing?"
+        },
+        "is_phishing": {
+            "type": "noul",
+            "instructions": "Is this email a phishing or scam attempt to steal money, credentials, or personal data?",
+            "criteria": {"true": "phishing, scam, or fraud", "false": "a legitimate email"}
+        },
+        "needs_reply": {"type": "noul", "instructions": "Does the sender expect a reply?"}
+    }))
+    .unwrap();
     let clf = LayaClassifier::with_checkpoint(Checkpoint::English);
     let res = clf
-        .classify(&serde_json::Value::String(cleaned), &eqs)
+        .classify(&serde_json::Value::String(cleaned), &questions)
         .unwrap();
     assert_eq!(res.answers["category"].choice.as_deref(), Some("billing"));
     assert!(res.answers["is_spam"].noul.unwrap() < 0.30);

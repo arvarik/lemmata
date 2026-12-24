@@ -4,6 +4,55 @@ All notable changes to lemmata are listed here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+The first part of 0.2: one evaluation engine for the commands that score answers, and the removal of features that did not work on real data.
+
+### Added
+- **`test --min-macro-f1` and `--max-nll`**, two more CI gates. A gate on a metric that does not apply fails.
+- **`test --predictions-out` and `report --predictions-out`** write every answer with its label and probabilities, so that a later comparison does not run the model again.
+- **`ensemble --fit-weights`** fits on yes/no, score, and multi-label questions too, not only on single-label choice. The lowest probability that counts is now 5e-5, so one confident mistake no longer decides the weights. That gives other weights on a schema with only choice questions too.
+
+### Changed: numbers that differ from 0.1.6
+- **`test` and `report` print the same number for the same metric.** They had two scoring loops with other rules. The table at the top of `tests/eval_golden_test.rs` holds the definition of every metric.
+  - ECE and Brier are `null` in JSON and `N/A` in a table when they do not apply. They were 0.0, which reads as perfect.
+  - The soft accuracy of a score question divides by the span of its own rubric, and not always by 5.
+  - AURC gives equal confidences their average rank, so the order of the rows no longer changes it.
+  - Macro-F1 is the mean over the questions of every type. NLL covers every type.
+  - The Brier score of a yes/no question is 0 to 1, as documented. It was twice that.
+  - ECE leaves out score questions, whose level probabilities have no single right answer. A schema with only score questions has no ECE. **An old `--max-ece` gate on such a schema fails now, and says that ECE does not apply.** Remove the gate there. `test --baseline` compares only the accuracy of a baseline from 0.1.6, and asks you to save it again.
+  - A gold label that the schema does not have is left out of the metrics, and a warning names it. It counted as a wrong answer. **With a gate or a `--baseline`, such a label fails `test`.**
+  - `compare` follows the same rules, so its ECE and Brier columns change too.
+  - The ledger lines of 0.1.6 keep the old numbers. Start a new ledger before you compare NLL, macro-F1, or ECE between runs.
+- **`experiment`, `defer`, `conformal`, and `calibrate` measure as `test` does.** Each had its own scoring loop, so the points above now hold for them too: Brier, AURC, macro-F1, and an ECE of `null` for scores and label sets.
+  - **A verdict of `experiment` can change.** Macro-F1 now counts yes/no and score questions, so it is one of the verdict's tests for these schemas too, and the correction for several tests is stricter.
+  - A gold label that the schema does not have is left out. It counted as wrong, which made a coverage or a certified accuracy look worse than it is. A label in a list of one, `["billing"]`, counts.
+  - `defer fit` gives the accuracy of a threshold that keeps no item as `null`, not 0.
+  - `calibrate --loss ece` fits scores and label sets on their NLL, because they have no ECE. Cost weights no longer weight its rows.
+- **`compare` judges the difference between two models more strictly.**
+  - `significant_diff` and the `*` in the table follow McNemar's exact p-value, with a Holm correction over the models that are compared with the first one. The chi-square approximation called 6 answers against 0 significant, however many models there were. The JSON has the new fields `mcnemar_p` and `mcnemar_p_holm`, and keeps `mcnemar_chi2`. The table shows the corrected p-value in place of the chi-square.
+  - The test counts an answer as right by the same rule as the accuracy.
+  - Cohen's kappa is the mean of one kappa per question. It pooled the answers to all questions, whose labels have nothing to do with each other.
+  - The latency leaves out the time to load the weights, which `cold_load_ms` in the JSON gives. On a few items, the latency was mostly that time.
+  - `--slice-by` leaves out a slice without a labelled item, and shows `N/A` in place of an accuracy of 0 % when nothing is labelled.
+- **`ood fit` and `ood score` read the embeddings of the frozen encoder.** They measured the distance on hashed words, and `--fpr 0.05` flagged 11 to 12 % of new support tickets that belong. One threshold for both signals now keeps the rate. A profile from an older version is refused, with the command that fits a new one.
+- **An ensemble answers yes at a probability of exactly 0.5**, as every other command does, and a tie goes to the first option of the schema. Its latency is the sum of its members' times in every path, because they run one after the other.
+
+### Fixed
+- **The minimum Rust version is 1.94.** `Cargo.toml` said 1.89, but `candle-core` 0.11.1 does not compile on x86-64 before 1.94.
+- **Every gate passed on an empty file.** `test` and `report` printed a warning and ended without an error when the data source had no items. They fail now.
+- **`test --baseline X --save-baseline X` saved a run that had failed its gates**, and the next run was compared with that one. A baseline is now saved only when every gate passes.
+- **`test --save-baseline` and `report --output` replaced an input file** when both paths were the same. They refuse the path of a file that the command reads.
+- **`lemmata ensemble` and `--ensemble` could give two answers to one question.** One picked the answer before the probabilities were rounded, and the other after it, so a near tie went to another option. Both report the same answer now.
+- **`test --slice-by` left out a slice without a judged answer** and did not say so. The table and the JSON (`slices_left_out`, `slice_items_left_out`) now count these slices and their items.
+- **`ood fit` wrote over the old profile in place**, so an interrupted run left a damaged file. The new profile now replaces the old one when it is complete.
+- **A truncated `trained_inputs.sha256.bin` passed the leakage check.** A file cut to 0, 8, or 16 bytes read as a filter that knows no trained row, so `finetune verify` printed PASS on test rows that the model had trained on. It is an error now.
+
+### Removed
+- **`lemmata learn`.** `lemmata guide` keeps the workflow recipes, and `guide --samples DIR` the sample files.
+- **`classify --url`.** It read a page with a home-made HTML parser, and could be pointed at local files. Extract the text yourself and pass it as one text: `lemmata classify "$(curl -s URL | your-html-to-text)" --labels billing,technical`. (`--stdin` reads one item per line.)
+- **`--shortlist-k`.** It dropped options by matching words against a fixed list of support-ticket synonyms, and could drop the right one. Schemas with many options run in rounds without it.
+- **`calibrate --adaptive` and `--adaptive-gamma`** (Q-ATS). The scaling read hashed words. Temperatures for each question type and `--fit-label-bias` stay.
+- From the Rust library: the guardrail policy engine, the web page reader, the option shortlist, hashed word features, the MLM prompt renderer, `email_questions`, and the second `TrainedInputsFilter`.
+
 ## [0.1.6] - 2026-12-24
 
 This release fixes silent wrong results, wasted GPU and API money, and integrity gaps. No command, flag, or file format is removed.

@@ -351,7 +351,7 @@ impl DirectModel {
             .collect()
     }
 
-    /// One request's logits: its head's options in `req.options` order (a shortlist may pass a
+    /// One request's logits: its head's options in `req.options` order (a caller may pass a
     /// subset), pooled over the windows like the other native models. A multi-label head's
     /// choice questions keep each option's highest window logit instead.
     fn answer(&self, req: &ScoreRequest, text: &TextLogits, input_tokens: usize) -> Result<Scored> {
@@ -542,8 +542,8 @@ fn tensor_prefix(file: &Path, embeddings: &str) -> Result<String> {
         })
 }
 
-/// The head columns that score `options`, which come from `q.render_options()` (a choice
-/// shortlist may keep some of them, in any order). A choice option matches the head option with
+/// The head columns that score `options`, which come from `q.render_options()` (for a
+/// choice, some of them may be left out, in any order). A choice option matches the head option with
 /// the same text, else the same key (the text before the first ':'), so a head saved with bare
 /// keys or with since-edited descriptions still reads. A score or noul option is its position in
 /// `q.render_options()`: only the position names the level or the answer.

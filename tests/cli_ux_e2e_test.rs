@@ -2,6 +2,8 @@ use clap::Parser;
 use lemmata::cli::{Cli, Commands};
 use std::process::Command;
 
+mod common;
+
 #[test]
 fn test_cli_flag_aliases() {
     // 1. `lemmata taxonomy run` parses, and the old `route` alias is gone
@@ -353,7 +355,7 @@ fn test_command_aliases_model_flags_and_positional_ergonomics() {
         _ => panic!("Expected Commands::Explain"),
     }
 
-    // 2. CompareArgs adapter flags (--chunk-strategy, --shortlist-k, --hypothesis-template)
+    // 2. CompareArgs adapter flags (--chunk-strategy, --hypothesis-template)
     let cli_cmp = Cli::try_parse_from([
         "lemmata",
         "compare",
@@ -361,8 +363,6 @@ fn test_command_aliases_model_flags_and_positional_ergonomics() {
         "english,deberta-v3",
         "--chunk-strategy",
         "head-tail",
-        "--shortlist-k",
-        "4",
         "--hypothesis-template",
         "This ticket is about {label}.",
     ])
@@ -371,7 +371,6 @@ fn test_command_aliases_model_flags_and_positional_ergonomics() {
         Commands::Compare(args) => {
             assert_eq!(args.checkpoints, "english,deberta-v3");
             assert_eq!(args.chunk_strategy, "head-tail");
-            assert_eq!(args.shortlist_k, 4);
             assert_eq!(
                 args.hypothesis_template.as_deref(),
                 Some("This ticket is about {label}.")
@@ -460,187 +459,74 @@ fn test_positional_classify_auto_explain_and_download_all_e2e() {
     }
 }
 
+/// Without weights, `native` exits 1 and names the download command, and `auto` says that its
+/// decisions are simulated.
 #[test]
-fn test_learn_never_panics_under_real_backends() {
-    let bin = env!("CARGO_BIN_EXE_lemmata");
-    // `auto` runs real weights where installed and the labelled mock elsewhere.
-    for phase in ["2", "3"] {
-        let out = Command::new(bin)
-            .env("LEMMATA_BACKEND", "auto")
-            .args(["learn", phase])
+fn test_missing_weights_are_an_error_or_a_labelled_simulation() {
+    let dir = std::env::temp_dir().join(format!("lemmata_no_weights_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |backend: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_lemmata"))
+            .current_dir(&dir)
+            .args(["--backend", backend, "classify", "I was charged twice"])
+            .args(["--labels", "billing,technical"])
             .output()
             .unwrap();
-        assert!(
-            out.status.success(),
-            "learn {phase} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    // `native` either runs every lesson model or stops with an error (exit 1), never a panic (101).
-    let out = Command::new(bin)
-        .env("LEMMATA_BACKEND", "native")
-        .args(["learn", "3"])
-        .output()
-        .unwrap();
-    match out.status.code() {
-        Some(0) => {}
-        Some(1) => assert!(String::from_utf8_lossy(&out.stderr).contains("--backend auto")),
-        other => panic!(
-            "learn under native exited with {other:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ),
-    }
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), err)
+    };
+    let (code, err) = run("native");
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("`lemmata download --checkpoint "), "{err}");
+    assert!(err.contains("`--backend mock`"), "{err}");
+    let (code, err) = run("auto");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("simulated by the keyword mock"), "{err}");
 }
 
-/// Split a documented command into words, honoring single and double quotes. Stops at a pipe,
-/// a redirect, or a shell comment, because those belong to the shell, not to lemmata.
-fn shell_words(command: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut quote = None;
-    let mut started = false;
-    for c in command.chars() {
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), c) => word.push(c),
-            (None, '"' | '\'') => {
-                quote = Some(c);
-                started = true;
-            }
-            (None, c) if c.is_whitespace() => {
-                if started {
-                    words.push(std::mem::take(&mut word));
-                    started = false;
-                }
-            }
-            (None, c) => {
-                word.push(c);
-                started = true;
-            }
+/// `lemmata learn` was removed. With any arguments, it says what replaced it.
+#[test]
+fn test_learn_names_its_replacement() {
+    let run = |args: &str| {
+        Command::new(env!("CARGO_BIN_EXE_lemmata"))
+            .args(args.split(' '))
+            .output()
+            .unwrap()
+    };
+    for args in [
+        "learn",
+        "learn 2",
+        "learn --interactive --phase 2",
+        "learn -q -p all --json",
+        "learn --help",
+        "--backend auto educate glossary",
+        "tutorial",
+        "course",
+    ] {
+        let out = run(args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args}: {err}");
+        for part in ["removed", "`lemmata guide`", "--samples"] {
+            assert!(err.contains(part), "{args}: {err}");
         }
     }
-    if started {
-        words.push(word);
-    }
-    let end = words
-        .iter()
-        .position(|w| {
-            w == "|" || w == "&&" || w == "#" || w.starts_with('>') || w.starts_with("2>")
-        })
-        .unwrap_or(words.len());
-    words.truncate(end);
-    words
+    let help = String::from_utf8(run("--help").stdout).unwrap();
+    assert!(help.contains("\n  guide "), "{help}");
+    assert!(!help.contains("\n  learn "), "{help}");
 }
 
-/// Every `lemmata ...` command in the lessons, recipes, glossary, quiz, reading list, and README
-/// must parse. Prose may name a command without its required values, so those errors pass.
+/// Every command in the README, in `lemmata guide`, and in `--help` must parse.
 #[test]
 fn test_documented_commands_parse() {
-    use clap::error::ErrorKind;
-    use lemmata::engine::{
-        CurriculumPhase, build_all_quiz_questions, build_glossary, build_phase_lesson,
-        build_reading_list, build_workflow_recipes,
-    };
-
-    fn strings(v: &serde_json::Value, out: &mut Vec<String>) {
-        match v {
-            serde_json::Value::String(s) => out.push(s.clone()),
-            serde_json::Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
-            serde_json::Value::Object(o) => o.values().for_each(|x| strings(x, out)),
-            _ => {}
-        }
-    }
-    let mut texts = Vec::new();
-    for phase in CurriculumPhase::all() {
-        strings(
-            &serde_json::to_value(build_phase_lesson(phase)).unwrap(),
-            &mut texts,
-        );
-    }
-    strings(
-        &serde_json::to_value(build_workflow_recipes()).unwrap(),
-        &mut texts,
-    );
-    strings(&serde_json::to_value(build_glossary()).unwrap(), &mut texts);
-    strings(
-        &serde_json::to_value(build_all_quiz_questions()).unwrap(),
-        &mut texts,
-    );
-    strings(
-        &serde_json::to_value(build_reading_list(None)).unwrap(),
-        &mut texts,
-    );
-
-    let readme = std::fs::read_to_string("README.md").unwrap();
-    let mut in_block = false;
-    let mut pending = String::new();
-    for line in readme.lines() {
-        if line.trim_start().starts_with("```") {
-            in_block = !in_block;
-            continue;
-        }
-        if in_block {
-            pending.push_str(line.trim_end().trim_end_matches('\\'));
-            pending.push(' ');
-            if !line.trim_end().ends_with('\\') {
-                texts.push(std::mem::take(&mut pending).trim().to_string());
-            }
-        } else {
-            // In prose, only inline code is a command.
-            texts.extend(
-                line.split('`')
-                    .skip(1)
-                    .step_by(2)
-                    .map(|span| format!("`{span}`")),
-            );
-        }
-    }
-
-    // The examples in each subcommand's --help.
-    use clap::CommandFactory;
-    for sub in Cli::command().get_subcommands() {
-        if let Some(help) = sub.get_after_help() {
-            texts.extend(help.to_string().lines().map(|l| l.trim().to_string()));
-        }
-    }
-
-    let mut commands = Vec::new();
-    for text in &texts {
-        if text.starts_with("lemmata ") {
-            commands.extend(
-                text.split(" / ")
-                    .filter(|c| c.starts_with("lemmata "))
-                    .map(str::to_string),
-            );
-        }
-        for span in text.split('`').skip(1).step_by(2) {
-            if span.starts_with("lemmata ") {
-                commands.push(span.to_string());
-            }
-        }
-    }
+    let commands = common::documented_commands();
     assert!(
         commands.len() > 50,
         "found only {} documented commands",
         commands.len()
     );
-
     let failures: Vec<String> = commands
         .iter()
-        .filter_map(|command| {
-            let err = Cli::try_parse_from(shell_words(command)).err()?;
-            match err.kind() {
-                ErrorKind::DisplayHelp
-                | ErrorKind::DisplayVersion
-                | ErrorKind::MissingRequiredArgument
-                | ErrorKind::MissingSubcommand
-                | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => None,
-                _ => Some(format!(
-                    "{command}\n    {}",
-                    err.to_string().lines().next().unwrap_or("")
-                )),
-            }
-        })
+        .filter_map(|command| common::parse_error(command))
         .collect();
     assert!(
         failures.is_empty(),

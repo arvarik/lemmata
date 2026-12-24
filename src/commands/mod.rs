@@ -1,0 +1,215 @@
+//! One file per command, and the option wiring that several commands share.
+
+pub mod attest;
+pub mod bench;
+pub mod cache;
+pub mod calibrate;
+pub mod classify;
+pub mod climb;
+pub mod compare;
+pub mod conformal;
+pub mod dataset;
+pub mod defer;
+pub mod ensemble;
+pub mod eval;
+pub mod explain;
+pub mod finetune;
+pub mod gpu;
+pub mod guide;
+pub mod models;
+pub mod ood;
+pub mod probe;
+pub mod schema;
+pub mod taxonomy;
+pub mod teacher;
+
+use anyhow::{Context, Result, bail};
+use std::io::Write;
+use std::str::FromStr;
+
+use lemmata::datasource::DataItem;
+use lemmata::engine::ledger::LedgerRecord;
+use lemmata::engine::{ClassifierConfig, ConsensusEngine};
+use lemmata::model::{Checkpoint, ModelSpec};
+use lemmata::{create_inline_question, load_questions_from_file};
+
+fn log_status(quiet: bool, msg: impl std::fmt::Display) {
+    if quiet {
+        eprintln!("{msg}");
+    } else {
+        println!("{msg}");
+    }
+}
+
+fn parse_checkpoint(s: &str) -> Result<Checkpoint> {
+    Checkpoint::from_str(s).map_err(|e| anyhow::anyhow!(e))
+}
+
+/// `--chunk-strategy`. `auto` (None) keeps the strategy a fine-tuned model was trained with.
+fn chunk_strategy_arg(arg: &str) -> Result<Option<lemmata::model::ChunkStrategy>> {
+    if arg.trim().eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    arg.parse()
+        .map(Some)
+        .map_err(|e: String| anyhow::anyhow!(e))
+}
+
+fn resolve_model_spec(checkpoint: &str, adapter: Option<&std::path::Path>) -> Result<ModelSpec> {
+    ModelSpec::resolve(checkpoint, adapter)
+}
+
+/// `--probe FILE`: a probe bundle, or a single probe read as a bundle of one.
+fn load_probe(
+    path: Option<&std::path::Path>,
+) -> Result<Option<std::sync::Arc<lemmata::engine::ProbeBundle>>> {
+    path.map(|p| lemmata::engine::ProbeBundle::load(p).map(std::sync::Arc::new))
+        .transpose()
+}
+
+/// What a command scores with: the pooled ensemble of `--ensemble FILE`, else the one model of
+/// `-c`/`--adapter`. The specs are the models whose artifacts the leakage checks cover.
+fn scoring_model(
+    checkpoint: &str,
+    adapter: Option<&std::path::Path>,
+    ensemble: Option<&std::path::Path>,
+) -> Result<(Vec<ModelSpec>, ClassifierConfig)> {
+    Ok(match ensemble {
+        Some(path) => {
+            let engine = ConsensusEngine::load(path)?;
+            (engine.members().to_vec(), engine.into_config())
+        }
+        None => {
+            let spec = resolve_model_spec(checkpoint, adapter)?;
+            let config = ClassifierConfig::with_model_spec(&spec);
+            (vec![spec], config)
+        }
+    })
+}
+
+/// The model name decisions carry: an ensemble's id, a fine-tune's id with its fingerprint, or a
+/// checkpoint's repo id.
+fn model_name(config: &ClassifierConfig) -> String {
+    config
+        .model_id_override
+        .clone()
+        .unwrap_or_else(|| config.checkpoint.repo_id().to_string())
+}
+
+/// `-c` and `--adapter` as one spec string, the form the ledger records.
+/// The leakage guard over what a command scores with: each model's training inputs, and an
+/// ensemble's weight fit.
+fn guard_leakage(
+    members: &[ModelSpec],
+    cfg: &ClassifierConfig,
+    file: Option<&std::path::Path>,
+    items: &[DataItem],
+    questions: &std::collections::BTreeMap<String, lemmata::model::Question>,
+    allow_leakage: bool,
+) -> Result<()> {
+    for spec in members {
+        lemmata::finetune::guard_eval_against_training_leakage(
+            spec,
+            file,
+            items,
+            questions,
+            allow_leakage,
+        )?;
+    }
+    if let (Some(ensemble), Some(file)) = (cfg.ensemble.as_deref(), file)
+        && let Some(why) =
+            ensemble.fit_leakage(&lemmata::engine::file_sha256_hex(file)?, allow_leakage)?
+    {
+        eprintln!("⚠️  LEAKAGE OVERRIDDEN: {why}");
+    }
+    Ok(())
+}
+
+fn spec_arg(checkpoint: &str, adapter: Option<&std::path::Path>) -> String {
+    match adapter {
+        Some(dir) => format!("{checkpoint}+{}", dir.display()),
+        None => checkpoint.to_string(),
+    }
+}
+
+/// `rec`, scored on `path`'s split.
+fn scored_on(mut rec: LedgerRecord, path: &std::path::Path) -> Result<LedgerRecord> {
+    (rec.split_eval, rec.split_sha256) = lemmata::engine::ledger::split_of(path)?;
+    Ok(rec)
+}
+
+fn ensure_parent_dir(path: &std::path::Path) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+fn write_json_file<T: serde::Serialize>(path: &std::path::Path, value: &T) -> Result<()> {
+    ensure_parent_dir(path)?;
+    serde_json::to_writer_pretty(std::fs::File::create(path)?, value)?;
+    Ok(())
+}
+
+fn open_output_writer(output: Option<&std::path::Path>) -> Result<Box<dyn Write>> {
+    match output {
+        Some(path) => {
+            ensure_parent_dir(path)?;
+            Ok(Box::new(std::io::BufWriter::new(std::fs::File::create(
+                path,
+            )?)))
+        }
+        None => Ok(Box::new(std::io::stdout())),
+    }
+}
+
+fn load_schema_or_default(
+    schema: Option<&std::path::Path>,
+) -> Result<std::collections::BTreeMap<String, lemmata::model::Question>> {
+    if let Some(path) = schema {
+        load_questions_from_file(path)
+    } else if std::path::Path::new("schema/questions.json").exists() {
+        load_questions_from_file(std::path::Path::new("schema/questions.json"))
+    } else {
+        bail!("Question schema file is required. Specify with --schema <PATH>")
+    }
+}
+
+fn load_questions_or_inline(
+    schema: Option<&std::path::Path>,
+    instruction: &str,
+) -> Result<std::collections::BTreeMap<String, lemmata::model::Question>> {
+    match schema {
+        Some(path) => load_questions_from_file(path),
+        None => create_inline_question("choice", instruction, "billing,technical,sales,other"),
+    }
+}
+
+fn apply_calibrated_config(
+    config: &mut ClassifierConfig,
+    cfg_path: &std::path::Path,
+    override_base_temp: bool,
+) -> Result<()> {
+    let val: serde_json::Value = serde_json::from_reader(std::fs::File::open(cfg_path)?)?;
+    let malformed = |key: &str| format!("{}: malformed `{key}`", cfg_path.display());
+    let numbers = |key: &str| -> Result<std::collections::BTreeMap<String, f64>> {
+        let map = val.get(key).cloned().unwrap_or_default();
+        let map: Option<_> = serde_json::from_value(map).with_context(|| malformed(key))?;
+        Ok(map.unwrap_or_default())
+    };
+    if override_base_temp && let Some(t) = val.get("temperature").filter(|t| !t.is_null()) {
+        // `rl_agent_config.json` holds one per question type.
+        let first = t.as_array().and_then(|a| a.first()).unwrap_or(t);
+        config.temperature = first.as_f64().with_context(|| malformed("temperature"))?;
+    }
+    config
+        .temperature_by_options
+        .extend(numbers("temperature_by_options")?);
+    lemmata::engine::model_calibration::warn_qats_ignored(cfg_path, &val);
+    for (label, weight) in numbers("cost_weights")? {
+        config.cost_weights.insert(label.to_lowercase(), weight);
+    }
+    Ok(())
+}

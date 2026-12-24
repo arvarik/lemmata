@@ -7,28 +7,24 @@ pub mod climb;
 pub mod conformal;
 pub mod consensus;
 pub mod dataset;
-pub mod evaluator;
+pub mod eval;
 pub mod experiment;
 pub mod explain;
-pub mod features;
-pub mod guardrail;
+pub mod guide;
 pub mod hierarchical;
-pub mod learn;
-pub mod learn_visuals;
 pub mod ledger;
 pub mod metrics;
 pub mod model_calibration;
 pub mod ood;
 pub mod paired_eval;
 pub mod probe;
-pub mod shortlist;
 pub mod slicing;
 pub mod stats;
 pub mod synthesis;
 
 pub use attest::{
-    AttestationEngine, AttestationVerificationReport, DecisionReceipt, RECEIPT_VERSION,
-    model_provenance_id, schema_digest,
+    AttestationEngine, AttestationVerificationReport, DecisionReceipt, GuardAction,
+    RECEIPT_VERSION, model_provenance_id, schema_digest,
 };
 pub use cache::{
     CacheFileSummary, CacheStats, DecisionCache, cache_dir, cache_summary, clear_cache,
@@ -36,8 +32,7 @@ pub use cache::{
 };
 pub use calibrate::{
     BucketCalibrationReport, CalibratedAgentConfig, CalibrationLoss, CalibrationMetadata,
-    CalibrationReport, CalibrationTuner, LabelBiasFit, QatsProfile, fit_label_bias,
-    parse_cost_weights,
+    CalibrationReport, CalibrationTuner, LabelBiasFit, parse_cost_weights,
 };
 pub use cascade::{
     CascadeConfig, CascadeDecision, CascadeRouter, DeferFit, DeferPoint, DeferPolicy, RISK_GRID,
@@ -57,30 +52,21 @@ pub use dataset::{
     parse_value_map_specs, read_dataset_items, read_dataset_items_with, sha256_hex,
     sha256_u64_prefix, write_dataset_jsonl,
 };
-pub use evaluator::{BaselineComparison, Evaluator};
-pub use experiment::{ArenaDisagreement, ExperimentRunner, ModelArenaEntry, ModelArenaReport};
+pub use eval::{
+    Baseline, EvalEngine, EvalOptions, EvalReport, Evaluation, GateReport, Gates, Judged,
+    Prediction, Predictions, QuestionJudge, check_gates, read_predictions, write_predictions,
+};
+pub use experiment::{
+    ArenaDisagreement, ArenaSliceMatrix, ExperimentRunner, ModelArenaEntry, ModelArenaReport,
+};
 pub use explain::AttributionEngine;
-pub use guardrail::{AuditRecord, GuardAction, GuardrailEngine, GuardrailPolicy, PolicyRule};
+pub use guide::{
+    SAMPLE_FILES, WorkflowRecipe, build_workflow_recipes, print_workflow_guide, write_sample_files,
+};
 pub use hierarchical::{
     HierarchicalBenchResult, HierarchicalDecisionResult, HierarchicalRouter, HierarchicalStep,
 };
-pub use learn::{
-    CurriculumPhase, GlossaryEntry, LiveLabOutput, PhaseLesson, QuizQuestion, ReadingResource,
-    SAMPLE_FILES, WorkflowRecipe, build_all_quiz_questions, build_glossary, build_phase_lesson,
-    build_reading_list, build_workflow_recipes, print_all_phases, print_curriculum_overview,
-    print_glossary, print_phase_lesson, print_reading_list, print_workflow_guide,
-    run_interactive_session, run_interactive_session_with_reader, run_quiz_non_interactive,
-    write_sample_files,
-};
-pub use learn_visuals::{
-    c_blue, c_bold, c_cyan, c_dim, c_green, c_magenta, c_red, c_strike_red, c_yellow,
-    colorize_ascii_diagram, colorize_math_block, pill_cyan, pill_green, pill_magenta, pill_red,
-    pill_yellow, render_callout_card, render_phase_breadcrumb, render_phase_visual_demonstration,
-    render_prob_bar, render_token_attribution_heatmap, strip_ansi_codes, styled_table,
-};
-pub use metrics::{
-    EvaluationMetrics, calculate_brier_score, calculate_ece, resolve_ground_truth_for_question,
-};
+pub use metrics::{calculate_ece, resolve_ground_truth_for_question};
 pub use model_calibration::{
     MODEL_CALIBRATION_FILENAME, apply_persisted_calibration, calibrate_and_persist_checkpoints,
     calibration_path_for, load_checkpoint_calibration, load_checkpoint_calibration_from,
@@ -101,14 +87,13 @@ pub use probe::{
     RefreshOptions, RefreshReport, ValMetrics, choice_labels, fit_probe, fit_probe_bundle,
     fit_probe_with_spec, is_teacher_row, probe_labels, refresh, sample_weight,
 };
-pub use shortlist::{ShortlistResult, expand_shortlisted_logits, shortlist_options};
 pub use slicing::{
     ArenaSliceRow, SliceBy, SliceMetricEntry, compute_arena_slice_matrix, evaluate_slices,
     evaluate_slices_with_results, extract_item_slice, print_arena_slice_matrix, print_slice_report,
 };
 pub use stats::{
-    AccuracyStats, ConfusedPair, CoveragePoint, LabelStats, PerformanceStats, QuestionStats,
-    SpeedStats, StatsEngine, StatsEngineConfig, SystemStatsReport, UncertaintyStats,
+    AccuracyStats, ConfusedPair, LabelStats, PerformanceStats, QuestionStats, SpeedStats,
+    StatsEngine, SystemStatsReport, UncertaintyStats,
 };
 pub use synthesis::{
     InferredSchemaResult, SchemaKnapsackOptimizer, SchemaOptimizationResult, SchemaSynthesizer,

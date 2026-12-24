@@ -3,7 +3,7 @@
 [![CI](https://github.com/arvarik/lemmata/actions/workflows/ci.yml/badge.svg)](https://github.com/arvarik/lemmata/actions/workflows/ci.yml)
 [![Security Audit](https://github.com/arvarik/lemmata/actions/workflows/audit.yml/badge.svg)](https://github.com/arvarik/lemmata/actions/workflows/audit.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.94%2B-orange.svg)](https://www.rust-lang.org)
 
 > **A high-performance Rust CLI and engine for Laya System 1 decision and classification models.**
 
@@ -277,7 +277,7 @@ lemmata schema validate schema/questions.json --checkpoint english
 ```
 
 ### 7. Evaluate & Test Accuracy (`lemmata test`)
-Compute statistical metrics against labeled ground truth data (supports CI/CD test gates with `--min-accuracy`):
+Compute statistical metrics against labeled ground truth data. For a CI gate, use `--min-accuracy`, `--min-macro-f1`, `--max-nll`, `--max-ece`, or a saved `--baseline`. `--predictions-out` writes every answer, and `--html-out` a web page with charts:
 
 ```bash
 lemmata test --file data/customer_support.jsonl --schema schema/questions.json --min-accuracy 0.60
@@ -422,7 +422,7 @@ lemmata taxonomy bench --schema schema/banking_hierarchy.json --file data/bankin
 ```
 
 ### 18. Automated Temperature Calibration & ECE Tuner (`lemmata calibrate`)
-Tunes per-bucket temperature parameters (`choice:2`, `choice:3-5`, `choice:6-10`, `choice:11+`, `score:3-5`, `noul:2`) from labeled validation sets using Golden-Section optimization to minimize ECE, NLL, or Brier score, with optional Quantile-Adaptive Temperature Scaling (**Q-ATS**). Fitted temperatures stay in [0.5, 5.0]. A bucket with fewer than 30 labeled samples (`--min-bucket-samples`) keeps its prior temperature:
+Tunes per-bucket temperature parameters (`choice:2`, `choice:3-5`, `choice:6-10`, `choice:11+`, `score:3-5`, `noul:2`) from labeled validation sets using Golden-Section optimization to minimize ECE, NLL, or Brier score. Fitted temperatures stay in [0.5, 5.0]. A bucket with fewer than 30 labeled samples (`--min-bucket-samples`) keeps its prior temperature:
 
 ```bash
 # 1. Calibrate temperatures using Negative Log-Likelihood loss and export to config
@@ -432,15 +432,7 @@ lemmata calibrate \
   --loss nll \
   --export-config config/laya_calibrated.json
 
-# 2. Calibrate with Quantile-Adaptive Temperature Scaling (Q-ATS)
-lemmata calibrate \
-  --val-data data/customer_support.jsonl \
-  --schema schema/questions.json \
-  --adaptive \
-  --adaptive-gamma 0.30 \
-  --export-config config/laya_qats.json
-
-# 3. Also correct the model's preference for some labels (needs labelled data you will not test on)
+# 2. Also correct the model's preference for some labels (needs labelled data you will not test on)
 lemmata calibrate \
   -c eurobert \
   --val-data data/train_sample.jsonl \
@@ -501,7 +493,7 @@ Teacher-labelled rows (`metadata.label_source` starting with `teacher:`) weigh `
 
 `probe refresh` refits the bundle on `train.jsonl` plus the `--teacher-data` rows, fits each probe's temperature on `cal.jsonl` when it holds 30 or more labels for the question (and, with `--target-accuracy`, a deferral policy as `defer fit` does), and compares it on `val.jsonl` with the bundle already in `--out`, or with the model alone. It promotes the candidate (`probe_bundle.json`, and `defer_policy.json`) only if val accuracy drops by at most `--max-val-acc-drop` and val NLL rises by at most `--max-val-nll-rise` (both 0 by default). Otherwise the promoted files stay as they were. `refresh_report.json` records the comparison either way. Cal and val must hold human labels only, and a teacher row in either is refused.
 
-`ood fit` fits an out-of-distribution profile on in-distribution items, from two signals: the energy of one question's logits, and each item's word-feature distance to its class centroid. Each threshold flags `--fpr` (default 0.05) of the in-distribution items. The profile records the model, and `ood score` refuses another model's profile, because energies depend on the model's logits.
+`ood fit` fits an out-of-distribution profile on in-distribution items, from two signals: the free energy of one question's logits, and the Mahalanobis distance between the item's embedding from the frozen encoder and the nearest class centroid (the labels of that question name the classes, and an unlabelled item joins the class that the model picks). An item's score is the larger of the two z-scores. One threshold comes from 20 cross-fitting folds, so that new in-distribution items are flagged at the rate `--fpr` (default 0.05). That is an average: one profile from 100 items can flag 2% to 9%. It needs at least 19 items for 0.05, and 99 for 0.01. A low rate of false alarms does not mean that all foreign text is found: text on a near topic can pass, so score some of your own foreign examples before you rely on it. The profile records the model, and `ood score` refuses another model's profile, because both signals depend on the model.
 
 ```bash
 lemmata probe fit -c english --data data/train.jsonl --schema schema/questions.json --embedding-cache runs/embeddings.safetensors --output runs/probes.json
@@ -512,7 +504,7 @@ lemmata ood score --profile runs/ood.json -f data/customer_support.jsonl
 ```
 
 ### 20. Evaluation Report (`lemmata report`)
-A full evaluation of one checkpoint on one labelled file: accuracy, ECE, Brier score, latency percentiles, and throughput. For each choice question it adds per-label precision, recall, and F1, macro-F1 and weighted F1, the most confused label pairs, and the risk-coverage curve with its area (AURC, lower is better). `lemmata test` stays the quick accuracy check, and `lemmata bench` the speed check.
+A report on one checkpoint and one labelled file, for a person to read: the numbers of `lemmata test`, plus latency percentiles, throughput, the most confused label pairs, and the risk-coverage curve with its area (AURC, lower is better). It writes a table, Markdown, CSV, JSON, or a web page (`--output report.html`). `lemmata test` gives the same numbers as a gate for CI, and `lemmata bench` measures the speed.
 
 ```bash
 # Full report, a one-line summary, or Markdown for a PR or model card

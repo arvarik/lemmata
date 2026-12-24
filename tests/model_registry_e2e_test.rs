@@ -1,7 +1,7 @@
-use lemmata::model::HeadParadigm;
 use lemmata::model::registry::{
     compute_dir_size_bytes, inspect_model_directory, print_models_inventory, scan_registered_models,
 };
+use lemmata::model::{HeadParadigm, detect_checkpoint_family};
 use std::path::Path;
 
 fn write_minimal_safetensors(path: &Path, header_json: &str) {
@@ -123,18 +123,15 @@ fn test_scan_all_seven_local_models_and_verify_paradigms() {
 }
 
 #[test]
-fn test_synthetic_custom_gliclass_mmbert_directory() {
-    let temp_dir = std::env::temp_dir().join(format!(
-        "lemmata_custom_gliclass_mmbert_{}",
-        std::process::id()
-    ));
+fn test_synthetic_custom_directory_and_an_unsupported_type() {
+    let temp_dir = std::env::temp_dir().join(format!("lemmata_custom_dir_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp_dir);
     std::fs::create_dir_all(&temp_dir).unwrap();
 
     let config_json = r#"{
-  "_name_or_path": "knowledgator/gliclass-mmbert-base-v2.0",
-  "architectures": ["GLiClassModel"],
-  "model_type": "GLiClass",
+  "_name_or_path": "example/mmbert-base-nli",
+  "architectures": ["ModernBertForSequenceClassification"],
+  "model_type": "modernbert",
   "hidden_size": 768,
   "num_hidden_layers": 22,
   "num_attention_heads": 12,
@@ -142,29 +139,35 @@ fn test_synthetic_custom_gliclass_mmbert_directory() {
   "vocab_size": 256000
 }"#;
     std::fs::write(temp_dir.join("config.json"), config_json).unwrap();
-
-    let gliclass_config_json = r#"{
-  "encoder_model_name": "jhu-clsp/mmBERT-base",
-  "scoring_type": "joint_single_pass"
-}"#;
-    std::fs::write(temp_dir.join("gliclass_config.json"), gliclass_config_json).unwrap();
-
-    let safetensors_header = r#"{"encoder.tok_embeddings.weight":{"dtype":"BF16","shape":[256000,768],"data_offsets":[0,0]},"mask_scorer.weight":{"dtype":"BF16","shape":[768,768],"data_offsets":[0,0]}}"#;
+    let safetensors_header = r#"{"model.embeddings.tok_embeddings.weight":{"dtype":"BF16","shape":[256000,768],"data_offsets":[0,0]},"classifier.weight":{"dtype":"BF16","shape":[2,768],"data_offsets":[0,0]}}"#;
     write_minimal_safetensors(&temp_dir.join("model.safetensors"), safetensors_header);
 
     let spec = inspect_model_directory(&temp_dir).unwrap();
-    assert_eq!(spec.model_id, "knowledgator/gliclass-mmbert-base-v2.0");
-    assert_eq!(spec.model_type, "GLiClass");
-    assert_eq!(spec.detected_paradigm, HeadParadigm::JointSinglePass);
+    assert_eq!(spec.model_id, "example/mmbert-base-nli");
+    assert_eq!(spec.model_type, "modernbert");
+    assert_eq!(
+        spec.detected_paradigm,
+        HeadParadigm::PairwiseNliCrossEncoder
+    );
     assert_eq!(spec.max_position_embeddings, 8192);
     assert_eq!(spec.hidden_size, 768);
     assert_eq!(spec.num_hidden_layers, 22);
     assert_eq!(spec.num_attention_heads, 12);
     assert_eq!(spec.vocab_size, 256000);
-    assert_eq!(spec.total_parameters, 256_000 * 768 + 768 * 768);
+    assert_eq!(spec.total_parameters, 256_000 * 768 + 2 * 768);
     assert_eq!(spec.disk_usage_bytes, compute_dir_size_bytes(&temp_dir));
     assert!(spec.disk_usage_bytes > 0);
     assert!(spec.is_valid);
+
+    // No loader reads a GLiClass model. Its scorer tensor made it a Laya checkpoint, so the error
+    // told the user to download Laya.
+    let config_json = r#"{"model_type": "GLiClass", "architectures": ["GLiClassModel"]}"#;
+    std::fs::write(temp_dir.join("config.json"), config_json).unwrap();
+    let safetensors_header =
+        r#"{"mask_scorer.weight":{"dtype":"BF16","shape":[768,768],"data_offsets":[0,0]}}"#;
+    write_minimal_safetensors(&temp_dir.join("model.safetensors"), safetensors_header);
+    let err = detect_checkpoint_family(&temp_dir).unwrap_err().to_string();
+    assert!(err.contains("Unsupported model_type 'GLiClass'"), "{err}");
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

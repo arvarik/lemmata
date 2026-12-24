@@ -1,6 +1,8 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+use crate::benchmark::BenchMode;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "lemmata",
@@ -121,11 +123,14 @@ pub enum Commands {
     /// Evaluate classification accuracy and calibration against ground-truth labels
     #[command(
         visible_alias = "eval",
-        after_help = "Examples:\n  lemmata test --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json\n  lemmata test -c deberta-v3 --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --json"
+        after_help = "Examples:\n  lemmata test --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json\n  lemmata test -c deberta-v3 --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --json\n  lemmata test --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --predictions-out runs/preds.jsonl --min-macro-f1 0.7 --max-ece 0.2"
     )]
     Test(TestArgs),
 
-    /// Benchmark classification throughput and latency percentiles
+    /// Time a model: the latency of one request, or the throughput of a batch, with its memory
+    #[command(
+        after_help = "Examples:\n  lemmata bench --file data/customer_support.jsonl --schema schema/questions.json\n  lemmata --gpu-batch 16 bench --mode batched --file data/customer_support.jsonl --schema schema/questions.json --json"
+    )]
     Bench(BenchArgs),
 
     /// Display System 1 model architecture specifications and local environment status
@@ -245,8 +250,12 @@ pub enum Commands {
     )]
     Climb(ClimbArgs),
 
-    /// Interactive 5-phase System 1 mastery curriculum, live concept labs, glossary, and Socratic quizzes
-    #[command(visible_alias = "educate", alias = "tutorial", alias = "course")]
+    /// Removed. Use `lemmata guide` for workflow recipes, and `lemmata guide --samples DIR` for sample data
+    #[command(
+        hide = true,
+        disable_help_flag = true,
+        aliases = ["educate", "tutorial", "course"]
+    )]
     Learn(LearnArgs),
 
     /// Practical end-to-end CLI workflow recipes and quickstart cookbook
@@ -316,7 +325,7 @@ pub struct DownloadArgs {
 #[derive(Args, Debug)]
 pub struct ClassifyArgs {
     /// Inline text snippet to classify (positional shortcut for --text)
-    #[arg(value_name = "TEXT", conflicts_with_all = ["text", "file", "stdin", "url"])]
+    #[arg(value_name = "TEXT", conflicts_with_all = ["text", "file", "stdin"])]
     pub positional_text: Option<String>,
 
     /// Directory to ingest data from (default: data)
@@ -324,20 +333,16 @@ pub struct ClassifyArgs {
     pub data_dir: PathBuf,
 
     /// Specific file to ingest (JSON, JSONL, CSV, TXT)
-    #[arg(short, long, conflicts_with_all = ["stdin", "text", "url"])]
+    #[arg(short, long, conflicts_with_all = ["stdin", "text"])]
     pub file: Option<PathBuf>,
 
     /// Read data streamed from standard input
-    #[arg(long, conflicts_with_all = ["text", "url"])]
+    #[arg(long, conflicts_with = "text")]
     pub stdin: bool,
 
     /// Classify inline text snippet directly from command line
-    #[arg(short, long, conflicts_with = "url")]
+    #[arg(short, long)]
     pub text: Option<String>,
-
-    /// Target web URL to scrape, extract, and classify directly
-    #[arg(short = 'u', long)]
-    pub url: Option<String>,
 
     /// Path to a JSON schema file defining questions (Laya format)
     #[arg(short, long)]
@@ -375,7 +380,7 @@ pub struct ClassifyArgs {
 
     /// Score with an ensemble file from `lemmata ensemble --export-ensemble`, in place of -c and
     /// --adapter. Its members are served as they were trained
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "taxonomy", "probe", "config", "temperature", "chunk_strategy", "hypothesis_template", "shortlist_k", "multi_label", "multi_label_threshold"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "taxonomy", "probe", "config", "temperature", "chunk_strategy", "hypothesis_template", "multi_label", "multi_label_threshold"])]
     pub ensemble: Option<PathBuf>,
 
     /// Temperature scaling factor
@@ -460,10 +465,6 @@ pub struct ClassifyArgs {
     #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
 
-    /// Keep only the top-k options by lexical match (hashed word features and a synonym table) before model scoring (0 = disabled)
-    #[arg(long, default_value_t = 0)]
-    pub shortlist_k: usize,
-
     /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
     /// zero-shot scoring for its question
     #[arg(long)]
@@ -512,10 +513,6 @@ pub struct CompareArgs {
     #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
 
-    /// Keep only the top-k options by lexical match (hashed word features and a synonym table) before model scoring (0 = disabled)
-    #[arg(long, default_value_t = 0)]
-    pub shortlist_k: usize,
-
     /// Output arena report as JSON
     #[arg(long)]
     pub json: bool,
@@ -551,7 +548,7 @@ pub struct TestArgs {
 
     /// Score with an ensemble file from `lemmata ensemble --export-ensemble`, in place of -c and
     /// --adapter. Its members are served as they were trained
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "probe", "config", "temperature", "chunk_strategy", "hypothesis_template", "shortlist_k"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "probe", "config", "temperature", "chunk_strategy", "hypothesis_template"])]
     pub ensemble: Option<PathBuf>,
 
     /// Temperature scaling factor during evaluation
@@ -566,6 +563,10 @@ pub struct TestArgs {
     #[arg(long, visible_alias = "fail-under")]
     pub min_accuracy: Option<f64>,
 
+    /// Minimum required macro-F1, the mean over the questions
+    #[arg(long)]
+    pub min_macro_f1: Option<f64>,
+
     /// Path to baseline evaluation metrics JSON to compare against for CI regression gating
     #[arg(long)]
     pub baseline: Option<PathBuf>,
@@ -574,13 +575,27 @@ pub struct TestArgs {
     #[arg(long)]
     pub save_baseline: Option<PathBuf>,
 
-    /// Maximum allowed accuracy drop relative to --baseline before failing CI (default: 0.0)
+    /// How far accuracy and macro-F1 may fall below --baseline before failing CI (default: 0.0).
+    /// ECE may rise by as much, and always by 0.02
     #[arg(long, default_value_t = 0.0)]
     pub max_regression: f64,
 
     /// Maximum allowed Expected Calibration Error (ECE) before failing CI
     #[arg(long)]
     pub max_ece: Option<f64>,
+
+    /// Maximum allowed mean negative log-likelihood (NLL, in nats) before failing CI
+    #[arg(long)]
+    pub max_nll: Option<f64>,
+
+    /// Write every answer to this JSONL file, with its label and probabilities. Later comparisons
+    /// read it in place of running the model again
+    #[arg(long, value_name = "FILE")]
+    pub predictions_out: Option<PathBuf>,
+
+    /// Write the evaluation as one web page with charts, which opens offline
+    #[arg(long, value_name = "FILE")]
+    pub html_out: Option<PathBuf>,
 
     /// Print evaluation output as JSON instead of table
     #[arg(long)]
@@ -607,10 +622,6 @@ pub struct TestArgs {
     #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
 
-    /// Keep only the top-k options by lexical match (hashed word features and a synonym table) before model scoring (0 = disabled)
-    #[arg(long, default_value_t = 0)]
-    pub shortlist_k: usize,
-
     /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
     /// zero-shot scoring for its question
     #[arg(long)]
@@ -635,6 +646,11 @@ pub struct BenchArgs {
     #[arg(short, long)]
     pub schema: Option<PathBuf>,
 
+    /// What to time: one item at a time, for the latency of a request, or all items at once, for
+    /// the throughput. On a GPU, --gpu-batch sets how many items one forward pass scores
+    #[arg(long, value_enum, default_value = "sequential")]
+    pub mode: BenchMode,
+
     /// Number of benchmark passes over the dataset
     #[arg(short, long, default_value_t = 10)]
     pub iterations: usize,
@@ -652,6 +668,25 @@ pub struct BenchArgs {
         default_value = "english"
     )]
     pub checkpoint: String,
+
+    /// Score with an ensemble file from `lemmata ensemble --export-ensemble`, in place of -c and
+    /// --adapter. Its members are served as they were trained
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "probe", "config"])]
+    pub ensemble: Option<PathBuf>,
+
+    /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
+    /// zero-shot scoring for its question
+    #[arg(long)]
+    pub probe: Option<PathBuf>,
+
+    /// Path to custom JSON model/agent config (e.g. calibrated config with temperature & cost_weights)
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
+    /// Count the first answer, which loads the weights, in the latencies and the throughput. The
+    /// output shows its time in any case
+    #[arg(long)]
+    pub include_cold_load: bool,
 
     /// Output benchmark metrics as JSON
     #[arg(long)]
@@ -1346,14 +1381,6 @@ pub struct CalibrateArgs {
     #[arg(long)]
     pub persist_to_model: bool,
 
-    /// Enable 2026 Quantile-Adaptive Temperature Scaling (Q-ATS) under covariate shift
-    #[arg(long)]
-    pub adaptive: bool,
-
-    /// Q-ATS adaptive scaling factor gamma (default: 0.30)
-    #[arg(long, default_value_t = 0.30)]
-    pub adaptive_gamma: f64,
-
     /// Asymmetric class cost weights (e.g. "billing=5.0,security=10.0" or path to JSON file)
     #[arg(long, visible_alias = "cost-matrix")]
     pub cost_weights: Option<String>,
@@ -1409,7 +1436,7 @@ pub struct ReportArgs {
 
     /// Score with an ensemble file from `lemmata ensemble --export-ensemble`, in place of -c and
     /// --adapter. Its members are served as they were trained
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "probe", "config", "temperature", "chunk_strategy", "hypothesis_template", "shortlist_k"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "probe", "config", "temperature", "chunk_strategy", "hypothesis_template"])]
     pub ensemble: Option<PathBuf>,
 
     /// Temperature scaling factor
@@ -1428,10 +1455,6 @@ pub struct ReportArgs {
     /// truncate-prefix, head-tail, or sliding-window
     #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
-
-    /// Keep only the top-k options by lexical match before model scoring (0 = disabled)
-    #[arg(long, default_value_t = 0)]
-    pub shortlist_k: usize,
 
     /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
     /// zero-shot scoring for its question
@@ -1462,9 +1485,15 @@ pub struct ReportArgs {
     #[arg(long, value_enum, default_value_t = ReportFormat::Table)]
     pub format: ReportFormat,
 
-    /// Also write the report to this file: .csv, .md, or JSON for any other extension
+    /// Also write the report to this file: .csv, .md, .html (a web page with charts, which opens
+    /// offline), or JSON for any other extension
     #[arg(short, long)]
     pub output: Option<PathBuf>,
+
+    /// Write every answer to this JSONL file, with its label and probabilities. Later comparisons
+    /// read it in place of running the model again
+    #[arg(long, value_name = "FILE")]
+    pub predictions_out: Option<PathBuf>,
 
     /// Override hard failure when evaluating a fine-tuned adapter on items that overlap with its training split
     #[arg(long)]
@@ -1492,39 +1521,11 @@ pub enum ReportFormat {
     Md,
 }
 
+/// Any arguments, so that `lemmata learn` can always say what replaced it.
 #[derive(Args, Debug)]
 pub struct LearnArgs {
-    /// Optional phase number (`1`..`5`), topic slug (`foundations`, `paradigms`, `scaling`, `calibration`, `production`), `all`, `glossary`, or `reading`. For recipes, run `lemmata guide`
-    #[arg(value_name = "PHASE_OR_TOPIC")]
-    pub topic: Option<String>,
-
-    /// Specific curriculum phase (`1`..`5`, `foundations`, `paradigms`, `scaling`, `calibration`, `production`, or `all`)
-    #[arg(short, long)]
-    pub phase: Option<String>,
-
-    /// Launch step-by-step interactive terminal tutor with live labs and graded Socratic checkpoints
-    #[arg(short, long)]
-    pub interactive: bool,
-
-    /// Run Socratic diagnostic multiple-choice quiz to test conceptual intuition
-    #[arg(short, long)]
-    pub quiz: bool,
-
-    /// Display A-to-Z System 1 concept and mathematical glossary (optionally filtered by topic)
-    #[arg(short, long)]
-    pub glossary: bool,
-
-    /// Display curated reading trail of foundational papers, blogs, and practitioner guides
-    #[arg(short = 'r', long)]
-    pub reading: bool,
-
-    /// Render all 5 curriculum phases sequentially
-    #[arg(short, long)]
-    pub all: bool,
-
-    /// Output curriculum, lesson, glossary, reading list, or quiz as structured JSON
-    #[arg(long)]
-    pub json: bool,
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub args: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -1706,15 +1707,17 @@ pub struct OodFitArgs {
     #[arg(short, long)]
     pub schema: PathBuf,
 
-    /// Question whose logits give the energy (default: the schema's only question)
+    /// Question whose logits give the energy and whose labels name the classes (default: the
+    /// schema's only question)
     #[arg(short, long)]
     pub question: Option<String>,
 
-    /// Share of the in-distribution items that each threshold (energy, word-feature distance) flags
+    /// Share of new in-distribution items that may be flagged. A rate takes at least 1/rate - 1
+    /// items: 19 for 0.05, 99 for 0.01
     #[arg(long, default_value_t = 0.05)]
     pub fpr: f64,
 
-    /// Checkpoint whose logits the profile reads
+    /// Checkpoint whose logits and embeddings the profile reads
     #[arg(
         short,
         long,
@@ -2572,10 +2575,6 @@ pub struct ExperimentArgs {
     /// Custom NLI hypothesis or MLM verbalizer template
     #[arg(long)]
     pub hypothesis_template: Option<String>,
-
-    /// Lexical option shortlist size (`0` = disabled)
-    #[arg(long, default_value_t = 0)]
-    pub shortlist_k: usize,
 
     /// Enable multi-label sigmoid scoring for both models
     #[arg(long)]

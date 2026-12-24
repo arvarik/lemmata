@@ -1,0 +1,133 @@
+//! `lemmata calibrate`.
+
+use anyhow::{Result, bail};
+
+use lemmata::cli::{CalibrateArgs, OutputFormat};
+use lemmata::engine::{CalibrationLoss, CalibrationTuner, parse_cost_weights};
+use lemmata::model::Checkpoint;
+use lemmata::resolve_data_source;
+
+use super::{load_schema_or_default, resolve_model_spec, write_json_file};
+
+pub fn handle_calibrate(args: CalibrateArgs) -> Result<()> {
+    let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
+    let checkpoint = spec.family;
+    let loss = args
+        .loss
+        .parse::<CalibrationLoss>()
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let questions = load_schema_or_default(args.schema.as_deref())?;
+    let items = resolve_data_source(&args.data_dir, args.val_data.as_deref(), false, None)?
+        .read_items_for(&questions)?;
+
+    if items.is_empty() {
+        bail!("No validation items found to calibrate. Check --val-data path or data directory.");
+    }
+
+    let dataset_name = args
+        .val_data
+        .as_ref()
+        .and_then(|p| p.file_stem().and_then(|s| s.to_str()))
+        .unwrap_or("validation_dataset");
+
+    let mut tuner = CalibrationTuner::with_model_spec(&spec)
+        .with_loss(loss)
+        .with_bins(args.bins)
+        .with_min_bucket_samples(args.min_bucket_samples);
+
+    if let Some(cw_spec) = &args.cost_weights {
+        tuner = tuner.with_cost_weights(parse_cost_weights(cw_spec)?);
+    }
+
+    if args.fit_label_bias && checkpoint == Checkpoint::AutoRoute {
+        // `route` picks a different model per input, so one bias vector cannot fit them all. On
+        // multilingual sentiment it lowered route's accuracy from 57.8% to 54.0%.
+        bail!(
+            "--fit-label-bias needs a fixed checkpoint. `route` picks a different model per input, and one label bias does not fit them all."
+        );
+    }
+
+    let (report, mut calibrated_config, label_bias_fit) =
+        tuner.fit_full(&items, &questions, dataset_name, args.fit_label_bias)?;
+
+    if let Some(fit) = label_bias_fit {
+        for (qid, (n, before, after)) in &fit.questions {
+            eprintln!(
+                "🎯 Label bias for '{qid}': accuracy on these {n} samples {:.1}% -> {:.1}%",
+                before * 100.0,
+                after * 100.0
+            );
+        }
+        for (label, w) in fit.weights {
+            *calibrated_config.cost_weights.entry(label).or_insert(1.0) *= w;
+        }
+    }
+
+    if args.persist_to_model {
+        let saved = lemmata::engine::save_checkpoint_calibration_at(
+            &spec.active_config_dir(),
+            &calibrated_config,
+        )?;
+        eprintln!(
+            "💾 Auto-persisted checkpoint calibration profile to: {}",
+            saved.display()
+        );
+    }
+
+    if let Some(export_path) = &args.export_config {
+        write_json_file(export_path, &calibrated_config)?;
+        eprintln!(
+            "💾 Calibrated agent config exported to: {}",
+            export_path.display()
+        );
+    }
+
+    if args.json {
+        println!("{}", CalibrationTuner::format_json(&report)?);
+        return Ok(());
+    }
+
+    // Scores and label sets have no ECE.
+    let number = |v: Option<f64>, digits: usize, none: &str| {
+        v.map_or(none.to_string(), |v| format!("{v:.digits$}"))
+    };
+    match args.format {
+        OutputFormat::Json => println!("{}", CalibrationTuner::format_json(&report)?),
+        OutputFormat::Jsonl => println!("{}", serde_json::to_string(&report)?),
+        OutputFormat::Compact => println!(
+            "ECE: {} -> {} (-{}%) | Buckets: {} | Samples: {}",
+            number(report.average_raw_ece, 4, "N/A"),
+            number(report.average_calibrated_ece, 4, "N/A"),
+            number(report.overall_improvement_pct, 1, "N/A"),
+            report.buckets.len(),
+            report.total_samples
+        ),
+        OutputFormat::Csv => {
+            let mut wtr = csv::Writer::from_writer(std::io::stdout());
+            wtr.write_record([
+                "bucket_key",
+                "sample_count",
+                "optimal_temperature",
+                "raw_ece",
+                "calibrated_ece",
+            ])?;
+            for b in &report.buckets {
+                wtr.write_record([
+                    b.bucket.as_str(),
+                    &b.sample_count.to_string(),
+                    &format!("{:.4}", b.optimal_temperature),
+                    &number(b.raw_ece, 4, ""),
+                    &number(b.calibrated_ece, 4, ""),
+                ])?;
+            }
+            wtr.flush()?;
+        }
+        OutputFormat::Table | OutputFormat::Pretty => {
+            println!(
+                "{}",
+                CalibrationTuner::format_table(&report, args.export_config.as_deref())
+            );
+        }
+    }
+    Ok(())
+}

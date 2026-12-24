@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::engine::{
     CascadeConfig, CascadeRouter, ConformalReport, ConsensusEngine, ConsensusStatus, DeferPolicy,
-    MinHashIndex, OodDetector, OodProfile, ProbeBundle, TrainedInputsFilter, file_sha256_hex,
+    LayaClassifier, MinHashIndex, OodDetector, ProbeBundle, TrainedInputsFilter, file_sha256_hex,
     normalize_state_for_leakage, read_dataset_items,
 };
 use crate::model::{ModelSpec, Question};
@@ -40,7 +40,7 @@ pub struct SelectOptions {
     /// The mutual-information signal's ensemble: an ensemble file (`ensemble --export-ensemble`),
     /// or comma-separated model specs.
     pub ensemble: Option<String>,
-    /// An [`OodProfile`] JSON file.
+    /// A profile from `lemmata ood fit`.
     pub ood: Option<PathBuf>,
     pub max_queries: Option<usize>,
     /// Estimated 5-gram Jaccard at or above which a row is a near-duplicate of a higher one.
@@ -133,18 +133,23 @@ pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
 
     // 3. The signals. An OOD profile fitted with another model is refused before any scoring:
     // that model's energies are not comparable.
-    let ood = match &opts.ood {
-        Some(path) => {
-            let profile: OodProfile = serde_json::from_str(&std::fs::read_to_string(path)?)
-                .with_context(|| format!("{} is not an OOD profile", path.display()))?;
-            profile.ensure_model(&opts.model)?;
-            Some(OodDetector::new(profile)?)
-        }
-        None => None,
-    };
+    let detector = opts
+        .ood
+        .as_deref()
+        .map(|path| OodDetector::load(path, &opts.model))
+        .transpose()?;
     let probe = opts.probe.as_deref().map(ProbeBundle::load).transpose()?;
-    let results = crate::engine::probe::classifier(&opts.model, probe.as_ref(), None)
-        .classify_batch(&pool, &questions)?;
+    let classifier = crate::engine::probe::classifier(&opts.model, probe.as_ref(), None);
+    let results = classifier.classify_batch(&pool, &questions)?;
+    let ood = match &detector {
+        None => Vec::new(),
+        // The energy comes from the answers above, so the pool is not scored a second time.
+        Some(d) if probe.is_none() && d.reads(&questions) => {
+            d.evaluate_answered(&pool, &results, &classifier)?
+        }
+        // A probe's logits, or another question's, do not compare with the profile's.
+        Some(d) => d.evaluate_batch(&pool, &LayaClassifier::with_model_spec(&opts.model))?,
+    };
     let defer_threshold = match &opts.policy {
         Some(path) => {
             let policy: DeferPolicy = serde_json::from_str(&std::fs::read_to_string(path)?)
@@ -171,7 +176,7 @@ pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
     };
 
     let mut ranked = Vec::with_capacity(pool.len());
-    for (i, (item, (_, res))) in pool.iter().zip(&results).enumerate() {
+    for (i, (_, res)) in results.iter().enumerate() {
         let risk = CascadeRouter::risk(res);
         let mut reasons = Vec::new();
         if risk > defer_threshold {
@@ -197,11 +202,8 @@ pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
                 .fold(0.0, f64::max);
             reasons.push(format!("ensemble_mi={mi:.4}"));
         }
-        if let Some(detector) = &ood {
-            let eval = detector.evaluate_with_decision(&item.id, &item.state_text(), res)?;
-            if eval.is_ood {
-                reasons.push(format!("ood_anomaly={:.4}", eval.anomaly_score));
-            }
+        if let Some(eval) = ood.get(i).filter(|e| e.is_ood) {
+            reasons.push(format!("ood_anomaly={:.4}", eval.anomaly_score));
         }
         ranked.push((i, reasons.len() as f64 + risk, reasons));
     }

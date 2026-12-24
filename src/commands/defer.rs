@@ -1,0 +1,247 @@
+//! `lemmata defer`.
+
+use anyhow::{Result, bail};
+use comfy_table::{Cell, Color, Table};
+
+use lemmata::cli::{DeferArgs, DeferCommands, OutputFormat};
+use lemmata::datasource::trajectory::prepare_file_items;
+use lemmata::datasource::{DataSource, FileSource};
+use lemmata::engine::ledger::{LedgerRecord, Rates, record_run};
+use lemmata::engine::{CascadeConfig, CascadeRouter, LayaClassifier};
+use lemmata::{load_questions_from_file, resolve_data_source};
+
+use super::{
+    load_probe, load_questions_or_inline, log_status, model_name, scored_on, scoring_model,
+    spec_arg, write_json_file,
+};
+
+fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
+    let (_, config) = scoring_model(
+        &args.checkpoint,
+        args.adapter.as_deref(),
+        args.ensemble.as_deref(),
+    )?;
+    let questions = load_questions_from_file(&args.schema)?;
+    let items = prepare_file_items(
+        &args.val_data,
+        FileSource::new(&args.val_data).read_items_for(&questions)?,
+    )?;
+    let mut config = config;
+    config.probe = load_probe(args.probe.as_deref())?;
+    let classifier = LayaClassifier::new(config);
+    log_status(
+        args.json,
+        format!(
+            "📈 Fitting a deferral threshold on {} items (target {:.1}% accuracy at {:.0}% confidence)...",
+            items.len(),
+            args.target_accuracy * 100.0,
+            args.confidence * 100.0
+        ),
+    );
+    let fit = CascadeRouter::fit(
+        &items,
+        &questions,
+        &classifier,
+        args.target_accuracy,
+        args.confidence,
+        args.system2_cost,
+    )?;
+
+    if let (Some(path), Some(policy)) = (&args.export_policy, &fit.policy) {
+        write_json_file(path, policy)?;
+        log_status(
+            args.json,
+            format!("💾 Policy written to: {}", path.display()),
+        );
+    }
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&fit)?);
+    } else {
+        let mut table = Table::new();
+        table.set_header(vec![
+            Cell::new("Risk τ").fg(Color::Cyan),
+            Cell::new("Kept").fg(Color::White),
+            Cell::new("Coverage").fg(Color::Green),
+            Cell::new("Kept Accuracy").fg(Color::White),
+            Cell::new("Lower Bound").fg(Color::Yellow),
+            Cell::new("Cost / 1k").fg(Color::Blue),
+            Cell::new("Status").fg(Color::Green),
+        ]);
+        let chosen = fit.policy.as_ref().map(|p| p.threshold);
+        for p in &fit.points {
+            let status = if chosen == Some(p.threshold) {
+                "⭐ Chosen"
+            } else if p.certified {
+                "✅ Reaches target"
+            } else {
+                ""
+            };
+            table.add_row(vec![
+                Cell::new(format!("{:.3}", p.threshold)),
+                Cell::new(p.kept),
+                Cell::new(format!("{:.1}%", p.coverage * 100.0)),
+                Cell::new(
+                    p.kept_accuracy
+                        .map_or("N/A".into(), |a| format!("{:.1}%", a * 100.0)),
+                ),
+                Cell::new(format!("{:.1}%", p.accuracy_lower_bound * 100.0)),
+                Cell::new(format!("${:.2}", p.deferral_cost_per_1000)),
+                Cell::new(status),
+            ]);
+        }
+        println!(
+            "\n⚖️  Deferral thresholds on {} labelled items:\n{table}",
+            fit.labelled_items
+        );
+        if let Some(p) = &fit.policy {
+            println!(
+                "\nChosen τ = {:.3}: System 1 keeps {:.1}% of items. With {:.0}% confidence, their accuracy is at least {:.1}%. {:.1}% go to System 2.",
+                p.threshold,
+                p.coverage * 100.0,
+                p.confidence * 100.0,
+                p.accuracy_lower_bound * 100.0,
+                p.deferral_rate * 100.0
+            );
+        }
+    }
+    let rates = Rates {
+        gpu_hourly_usd: args.ledger.gpu_hourly_usd,
+        system2_cost_per_call_usd: args.system2_cost,
+        ..Rates::default()
+    };
+    let spec_str = match &args.ensemble {
+        Some(file) => file.display().to_string(),
+        None => spec_arg(&args.checkpoint, args.adapter.as_deref()),
+    };
+    if let Some(rec) = LedgerRecord::from_defer(&fit, &spec_str, &rates) {
+        record_run(&args.ledger, &scored_on(rec, &args.val_data)?);
+    }
+    if fit.policy.is_none() {
+        bail!(
+            "No threshold reaches {:.1}% accuracy at {:.0}% confidence on {} labelled items. Even with every kept item correct, that needs at least {} kept items. Add labelled data, or lower --target-accuracy or --confidence.",
+            args.target_accuracy * 100.0,
+            args.confidence * 100.0,
+            fit.labelled_items,
+            fit.min_items_needed
+        );
+    }
+    Ok(())
+}
+
+pub fn handle_defer(args: DeferArgs) -> Result<()> {
+    match args.action {
+        DeferCommands::Fit(fit_args) => handle_defer_fit(fit_args)?,
+        DeferCommands::Run(run_args) => {
+            let (_, config) = scoring_model(
+                &run_args.checkpoint,
+                run_args.adapter.as_deref(),
+                run_args.ensemble.as_deref(),
+            )?;
+            let name = model_name(&config);
+            let risk_threshold = match (&run_args.policy, run_args.risk_threshold) {
+                (Some(path), _) => {
+                    let policy: lemmata::engine::DeferPolicy =
+                        serde_json::from_reader(std::fs::File::open(path)?)?;
+                    let same_checkpoint = config.ensemble.is_none()
+                        && (policy.checkpoint == config.checkpoint.repo_id()
+                            || config.model_spec().is_recorded_as(&policy.checkpoint)?);
+                    if policy.checkpoint != name && !same_checkpoint {
+                        eprintln!(
+                            "⚠️  The policy was fitted for {}, not {name}. Its accuracy bound does not carry over.",
+                            policy.checkpoint
+                        );
+                    }
+                    policy.threshold
+                }
+                (None, Some(t)) => t,
+                (None, None) => bail!(
+                    "Pass --policy (from `lemmata defer fit --export-policy`) or --risk-threshold."
+                ),
+            };
+            let questions =
+                load_questions_or_inline(run_args.schema.as_deref(), "Department triage")?;
+            let items = resolve_data_source(
+                std::path::Path::new("data"),
+                run_args.file.as_deref(),
+                false,
+                run_args.text.as_deref(),
+            )?
+            .read_items_for(&questions)?;
+            if items.is_empty() {
+                bail!("No items found to route");
+            }
+
+            let mut config = config;
+            config.probe = load_probe(run_args.probe.as_deref())?;
+            let classifier = LayaClassifier::new(config);
+            let router = CascadeRouter::new(CascadeConfig {
+                risk_threshold,
+                system2_cost_per_call: run_args.system2_cost,
+            });
+            let batch = classifier.classify_batch(&items, &questions)?;
+            let decisions: Vec<_> = items
+                .iter()
+                .zip(batch)
+                .map(|(item, (_, res))| router.route_with_result(item, res))
+                .collect();
+
+            if run_args.json || matches!(run_args.format, OutputFormat::Json | OutputFormat::Pretty)
+            {
+                println!("{}", serde_json::to_string_pretty(&decisions)?);
+            } else {
+                match run_args.format {
+                    OutputFormat::Jsonl => {
+                        for dec in &decisions {
+                            println!("{}", serde_json::to_string(dec)?);
+                        }
+                    }
+                    OutputFormat::Csv => {
+                        let mut wtr = csv::Writer::from_writer(std::io::stdout());
+                        wtr.write_record(["item_id", "tier", "risk", "cost_usd"])?;
+                        for dec in &decisions {
+                            wtr.write_record([
+                                dec.item_id.as_str(),
+                                dec.tier.badge(),
+                                &format!("{:.4}", dec.risk),
+                                &format!("{:.4}", dec.cost_usd),
+                            ])?;
+                        }
+                        wtr.flush()?;
+                    }
+                    OutputFormat::Compact => {
+                        for dec in &decisions {
+                            println!(
+                                "{} => {} (risk={:.3}, cost=${:.4})",
+                                dec.item_id,
+                                dec.tier.badge(),
+                                dec.risk,
+                                dec.cost_usd
+                            );
+                        }
+                    }
+                    _ => {
+                        let mut table = Table::new();
+                        table.set_header(vec![
+                            Cell::new("Item ID").fg(Color::Cyan),
+                            Cell::new("Decision").fg(Color::Green),
+                            Cell::new("Risk").fg(Color::Yellow),
+                            Cell::new("Cost ($)").fg(Color::Magenta),
+                        ]);
+                        for dec in &decisions {
+                            table.add_row(vec![
+                                Cell::new(&dec.item_id),
+                                Cell::new(dec.tier.badge()),
+                                Cell::new(format!("{:.4}", dec.risk)),
+                                Cell::new(format!("${:.4}", dec.cost_usd)),
+                            ]);
+                        }
+                        println!("{table}");
+                        println!("Risk threshold τ = {risk_threshold:.3}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}

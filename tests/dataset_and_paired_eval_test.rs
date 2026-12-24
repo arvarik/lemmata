@@ -17,6 +17,10 @@ use lemmata::model::{
     Checkpoint, ChunkStrategy, DecisionAnswer, DecisionResult, Question, QuestionType,
 };
 
+#[path = "common/served.rs"]
+mod served;
+use served::serve;
+
 struct TempTestDir {
     path: PathBuf,
 }
@@ -188,6 +192,16 @@ fn normalization_digests_and_trained_filter_round_trip() {
     assert_eq!(ov.exact_overlap_ids, vec!["a"]);
     assert_eq!(ov.normalized_overlap_ids, vec!["t1"]);
     assert_eq!(ov.total_overlapping_items(), 2);
+
+    // A file cut short is damaged. It never reads as a filter that knows no trained row.
+    let whole = std::fs::read(&filter_path).unwrap();
+    for cut in [0, 8, 16, 24, whole.len() - 8] {
+        assert!(
+            TrainedInputsFilter::from_bytes(&whole[..cut]).is_err(),
+            "{cut} of {} bytes",
+            whole.len()
+        );
+    }
 
     // Flat raw little-endian u64 array compatibility (matches Python `struct.pack("<Q", ...)`)
     let raw_u64 = sha256_u64_prefix(b"custom python state");
@@ -1147,17 +1161,19 @@ fn paired_eval_calibrates_overconfident_finetune_and_emits_promote_with_calibrat
 
     // Raw candidate is much more accurate (+25%), but overconfident (raw ECE > base raw ECE, high raw NLL)
     assert!(raw.accuracy.delta > 0.20);
-    assert!(raw.ece.candidate > raw.ece.base);
+    let (raw_ece, cal_ece) = (raw.ece.as_ref().unwrap(), cal.ece.as_ref().unwrap());
+    let (raw_nll, cal_nll) = (raw.nll.as_ref().unwrap(), cal.nll.as_ref().unwrap());
+    assert!(raw_ece.candidate > raw_ece.base);
     // Post-hoc `cal` temperature scaling cools Candidate's logits (`T* > 2.0`), slashing both ECE and NLL!
     assert!(
         cal.candidate_fitted_temperatures.values().any(|&t| t > 2.0),
         "expected fitted T* > 2.0 on sharpened candidate logits, got {:?}",
         cal.candidate_fitted_temperatures
     );
-    assert!(cal.nll.candidate < raw.nll.candidate);
-    assert!(cal.ece.candidate < raw.ece.candidate);
+    assert!(cal_nll.candidate < raw_nll.candidate);
+    assert!(cal_ece.candidate < raw_ece.candidate);
     assert!(
-        cal.nll.delta < 0.0,
+        cal_nll.delta < 0.0,
         "calibrated candidate beats base on NLL"
     );
     assert!(cal.overall_mcnemar.p_mid < 0.01);
@@ -1170,8 +1186,10 @@ fn paired_eval_calibrates_overconfident_finetune_and_emits_promote_with_calibrat
         .selective_risk
         .as_ref()
         .expect("selective risk computed");
-    assert!(sr.conformal_set_size.candidate <= sr.conformal_set_size.base);
-    assert!(sr.conformal_singleton_rate.candidate >= sr.conformal_singleton_rate.base);
+    let set_size = sr.conformal_set_size.as_ref().unwrap();
+    let singletons = sr.conformal_singleton_rate.as_ref().unwrap();
+    assert!(set_size.candidate <= set_size.base);
+    assert!(singletons.candidate >= singletons.base);
 
     // Holm-Bonferroni populated across all 3 questions
     assert_eq!(cal.questions.len(), 3);
@@ -1264,7 +1282,7 @@ fn multi_label_paired_eval_drop_exact_and_regression_verdict() {
     let mut test_items = Vec::new();
     let mut base_res = Vec::new();
     let mut cand_res = Vec::new();
-    let tag_keys = ["billing", "refund", "technical"];
+    let answer = |logits: &[f64]| serve(&cfg, "tags", &schema["tags"], logits, 1.0);
 
     for i in 0..20 {
         let it = DataItem::new(
@@ -1276,13 +1294,12 @@ fn multi_label_paired_eval_drop_exact_and_regression_verdict() {
             "tags".into(),
             serde_json::json!(["billing", "refund"]),
         )]));
-        let b_ans = make_synthetic_answer(QuestionType::Choice, &tag_keys, vec![3.0, 3.0, -3.0]);
-        let c_logits = if i < 12 {
-            vec![-3.0, -3.0, 4.0] // high-confidence regression!
+        let b_ans = answer(&[3.0, 3.0, -3.0]);
+        let c_ans = if i < 12 {
+            answer(&[-3.0, -3.0, 4.0]) // high-confidence regression!
         } else {
-            vec![3.0, 3.0, -3.0]
+            answer(&[3.0, 3.0, -3.0])
         };
-        let c_ans = make_synthetic_answer(QuestionType::Choice, &tag_keys, c_logits);
         base_res.push((
             it.id.clone(),
             DecisionResult {
@@ -1329,12 +1346,11 @@ fn multi_label_paired_eval_drop_exact_and_regression_verdict() {
 }
 
 #[test]
-fn regression_paired_eval_custom_temperature_score_pwin_and_layer4_base_header() {
+fn regression_paired_eval_custom_temperature_and_layer4_base_header() {
     use serde_json::json;
     // 1. Bug #1a & #1b: Adapted/custom `English` candidate (`is_custom_or_adapted() == true`,
     // empty `temperature_by_options`) must keep `T = 1.0` across `score:` and `noul:` (both raw
     // and `< min_req` cal fallback), whereas un-adapted `English` base uses `[1.6369, 1.25143, 1.9834]`.
-    // Also Bug #1c: `Score` `p_win` must use rounded-level probability `probs[pred_score.round()]`.
     let mut schema = BTreeMap::new();
     schema.insert(
         "sev".to_string(),
@@ -1351,8 +1367,7 @@ fn regression_paired_eval_custom_temperature_score_pwin_and_layer4_base_header()
     let mut cand_cfg = base_cfg.clone();
     cand_cfg.is_custom_model = true; // adapted/custom model -> must fall back to `T = 1.0`, NOT `[1.6369, 1.2514, 1.9834]`!
 
-    // Bimodal score logits `[6.0, 0.0, 6.0]` -> `probs ≈ [0.499, 0.002, 0.499]`, `pred_score = 1.0` (correct for gt=1!),
-    // so `probs[pred_idx=1] ≈ 0.002` (ECE ≈ `|1.0 - 0.002| = 0.998`), NOT `argmax ≈ 0.499` (ECE ≈ `0.501`)!
+    // Bimodal score logits `[6.0, 0.0, 6.0]` -> `probs ≈ [0.499, 0.002, 0.499]`, `pred_score = 1.0` (correct for gt=1!).
     // Noul logits `[0.0, 2.0]` with gt=true:
     // - At `T = 1.0` (adapted candidate): `nll = -ln(sigmoid(2.0)) = 0.126928`
     // - At `T = 1.9834` (zero-shot English noul default): `nll = -ln(sigmoid(2.0 / 1.9834)) = 0.3106`
@@ -1365,45 +1380,24 @@ fn regression_paired_eval_custom_temperature_score_pwin_and_layer4_base_header()
         gt.insert("urgent".into(), json!(true));
         let it = DataItem::new(format!("s{i}"), json!(format!("item {i}")), "test")
             .with_ground_truth(gt);
-        let mut answers = BTreeMap::new();
-        answers.insert(
-            "sev".into(),
-            DecisionAnswer {
-                qtype: QuestionType::Score,
-                choice: None,
-                selected_labels: None,
-                score: Some(1.0),
-                noul: None,
-                confidence: 0.5,
-                probabilities: BTreeMap::new(),
-                act_probability: None,
-                logits: Some(vec![6.0, 0.0, 6.0]),
-                evidence: None,
-            },
-        );
-        answers.insert(
-            "urgent".into(),
-            DecisionAnswer {
-                qtype: QuestionType::Noul,
-                choice: None,
-                selected_labels: None,
-                score: None,
-                noul: Some(0.8808),
-                confidence: 0.8,
-                probabilities: BTreeMap::new(),
-                act_probability: None,
-                logits: Some(vec![0.0, 2.0]),
-                evidence: None,
-            },
-        );
-        let dec = DecisionResult {
+        // Each model answers at its own temperatures.
+        let decide = |cfg: &ClassifierConfig, [score_t, noul_t]: [f64; 2]| DecisionResult {
             model: "test".into(),
-            answers,
+            answers: BTreeMap::from([
+                (
+                    "sev".to_string(),
+                    serve(cfg, "sev", &schema["sev"], &[6.0, 0.0, 6.0], score_t),
+                ),
+                (
+                    "urgent".to_string(),
+                    serve(cfg, "urgent", &schema["urgent"], &[0.0, 2.0], noul_t),
+                ),
+            ]),
             input_tokens: 4,
             latency_ms: 1.0,
         };
-        base_res.push((it.id.clone(), dec.clone()));
-        cand_res.push((it.id.clone(), dec));
+        base_res.push((it.id.clone(), decide(&base_cfg, [1.25143, 1.9834])));
+        cand_res.push((it.id.clone(), decide(&cand_cfg, [1.0, 1.0])));
         items.push(it);
     }
 
@@ -1437,11 +1431,14 @@ fn regression_paired_eval_custom_temperature_score_pwin_and_layer4_base_header()
 
     // Candidate NLL on `urgent` at T=1.0 is `-ln(sigmoid(2.0)) ≈ 0.1269` vs base at T=1.9834 `≈ 0.3106`
     let raw_urgent = &rep.raw_comparison.as_ref().unwrap().questions["urgent"];
-    assert!((raw_urgent.nll.candidate - 0.1269).abs() < 1e-3);
-    assert!((raw_urgent.nll.base - 0.3106).abs() < 1e-3);
+    let raw_nll = raw_urgent.nll.as_ref().unwrap();
+    assert!((raw_nll.candidate - 0.1269).abs() < 1e-3);
+    assert!((raw_nll.base - 0.3106).abs() < 1e-3);
+    // The answers served above are what the fallback gives, so calibration changes nothing.
+    let cal_nll = cal_comp.questions["urgent"].nll.as_ref().unwrap();
+    assert_eq!(cal_nll.base, raw_nll.base);
 
-    // On a Score-only schema, rounded-level `p_win` on `[6.0, 0.0, 6.0]` (`pred_idx = 1`) gives
-    // `p_win ≈ 0.0025` (100% correct), so ECE is `|1.0 - 0.0025| ≈ 0.9975` (would be `0.501` if argmax `0.499`!).
+    // A score is a mean of its levels. It has no one confidence, and a Score-only schema no ECE.
     let score_only_schema = BTreeMap::from([("sev".to_string(), schema["sev"].clone())]);
     let score_rep = PairedExperimentRunner::evaluate_precomputed_pair(
         &PairedExperimentConfig {
@@ -1461,11 +1458,8 @@ fn regression_paired_eval_custom_temperature_score_pwin_and_layer4_base_header()
         &score_only_schema,
     )
     .unwrap();
-    assert!(
-        score_rep.primary.ece.candidate > 0.95,
-        "Score p_win must use rounded-level probability (~0.0025), got ECE={}",
-        score_rep.primary.ece.candidate
-    );
+    assert_eq!(score_rep.primary.accuracy.candidate, 1.0);
+    assert!(score_rep.primary.ece.is_none());
 
     // 2. Bug #2: Layer 4 `remote_base_header_sha256`, `status != completed`, missing adapter weights, and tampered calibration!
     let tmp = std::env::temp_dir().join(format!("lemmata_peval_l4_{}", std::process::id()));

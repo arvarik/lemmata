@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use lemmata::datasource::{DataItem, DataSource, FileSource};
-use lemmata::finetune::TrainedInputsFilter;
+use lemmata::engine::TrainedInputsFilter;
 use serde_json::{Value, json};
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -297,13 +297,14 @@ fn teacher_fields_go_through_import_split_and_prepare_but_never_into_the_encoder
         .output()
         .unwrap();
     ok(&out);
-    let filter = TrainedInputsFilter::read(&artifacts.join("dry_run_inputs.sha256.bin")).unwrap();
+    let filter =
+        TrainedInputsFilter::load_from_file(&artifacts.join("dry_run_inputs.sha256.bin")).unwrap();
     let state_only: Vec<DataItem> = teacher
         .iter()
         .map(|r| DataItem::new(r["id"].as_str().unwrap(), state_of(r), "x"))
         .collect();
-    let hits = filter.check_items(&state_only);
-    assert_eq!(hits.exact_leaked_ids.len(), teacher.len(), "{hits:?}");
+    let hits = filter.check_overlap(&state_only);
+    assert_eq!(hits.exact_overlap_ids.len(), teacher.len(), "{hits:?}");
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -479,15 +480,16 @@ fn train_py_smoke_trains_on_gold_hard_and_soft_teacher_rows() {
             "--schema",
             schema.to_str().unwrap(),
             "--smoke-test",
-            "--cpu",
-            "--cuda",
-            "cpu",
             "--distill-alpha",
             "0.4",
             "--out",
             run.to_str().unwrap(),
         ];
         args.extend(model);
+        // On the CPU, unless LEMMATA_TEST_DEVICE is cuda.
+        if std::env::var("LEMMATA_TEST_DEVICE").as_deref() != Ok("cuda") {
+            args.extend(["--cpu", "--cuda", "cpu"]);
+        }
         ok(&lemmata(&args, &cache));
         let manifest: Value = serde_json::from_str(
             &std::fs::read_to_string(run.join("artifacts/training_manifest.json")).unwrap(),

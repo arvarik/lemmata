@@ -358,6 +358,18 @@ impl TrainedInputsFilter {
         }
     }
 
+    /// Add the hashes of `other`, keeping both lists sorted and unique.
+    pub fn extend_from(&mut self, other: &Self) {
+        for (hashes, more) in [
+            (&mut self.exact_prefixes, &other.exact_prefixes),
+            (&mut self.normalized_prefixes, &other.normalized_prefixes),
+        ] {
+            hashes.extend(more);
+            hashes.sort_unstable();
+            hashes.dedup();
+        }
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let total_bytes = 24 + 8 * (self.exact_prefixes.len() + self.normalized_prefixes.len());
         let mut out = Vec::with_capacity(total_bytes);
@@ -416,9 +428,15 @@ impl TrainedInputsFilter {
             });
         }
 
-        if !bytes.len().is_multiple_of(8) {
+        // The old format has no header. A file cut to 0, 8, or 16 bytes is not one: it would read as
+        // a filter that knows no trained row, and the leakage check would pass.
+        if bytes.is_empty()
+            || bytes.starts_with(TRAINED_FILTER_MAGIC)
+            || bytes.starts_with(b"LMFTFLT1")
+            || !bytes.len().is_multiple_of(8)
+        {
             bail!(
-                "Malformed trained_inputs.sha256.bin: byte length {} is not a multiple of 8",
+                "Malformed trained_inputs.sha256.bin: {} bytes is not a whole file",
                 bytes.len()
             );
         }
@@ -447,7 +465,7 @@ impl TrainedInputsFilter {
     pub fn load_from_file(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path)
             .with_context(|| format!("Failed to read filter {}", path.display()))?;
-        Self::from_bytes(&bytes)
+        Self::from_bytes(&bytes).with_context(|| format!("Invalid filter {}", path.display()))
     }
 
     pub fn check_overlap(&self, test_items: &[DataItem]) -> LeakageOverlapReport {

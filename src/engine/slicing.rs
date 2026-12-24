@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use super::classifier::LayaClassifier;
-use super::evaluator::Evaluator;
+use super::eval::{EvalOptions, Metrics, Predictions};
 use crate::datasource::DataItem;
 use crate::model::{Checkpoint, Question, estimate_tokens};
 
@@ -50,13 +50,14 @@ impl FromStr for SliceBy {
     }
 }
 
-/// Per-slice evaluation metrics for a single checkpoint.
+/// Per-slice evaluation metrics for a single checkpoint, rounded to 4 decimals.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SliceMetricEntry {
     pub slice: String,
     pub sample_count: usize,
     pub accuracy: f64,
-    pub ece: f64,
+    /// `None` when the slice has no answer that ECE covers.
+    pub ece: Option<f64>,
     pub avg_confidence: f64,
 }
 
@@ -65,7 +66,8 @@ pub struct SliceMetricEntry {
 pub struct ArenaSliceRow {
     pub checkpoint: String,
     pub slice_accuracies: BTreeMap<String, f64>,
-    pub overall_accuracy: f64,
+    /// `None` without a judged answer.
+    pub overall_accuracy: Option<f64>,
 }
 
 /// Extract the diagnostic slice label for a single `DataItem`.
@@ -138,37 +140,40 @@ pub fn evaluate_slices_with_results(
     batch_results: &[(String, crate::model::DecisionResult)],
     mode: &SliceBy,
 ) -> Result<Vec<SliceMetricEntry>> {
-    if items.is_empty() {
-        bail!("No items to evaluate for slice breakdown");
-    }
-
-    type SliceGroup = (Vec<DataItem>, Vec<(String, crate::model::DecisionResult)>);
-    let mut grouped: BTreeMap<String, SliceGroup> = BTreeMap::new();
-    for (item, res) in items.iter().zip(batch_results.iter()) {
-        let entry = grouped.entry(extract_item_slice(item, mode)).or_default();
-        entry.0.push(item.clone());
-        entry.1.push(res.clone());
-    }
-
-    let eval = Evaluator::new(LayaClassifier::new(classifier.config().clone()));
-    let mut entries = Vec::with_capacity(grouped.len());
-    for (slice, (slice_items, slice_results)) in grouped {
-        if let Ok(metrics) = eval.evaluate_with_results(&slice_items, questions, &slice_results) {
-            entries.push(SliceMetricEntry {
-                slice,
-                sample_count: metrics.sample_count,
-                accuracy: metrics.accuracy,
-                ece: metrics.ece,
-                avg_confidence: metrics.avg_confidence,
-            });
-        }
-    }
-
+    let (_, entries) = measure_slices(classifier, items, questions, batch_results, mode)?;
     if entries.is_empty() {
         bail!("No ground-truth labels matched across any data slices");
     }
-
     Ok(entries)
+}
+
+/// The overall metrics, and those of each slice that has a gold label.
+fn measure_slices(
+    classifier: &LayaClassifier,
+    items: &[DataItem],
+    questions: &BTreeMap<String, Question>,
+    batch_results: &[(String, crate::model::DecisionResult)],
+    mode: &SliceBy,
+) -> Result<(Metrics, Vec<SliceMetricEntry>)> {
+    let options = EvalOptions {
+        bootstrap_samples: 0,
+        slice_by: Some(mode.clone()),
+        ..EvalOptions::default()
+    };
+    let predictions = Predictions::from_results(classifier, items, questions, batch_results, None)?;
+    let report = predictions.report(&options)?;
+    let round = |v: f64| (v * 1e4).round() / 1e4;
+    let entry = |s: super::eval::SliceReport| {
+        Some(SliceMetricEntry {
+            slice: s.slice,
+            sample_count: s.metrics.sample_count,
+            accuracy: round(s.metrics.accuracy?),
+            ece: s.metrics.ece.map(round),
+            avg_confidence: round(s.metrics.avg_confidence?),
+        })
+    };
+    let entries = report.slices.into_iter().filter_map(entry).collect();
+    Ok((report.overall, entries))
 }
 
 /// Print a formatted diagnostic slice report table for a single checkpoint.
@@ -187,7 +192,7 @@ pub fn print_slice_report(entries: &[SliceMetricEntry]) {
             Cell::new(&e.slice),
             Cell::new(e.sample_count.to_string()),
             Cell::new(format!("{:.2}%", e.accuracy * 100.0)),
-            Cell::new(format!("{:.4}", e.ece)),
+            Cell::new(e.ece.map_or("N/A".to_string(), |ece| format!("{ece:.4}"))),
             Cell::new(format!("{:.4}", e.avg_confidence)),
         ]);
     }
@@ -209,11 +214,10 @@ pub fn compute_arena_slice_matrix(
         mode,
         crate::model::ChunkStrategy::default(),
         None,
-        0,
     )
 }
 
-/// Compute a Checkpoint × Slice accuracy matrix with configurable chunking strategy, hypothesis template, and bi-encoder shortlisting.
+/// Compute a Checkpoint × Slice accuracy matrix with configurable chunking strategy and hypothesis template.
 pub fn compute_arena_slice_matrix_with_options(
     items: &[DataItem],
     questions: &BTreeMap<String, Question>,
@@ -221,7 +225,6 @@ pub fn compute_arena_slice_matrix_with_options(
     mode: &SliceBy,
     chunk_strategy: crate::model::ChunkStrategy,
     hypothesis_template: Option<&str>,
-    shortlist_k: usize,
 ) -> Result<(Vec<String>, Vec<ArenaSliceRow>)> {
     if items.is_empty() {
         bail!("No items provided for arena slice matrix");
@@ -238,30 +241,18 @@ pub fn compute_arena_slice_matrix_with_options(
     let mut rows = Vec::with_capacity(checkpoints.len());
 
     for &ckpt in checkpoints {
-        let mut cls = LayaClassifier::with_checkpoint(ckpt)
-            .with_chunk_strategy(chunk_strategy)
-            .with_shortlist_k(shortlist_k);
+        let mut cls = LayaClassifier::with_checkpoint(ckpt).with_chunk_strategy(chunk_strategy);
         if let Some(tpl) = hypothesis_template {
             cls = cls.with_hypothesis_template(tpl);
         }
         let batch = cls.classify_batch(items, questions)?;
-        let overall_accuracy = Evaluator::new(LayaClassifier::new(cls.config().clone()))
-            .evaluate_with_results(items, questions, &batch)
-            .map(|m| m.accuracy)
-            .unwrap_or(0.0);
-
-        let mut slice_accuracies = BTreeMap::new();
-        if let Ok(entries) = evaluate_slices_with_results(&cls, items, questions, &batch, mode) {
-            for e in entries {
-                slice_accuracies.insert(e.slice, e.accuracy);
-            }
-        }
+        let (overall, entries) = measure_slices(&cls, items, questions, &batch, mode)?;
         crate::model::native::release_models();
 
         rows.push(ArenaSliceRow {
             checkpoint: ckpt.repo_id().to_string(),
-            slice_accuracies,
-            overall_accuracy,
+            slice_accuracies: entries.into_iter().map(|e| (e.slice, e.accuracy)).collect(),
+            overall_accuracy: overall.accuracy,
         });
     }
 
@@ -277,18 +268,17 @@ pub fn print_arena_slice_matrix(slices: &[String], rows: &[ArenaSliceRow]) {
     }
     header.push(Cell::new("Overall").fg(Color::Green));
     table.set_header(header);
+    let percent = |accuracy: Option<f64>| {
+        let text = accuracy.map(|a| format!("{:.1}%", a * 100.0));
+        Cell::new(text.unwrap_or_else(|| "N/A".to_string()))
+    };
 
     for row in rows {
         let mut cells = vec![Cell::new(&row.checkpoint)];
         for s in slices {
-            let cell_str = row
-                .slice_accuracies
-                .get(s)
-                .map(|acc| format!("{:.1}%", acc * 100.0))
-                .unwrap_or_else(|| "N/A".to_string());
-            cells.push(Cell::new(cell_str));
+            cells.push(percent(row.slice_accuracies.get(s).copied()));
         }
-        cells.push(Cell::new(format!("{:.1}%", row.overall_accuracy * 100.0)));
+        cells.push(percent(row.overall_accuracy));
         table.add_row(cells);
     }
 

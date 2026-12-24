@@ -1,11 +1,11 @@
-use lemmata::benchmark::BenchmarkRunner;
+use lemmata::benchmark::{BenchMode, BenchmarkRunner};
 use lemmata::datasource::{DataItem, DataSource, MemorySource};
 use lemmata::engine::{
     AttestationEngine, AttributionEngine, CalibratedAgentConfig, CalibrationLoss, CalibrationTuner,
     CascadeConfig, CascadeRouter, ClassifierConfig, ConformalEngine, ConsensusEngine,
-    ConsensusStatus, DecisionCache, Evaluator, GuardAction, GuardrailEngine, GuardrailPolicy,
-    HierarchicalRouter, LayaClassifier, OodDetector, PolicyRule, SchemaKnapsackOptimizer,
-    SchemaSynthesizer, StatsEngine, SystemStatsReport, SystemTier,
+    ConsensusStatus, DecisionCache, EvalEngine, EvalOptions, GuardAction, HierarchicalRouter,
+    LayaClassifier, SchemaKnapsackOptimizer, SchemaSynthesizer, StatsEngine, SystemStatsReport,
+    SystemTier,
 };
 use lemmata::model::{Checkpoint, HierarchicalSchema, Question, QuestionType, inspect_safetensors};
 use lemmata::resolve_data_source_filtered;
@@ -120,13 +120,13 @@ fn test_evaluator_with_ground_truth() {
     ];
 
     let classifier = LayaClassifier::with_checkpoint(Checkpoint::English);
-    let evaluator = Evaluator::new(classifier);
-    let metrics = evaluator.evaluate(&items, &questions).unwrap();
+    let engine = EvalEngine::new(&classifier, EvalOptions::default());
+    let metrics = engine.evaluate(&items, &questions).unwrap().report.overall;
 
     assert_eq!(metrics.sample_count, 2);
-    assert_eq!(metrics.accuracy, 1.0);
-    assert!(metrics.ece >= 0.0);
-    assert!(metrics.brier_score >= 0.0);
+    assert_eq!(metrics.accuracy, Some(1.0));
+    assert!(metrics.ece.unwrap() >= 0.0);
+    assert!(metrics.brier_score.unwrap() >= 0.0);
 }
 
 #[test]
@@ -148,12 +148,22 @@ fn test_benchmark_runner() {
     questions.insert("q1".into(), Question::new_noul("Is active?"));
 
     let classifier = LayaClassifier::with_checkpoint(Checkpoint::Multilingual);
-    let runner = BenchmarkRunner::new(classifier).with_warmup(1);
-    let report = runner.run(&items, &questions, 2).unwrap();
+    let runner = || BenchmarkRunner::new(&classifier).with_warmup(1);
+    for mode in [BenchMode::Sequential, BenchMode::Batched] {
+        let report = runner().with_mode(mode).run(&items, &questions, 2).unwrap();
+        // The warm-up and the first answer, which loads the weights, are not in the numbers.
+        assert_eq!((report.total_items, report.total_questions), (4, 4));
+        assert!(report.throughput_items_per_sec > 0.0);
+        assert!(report.speed.latency_p50_ms >= 0.0);
+        // Two iterations read every token twice, and the answers are those of the last one.
+        let tokens: usize = report.answers.iter().map(|(_, r)| r.input_tokens).sum();
+        assert_eq!((report.answers.len(), report.total_tokens), (2, 2 * tokens));
 
-    assert_eq!(report.total_items, 4);
-    assert!(report.throughput_items_per_sec > 0.0);
-    assert!(report.latency_p50_ms >= 0.0);
+        let cold = runner().with_mode(mode).with_cold_load(true);
+        let cold = cold.run(&items, &questions, 2).unwrap();
+        assert_eq!((cold.total_items, cold.answers.len()), (5, 2));
+        assert!(cold.speed.total_elapsed_secs * 1000.0 >= cold.cold_load_ms);
+    }
 }
 
 #[test]
@@ -214,85 +224,6 @@ fn test_safetensors_inspector_on_local_weights() {
         assert!(rep.is_laya_compatible);
         assert!(rep.has_act_head);
     }
-}
-
-#[test]
-fn test_guardrail_policy_engine() {
-    let policy = GuardrailPolicy {
-        name: "test_policy".into(),
-        version: "1.0".into(),
-        default_action: GuardAction::Allow,
-        rules: vec![
-            PolicyRule {
-                id: "RULE_BILLING_URGENT".into(),
-                description: Some("Escalate urgent billing inquiries".into()),
-                condition: "dept.choice == \"billing\" AND urgency.score >= 0.5".into(),
-                action: GuardAction::Escalate,
-                target: Some("finance_team".into()),
-                reason: Some("Urgent billing issue".into()),
-            },
-            PolicyRule {
-                id: "RULE_OOD".into(),
-                description: Some("Block highly uncertain inputs".into()),
-                condition: "act_probability > 0.95".into(),
-                action: GuardAction::Block,
-                target: None,
-                reason: Some("Uncertainty threshold exceeded".into()),
-            },
-        ],
-    };
-
-    let mut questions = BTreeMap::new();
-    questions.insert(
-        "dept".into(),
-        Question::new_choice("Triage", vec!["billing".into(), "technical".into()]),
-    );
-    questions.insert(
-        "urgency".into(),
-        Question::new_score("Rate", vec!["low".into(), "high".into()]),
-    );
-
-    let item = DataItem::new(
-        "item_urgent_bill",
-        serde_json::json!({ "text": "Immediate urgent invoice payment billing refund required today" }),
-        "test",
-    );
-
-    let classifier = LayaClassifier::with_checkpoint(Checkpoint::English);
-    let decision = classifier.classify(&item.state, &questions).unwrap();
-    let engine = GuardrailEngine::new(policy);
-    let record = engine.evaluate(&item, &decision);
-
-    assert_eq!(record.item_id, "item_urgent_bill");
-    assert_eq!(record.final_action, GuardAction::Escalate);
-    assert_eq!(record.matched_rule.as_deref(), Some("RULE_BILLING_URGENT"));
-    assert_eq!(record.target.as_deref(), Some("finance_team"));
-
-    // Verify parenthesized clause in schema/policy.json (RULE_VIP_CHURN_ESCALATION)
-    let schema_policy = GuardrailPolicy::from_file(Path::new("schema/policy.json")).unwrap();
-    let schema_questions =
-        lemmata::load_questions_from_file(Path::new("schema/questions.json")).unwrap();
-    let schema_engine = GuardrailEngine::new(schema_policy);
-    let mut churn_dec = classifier.classify(&item.state, &schema_questions).unwrap();
-    for ans in churn_dec.answers.values_mut() {
-        ans.act_probability = Some(0.10);
-        ans.confidence = 0.90;
-    }
-    if let Some(dept) = churn_dec.answers.get_mut("department") {
-        dept.choice = Some("billing".into());
-    }
-    if let Some(churn) = churn_dec.answers.get_mut("churn_risk") {
-        churn.noul = Some(0.10);
-    }
-    if let Some(urg) = churn_dec.answers.get_mut("urgency") {
-        urg.score = Some(2.0);
-    }
-    let churn_rec = schema_engine.evaluate(&item, &churn_dec);
-    assert_eq!(
-        churn_rec.matched_rule.as_deref(),
-        Some("RULE_VIP_CHURN_ESCALATION")
-    );
-    assert_eq!(churn_rec.final_action, GuardAction::Escalate);
 }
 
 #[test]
@@ -569,71 +500,6 @@ fn test_decision_cache_integration() {
 
     assert_eq!(cache.stats().hits, 1);
     assert_eq!(cache.stats().misses, 2);
-}
-
-#[test]
-fn test_ood_detection_profile_and_quarantine() {
-    let mut questions = BTreeMap::new();
-    questions.insert(
-        "dept".into(),
-        Question::new_choice("Department", vec!["billing".into(), "technical".into()]),
-    );
-
-    let id_dataset = vec![
-        DataItem::new(
-            "b1",
-            serde_json::json!({ "text": "Invoice refund billing payment" }),
-            "id",
-        ),
-        DataItem::new(
-            "b2",
-            serde_json::json!({ "text": "Credit card billing charge invoice" }),
-            "id",
-        ),
-        DataItem::new(
-            "t1",
-            serde_json::json!({ "text": "Server outage crash stack trace bug" }),
-            "id",
-        ),
-        DataItem::new(
-            "t2",
-            serde_json::json!({ "text": "System error exception stack bug crash" }),
-            "id",
-        ),
-    ];
-
-    let classifier = LayaClassifier::with_checkpoint(Checkpoint::English);
-    let profile = OodDetector::fit(
-        "test_ood_profile",
-        &id_dataset,
-        &classifier,
-        &questions,
-        "dept",
-        0.05,
-    )
-    .unwrap();
-
-    assert_eq!(profile.target_classes.len(), 2);
-    let detector = OodDetector::new(profile).unwrap();
-
-    // In-distribution test sample
-    let id_item = DataItem::new(
-        "id_sample",
-        serde_json::json!({ "text": "Invoice billing payment refund" }),
-        "test",
-    );
-    let id_text = "Invoice billing payment refund";
-    let id_eval = detector
-        .evaluate(&id_item.id, id_text, &classifier, &questions)
-        .unwrap();
-    assert_eq!(id_eval.action, GuardAction::Allow);
-
-    // Out-of-distribution anomaly (random gibberish)
-    let ood_text = "9283740918237409812374091823740918237409812374098123740981237409";
-    let ood_eval = detector
-        .evaluate("ood_sample", ood_text, &classifier, &questions)
-        .unwrap();
-    assert!(ood_eval.mahalanobis_distance > id_eval.mahalanobis_distance);
 }
 
 #[test]
@@ -979,11 +845,13 @@ fn test_calibration_tuner_fit_and_metrics() {
     for b in &report.buckets {
         assert!(b.sample_count > 0);
         assert!(b.optimal_temperature > 0.0);
-        assert!(b.calibrated_ece <= b.raw_ece + 1e-4);
+        let has_ece = !b.bucket.starts_with("score");
+        assert_eq!(b.raw_ece.is_some(), has_ece, "{}", b.bucket);
+        assert!(!has_ece || b.calibrated_ece.unwrap() <= b.raw_ece.unwrap() + 1e-4);
     }
 
-    assert!(report.average_calibrated_ece < report.average_raw_ece);
-    assert!(report.overall_improvement_pct > 0.0);
+    assert!(report.average_calibrated_ece.unwrap() < report.average_raw_ece.unwrap());
+    assert!(report.overall_improvement_pct.unwrap() > 0.0);
 
     // Check rendered outputs
     let table = CalibrationTuner::format_table(&report, None);
@@ -1002,59 +870,6 @@ fn test_calibration_tuner_fit_and_metrics() {
     assert!(config.temperature_by_options.contains_key("noul:2"));
     assert!(config.temperature_by_options.contains_key("score:3-5"));
     assert!(config.temperature_by_options.contains_key("choice:11+")); // filled default
-}
-
-#[test]
-fn test_qats_profile_and_adaptive_classification() {
-    let source = resolve_data_source_filtered(
-        Path::new("data"),
-        Some(Path::new("data/customer_support.jsonl")),
-        false,
-        None,
-        None,
-        true,
-    )
-    .unwrap();
-
-    let items = source.read_items().unwrap();
-    let questions = lemmata::load_questions_from_file(Path::new("schema/questions.json")).unwrap();
-
-    let tuner = CalibrationTuner::new(Checkpoint::English)
-        .with_loss(CalibrationLoss::Nll)
-        .with_bins(10)
-        .with_min_bucket_samples(2)
-        .with_qats(true, 0.35);
-
-    let (report, config) = tuner.fit(&items, &questions, "customer_support").unwrap();
-
-    let qats = config.qats.expect("Q-ATS profile must be generated");
-    assert!(qats.enabled);
-    assert_eq!(qats.gamma, 0.35);
-    assert!(qats.mean_distance > 0.0);
-    assert!(qats.std_distance > 0.0);
-    assert!(!qats.class_centroids.is_empty());
-
-    // Table should display Q-ATS profile section
-    let table = CalibrationTuner::format_table(&report, Some(Path::new("config/laya_qats.json")));
-    assert!(table.contains("2026 Q-ATS Profile"));
-    assert!(table.contains("0.35"));
-
-    // Use with classifier
-    let clf_cfg = ClassifierConfig {
-        temperature_by_options: config.temperature_by_options,
-        qats_profile: Some(qats),
-        ..Default::default()
-    };
-
-    let classifier = LayaClassifier::new(clf_cfg);
-    for item in items.iter().take(3) {
-        let res = classifier.classify(&item.state, &questions).unwrap();
-        assert_eq!(res.answers.len(), 3);
-        for (_qid, ans) in res.answers {
-            let total_prob: f64 = ans.probabilities.values().sum();
-            assert!((total_prob - 1.0).abs() < 1e-3);
-        }
-    }
 }
 
 #[test]
@@ -1080,7 +895,7 @@ fn test_calibrated_config_roundtrip_and_losses() {
         .fit(&items, &questions, "customer_support")
         .unwrap();
     assert_eq!(report_brier.loss_function, CalibrationLoss::Brier);
-    assert!(report_brier.average_calibrated_ece < report_brier.average_raw_ece);
+    assert!(report_brier.average_calibrated_ece.unwrap() < report_brier.average_raw_ece.unwrap());
 
     // Test ECE Loss
     let tuner_ece = CalibrationTuner::new(Checkpoint::English)
@@ -1090,8 +905,8 @@ fn test_calibrated_config_roundtrip_and_losses() {
         .fit(&items, &questions, "customer_support")
         .unwrap();
     assert_eq!(report_ece.loss_function, CalibrationLoss::Ece);
-    assert!(report_ece.average_calibrated_ece < report_ece.average_raw_ece);
-    assert!(report_ece.average_calibrated_ece < 0.10);
+    assert!(report_ece.average_calibrated_ece.unwrap() < report_ece.average_raw_ece.unwrap());
+    assert!(report_ece.average_calibrated_ece.unwrap() < 0.10);
 
     // Test JSON roundtrip of CalibratedAgentConfig
     let serialized = serde_json::to_string(&config_ece).unwrap();
@@ -1157,27 +972,28 @@ fn test_stats_engine_speed_performance_accuracy() {
     let acc = report.accuracy.as_ref().unwrap();
     assert!(acc.overall_accuracy >= 0.0 && acc.overall_accuracy <= 1.0);
     assert!(acc.soft_accuracy >= 0.0 && acc.soft_accuracy <= 1.0);
-    assert!(acc.expected_calibration_error >= 0.0 && acc.expected_calibration_error <= 1.0);
-    assert!(acc.brier_score >= 0.0);
+    let ece = acc.expected_calibration_error.unwrap();
+    assert!((0.0..=1.0).contains(&ece));
+    assert!(acc.brier_score.unwrap() >= 0.0);
     assert!(acc.labeled_sample_count > 0);
 
     // 5. Per-Question Breakdown Verification
     for (qid, q_stat) in &report.questions {
         assert!(questions.contains_key(qid));
         assert!(q_stat.evaluated_samples > 0);
-        assert!(q_stat.mean_confidence >= 0.0 && q_stat.mean_confidence <= 1.0);
-        assert!(q_stat.mean_top2_margin >= 0.0 && q_stat.mean_top2_margin <= 1.0);
-        assert!(q_stat.mean_entropy >= 0.0 && q_stat.mean_entropy <= 1.0);
-        assert!(q_stat.act_escalate_rate >= 0.0 && q_stat.act_escalate_rate <= 1.0);
+        let u = &q_stat.uncertainty;
+        for share in [u.mean_confidence, u.mean_top2_margin, u.mean_entropy] {
+            assert!((0.0..=1.0).contains(&share));
+        }
+        assert!((0.0..=1.0).contains(&u.act_escalate_rate.unwrap()));
         assert!(q_stat.accuracy.is_some());
     }
 
     // 6. Formatters Verification
     let table_str = StatsEngine::format_table(&report);
-    assert!(table_str.contains("Speed & Latency Distribution"));
-    assert!(table_str.contains("System Throughput & Efficiency"));
-    assert!(table_str.contains("Decision Accuracy, Calibration & Safety"));
-    assert!(table_str.contains("Per-Question Schema Breakdown"));
+    for title in ["Evaluation of", "Probabilities", "Labels of", "Speed"] {
+        assert!(table_str.contains(title), "{title}: {table_str}");
+    }
 
     let compact_str = StatsEngine::format_compact(&report);
     assert!(compact_str.contains("SPEED:"));
@@ -1188,7 +1004,7 @@ fn test_stats_engine_speed_performance_accuracy() {
     let deserialized: SystemStatsReport = serde_json::from_str(&json_str).unwrap();
     assert_eq!(deserialized.checkpoint, report.checkpoint);
 
-    let csv_str = StatsEngine::format_csv(&report);
+    let csv_str = StatsEngine::format_csv(&report).unwrap();
     assert!(csv_str.contains("latency_p50"));
     assert!(csv_str.contains("throughput_items"));
     assert!(csv_str.contains("overall_accuracy"));
@@ -1234,66 +1050,6 @@ fn test_stats_engine_export_file() {
 }
 
 #[test]
-fn test_web_scraper_html_extraction_and_classification() {
-    let scraper = lemmata::datasource::WebScraper::new(
-        lemmata::datasource::ScrapeOptions::default().with_offline(true),
-    );
-    let doc = scraper.scrape("https://example.com/ai-article").unwrap();
-
-    assert_eq!(doc.title, "Fast Non-Autoregressive Decision Encoders");
-    assert!(doc.word_count > 20);
-    assert!(!doc.is_likely_spa);
-    assert!(
-        doc.markdown
-            .contains("# Fast Non-Autoregressive Decision Encoders")
-    );
-    assert!(!doc.markdown.contains("analytics tracking code"));
-
-    // Classify using Laya
-    let classifier = LayaClassifier::with_checkpoint(Checkpoint::English);
-    let mut criteria = serde_json::Map::new();
-    criteria.insert(
-        "encoders".into(),
-        serde_json::json!("ModernBERT, non-autoregressive, classification models"),
-    );
-    criteria.insert(
-        "cooking".into(),
-        serde_json::json!("culinary, kitchen, recipes, ingredients"),
-    );
-    let q = Question {
-        qtype: QuestionType::Choice,
-        instructions: "Is this article about machine learning encoders or culinary cooking?".into(),
-        criteria: Some(serde_json::Value::Object(criteria)),
-        hypothesis_template: None,
-    };
-    let mut questions = std::collections::BTreeMap::new();
-    questions.insert("topic".to_string(), q);
-
-    let res = classifier
-        .classify(&serde_json::json!({ "text": doc.markdown }), &questions)
-        .unwrap();
-    let ans = res.answers.get("topic").unwrap();
-    assert_eq!(ans.choice.as_deref(), Some("encoders"));
-    assert!(ans.confidence > 0.5);
-}
-
-#[test]
-fn test_web_source_parallel_read_items() {
-    let urls = vec![
-        "https://example.com/page1".to_string(),
-        "https://example.com/page2".to_string(),
-    ];
-    let web_source = lemmata::datasource::WebSource::new(
-        urls,
-        lemmata::datasource::ScrapeOptions::default().with_offline(true),
-    );
-    let items = web_source.read_items().unwrap();
-    assert_eq!(items.len(), 2);
-    assert_eq!(items[0].id, "https://example.com/page1");
-    assert!(items[0].state.get("title").is_some());
-}
-
-#[test]
 fn test_schema_hash_isolation_and_exact_keys() {
     use lemmata::create_inline_question;
     use lemmata::engine::{DecisionCache, compute_schema_hash};
@@ -1316,25 +1072,6 @@ fn test_schema_hash_isolation_and_exact_keys() {
     let key_sentiment = DecisionCache::key("hello world", &hash_sentiment);
 
     assert_ne!(key_support, key_sentiment);
-}
-
-#[test]
-fn test_html_extractor_edge_cases_and_consecutive_lines() {
-    use lemmata::datasource::HtmlExtractor;
-
-    // Consecutive lines should have newline between them
-    let html = "<p>First paragraph.</p><p>Second paragraph.</p>";
-    let doc = HtmlExtractor::extract(html, "https://example.com");
-    assert!(
-        doc.markdown
-            .contains("First paragraph.\n\nSecond paragraph.")
-    );
-
-    // Entities next to tags
-    let html_entity = "<div>AT&T <br> 5 &lt; 10</div>";
-    let doc_entity = HtmlExtractor::extract(html_entity, "https://example.com");
-    assert!(doc_entity.markdown.contains("AT&T"));
-    assert!(doc_entity.markdown.contains("5 < 10"));
 }
 
 #[test]

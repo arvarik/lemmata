@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::{ProbeBundle, ProbeFitOptions, fit_probe_bundle, is_teacher_row, target_index};
 use crate::datasource::DataItem;
 use crate::engine::TrainedInputsFilter;
+use crate::engine::cache::replace_file;
 use crate::engine::calibrate::{
     DEFAULT_MIN_BUCKET_SAMPLES, MAX_TEMPERATURE, MIN_TEMPERATURE, ValidationSample,
     compute_bucket_metrics, golden_section_search,
@@ -263,12 +264,9 @@ pub fn val_gate(
     (promoted, reason)
 }
 
-/// Write through a temporary file, so a promoted file is never left half written.
+/// Write the whole file or nothing, so a promoted file is never left half written.
 pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(value)?)
-        .with_context(|| format!("Failed to write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("Failed to write {}", path.display()))
+    replace_file(path, |out| Ok(serde_json::to_writer_pretty(out, value)?))
 }
 
 /// `spec`'s classifier, scoring with `bundle`'s probes on text chunked as they were fitted, or
@@ -342,7 +340,6 @@ fn fit_temperatures(
                 Some(ValidationSample {
                     raw_logits: res.answers.get(qid)?.logits.clone()?,
                     target_index: target_index(truth, q.qtype, &probe.labels)?,
-                    target_label: String::new(),
                     option_weights: vec![1.0; probe.labels.len()],
                 })
             })
@@ -470,7 +467,6 @@ mod tests {
         let sample = |i: usize| ValidationSample {
             raw_logits: vec![6.0, 0.0],
             target_index: usize::from(i.is_multiple_of(3)),
-            target_label: String::new(),
             option_weights: vec![1.0; 2],
         };
         let samples: Vec<_> = (0..DEFAULT_MIN_BUCKET_SAMPLES).map(sample).collect();

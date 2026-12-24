@@ -6,8 +6,8 @@ use lemmata::datasource::{DataItem, FileSource};
 use lemmata::engine::cascade::fit_samples;
 use lemmata::engine::{
     AttestationEngine, AttributionEngine, CalibrationLoss, CalibrationTuner, CascadeConfig,
-    CascadeRouter, ClassifierConfig, ConformalEngine, DecisionCache, Evaluator, GuardAction,
-    HierarchicalRouter, LayaClassifier, SchemaSynthesizer, SliceBy, StatsEngine,
+    CascadeRouter, ClassifierConfig, ConformalEngine, DecisionCache, EvalEngine, EvalOptions,
+    GuardAction, HierarchicalRouter, LayaClassifier, SchemaSynthesizer, SliceBy, StatsEngine,
     extract_item_slice, fingerprint,
 };
 use lemmata::model::{
@@ -188,10 +188,10 @@ fn test_multi_label_array_and_integer_noul_evaluation() {
         ("urgent".into(), serde_json::json!(expected_noul_int)),
     ]));
 
-    let eval_metrics = Evaluator::new(LayaClassifier::new(clf.config().clone()))
+    let evaluation = EvalEngine::new(&clf, EvalOptions::default())
         .evaluate(std::slice::from_ref(&item), &questions)
         .unwrap();
-    assert_eq!(eval_metrics.accuracy, 1.0);
+    assert_eq!(evaluation.report.overall.accuracy, Some(1.0));
 
     let stats_report = StatsEngine::new(clf)
         .with_iterations(1)
