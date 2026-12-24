@@ -10,6 +10,8 @@ The first part of 0.2: one evaluation engine for the commands that score answers
 - **`test --min-macro-f1` and `--max-nll`**, two more CI gates. A gate on a metric that does not apply fails.
 - **`test --predictions-out` and `report --predictions-out`** write every answer with its label and probabilities, so that a later comparison does not run the model again.
 - **`ensemble --fit-weights`** fits on yes/no, score, and multi-label questions too, not only on single-label choice. The lowest probability that counts is now 5e-5, so one confident mistake no longer decides the weights. That gives other weights on a schema with only choice questions too.
+- **Downloads without Python and without the `hf` CLI.** `lemmata download` fetches models over HTTPS with a built-in client. It continues an interrupted download and checks the SHA-256 of the weights. A model that lemmata cannot run, or one with sharded weights, is refused before its weights are fetched. An update with new weights says to calibrate again. `--dry-run` lists the files and their sizes.
+- **`--models-dir` and `LEMMATA_MODELS_DIR`** name the directory of the downloaded checkpoints.
 
 ### Changed: numbers that differ from 0.1.6
 - **`test` and `report` print the same number for the same metric.** They had two scoring loops with other rules. The table at the top of `tests/eval_golden_test.rs` holds the definition of every metric.
@@ -36,6 +38,12 @@ The first part of 0.2: one evaluation engine for the commands that score answers
 - **`ood fit` and `ood score` read the embeddings of the frozen encoder.** They measured the distance on hashed words, and `--fpr 0.05` flagged 11 to 12 % of new support tickets that belong. One threshold for both signals now keeps the rate. A profile from an older version is refused, with the command that fits a new one.
 - **An ensemble answers yes at a probability of exactly 0.5**, as every other command does, and a tie goes to the first option of the schema. Its latency is the sum of its members' times in every path, because they run one after the other.
 
+### Changed: where models and temperatures are
+- **New downloads go to `~/.cache/lemmata/models`** (`$XDG_CACHE_HOME/lemmata/models`), so that every working directory finds them. A checkpoint that is already in `./models/` is still used, and is updated there.
+- **`lemmata download` gets only the checkpoint that you name.** `english` is 0.8 GB, not 2.2 GB. Its repository also has copies of `multilingual` and `typed-decisions`, so download these by name.
+- **`calibrate --persist-to-model` on a read-only model** writes to `~/.config/lemmata/calibrations`. lemmata applies that file only to the same weights.
+- `gpu doctor` says whether it found a Hugging Face token. It does not ask the Hub about it.
+
 ### Fixed
 - **The minimum Rust version is 1.94.** `Cargo.toml` said 1.89, but `candle-core` 0.11.1 does not compile on x86-64 before 1.94.
 - **Every gate passed on an empty file.** `test` and `report` printed a warning and ended without an error when the data source had no items. They fail now.
@@ -45,6 +53,11 @@ The first part of 0.2: one evaluation engine for the commands that score answers
 - **`test --slice-by` left out a slice without a judged answer** and did not say so. The table and the JSON (`slices_left_out`, `slice_items_left_out`) now count these slices and their items.
 - **`ood fit` wrote over the old profile in place**, so an interrupted run left a damaged file. The new profile now replaces the old one when it is complete.
 - **A truncated `trained_inputs.sha256.bin` passed the leakage check.** A file cut to 0, 8, or 16 bytes read as a filter that knows no trained row, so `finetune verify` printed PASS on test rows that the model had trained on. It is an error now.
+- **A GPU host trained on the newest commit of a built-in checkpoint**, not on the one that was downloaded and checked. For `multilingual` and `typed-decisions` it also looked for a folder that their repos do not have. `finetune prepare` pins the commit, and warns when nothing recorded it.
+- **`english+<adapter>` used another base without a message** when the adapter was not trained on `english`. `compare`, `ensemble`, and `experiment` refuse it, as `classify` does.
+- **lemmata could change files in the Hugging Face cache** through a link in a model directory, with `finetune merge` or `calibrate --persist-to-model`. Other projects read that cache. lemmata now replaces a file and never writes through a link, and it refuses a target directory in that cache.
+- **A model outside `models/` took its temperatures from `./models/laya`.** They come from the model's own directory.
+- **A probe was used when nothing could tell whether it was fitted on that model.** That is an error now.
 
 ### Removed
 - **`lemmata learn`.** `lemmata guide` keeps the workflow recipes, and `guide --samples DIR` the sample files.
