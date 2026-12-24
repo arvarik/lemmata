@@ -14,8 +14,8 @@ use super::{ProbeBundle, ProbeFitOptions, fit_probe_bundle, is_teacher_row, targ
 use crate::datasource::DataItem;
 use crate::engine::TrainedInputsFilter;
 use crate::engine::calibrate::{
-    MAX_TEMPERATURE, MIN_TEMPERATURE, ValidationSample, compute_bucket_metrics,
-    golden_section_search,
+    DEFAULT_MIN_BUCKET_SAMPLES, MAX_TEMPERATURE, MIN_TEMPERATURE, ValidationSample,
+    compute_bucket_metrics, golden_section_search,
 };
 use crate::engine::cascade::{CascadeConfig, CascadeRouter};
 use crate::engine::classifier::{ClassifierConfig, LayaClassifier};
@@ -285,18 +285,37 @@ pub fn classifier(
     LayaClassifier::new(cfg)
 }
 
-/// Set each probe's temperature to the one in the calibration range that minimizes its NLL on
-/// `cal`, with `lemmata calibrate`'s search, keeping 1 when that does no better.
+/// The temperature in the calibration range that minimizes the NLL of `samples`, by `lemmata
+/// calibrate`'s search, or 1 when that does no better. `None` when they are too few to tell: a fit
+/// to a handful of answers makes the probe over- or underconfident on all others.
+fn best_temperature(samples: &[ValidationSample]) -> Option<f64> {
+    if samples.len() < DEFAULT_MIN_BUCKET_SAMPLES {
+        return None;
+    }
+    let nll = |t: f64| compute_bucket_metrics(samples, t, 10).1;
+    let (t, _, _) = golden_section_search(nll, MIN_TEMPERATURE, MAX_TEMPERATURE, 1e-4, 60);
+    Some(if nll(t) < nll(1.0) {
+        (t * 1000.0).round() / 1000.0
+    } else {
+        1.0
+    })
+}
+
+/// Set each probe's temperature to the best one on `cal`. With too few labels for its question
+/// there, it keeps the one it has: 1, or what an earlier refresh gave a probe that this fit left
+/// out.
 fn fit_temperatures(
     bundle: &mut ProbeBundle,
     spec: &ModelSpec,
     cal: &[DataItem],
     questions: &BTreeMap<String, Question>,
 ) -> Result<()> {
-    // Probes for questions outside the schema keep their temperatures.
+    // The fit reads logits at temperature 1.
+    let mut before = BTreeMap::new();
     for (qid, probe) in &mut bundle.probes {
         if questions.contains_key(qid) {
-            probe.temperature = 1.0;
+            let was = std::mem::replace(&mut probe.temperature, 1.0);
+            before.insert(qid.clone(), was);
         }
     }
     let probed: BTreeMap<String, Question> = questions
@@ -327,14 +346,14 @@ fn fit_temperatures(
                 })
             })
             .collect();
-        if samples.is_empty() {
-            continue;
-        }
-        let nll = |t: f64| compute_bucket_metrics(&samples, t, 10).1;
-        let (t, _, _) = golden_section_search(nll, MIN_TEMPERATURE, MAX_TEMPERATURE, 1e-4, 60);
-        if nll(t) < nll(1.0) {
-            probe.temperature = (t * 1000.0).round() / 1000.0;
-        }
+        probe.temperature = best_temperature(&samples).unwrap_or_else(|| {
+            let kept = before[qid];
+            eprintln!(
+                "⚠️  The '{qid}' probe keeps temperature {kept}: cal has {} labels for it, and a fit needs {DEFAULT_MIN_BUCKET_SAMPLES}.",
+                samples.len()
+            );
+            kept
+        });
     }
     Ok(())
 }
@@ -438,4 +457,24 @@ pub fn val_metrics(
         per_question.values().map(|m| m.macro_f1).sum::<f64>() / per_question.len() as f64;
     overall.questions = per_question;
     Ok((overall, results.iter().map(|(_, r)| r.latency_ms).collect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_temperature_needs_enough_cal_answers() {
+        // An overconfident probe: sure of every answer, and wrong on every third.
+        let sample = |i: usize| ValidationSample {
+            raw_logits: vec![6.0, 0.0],
+            target_index: usize::from(i.is_multiple_of(3)),
+            target_label: String::new(),
+            option_weights: vec![1.0; 2],
+        };
+        let samples: Vec<_> = (0..DEFAULT_MIN_BUCKET_SAMPLES).map(sample).collect();
+        assert!(best_temperature(&samples).unwrap() > 2.0);
+        assert_eq!(best_temperature(&samples[1..]), None);
+        assert_eq!(best_temperature(&[]), None);
+    }
 }
