@@ -5,7 +5,6 @@ mod commands;
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches};
 use std::io::Write;
-use std::path::Path;
 
 use lemmata::cli::{Cli, Commands, CompareCommand, CompletionsArgs};
 use lemmata::datasource::trajectory::unhashed_script;
@@ -134,7 +133,7 @@ fn run(cli: Cli) -> Result<()> {
             let is_built_in =
                 name.eq_ignore_ascii_case("all") || name.parse::<Checkpoint>().is_ok();
             // `models info` asks the Hub, and `info` never did.
-            let new = if args.inspect_dir.is_some() || args.local_dir != Path::new("models/laya") {
+            let new = if args.inspect_dir.is_some() || args.local_dir.is_some() {
                 "'lemmata models inspect DIR'"
             } else if is_built_in {
                 "'lemmata models list'"
