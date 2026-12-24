@@ -2670,7 +2670,8 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
                     raise
             # Not in the except clause: the exception keeps the tensors of the failed pass alive.
             optimizer.zero_grad(set_to_none=True)
-            torch.accelerator.empty_cache()
+            if torch.accelerator.is_available():
+                torch.accelerator.empty_cache()
             progress.pass_size //= 2
             passes = math.ceil(batch_size / progress.pass_size) * grad_accum
             print(

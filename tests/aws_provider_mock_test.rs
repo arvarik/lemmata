@@ -1372,6 +1372,8 @@ fn the_provider_commands_print_what_they_did() {
     let aws = |args: &[&str]| {
         let out = fake
             .lemmata(&[&["provider", "aws"], args].concat())
+            // Without the real session plugin, which some machines have (those of GitHub, for one).
+            .env("PATH", format!("{}/bin:/usr/bin:/bin", fake.dir.display()))
             .output()
             .unwrap();
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
