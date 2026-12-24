@@ -58,7 +58,7 @@ pub use eval::{
     Baseline, EvalEngine, EvalOptions, EvalReport, Evaluation, GateReport, Gates, Judged,
     Prediction, Predictions, QuestionJudge, check_gates, read_predictions, write_predictions,
 };
-pub use evaluator::{BaselineComparison, Evaluator};
+pub use evaluator::{EvaluationMetrics, Evaluator};
 pub use experiment::{ArenaDisagreement, ExperimentRunner, ModelArenaEntry, ModelArenaReport};
 pub use explain::AttributionEngine;
 pub use guide::{
@@ -67,9 +67,7 @@ pub use guide::{
 pub use hierarchical::{
     HierarchicalBenchResult, HierarchicalDecisionResult, HierarchicalRouter, HierarchicalStep,
 };
-pub use metrics::{
-    EvaluationMetrics, calculate_brier_score, calculate_ece, resolve_ground_truth_for_question,
-};
+pub use metrics::{calculate_ece, resolve_ground_truth_for_question};
 pub use model_calibration::{
     MODEL_CALIBRATION_FILENAME, apply_persisted_calibration, calibrate_and_persist_checkpoints,
     calibration_path_for, load_checkpoint_calibration, load_checkpoint_calibration_from,
@@ -95,8 +93,8 @@ pub use slicing::{
     evaluate_slices_with_results, extract_item_slice, print_arena_slice_matrix, print_slice_report,
 };
 pub use stats::{
-    AccuracyStats, ConfusedPair, CoveragePoint, LabelStats, PerformanceStats, QuestionStats,
-    SpeedStats, StatsEngine, StatsEngineConfig, SystemStatsReport, UncertaintyStats,
+    AccuracyStats, ConfusedPair, LabelStats, PerformanceStats, QuestionStats, SpeedStats,
+    StatsEngine, SystemStatsReport, UncertaintyStats,
 };
 pub use synthesis::{
     InferredSchemaResult, SchemaKnapsackOptimizer, SchemaOptimizationResult, SchemaSynthesizer,

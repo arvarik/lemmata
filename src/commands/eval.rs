@@ -1,17 +1,26 @@
 //! `lemmata test` and `lemmata report`.
 
+use std::path::Path;
+
 use anyhow::{Result, bail};
 
 use lemmata::cli::{ReportArgs, ReportFormat, TestArgs};
-use lemmata::engine::{Evaluator, LayaClassifier, StatsEngine};
+use lemmata::engine::{
+    Baseline, EvalEngine, EvalOptions, EvalReport, Evaluation, Gates, LayaClassifier, Predictions,
+    SliceBy, StatsEngine, check_gates, write_predictions,
+};
 use lemmata::{load_questions_from_file, resolve_data_source_filtered};
 
 use super::{
-    apply_calibrated_config, chunk_strategy_arg, guard_leakage, load_probe,
+    apply_calibrated_config, chunk_strategy_arg, ensure_parent_dir, guard_leakage, load_probe,
     load_questions_or_inline, log_status, model_name, scoring_model, write_json_file,
 };
 
 pub fn handle_test(args: TestArgs) -> Result<()> {
+    // These fail before the model runs. `--save-baseline` can replace the file of `--baseline`.
+    let slice_by = args.slice_by.as_deref().map(str::parse::<SliceBy>);
+    let slice_by = slice_by.transpose().map_err(anyhow::Error::msg)?;
+    let baseline = args.baseline.as_deref().map(Baseline::read).transpose()?;
     let (members, mut cfg) = scoring_model(
         &args.checkpoint,
         args.adapter.as_deref(),
@@ -65,108 +74,93 @@ pub fn handle_test(args: TestArgs) -> Result<()> {
             model_name(&cfg)
         ),
     );
-    let classifier = LayaClassifier::new(cfg.clone());
-    let batch_results = classifier.classify_batch(&items, &questions)?;
-    let slice_entries = if let Some(slice_str) = &args.slice_by {
-        let mode = slice_str
-            .parse::<lemmata::engine::SliceBy>()
-            .map_err(|e| anyhow::anyhow!(e))?;
-        Some(lemmata::engine::evaluate_slices_with_results(
-            &classifier,
-            &items,
-            &questions,
-            &batch_results,
-            &mode,
-        )?)
-    } else {
-        None
+    let options = EvalOptions {
+        slice_by,
+        ..EvalOptions::default()
     };
-    let evaluator = Evaluator::new(LayaClassifier::new(cfg));
-    let metrics = evaluator.evaluate_with_results(&items, &questions, &batch_results)?;
+    let classifier = LayaClassifier::new(cfg);
+    let mut engine = EvalEngine::new(&classifier, options);
+    if let Some(file) = &args.file {
+        engine = engine.with_data_file(file)?;
+    }
+    let Evaluation {
+        predictions,
+        report,
+    } = engine.evaluate(&items, &questions)?;
+    save_predictions(args.predictions_out.as_deref(), &predictions, args.json)?;
+    if args.json {
+        warn_labels(&report);
+    }
+    if report.overall.sample_count == 0 {
+        let why = report.label_warning().unwrap_or_default();
+        bail!("No ground-truth labels matched between data items and questions. {why}");
+    }
+
+    let gates = Gates {
+        min_accuracy: args.min_accuracy,
+        min_macro_f1: args.min_macro_f1,
+        max_ece: args.max_ece,
+        max_nll: args.max_nll,
+        baseline,
+        max_regression: args.max_regression,
+    };
+    let verdict = check_gates(&report, &gates);
+    let failures = verdict.failures();
 
     if let Some(save_path) = &args.save_baseline {
-        write_json_file(save_path, &metrics)?;
+        write_json_file(save_path, &report)?;
         log_status(
             args.json,
             format!("💾 Saved baseline metrics to: {}", save_path.display()),
         );
     }
-
-    let baseline_diff = if let Some(base_path) = &args.baseline {
-        let base_metrics: lemmata::engine::EvaluationMetrics =
-            serde_json::from_reader(std::fs::File::open(base_path)?)?;
-        Some(Evaluator::compare_baseline(
-            &metrics,
-            &base_metrics,
-            args.max_regression,
-            args.max_ece,
-        ))
-    } else {
-        None
-    };
-
     if args.json {
-        if baseline_diff.is_some() || slice_entries.is_some() {
-            let mut val = serde_json::to_value(&metrics)?;
-            if let Some(obj) = val.as_object_mut() {
-                if let Some(diff) = &baseline_diff {
-                    obj.insert("baseline_diff".into(), serde_json::to_value(diff)?);
-                }
-                if let Some(slices) = &slice_entries {
-                    obj.insert("slices".into(), serde_json::to_value(slices)?);
-                }
-            }
-            println!("{}", serde_json::to_string_pretty(&val)?);
-        } else {
-            println!("{}", serde_json::to_string_pretty(&metrics)?);
+        let mut json = serde_json::to_value(&report)?;
+        if !verdict.rows.is_empty() {
+            json["gates"] = serde_json::to_value(&verdict)?;
         }
+        if args.baseline.is_some() {
+            let rows = verdict.rows.iter().filter(|row| row.baseline.is_some());
+            let reasons: Vec<&str> = rows.filter_map(|row| row.failure.as_deref()).collect();
+            json["baseline_diff"] =
+                serde_json::json!({"regressed": !reasons.is_empty(), "reasons": reasons});
+        }
+        println!("{}", serde_json::to_string_pretty(&json)?);
     } else {
-        Evaluator::print_report(&metrics);
-        if let Some(slices) = &slice_entries {
-            lemmata::engine::print_slice_report(slices);
-        }
-        if let Some(diff) = &baseline_diff {
-            Evaluator::print_baseline_diff(diff);
+        println!("{}", report.to_table());
+        if !verdict.rows.is_empty() {
+            println!("{}", verdict.to_table());
         }
     }
-
-    if let Some(min_acc) = args.min_accuracy {
-        if metrics.accuracy < min_acc {
-            bail!(
-                "Accuracy test failed! Observed: {:.2}%, Required minimum: {:.2}%",
-                metrics.accuracy * 100.0,
-                min_acc * 100.0
-            );
-        }
-        log_status(
-            args.json,
-            format!(
-                "✅ Accuracy test passed: {:.2}% >= {:.2}%",
-                metrics.accuracy * 100.0,
-                min_acc * 100.0
-            ),
-        );
-    }
-
-    if let Some(limit_ece) = args.max_ece
-        && metrics.ece > limit_ece + 1e-6
-    {
+    if !failures.is_empty() {
         bail!(
-            "Calibration gate failed! Observed ECE {:.4} exceeds maximum allowed {:.4}",
-            metrics.ece,
-            limit_ece
-        );
-    }
-
-    if let Some(diff) = &baseline_diff
-        && diff.regressed
-    {
-        bail!(
-            "Baseline regression gate failed:\n   - {}",
-            diff.reasons.join("\n   - ")
+            "The evaluation failed its gates:\n   - {}",
+            failures.join("\n   - ")
         );
     }
     Ok(())
+}
+
+fn save_predictions(path: Option<&Path>, predictions: &Predictions, quiet: bool) -> Result<()> {
+    let Some(path) = path else { return Ok(()) };
+    ensure_parent_dir(path)?;
+    write_predictions(path, predictions)?;
+    log_status(
+        quiet,
+        format!(
+            "💾 Wrote the answers to {} items to: {}",
+            predictions.rows.len(),
+            path.display()
+        ),
+    );
+    Ok(())
+}
+
+/// The tables and the Markdown have this as a note.
+fn warn_labels(report: &EvalReport) {
+    if let Some(warning) = report.label_warning() {
+        eprintln!("⚠️  {warning}");
+    }
 }
 
 pub fn handle_report(args: ReportArgs) -> Result<()> {
@@ -221,25 +215,30 @@ pub fn handle_report(args: ReportArgs) -> Result<()> {
         args.format != ReportFormat::Table,
         format!("Device: {}", lemmata::model::native::device_label()),
     );
-    let report = StatsEngine::new(classifier)
+    let (report, evaluation) = StatsEngine::new(classifier)
         .with_iterations(args.iterations)
         .with_warmup(args.warmup)
-        .with_escalate_threshold(args.escalate_threshold)
-        .evaluate(&items, &questions)?;
+        .evaluate_file(&items, &questions, args.file.as_deref())?;
+    let quiet = args.format != ReportFormat::Table;
+    save_predictions(
+        args.predictions_out.as_deref(),
+        &evaluation.predictions,
+        quiet,
+    )?;
+    if quiet && args.format != ReportFormat::Md {
+        warn_labels(&evaluation.report);
+    }
 
     if let Some(dest) = &args.output {
         StatsEngine::export_report(&report, dest)?;
-        log_status(
-            args.format != ReportFormat::Table,
-            format!("💾 Report written to: {}", dest.display()),
-        );
+        log_status(quiet, format!("💾 Report written to: {}", dest.display()));
     }
 
     match args.format {
         ReportFormat::Table => println!("{}", StatsEngine::format_table(&report)),
         ReportFormat::Json => println!("{}", StatsEngine::format_json(&report)?),
         ReportFormat::Compact => println!("{}", StatsEngine::format_compact(&report)),
-        ReportFormat::Csv => print!("{}", StatsEngine::format_csv(&report)),
+        ReportFormat::Csv => print!("{}", StatsEngine::format_csv(&report)?),
         ReportFormat::Md => print!("{}", StatsEngine::format_markdown(&report)),
     }
     Ok(())

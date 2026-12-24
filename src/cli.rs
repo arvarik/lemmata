@@ -121,7 +121,7 @@ pub enum Commands {
     /// Evaluate classification accuracy and calibration against ground-truth labels
     #[command(
         visible_alias = "eval",
-        after_help = "Examples:\n  lemmata test --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json\n  lemmata test -c deberta-v3 --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --json"
+        after_help = "Examples:\n  lemmata test --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json\n  lemmata test -c deberta-v3 --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --json\n  lemmata test --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --predictions-out runs/preds.jsonl --min-macro-f1 0.7 --max-ece 0.2"
     )]
     Test(TestArgs),
 
@@ -558,6 +558,10 @@ pub struct TestArgs {
     #[arg(long, visible_alias = "fail-under")]
     pub min_accuracy: Option<f64>,
 
+    /// Minimum required macro-F1, the mean over the questions
+    #[arg(long)]
+    pub min_macro_f1: Option<f64>,
+
     /// Path to baseline evaluation metrics JSON to compare against for CI regression gating
     #[arg(long)]
     pub baseline: Option<PathBuf>,
@@ -566,13 +570,23 @@ pub struct TestArgs {
     #[arg(long)]
     pub save_baseline: Option<PathBuf>,
 
-    /// Maximum allowed accuracy drop relative to --baseline before failing CI (default: 0.0)
+    /// How far accuracy and macro-F1 may fall below --baseline before failing CI (default: 0.0).
+    /// ECE may rise by as much, and always by 0.02
     #[arg(long, default_value_t = 0.0)]
     pub max_regression: f64,
 
     /// Maximum allowed Expected Calibration Error (ECE) before failing CI
     #[arg(long)]
     pub max_ece: Option<f64>,
+
+    /// Maximum allowed mean negative log-likelihood (NLL, in nats) before failing CI
+    #[arg(long)]
+    pub max_nll: Option<f64>,
+
+    /// Write every answer to this JSONL file, with its label and probabilities. Later comparisons
+    /// read it in place of running the model again
+    #[arg(long, value_name = "FILE")]
+    pub predictions_out: Option<PathBuf>,
 
     /// Print evaluation output as JSON instead of table
     #[arg(long)]
@@ -1441,6 +1455,11 @@ pub struct ReportArgs {
     /// Also write the report to this file: .csv, .md, or JSON for any other extension
     #[arg(short, long)]
     pub output: Option<PathBuf>,
+
+    /// Write every answer to this JSONL file, with its label and probabilities. Later comparisons
+    /// read it in place of running the model again
+    #[arg(long, value_name = "FILE")]
+    pub predictions_out: Option<PathBuf>,
 
     /// Override hard failure when evaluating a fine-tuned adapter on items that overlap with its training split
     #[arg(long)]

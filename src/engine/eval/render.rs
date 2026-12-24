@@ -3,6 +3,7 @@
 use anyhow::Result;
 use comfy_table::{ContentArrangement, Table, presets};
 
+use super::predictions::InvalidLabel;
 use super::report::{EvalReport, Interval, Metrics, OperatingPoint, QuestionReport};
 use crate::engine::slicing::SliceBy;
 
@@ -14,7 +15,7 @@ const MAX_MATRIX_LABELS: usize = 15;
 const MAX_LABEL_ROWS: usize = 10;
 
 /// A title, lines of text, and a table.
-pub(super) struct Section {
+pub(crate) struct Section {
     pub title: String,
     pub notes: Vec<String>,
     pub header: Vec<String>,
@@ -22,7 +23,7 @@ pub(super) struct Section {
 }
 
 impl Section {
-    fn new(title: impl Into<String>, header: &[&str], rows: Vec<Vec<String>>) -> Self {
+    pub fn new(title: impl Into<String>, header: &[&str], rows: Vec<Vec<String>>) -> Self {
         Self {
             title: title.into(),
             notes: Vec::new(),
@@ -83,7 +84,7 @@ impl Section {
     }
 }
 
-pub(super) fn number(value: Option<f64>) -> String {
+pub(crate) fn number(value: Option<f64>) -> String {
     value.map_or("N/A".to_string(), |v| format!("{v:.4}"))
 }
 
@@ -172,6 +173,27 @@ impl EvalReport {
         Ok(String::from_utf8(csv.into_inner()?)?)
     }
 
+    /// The gold labels that the schema does not have, in one sentence. The metrics leave out their
+    /// answers. `None` when the schema has them all.
+    pub fn label_warning(&self) -> Option<String> {
+        let label = |l: &InvalidLabel| {
+            let (item, question) = (&l.item_id, &l.question_id);
+            format!("item '{item}', question '{question}': {}", l.reason)
+        };
+        let listed: Vec<String> = self.invalid_labels.iter().map(label).collect();
+        let more = match self.invalid_label_count > listed.len() {
+            true => "The first are: ",
+            false => "",
+        };
+        (!listed.is_empty()).then(|| {
+            format!(
+                "{} gold labels are not in the schema, and their answers are not judged. {more}{}.",
+                self.invalid_label_count,
+                listed.join("; ")
+            )
+        })
+    }
+
     fn sections(&self) -> Vec<Section> {
         let questions = self.questions.iter();
         let questions = questions.map(|(qid, q)| (qid.as_str(), &q.metrics));
@@ -254,18 +276,7 @@ impl EvalReport {
                 self.unanswered
             ));
         }
-        if self.invalid_label_count > 0 {
-            notes.push(format!(
-                "{} gold labels are not in the schema. Their answers are not judged:",
-                self.invalid_label_count
-            ));
-            notes.extend(self.invalid_labels.iter().map(|label| {
-                format!(
-                    "item '{}', question '{}': {}",
-                    label.item_id, label.question_id, label.reason
-                )
-            }));
-        }
+        notes.extend(self.label_warning());
         if self.bootstrap_samples > 0 && self.clusters > 1 {
             notes.push(format!(
                 "Intervals are 95% intervals from {} resamples of {} groups of items.",

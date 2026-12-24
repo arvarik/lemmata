@@ -1,44 +1,11 @@
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use crate::model::{DecisionAnswer, Question, QuestionType};
 
-/// Comprehensive statistical metrics for evaluating Laya System 1 decision models.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EvaluationMetrics {
-    /// Percentage of top predictions matching the ground-truth target.
-    pub accuracy: f64,
-
-    /// Soft accuracy: probability mass assigned to the correct class.
-    pub soft_accuracy: f64,
-
-    /// Brier score: strictly proper mean squared error of predicted probabilities vs one-hot targets.
-    /// Lower is better.
-    pub brier_score: f64,
-
-    /// Expected Calibration Error (ECE) across confidence bins.
-    /// Measures the gap between predicted confidence and observed empirical accuracy.
-    /// Lower is better.
-    pub ece: f64,
-
-    /// Mean Absolute Error for ordinal score questions.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub score_mae: Option<f64>,
-
-    /// Percentage of requests where the model recommended human escalation / supervisor review.
-    pub act_escalate_rate: f64,
-
-    /// Total number of evaluated decisions.
-    pub sample_count: usize,
-
-    /// Mean predicted confidence across evaluated decisions.
-    #[serde(default)]
-    pub avg_confidence: f64,
-
-    /// Mean per-item inference latency in milliseconds.
-    #[serde(default)]
-    pub avg_latency_ms: f64,
-}
+/// The lowest probability that a log loss takes. Answers give probabilities with 4 decimals, so a 0
+/// means less than this. The loss charges 9.9 nats for it. A floor of 1e-12 would charge 27.6 nats,
+/// for digits that the answer does not have.
+pub const P_FLOOR: f64 = 5e-5;
 
 /// Calculate Expected Calibration Error (ECE) across confidence bins.
 /// Formula: ECE = \sum_{b=1}^B \frac{|B_b|}{N} | acc(B_b) - conf(B_b) |
@@ -83,37 +50,6 @@ pub fn calculate_ece(confidences: &[f64], correctness: &[bool], bins: usize) -> 
     }
 
     ece
-}
-
-/// Calculate Brier Score: \frac{1}{N} \sum_{i=1}^N \sum_{k=1}^K (p_{ik} - y_{ik})^2
-pub fn calculate_brier_score(probabilities: &[Vec<f64>], targets: &[usize]) -> f64 {
-    if probabilities.is_empty() || probabilities.len() != targets.len() {
-        return 0.0;
-    }
-
-    let mut sum_squared_errors = 0.0;
-    for (probs, &target) in probabilities.iter().zip(targets.iter()) {
-        for (k, &p) in probs.iter().enumerate() {
-            let y = if k == target { 1.0 } else { 0.0 };
-            sum_squared_errors += (p - y).powi(2);
-        }
-    }
-
-    sum_squared_errors / probabilities.len() as f64
-}
-
-/// Mean negative log probability of the true class (NLL), with probabilities floored at 1e-12.
-/// `None` without any scored item.
-pub fn calculate_log_loss(probabilities: &[Vec<f64>], targets: &[usize]) -> Option<f64> {
-    if probabilities.is_empty() || probabilities.len() != targets.len() {
-        return None;
-    }
-    let sum: f64 = probabilities
-        .iter()
-        .zip(targets)
-        .map(|(p, &t)| -p.get(t).copied().unwrap_or(0.0).max(1e-12).ln())
-        .sum();
-    Some(sum / probabilities.len() as f64)
 }
 
 /// Winning predicted probability for top-label calibration (ECE).
@@ -330,23 +266,6 @@ mod tests {
         let correct = vec![true, true, true, false];
         let ece = calculate_ece(&confs, &correct, 10);
         assert!(ece < 0.01);
-    }
-
-    #[test]
-    fn log_loss_is_the_mean_negative_log_probability_of_the_truth() {
-        let probs = vec![vec![0.8, 0.2], vec![0.25, 0.75], vec![1.0, 0.0]];
-        let nll = calculate_log_loss(&probs, &[0, 1, 1]).unwrap();
-        let expected = (-(0.8f64).ln() - (0.75f64).ln() - (1e-12f64).ln()) / 3.0;
-        assert!((nll - expected).abs() < 1e-9, "{nll}");
-        assert_eq!(calculate_log_loss(&[], &[]), None);
-    }
-
-    #[test]
-    fn test_brier_score() {
-        let probs = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
-        let targets = vec![0, 1];
-        let brier = calculate_brier_score(&probs, &targets);
-        assert_eq!(brier, 0.0);
     }
 
     #[test]

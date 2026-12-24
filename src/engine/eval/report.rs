@@ -120,8 +120,9 @@ pub struct Metrics {
     /// `noul` and multi-label answers: see [`Judged::brier`](super::Judged::brier).
     pub brier_score: Option<f64>,
     /// Expected calibration error, 0 to 1: the gap between confidence and accuracy, averaged over
-    /// 10 confidence bins of equal width. As `ace` and `mce`, it leaves out multi-label answers,
-    /// which have no one confidence.
+    /// 10 confidence bins of equal width. As `ace` and `mce`, it covers the answers that
+    /// [`Judged::has_calibration`](super::Judged::has_calibration) names: one-label `choice` and
+    /// `noul`.
     pub ece: Option<f64>,
     /// `ece` over 10 bins with an equal number of answers.
     pub ace: Option<f64>,
@@ -176,6 +177,7 @@ pub struct LabelReport {
     /// Answers that predict this label.
     pub predicted: usize,
     /// Answers that do both.
+    #[serde(default)]
     pub correct: usize,
     /// `correct / predicted`.
     pub precision: Option<f64>,
@@ -211,8 +213,10 @@ pub struct CoverageLevel {
     /// Share of the answers to keep: 0.1, 0.2, and so on to 1.
     pub coverage: f64,
     /// Answers kept: `coverage` of them, rounded up.
+    #[serde(default)]
     pub count: usize,
     /// The lowest [`Judged::top_probability`](super::Judged::top_probability) among them.
+    #[serde(default)]
     pub min_probability: f64,
     /// Their accuracy. Answers that tie with the last one kept count with their mean accuracy.
     pub accuracy: f64,
@@ -395,10 +399,10 @@ impl<'a> Groups<'a> {
     fn measure(&self, answers: &[&JudgedAnswer]) -> (Metrics, Vec<LabelCounts>) {
         let judged = || answers.iter().map(|a| &a.judged);
         let sets = || judged().filter(|j| j.multi_label);
-        let single: Vec<&JudgedAnswer> = answers
+        let calibrated: Vec<&JudgedAnswer> = answers
             .iter()
             .copied()
-            .filter(|a| !a.judged.multi_label)
+            .filter(|a| a.judged.has_calibration())
             .collect();
 
         let clusters = self.counts_by_cluster(answers);
@@ -439,9 +443,9 @@ impl<'a> Groups<'a> {
             nll,
             nll_ci95,
             brier_score: mean(judged().filter_map(|j| j.brier)),
-            ece: expected_calibration_error(&single),
-            ace: equal_mass_error(&ranked(&single, |j| j.confidence)),
-            mce: reliability(&single)
+            ece: expected_calibration_error(&calibrated),
+            ace: equal_mass_error(&ranked(&calibrated, |j| j.confidence)),
+            mce: reliability(&calibrated)
                 .iter()
                 .filter_map(|b| b.gap)
                 .map(f64::abs)
@@ -670,11 +674,11 @@ fn expected_calibration_error(answers: &[&JudgedAnswer]) -> Option<f64> {
     (!answers.is_empty()).then(|| calculate_ece(&confidence, &correct, BINS))
 }
 
-/// The bins of [`Metrics::ece`]. Empty for multi-label answers.
+/// The bins of [`Metrics::ece`]. Empty when it covers no answer.
 fn reliability(answers: &[&JudgedAnswer]) -> Vec<ReliabilityBin> {
     let edge = |b: usize| b as f64 / BINS as f64;
     let mut bins: Vec<Vec<&JudgedAnswer>> = vec![Vec::new(); BINS];
-    for answer in answers.iter().filter(|a| !a.judged.multi_label) {
+    for answer in answers.iter().filter(|a| a.judged.has_calibration()) {
         let bin = (1..BINS).filter(|b| answer.judged.confidence >= edge(*b));
         bins[bin.count()].push(answer);
     }

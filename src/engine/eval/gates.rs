@@ -90,7 +90,7 @@ pub fn check_gates(report: &EvalReport, gates: &Gates) -> GateReport {
         let failure = match (baseline, current) {
             _ if passes => None,
             (_, None) => Some(format!(
-                "{metric} does not apply to these answers, so its gate cannot pass. Remove the gate, or evaluate data that has it."
+                "{metric} was not measured, because it does not apply to these answers. Remove its gate, or evaluate data that has it."
             )),
             (Some(before), Some(now)) => Some(format!(
                 "{metric} went from {before:.4} to {now:.4}. The gate needs {}.",

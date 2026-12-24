@@ -16,7 +16,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 pub use gates::{Baseline, GateReport, GateRow, Gates, check_gates};
-pub use judge::{Gold, Judged, P_FLOOR, QuestionJudge};
+pub use judge::{Gold, Judged, QuestionJudge};
 pub use predictions::{
     InvalidLabel, JudgedAnswer, PredictedAnswer, Prediction, Predictions, PredictionsHeader,
     cluster_key, read_predictions, write_predictions,
@@ -25,6 +25,10 @@ pub use report::{
     CoverageLevel, EvalOptions, EvalReport, Interval, LabelReport, Latency, Metrics,
     OperatingPoint, QuestionReport, ReliabilityBin, SliceReport, Thresholds,
 };
+
+pub(crate) use render::{Section, number};
+
+pub use super::metrics::P_FLOOR;
 
 use crate::datasource::DataItem;
 use crate::engine::classifier::LayaClassifier;

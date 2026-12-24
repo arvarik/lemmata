@@ -5,14 +5,9 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-use crate::engine::metrics::parse_noul_ground_truth;
+use crate::engine::metrics::{P_FLOOR, parse_noul_ground_truth};
 use crate::engine::probe::probe_labels;
 use crate::model::{DecisionAnswer, Question, QuestionType};
-
-/// Answers give probabilities with 4 decimals, so a 0 means less than this. The log loss charges
-/// this probability for it: 9.9 nats. A floor of 1e-12 would charge 27.6 nats, for digits that
-/// the answer does not have.
-pub const P_FLOOR: f64 = 5e-5;
 
 /// A gold label that the question's schema has.
 #[derive(Debug, Clone, PartialEq)]
@@ -63,6 +58,14 @@ pub struct Judged {
     pub soft_accuracy: f64,
     /// `score` only: distance from the expected level to the gold level, in levels.
     pub score_error: Option<f64>,
+}
+
+impl Judged {
+    /// Whether ECE, ACE, MCE, and the reliability bins cover the answer: a `choice` of one label,
+    /// or a `noul`. A set has no one confidence, and a `score` is a mean of its levels.
+    pub fn has_calibration(&self) -> bool {
+        !self.multi_label && self.score_error.is_none()
+    }
 }
 
 /// Judges the answers to one question.

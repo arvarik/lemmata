@@ -495,7 +495,7 @@ fn tied_answers_have_no_order() {
 
     // `defer` ranks by the largest option probability, and so does the AURC. The first answer is
     // level 1, which has probability 0, and it is right. The second is level 1 with 0.3, and it is
-    // wrong. Their largest probabilities are 0.5 and 0.45. ECE uses the answer's probability.
+    // wrong. Their largest probabilities are 0.5 and 0.45. ECE does not cover a score.
     let rows = [
         (json!(1), score(&[0.5, 0.0, 0.5])),
         (json!(0), score(&[0.45, 0.3, 0.25])),
@@ -503,7 +503,8 @@ fn tied_answers_have_no_order() {
     let report = evaluate(&levels(3), &rows).report;
     close(report.overall.aurc, (0.0 + 0.5) / 2.0);
     assert_eq!(report.risk_coverage[0].min_probability, 0.5);
-    close(report.overall.ece, (1.0 + 0.3) / 2.0);
+    assert_eq!((report.overall.ece, report.overall.ace), (None, None));
+    assert!(report.reliability.is_empty());
 }
 
 #[test]
@@ -972,7 +973,7 @@ fn gates_and_their_table_agree() {
     );
     let gate = check_gates(&unlabelled.report, &gates);
     assert_eq!(gate.failures().len(), 4);
-    assert!(gate.failures()[0].starts_with("accuracy does not apply"));
+    assert!(gate.failures()[0].starts_with("accuracy was not measured"));
     let not_a_number = Gates {
         min_accuracy: Some(f64::NAN),
         ..Gates::default()
@@ -1034,4 +1035,61 @@ fn csv_and_markdown_keep_odd_labels_in_their_cells() {
     let cells = row.unwrap().replace("\\|", "").matches('|').count();
     let header = markdown.lines().find(|l| l.contains("Gold label")).unwrap();
     assert_eq!(cells, header.replace("\\|", "").matches('|').count());
+}
+
+const BENCHMARK: [&str; 4] = [
+    "--file",
+    "data/system1_golden_benchmark.jsonl",
+    "--schema",
+    "schema/system1_benchmark_questions.json",
+];
+
+/// Runs `lemmata` on the mock with the benchmark and `args`: whether it succeeded, the JSON of its
+/// output, and its error text.
+fn lemmata(command: &str, args: &[&str]) -> (bool, Value, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_lemmata"))
+        .args(["--backend", "mock", command])
+        .args(BENCHMARK)
+        .args(args)
+        .output()
+        .unwrap();
+    let json = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    let errors = String::from_utf8_lossy(&out.stderr).into_owned();
+    (out.status.success(), json, errors)
+}
+
+#[test]
+fn test_and_report_save_the_answers_and_fail_on_a_gate() {
+    let dir = temp_dir("commands");
+    let file = |name: &str| dir.join(name).display().to_string();
+    let (tested, reported) = (file("runs/test.jsonl"), file("report.jsonl"));
+
+    let (ok, test, errors) = lemmata("test", &["--json", "--predictions-out", &tested]);
+    assert!(ok, "{errors}");
+    // The file gives the numbers that the command printed.
+    let predictions = read_predictions(Path::new(&tested)).unwrap();
+    let rebuilt = predictions.report(&EvalOptions::default()).unwrap();
+    let rebuilt: Value = serde_json::from_str(&rebuilt.to_json().unwrap()).unwrap();
+    assert_eq!(rebuilt, test);
+    assert!(test["macro_f1"].is_f64() && test.get("gates").is_none());
+
+    // `report` judges the same answers by the same rules.
+    let args = ["--format", "json", "--iterations", "1", "--predictions-out"];
+    let (ok, report, errors) = lemmata("report", &[&args[..], &[&reported]].concat());
+    assert!(ok, "{errors}");
+    for metric in ["accuracy", "nll", "ece", "aurc", "macro_f1"] {
+        assert_eq!(report["evaluation"][metric], test[metric], "{metric}");
+    }
+    let saved = read_predictions(Path::new(&reported)).unwrap();
+    predictions.ensure_comparable(&saved).unwrap();
+
+    // Every gate that fails is named, in the error and in the JSON.
+    let gates = ["--json", "--min-macro-f1", "0.99", "--max-nll", "0.01"];
+    let (ok, failed, errors) = lemmata("test", &gates);
+    assert!(!ok);
+    assert_eq!(failed["gates"]["rows"].as_array().unwrap().len(), 2);
+    for metric in ["macro_f1 is 0.", "nll is 0."] {
+        assert!(errors.contains(metric), "{errors}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

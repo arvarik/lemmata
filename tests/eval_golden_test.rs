@@ -20,49 +20,38 @@
 //!
 //! # Metric Spec Table
 //!
-//! A loop that prints a metric and is not listed agrees with the definition. `test` stands for
-//! every loop that scores with `Evaluator`: `test`, `test_slices`, `compare`, `ensemble_served`.
-//! `report` stands also for the `climb` row of `ledger`.
+//! A loop that prints a metric and is not listed agrees with the definition. `test`, `test_slices`,
+//! `report`, `ensemble_served`, and the `climb` row of `ledger` score with `EvalEngine`, which
+//! follows every definition. So do the accuracy, ECE, and Brier of `compare`.
 //!
 //! | Metric | Definition | Differs today |
 //! |---|---|---|
 //! | Noul answer | true when `p >= 0.5` | `calibrate` takes false on a tie |
 //! | Two options with equal probability | the first option of the schema wins | |
-//! | ECE and Brier without a decision to score | `None`: `null` in JSON, `N/A` in a table | `test`, `report`: 0.0 |
-//! | Brier, one label | sum over the options of `(p - y)^2`, 0 to 2 | `test`, `report`: the same sum over the sigmoids of a multi-label model, which can pass 2 |
-//! | Brier, Noul | `(p - y)^2`, 0 to 1 | `test`, `report`, `experiment`, `calibrate`: `2(p - y)^2` |
-//! | Brier, label set | mean over the labels of `(p - y)^2`, 0 to 1 | `test`, `report`: left out |
-//! | AURC | mean risk over all coverages, by the largest option probability, overall and per question. Equal confidences share their average rank | `report`, `experiment`: equal confidences keep the input order, and the confidence is the probability of the answer, which is not the largest for some Scores or with cost weights. `report` per question: the blended `confidence` |
-//! | Score soft accuracy | `1 - min(abs(score - y) / max(levels - 1, 1), 1)` | `test`, `report`: divides by 5 for every rubric |
-//! | Label set is right | the selected set equals the true set | `teacher_audit`: two or more true labels are always wrong, because the teacher may give only one. `experiment`: ignores a true label that is no option. One true label as text: `report`, `defer` accept any set that has it, and `test`, `probe_refresh` compare only the first selected label |
+//! | Score answer is right | `abs(score - y) < 0.5` | `calibrate` takes the most likely level |
+//! | Label set is right | the selected set equals the true set | `teacher_audit`: two or more true labels are always wrong, because the teacher may give only one. `experiment`: ignores a true label that is no option. One true label as text: `defer` accepts any set that has it, and `probe_refresh` compares only the first selected label |
+//! | A label that the question cannot read: no option, no level of a Score, neither yes nor no | left out of every metric, counted, and reported in one warning | No option: the answer is wrong for `defer` and `probe_refresh`, and not covered for `conformal`. Above the last level: `calibrate` takes the last level, and so does `experiment` for NLL and Brier |
+//! | A rate without a decision to score | `None`: `null` in JSON, `N/A` in a table | `compare`: ECE 0.0, and an accuracy of 0.0 in the slice table |
+//! | ECE and ACE | one-label Choice and Noul decisions, by the probability of the answer without cost weights | `experiment` takes Scores and label sets when there is no other decision |
+//! | NLL | every type, without cost weights, and with 5e-5 as the lowest p. A Score takes the level nearest to its label. A label set takes the mean over its labels | `experiment`: no lowest p, and the weighted Noul probability. `calibrate`: 1e-12 as the lowest p, and it weights the rows |
+//! | Brier, one label and Score | sum over the options of `(p - y)^2`, 0 to 2 | |
+//! | Brier, Noul | `(p - y)^2`, 0 to 1 | `experiment`, `calibrate`: `2(p - y)^2` |
+//! | Brier, label set | mean over the labels of `(p - y)^2`, 0 to 1 | |
+//! | AURC | mean risk over all coverages, by the largest option probability, overall and per question. Equal confidences share their average rank | `experiment`: equal confidences keep the input order, and the confidence is the probability of the answer, which is not the largest for some Scores or with cost weights |
+//! | Macro-F1 | mean over the questions of every type | `experiment` takes only Choice questions without label sets |
+//! | Score soft accuracy | `1 - min(abs(score - y) / max(levels - 1, 1), 1)` | |
+//! | Escalation rate | share of all answers, with or without a label. `None` when the model gives no act probability | |
 //!
 //! These have no agreed definition yet, and the loops disagree:
 //!
-//! - A label that is no option of a Choice question: `test`, `report`, `compare`, `defer`, and
-//!   `probe_refresh` count the answer as wrong, and `conformal` as not covered. The others leave
-//!   the label out.
-//! - A Score label above the last level: `calibrate` takes it for the last level, and so does
-//!   `experiment` for NLL and Brier. `teacher_audit` and `ensemble` leave it out. For the others the
-//!   answer is wrong or not covered.
 //! - A label with spaces around it: `probe_refresh` calls the answer wrong. The command itself
 //!   trims the labels when it reads them.
-//! - A right Score: `abs(score - y) < 0.5`, but the most likely level for `calibrate`.
-//! - Brier of a Score: `experiment` and `calibrate` include it. `test` and `report` leave it out.
-//! - ECE: `experiment` leaves out Scores and label sets when there is another decision. `test` and
-//!   `report` leave out only label sets.
-//! - NLL: `report` takes one-label Choice and Noul, `probe_refresh` also Score, `experiment` and
-//!   `ensemble` every type. The floor for p is 5e-5 in `probe_refresh` and `ensemble`, 1e-12 in
-//!   `report` and `calibrate`, and none in `experiment`. With cost weights, `experiment` scores the
-//!   weighted Noul probability, and `calibrate` weights the rows.
-//! - Macro-F1, the mean over the questions: `ledger` takes Choice questions with label sets,
-//!   `experiment` without them, and `probe_refresh` also Score and Noul.
 //! - Kappa: `compare` pools all questions and unlabelled items. `teacher_audit` gives one kappa per
 //!   question.
 //! - Risk of an item: 1 minus the smallest confidence of its answers. `defer` takes all answers and
 //!   the largest option probability. `experiment` takes the labelled answers and the probability of
 //!   the answer.
-//! - Accuracy when no item is kept, and overall accuracy without labels in the slice table of
-//!   `compare`: 0.0.
+//! - Accuracy when no item is kept: 0.0.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -81,7 +70,8 @@ use lemmata::engine::probe::{val_gate, val_metrics};
 use lemmata::engine::slicing::{SliceBy, evaluate_slices_with_results};
 use lemmata::engine::stats::{StatsEngine, SystemStatsReport};
 use lemmata::engine::{
-    CalibrationTuner, ConformalEngine, Evaluator, ExperimentRunner, LayaClassifier, fit_label_bias,
+    Baseline, CalibrationTuner, ConformalEngine, EvalEngine, EvalOptions, EvalReport,
+    ExperimentRunner, Gates, LayaClassifier, check_gates, fit_label_bias,
 };
 use lemmata::model::native::{self, Backend, DeviceChoice};
 use lemmata::model::{Checkpoint, ModelSpec, Question, QuestionType};
@@ -95,13 +85,14 @@ const TMP: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/eval_golden");
 const TARGET_ACCURACY: f64 = 0.2;
 const CONFIDENCE: f64 = 0.8;
 
-/// Timings and timestamps, which change from run to run.
+/// Timings and timestamps, which change from run to run, and a hash that has the file paths in it.
 const VOLATILE: &[&str] = &[
     "avg_latency_ms",
     "calibrated_at",
     "created_at",
     "latency",
     "latency_ms",
+    "model_fingerprint",
     "speed",
     "speedup_vs_ref",
     "throughput_decisions_per_sec",
@@ -231,16 +222,20 @@ const LOOPS: &[(&str, bool, Loop)] = &[
 ];
 
 fn test(c: &Case) -> Result<Value> {
-    let score = |m: usize| {
-        Evaluator::new(c.classifier(m)).evaluate_with_results(
-            &c.items,
-            &c.questions,
-            &c.decisions[m],
-        )
+    let score = |m: usize| -> Result<EvalReport> {
+        let clf = c.classifier(m);
+        let engine = EvalEngine::new(&clf, EvalOptions::default());
+        let evaluation = engine.evaluate_results(&c.items, &c.questions, &c.decisions[m])?;
+        Ok(evaluation.report)
     };
     let (base, candidate) = (score(0)?, score(1)?);
-    let gate = Evaluator::compare_baseline(&candidate, &base, 0.0, Some(0.1));
-    Ok(json!({"base": base, "candidate": candidate, "gate": gate}))
+    let gates = Gates {
+        baseline: Some(Baseline::from(&base)),
+        max_ece: Some(0.1),
+        ..Gates::default()
+    };
+    // The gate has the candidate's numbers too.
+    Ok(json!({"base": base, "gate": check_gates(&candidate, &gates)}))
 }
 
 fn test_slices(c: &Case) -> Result<Value> {
@@ -255,7 +250,14 @@ fn test_slices(c: &Case) -> Result<Value> {
 }
 
 fn report(c: &Case) -> Result<Value> {
-    Ok(json!(c.stats()?))
+    let mut report = json!(c.stats()?);
+    // `test` has these numbers.
+    report
+        .as_object_mut()
+        .unwrap()
+        .remove("evaluation")
+        .unwrap();
+    Ok(report)
 }
 
 fn compare(c: &Case) -> Result<Value> {
@@ -272,9 +274,8 @@ fn compare(c: &Case) -> Result<Value> {
 }
 
 fn bench(c: &Case) -> Result<Value> {
-    let r = BenchmarkRunner::new(c.classifier(0))
+    let r = BenchmarkRunner::new(&c.classifier(0))
         .with_warmup(0)
-        .with_silent(true)
         .run(&c.items, &c.questions, 1)?;
     Ok(json!({"total_items": r.total_items, "total_questions": r.total_questions}))
 }
@@ -391,9 +392,10 @@ fn ensemble(c: &Case) -> Result<Value> {
 /// `--ensemble`: the pool in place of one model, scored as `test` scores it.
 fn ensemble_served(c: &Case) -> Result<Value> {
     let pool = ConsensusEngine::new(c.specs.clone()).with_weights(vec![1.0; c.specs.len()])?;
-    let metrics =
-        Evaluator::new(LayaClassifier::new(pool.into_config())).evaluate(&c.items, &c.questions)?;
-    Ok(json!({ "metrics": metrics }))
+    let pool = LayaClassifier::new(pool.into_config());
+    let engine = EvalEngine::new(&pool, EvalOptions::default());
+    let evaluation = engine.evaluate(&c.items, &c.questions)?;
+    Ok(json!({ "metrics": evaluation.report.overall }))
 }
 
 fn calibrate(c: &Case) -> Result<Value> {

@@ -301,23 +301,19 @@ fn is_replaced(r: &LedgerRecord, records: &[LedgerRecord]) -> bool {
 impl LedgerRecord {
     /// Fill the metrics from a `lemmata report` evaluation, with the keep-everything cascade.
     pub fn with_report(mut self, report: &SystemStatsReport, r: &Rates) -> Self {
-        let acc = report.accuracy.as_ref();
-        let f1s: Vec<f64> = report
-            .questions
-            .values()
-            .filter_map(|q| q.macro_f1)
-            .collect();
+        let overall = report.evaluation.as_ref().map(|e| e.overall.clone());
+        let overall = overall.unwrap_or_default();
         self.metrics = LedgerMetrics {
-            accuracy: acc.map(|a| a.overall_accuracy),
-            macro_f1: (!f1s.is_empty()).then(|| f1s.iter().sum::<f64>() / f1s.len() as f64),
-            nll: acc.and_then(|a| a.nll),
-            ece: acc.map(|a| a.expected_calibration_error),
-            aurc: acc.map(|a| a.aurc),
+            accuracy: overall.accuracy,
+            macro_f1: overall.macro_f1,
+            nll: overall.nll,
+            ece: overall.ece,
+            aurc: overall.aurc,
             p50_ms: Some(report.speed.latency_p50_ms),
             p95_ms: Some(report.speed.latency_p95_ms),
         };
-        self.cascade = acc.and_then(|a| {
-            LedgerCascade::keep_all(report.speed.latency_avg_ms / 1000.0, a.overall_accuracy, r)
+        self.cascade = overall.accuracy.and_then(|accuracy| {
+            LedgerCascade::keep_all(report.speed.latency_avg_ms / 1000.0, accuracy, r)
         });
         self
     }

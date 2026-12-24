@@ -1,10 +1,11 @@
-use lemmata::benchmark::BenchmarkRunner;
+use lemmata::benchmark::{BenchMode, BenchmarkRunner};
 use lemmata::datasource::{DataItem, DataSource, MemorySource};
 use lemmata::engine::{
     AttestationEngine, AttributionEngine, CalibratedAgentConfig, CalibrationLoss, CalibrationTuner,
     CascadeConfig, CascadeRouter, ClassifierConfig, ConformalEngine, ConsensusEngine,
-    ConsensusStatus, DecisionCache, Evaluator, GuardAction, HierarchicalRouter, LayaClassifier,
-    SchemaKnapsackOptimizer, SchemaSynthesizer, StatsEngine, SystemStatsReport, SystemTier,
+    ConsensusStatus, DecisionCache, EvalEngine, EvalOptions, GuardAction, HierarchicalRouter,
+    LayaClassifier, SchemaKnapsackOptimizer, SchemaSynthesizer, StatsEngine, SystemStatsReport,
+    SystemTier,
 };
 use lemmata::model::{Checkpoint, HierarchicalSchema, Question, QuestionType, inspect_safetensors};
 use lemmata::resolve_data_source_filtered;
@@ -119,13 +120,13 @@ fn test_evaluator_with_ground_truth() {
     ];
 
     let classifier = LayaClassifier::with_checkpoint(Checkpoint::English);
-    let evaluator = Evaluator::new(classifier);
-    let metrics = evaluator.evaluate(&items, &questions).unwrap();
+    let engine = EvalEngine::new(&classifier, EvalOptions::default());
+    let metrics = engine.evaluate(&items, &questions).unwrap().report.overall;
 
     assert_eq!(metrics.sample_count, 2);
-    assert_eq!(metrics.accuracy, 1.0);
-    assert!(metrics.ece >= 0.0);
-    assert!(metrics.brier_score >= 0.0);
+    assert_eq!(metrics.accuracy, Some(1.0));
+    assert!(metrics.ece.unwrap() >= 0.0);
+    assert!(metrics.brier_score.unwrap() >= 0.0);
 }
 
 #[test]
@@ -147,12 +148,22 @@ fn test_benchmark_runner() {
     questions.insert("q1".into(), Question::new_noul("Is active?"));
 
     let classifier = LayaClassifier::with_checkpoint(Checkpoint::Multilingual);
-    let runner = BenchmarkRunner::new(classifier).with_warmup(1);
-    let report = runner.run(&items, &questions, 2).unwrap();
+    let runner = || BenchmarkRunner::new(&classifier).with_warmup(1);
+    for mode in [BenchMode::Sequential, BenchMode::Batched] {
+        let report = runner().with_mode(mode).run(&items, &questions, 2).unwrap();
+        // The warm-up and the first answer, which loads the weights, are not in the numbers.
+        assert_eq!((report.total_items, report.total_questions), (4, 4));
+        assert!(report.throughput_items_per_sec > 0.0);
+        assert!(report.speed.latency_p50_ms >= 0.0);
+        // Two iterations read every token twice, and the answers are those of the last one.
+        let tokens: usize = report.answers.iter().map(|(_, r)| r.input_tokens).sum();
+        assert_eq!((report.answers.len(), report.total_tokens), (2, 2 * tokens));
 
-    assert_eq!(report.total_items, 4);
-    assert!(report.throughput_items_per_sec > 0.0);
-    assert!(report.latency_p50_ms >= 0.0);
+        let cold = runner().with_mode(mode).with_cold_load(true);
+        let cold = cold.run(&items, &questions, 2).unwrap();
+        assert_eq!((cold.total_items, cold.answers.len()), (5, 2));
+        assert!(cold.speed.total_elapsed_secs * 1000.0 >= cold.cold_load_ms);
+    }
 }
 
 #[test]
@@ -959,27 +970,28 @@ fn test_stats_engine_speed_performance_accuracy() {
     let acc = report.accuracy.as_ref().unwrap();
     assert!(acc.overall_accuracy >= 0.0 && acc.overall_accuracy <= 1.0);
     assert!(acc.soft_accuracy >= 0.0 && acc.soft_accuracy <= 1.0);
-    assert!(acc.expected_calibration_error >= 0.0 && acc.expected_calibration_error <= 1.0);
-    assert!(acc.brier_score >= 0.0);
+    let ece = acc.expected_calibration_error.unwrap();
+    assert!((0.0..=1.0).contains(&ece));
+    assert!(acc.brier_score.unwrap() >= 0.0);
     assert!(acc.labeled_sample_count > 0);
 
     // 5. Per-Question Breakdown Verification
     for (qid, q_stat) in &report.questions {
         assert!(questions.contains_key(qid));
         assert!(q_stat.evaluated_samples > 0);
-        assert!(q_stat.mean_confidence >= 0.0 && q_stat.mean_confidence <= 1.0);
-        assert!(q_stat.mean_top2_margin >= 0.0 && q_stat.mean_top2_margin <= 1.0);
-        assert!(q_stat.mean_entropy >= 0.0 && q_stat.mean_entropy <= 1.0);
-        assert!(q_stat.act_escalate_rate >= 0.0 && q_stat.act_escalate_rate <= 1.0);
+        let u = &q_stat.uncertainty;
+        for share in [u.mean_confidence, u.mean_top2_margin, u.mean_entropy] {
+            assert!((0.0..=1.0).contains(&share));
+        }
+        assert!((0.0..=1.0).contains(&u.act_escalate_rate.unwrap()));
         assert!(q_stat.accuracy.is_some());
     }
 
     // 6. Formatters Verification
     let table_str = StatsEngine::format_table(&report);
-    assert!(table_str.contains("Speed & Latency Distribution"));
-    assert!(table_str.contains("System Throughput & Efficiency"));
-    assert!(table_str.contains("Decision Accuracy, Calibration & Safety"));
-    assert!(table_str.contains("Per-Question Schema Breakdown"));
+    for title in ["Evaluation of", "Probabilities", "Labels of", "Speed"] {
+        assert!(table_str.contains(title), "{title}: {table_str}");
+    }
 
     let compact_str = StatsEngine::format_compact(&report);
     assert!(compact_str.contains("SPEED:"));
@@ -990,7 +1002,7 @@ fn test_stats_engine_speed_performance_accuracy() {
     let deserialized: SystemStatsReport = serde_json::from_str(&json_str).unwrap();
     assert_eq!(deserialized.checkpoint, report.checkpoint);
 
-    let csv_str = StatsEngine::format_csv(&report);
+    let csv_str = StatsEngine::format_csv(&report).unwrap();
     assert!(csv_str.contains("latency_p50"));
     assert!(csv_str.contains("throughput_items"));
     assert!(csv_str.contains("overall_accuracy"));
