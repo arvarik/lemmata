@@ -345,7 +345,12 @@ impl TrainingManifest {
         if !path.try_exists()? {
             return Ok(None);
         }
-        let malformed = || format!("Malformed training manifest in {}", path.display());
+        let malformed = || {
+            format!(
+                "Malformed training manifest in {}. The file is damaged. Copy the artifacts again",
+                path.display()
+            )
+        };
         let raw = std::fs::read(&path).with_context(malformed)?;
         let json: serde_json::Value = serde_json::from_slice(&raw).with_context(malformed)?;
         // Another tool's file of that name, as an `hf:` download can have.
@@ -360,20 +365,6 @@ impl TrainingManifest {
     /// Load `training_manifest.json` if present and valid in `dir`.
     pub fn load_opt(dir: &Path) -> Option<Self> {
         Self::load(dir).ok()
-    }
-
-    /// [`Self::load`], or `None` when `dir` has no manifest. A damaged one is an error: every
-    /// check that reads it would be off without a word.
-    fn load_if_present(dir: &Path) -> Result<Option<Self>> {
-        if !dir.join("training_manifest.json").exists() {
-            return Ok(None);
-        }
-        Self::load(dir).map(Some).with_context(|| {
-            format!(
-                "The manifest that names the base model of {} is damaged. Copy the artifacts again",
-                dir.display()
-            )
-        })
     }
 }
 
