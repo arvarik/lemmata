@@ -13,8 +13,9 @@ use lemmata::engine::{
 use lemmata::model::ModelSpec;
 use lemmata::{load_questions_from_file, resolve_data_source};
 
-use super::eval::keep_inputs;
-use super::{chunk_strategy_arg, load_questions_or_inline, load_schema_or_default, log_status};
+use super::{
+    chunk_strategy_arg, keep_inputs, load_questions_or_inline, load_schema_or_default, log_status,
+};
 
 pub fn handle_compare(args: CompareArgs) -> Result<()> {
     let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;

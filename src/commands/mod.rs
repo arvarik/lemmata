@@ -25,9 +25,10 @@ pub mod teacher;
 
 use anyhow::{Context, Result, bail};
 use std::io::Write;
+use std::path::Path;
 use std::str::FromStr;
 
-use lemmata::datasource::DataItem;
+use lemmata::datasource::{DataItem, DataSource};
 use lemmata::engine::cache::write_output;
 use lemmata::engine::ledger::LedgerRecord;
 use lemmata::engine::{ClassifierConfig, ConsensusEngine};
@@ -171,6 +172,44 @@ fn ensure_parent_dir(path: &std::path::Path) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     Ok(())
+}
+
+/// A flag that names a file, and its path.
+type FileFlag<'a> = (&'a str, Option<&'a Path>);
+
+/// Fail when the file of an output flag is one that the command reads, or that another output
+/// writes, also by another path or through a link.
+fn keep_inputs(outputs: &[FileFlag], inputs: &[FileFlag]) -> Result<()> {
+    // A file that does not exist yet has no real path. A device, such as /dev/null, has no content
+    // to lose.
+    let real = |path: Option<&Path>| {
+        let path = path.filter(|p| p.is_file() || !p.exists())?;
+        path.canonicalize()
+            .or_else(|_| std::path::absolute(path))
+            .ok()
+    };
+    for (i, (output, path)) in outputs.iter().enumerate() {
+        let Some(file) = real(*path) else { continue };
+        let same = |flag: &&FileFlag| real(flag.1).as_ref() == Some(&file);
+        let name = file.display();
+        // An input that does not exist can be the name of a model. Else the command reports it.
+        if file.exists()
+            && let Some((input, _)) = inputs.iter().find(same)
+        {
+            bail!("{output} would replace {name}, which {input} reads. Choose another path.");
+        }
+        if let Some((other, _)) = outputs[..i].iter().find(same) {
+            bail!("{output} would replace {name}, which {other} writes. Choose another path.");
+        }
+    }
+    Ok(())
+}
+
+/// [`keep_inputs`] for the files that `source` finds in `--data-dir`.
+fn keep_data_dir(outputs: &[FileFlag], source: &dyn DataSource) -> Result<()> {
+    let found = source.files();
+    let found: Vec<FileFlag> = found.iter().map(|f| ("--data-dir", Some(&**f))).collect();
+    keep_inputs(outputs, &found)
 }
 
 fn write_json_file<T: serde::Serialize>(path: &std::path::Path, value: &T) -> Result<()> {

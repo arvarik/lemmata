@@ -11,11 +11,21 @@ use lemmata::engine::{CascadeConfig, CascadeRouter, LayaClassifier, model_proven
 use lemmata::{load_questions_from_file, resolve_data_source};
 
 use super::{
-    load_probe, load_questions_or_inline, log_status, model_name, scored_on, scoring_model,
-    write_json_file,
+    keep_inputs, load_probe, load_questions_or_inline, log_status, model_name, scored_on,
+    scoring_model, write_json_file,
 };
 
 fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
+    let inputs = [
+        ("--val-data", Some(&*args.val_data)),
+        ("--schema", Some(&*args.schema)),
+        ("--probe", args.probe.as_deref()),
+        ("--ensemble", args.ensemble.as_deref()),
+    ];
+    keep_inputs(
+        &[("--export-policy", args.export_policy.as_deref())],
+        &inputs,
+    )?;
     let (specs, config) = scoring_model(
         &args.checkpoint,
         args.adapter.as_deref(),

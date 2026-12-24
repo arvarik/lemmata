@@ -8,7 +8,7 @@ use lemmata::engine::{ClassifierConfig, DecisionCache, HierarchicalRouter, LayaC
 use lemmata::model::{HierarchicalSchema, ModelSpec};
 use lemmata::resolve_data_source;
 
-use super::{parse_checkpoint, resolve_model_spec, write_output};
+use super::{keep_data_dir, keep_inputs, parse_checkpoint, resolve_model_spec, write_output};
 
 fn run_taxonomy_classification(
     schema_path: &std::path::Path,
@@ -78,6 +78,12 @@ fn run_taxonomy_classification(
 pub fn handle_taxonomy(args: lemmata::cli::TaxonomyArgs) -> Result<()> {
     match args.command {
         TaxonomyCommands::Run(run_args) => {
+            let outputs = [("--output", run_args.output.as_deref())];
+            let inputs = [
+                ("--file", run_args.file.as_deref()),
+                ("--schema", Some(&*run_args.schema)),
+            ];
+            keep_inputs(&outputs, &inputs)?;
             let spec = resolve_model_spec(&run_args.checkpoint, run_args.adapter.as_deref())?;
             let source = resolve_data_source(
                 &run_args.data_dir,
@@ -85,6 +91,7 @@ pub fn handle_taxonomy(args: lemmata::cli::TaxonomyArgs) -> Result<()> {
                 false,
                 run_args.text.as_deref(),
             )?;
+            keep_data_dir(&outputs, &*source)?;
             run_taxonomy_classification(
                 &run_args.schema,
                 source,

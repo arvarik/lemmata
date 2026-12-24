@@ -10,7 +10,9 @@ use lemmata::engine::ledger::{LedgerRecord, record_run};
 use lemmata::model::{Checkpoint, ModelSpec};
 use lemmata::resolve_data_source;
 
-use super::{load_questions_or_inline, log_status, scored_on, write_json_file};
+use super::{
+    keep_data_dir, keep_inputs, load_questions_or_inline, log_status, scored_on, write_json_file,
+};
 
 fn is_machine_format(format: OutputFormat) -> bool {
     matches!(
@@ -21,6 +23,24 @@ fn is_machine_format(format: OutputFormat) -> bool {
 
 pub fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
     use lemmata::model::native::{Backend, backend, native_available};
+    let outputs = [
+        ("--output", args.output.as_deref()),
+        ("--export-ensemble", args.export_ensemble.as_deref()),
+    ];
+    let inputs = [
+        ("--file", args.file.as_deref()),
+        ("--schema", args.schema.as_deref()),
+        ("--fit-weights", args.fit_weights.as_deref()),
+    ];
+    keep_inputs(&outputs, &inputs)?;
+    let source = resolve_data_source(
+        &args.data_dir,
+        args.file.as_deref(),
+        args.stdin,
+        args.text.as_deref(),
+    )?;
+    // `--export-ensemble` without other data does not read the folder.
+    keep_data_dir(&outputs[..1], &*source)?;
     let members: Vec<ModelSpec> = match &args.checkpoints {
         Some(list) => ModelSpec::parse_list(list)?,
         None => {
@@ -143,13 +163,7 @@ pub fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
         }
     }
 
-    let items = resolve_data_source(
-        &args.data_dir,
-        args.file.as_deref(),
-        args.stdin,
-        args.text.as_deref(),
-    )?
-    .read_items_for(&questions)?;
+    let items = source.read_items_for(&questions)?;
     if items.is_empty() {
         eprintln!("⚠️  No data items found for the ensemble.");
         return Ok(());

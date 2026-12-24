@@ -1226,6 +1226,8 @@ fn an_output_does_not_replace_an_input() {
     let test = [&test[..], &["--baseline", &baseline]].concat();
     let paired = ["compare", "--paired", "-k", "multilingual", "-f", &data];
     let folder = ["eval", "--data-dir", dir.to_str().unwrap()];
+    let new = path("new.json");
+    let twice = [&test[..], &["--output", &new]].concat();
     for (command, output, target) in [
         (&test[..], "--predictions-out", &data),
         (&test, "--predictions-out", &baseline),
@@ -1236,12 +1238,49 @@ fn an_output_does_not_replace_an_input() {
         (&paired, "--output", &link),
         (&folder, "--output", &data),
         (&folder, "--save-baseline", &data),
+        // The file of another output, which does not exist yet.
+        (&twice, "--save-baseline", &path("./new.json")),
+        (&twice, "--predictions-out", &new),
     ] {
         let (ok, _, errors) = run(&[command, &[output, target]].concat());
         let refused = format!("{output} would replace ");
         assert!(!ok && errors.contains(&refused), "{refused}: {errors}");
     }
+    assert!(!Path::new(&new).exists());
+
+    let file = format!("--file {data} --schema {schema}");
+    let folder = format!("--data-dir {}", dir.display());
+    let mut not_refused = Vec::new();
+    for (command, output) in [
+        (format!("classify {file}"), "--output"),
+        (format!("classify {folder}"), "--output"),
+        (format!("ensemble {folder}"), "--output"),
+        (format!("calibrate {file}"), "--export-config"),
+        (format!("calibrate {folder}"), "--export-config"),
+        (format!("taxonomy run {file}"), "--output"),
+        (format!("defer fit {file}"), "--export-policy"),
+        (format!("ood fit {file}"), "--output"),
+        (
+            format!("ood score --file {data} --profile {baseline}"),
+            "--output",
+        ),
+        (
+            format!("probe fit --data {data} --schema {schema}"),
+            "--output",
+        ),
+        (format!("schema infer --data {data}"), "--output"),
+    ] {
+        let args: Vec<&str> = command.split(' ').chain([output, &data]).collect();
+        let (ok, _, errors) = run(&args);
+        if ok || !errors.contains(&format!("{output} would replace ")) {
+            not_refused.push(format!("{command}: {errors}"));
+        }
+    }
+    assert!(not_refused.is_empty(), "{not_refused:#?}");
     assert_eq!(read(), before);
+    // A missing input is reported as missing.
+    let (ok, _, errors) = run(&["eval", "--file", &new, "--output", &new]);
+    assert!(!ok && !errors.contains("would replace"), "{errors}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -1,7 +1,5 @@
 //! `lemmata eval`, and its names in 0.1: `lemmata test` and `lemmata report`.
 
-use std::path::Path;
-
 use anyhow::{Result, bail};
 
 use lemmata::cli::{EvalArgs, ReportFormat};
@@ -13,32 +11,10 @@ use lemmata::engine::{
 use lemmata::resolve_data_source_filtered;
 
 use super::{
-    apply_calibrated_config, chunk_strategy_arg, ensure_parent_dir, guard_leakage, load_probe,
-    load_questions_or_inline, log_status, model_name, scoring_model, write_json_file, write_output,
+    apply_calibrated_config, chunk_strategy_arg, ensure_parent_dir, guard_leakage, keep_data_dir,
+    keep_inputs, load_probe, load_questions_or_inline, log_status, model_name, scoring_model,
+    write_json_file, write_output,
 };
-
-/// Fail when the file of an output flag is one that the command reads, also by another path or
-/// through a link. A list holds a flag and its path.
-pub(super) fn keep_inputs(
-    outputs: &[(&str, Option<&Path>)],
-    inputs: &[(&str, Option<&Path>)],
-) -> Result<()> {
-    let real = |path: Option<&Path>| path?.canonicalize().ok();
-    for (output, path) in outputs {
-        // A file that does not exist yet is no input.
-        let Some(file) = real(*path) else { continue };
-        if let Some((input, _)) = inputs
-            .iter()
-            .find(|(_, p)| real(*p).as_ref() == Some(&file))
-        {
-            bail!(
-                "{output} would replace {}, which {input} reads. Choose another path.",
-                file.display()
-            );
-        }
-    }
-    Ok(())
-}
 
 /// `as_report` prints what `lemmata report` did in 0.1. v0.3 removes it with that command.
 pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
@@ -54,12 +30,11 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
         ("--output", args.output.as_deref()),
         ("--predictions-out", args.predictions_out.as_deref()),
         ("--html-out", args.html_out.as_deref()),
+        ("--save-baseline", args.save_baseline.as_deref()),
     ];
-    let saved = ("--save-baseline", args.save_baseline.as_deref());
     keep_inputs(&outputs, &inputs)?;
-    keep_inputs(&[saved], &inputs)?;
     // `--save-baseline` can replace the file of `--baseline`, but the other outputs cannot.
-    keep_inputs(&outputs, &[("--baseline", args.baseline.as_deref())])?;
+    keep_inputs(&outputs[..3], &[("--baseline", args.baseline.as_deref())])?;
     let slice_by = args.slice_by.as_deref().map(str::parse::<SliceBy>);
     let slice_by = slice_by.transpose().map_err(anyhow::Error::msg)?;
     let baseline = args.baseline.as_deref().map(Baseline::read).transpose()?;
@@ -77,10 +52,7 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
         args.extensions.as_deref(),
         args.no_recursive,
     )?;
-    let found = source.files();
-    let found: Vec<_> = found.iter().map(|f| ("--data-dir", Some(&**f))).collect();
-    keep_inputs(&outputs, &found)?;
-    keep_inputs(&[saved], &found)?;
+    keep_data_dir(&outputs, &*source)?;
     let items = source.read_items_for(&questions)?;
 
     // A run without data must not pass its gates.

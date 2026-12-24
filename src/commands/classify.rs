@@ -10,8 +10,8 @@ use lemmata::engine::{AttestationEngine, DecisionCache, LayaClassifier, compute_
 use lemmata::{create_inline_question, load_questions_from_file, resolve_data_source_filtered};
 
 use super::{
-    apply_calibrated_config, chunk_strategy_arg, ensure_parent_dir, load_probe, model_name,
-    open_output_writer, scoring_model,
+    apply_calibrated_config, chunk_strategy_arg, ensure_parent_dir, keep_data_dir, keep_inputs,
+    load_probe, model_name, open_output_writer, scoring_model,
 };
 
 /// Append one signed receipt per decision to `path`, continuing the hash chain of the receipts
@@ -65,6 +65,18 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
     if args.receipts.is_some() && args.attest_key.as_deref().unwrap_or_default().is_empty() {
         bail!("--receipts needs a signing key. Set LEMMATA_ATTEST_KEY.");
     }
+    let outputs = [
+        ("--output", args.output.as_deref()),
+        ("--receipts", args.receipts.as_deref()),
+    ];
+    let inputs = [
+        ("--file", args.file.as_deref()),
+        ("--schema", args.schema.as_deref()),
+        ("--config", args.config.as_deref()),
+        ("--probe", args.probe.as_deref()),
+        ("--ensemble", args.ensemble.as_deref()),
+    ];
+    keep_inputs(&outputs, &inputs)?;
     let inline_text = args.text.as_deref().or(args.positional_text.as_deref());
 
     let source = resolve_data_source_filtered(
@@ -75,6 +87,8 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
         args.extensions.as_deref(),
         args.no_recursive,
     )?;
+    // Receipts are added to their file, and replace nothing in it.
+    keep_data_dir(&outputs[..1], &*source)?;
 
     let (_, mut config) = scoring_model(
         &args.checkpoint,

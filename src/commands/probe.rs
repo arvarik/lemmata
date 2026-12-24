@@ -8,7 +8,7 @@ use lemmata::engine::ledger::{LedgerRecord, record_run};
 use lemmata::model::ModelSpec;
 use lemmata::{load_questions_from_file, resolve_data_source};
 
-use super::{chunk_strategy_arg, resolve_model_spec, write_json_file};
+use super::{chunk_strategy_arg, keep_inputs, resolve_model_spec, write_json_file};
 
 /// `--chunk-strategy` for a probe: auto is what the classifier would use for this model.
 fn probe_strategy(spec: &ModelSpec, arg: &str) -> Result<lemmata::model::ChunkStrategy> {
@@ -17,6 +17,15 @@ fn probe_strategy(spec: &ModelSpec, arg: &str) -> Result<lemmata::model::ChunkSt
 }
 
 pub fn handle_probe_fit(args: lemmata::cli::ProbeFitArgs) -> Result<()> {
+    let outputs = [
+        ("--output", Some(&*args.output)),
+        ("--embedding-cache", args.embedding_cache.as_deref()),
+    ];
+    let inputs = [
+        ("--data", Some(&*args.data)),
+        ("--schema", Some(&*args.schema)),
+    ];
+    keep_inputs(&outputs, &inputs)?;
     let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
     let questions = load_questions_from_file(&args.schema)?;
     let items = resolve_data_source(std::path::Path::new("data"), Some(&args.data), false, None)?
