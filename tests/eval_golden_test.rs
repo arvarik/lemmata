@@ -570,7 +570,8 @@ fn same(a: &Value, b: &Value, tolerance: f64) -> bool {
         (Value::Number(a), Value::Number(b)) => close(a.as_f64().unwrap(), b.as_f64().unwrap()),
         (Value::String(a), Value::String(b)) => {
             let words = |s| str::split(s, [' ', ',', '=', '%', '(', ')', '[', ']']);
-            let number = |s: &str| s.parse::<f64>().ok();
+            // A number can end a sentence.
+            let number = |s: &str| s.trim_end_matches('.').parse::<f64>().ok();
             words(a).count() == words(b).count()
                 && words(a).zip(words(b)).all(|(a, b)| {
                     a == b || number(a).zip(number(b)).is_some_and(|(a, b)| close(a, b))
@@ -770,11 +771,24 @@ fn a_changed_missing_or_added_value_is_reported_with_its_path() {
     assert_eq!(diff(&want, &near, 1e-9).len(), 1);
 
     // Numbers in a text get the same tolerance, and its other words must be equal.
-    let ece = json!("ECE rose by +0.0228 (0.4772 -> 0.5000)");
+    let ece = json!("ECE rose by +0.0228 (0.4772 -> 0.5000), and ΔNLL=-0.3854.");
     for (text, equal) in [
-        ("ECE rose by +0.0229 (0.4771 -> 0.5000)", true),
-        ("ECE rose by +0.0328 (0.4672 -> 0.5000)", false),
-        ("ECE fell by +0.0228 (0.4772 -> 0.5000)", false),
+        (
+            "ECE rose by +0.0229 (0.4771 -> 0.5000), and ΔNLL=-0.3855.",
+            true,
+        ),
+        (
+            "ECE rose by +0.0328 (0.4672 -> 0.5000), and ΔNLL=-0.3854.",
+            false,
+        ),
+        (
+            "ECE rose by +0.0228 (0.4772 -> 0.5000), and ΔNLL=-0.4854.",
+            false,
+        ),
+        (
+            "ECE fell by +0.0228 (0.4772 -> 0.5000), and ΔNLL=-0.3854.",
+            false,
+        ),
     ] {
         assert_eq!(same(&ece, &json!(text), 1e-3), equal, "{text}");
     }
