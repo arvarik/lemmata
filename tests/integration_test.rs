@@ -926,59 +926,6 @@ fn test_calibration_tuner_fit_and_metrics() {
 }
 
 #[test]
-fn test_qats_profile_and_adaptive_classification() {
-    let source = resolve_data_source_filtered(
-        Path::new("data"),
-        Some(Path::new("data/customer_support.jsonl")),
-        false,
-        None,
-        None,
-        true,
-    )
-    .unwrap();
-
-    let items = source.read_items().unwrap();
-    let questions = lemmata::load_questions_from_file(Path::new("schema/questions.json")).unwrap();
-
-    let tuner = CalibrationTuner::new(Checkpoint::English)
-        .with_loss(CalibrationLoss::Nll)
-        .with_bins(10)
-        .with_min_bucket_samples(2)
-        .with_qats(true, 0.35);
-
-    let (report, config) = tuner.fit(&items, &questions, "customer_support").unwrap();
-
-    let qats = config.qats.expect("Q-ATS profile must be generated");
-    assert!(qats.enabled);
-    assert_eq!(qats.gamma, 0.35);
-    assert!(qats.mean_distance > 0.0);
-    assert!(qats.std_distance > 0.0);
-    assert!(!qats.class_centroids.is_empty());
-
-    // Table should display Q-ATS profile section
-    let table = CalibrationTuner::format_table(&report, Some(Path::new("config/laya_qats.json")));
-    assert!(table.contains("2026 Q-ATS Profile"));
-    assert!(table.contains("0.35"));
-
-    // Use with classifier
-    let clf_cfg = ClassifierConfig {
-        temperature_by_options: config.temperature_by_options,
-        qats_profile: Some(qats),
-        ..Default::default()
-    };
-
-    let classifier = LayaClassifier::new(clf_cfg);
-    for item in items.iter().take(3) {
-        let res = classifier.classify(&item.state, &questions).unwrap();
-        assert_eq!(res.answers.len(), 3);
-        for (_qid, ans) in res.answers {
-            let total_prob: f64 = ans.probabilities.values().sum();
-            assert!((total_prob - 1.0).abs() < 1e-3);
-        }
-    }
-}
-
-#[test]
 fn test_calibrated_config_roundtrip_and_losses() {
     let source = resolve_data_source_filtered(
         Path::new("data"),

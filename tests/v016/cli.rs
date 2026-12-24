@@ -112,7 +112,6 @@ fn a_config_entry_that_is_not_a_number_is_refused() {
             "`temperature_by_options`",
         ),
         (r#"{"cost_weights": {"billing": "5"}}"#, "`cost_weights`"),
-        (r#"{"qats": {"enabled": true}}"#, "`qats`"),
     ] {
         let (code, _, e) = score(body);
         assert!(code == Some(1) && e.contains(entry), "{body}: {code:?} {e}");

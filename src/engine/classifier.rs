@@ -31,8 +31,6 @@ pub struct ClassifierConfig {
     pub model_id_override: Option<String>,
     #[serde(default)]
     pub is_custom_model: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub qats_profile: Option<crate::engine::calibrate::QatsProfile>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cost_weights: BTreeMap<String, f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,7 +94,6 @@ impl ClassifierConfig {
             adapter_path: None,
             model_id_override: None,
             is_custom_model: false,
-            qats_profile: None,
             cost_weights: BTreeMap::new(),
             hypothesis_template: None,
             chunk_strategy: crate::model::ChunkStrategy::default(),
@@ -156,7 +153,6 @@ impl ClassifierConfig {
             adapter_path: spec.adapter_dir.clone(),
             model_id_override: Some(spec.display_model_id()),
             is_custom_model: true,
-            qats_profile: None,
             cost_weights: BTreeMap::new(),
             hypothesis_template: None,
             chunk_strategy: trained
@@ -638,27 +634,6 @@ impl LayaClassifier {
             } else {
                 fallback_temp
             };
-
-            // 2026 Q-ATS: Adaptive temperature scaling under covariate shift
-            if let Some(qats) = &self.config.qats_profile
-                && qats.enabled
-                && qats.std_distance > 1e-6
-                && !qats.class_centroids.is_empty()
-            {
-                let feat = crate::engine::features::vectorize_text(state_text);
-                let mut min_dist = f64::INFINITY;
-                for centroid in qats.class_centroids.values() {
-                    let dist = crate::engine::ood::euclidean_distance(&feat, centroid);
-                    if dist < min_dist {
-                        min_dist = dist;
-                    }
-                }
-                if min_dist.is_finite() {
-                    let z_dist = (min_dist - qats.mean_distance) / qats.std_distance;
-                    let factor = 1.0 + qats.gamma * z_dist.tanh();
-                    temp = (temp * factor).clamp(0.05, 10.0);
-                }
-            }
 
             // A probe is trained by its own loss and has its own temperature (1 unless `probe
             // refresh` fitted one on cal).

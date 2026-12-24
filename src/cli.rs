@@ -1334,14 +1334,6 @@ pub struct CalibrateArgs {
     #[arg(long)]
     pub persist_to_model: bool,
 
-    /// Enable 2026 Quantile-Adaptive Temperature Scaling (Q-ATS) under covariate shift
-    #[arg(long)]
-    pub adaptive: bool,
-
-    /// Q-ATS adaptive scaling factor gamma (default: 0.30)
-    #[arg(long, default_value_t = 0.30)]
-    pub adaptive_gamma: f64,
-
     /// Asymmetric class cost weights (e.g. "billing=5.0,security=10.0" or path to JSON file)
     #[arg(long, visible_alias = "cost-matrix")]
     pub cost_weights: Option<String>,

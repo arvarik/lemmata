@@ -33,8 +33,7 @@ pub fn handle_calibrate(args: CalibrateArgs) -> Result<()> {
     let mut tuner = CalibrationTuner::with_model_spec(&spec)
         .with_loss(loss)
         .with_bins(args.bins)
-        .with_min_bucket_samples(args.min_bucket_samples)
-        .with_qats(args.adaptive, args.adaptive_gamma);
+        .with_min_bucket_samples(args.min_bucket_samples);
 
     if let Some(cw_spec) = &args.cost_weights {
         tuner = tuner.with_cost_weights(parse_cost_weights(cw_spec)?);

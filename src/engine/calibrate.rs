@@ -6,9 +6,7 @@ use std::time::Instant;
 
 use crate::datasource::DataItem;
 use crate::engine::classifier::LayaClassifier;
-use crate::engine::features::vectorize_text;
 use crate::engine::metrics::calculate_ece;
-use crate::engine::ood::euclidean_distance;
 use crate::model::{Checkpoint, Question, QuestionType};
 
 /// Lowest temperature lemmata fits or applies to a bucket.
@@ -53,7 +51,6 @@ use comfy_table::Table;
 pub struct ValidationSample {
     pub raw_logits: Vec<f64>,
     pub target_index: usize,
-    pub target_label: String,
     pub option_weights: Vec<f64>,
 }
 
@@ -114,16 +111,6 @@ pub struct BucketCalibrationReport {
     pub iterations: usize,
 }
 
-/// 2026 Quantile-Adaptive Temperature Scaling (Q-ATS) profile for modulation under covariate shift.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QatsProfile {
-    pub enabled: bool,
-    pub gamma: f64,
-    pub mean_distance: f64,
-    pub std_distance: f64,
-    pub class_centroids: BTreeMap<String, Vec<f64>>,
-}
-
 /// Per-question calibration summary row.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QuestionCalibrationSummary {
@@ -145,8 +132,6 @@ pub struct CalibrationReport {
     pub average_calibrated_ece: f64,
     pub overall_improvement_pct: f64,
     pub tuning_duration_ms: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub qats_profile: Option<QatsProfile>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cost_weights: BTreeMap<String, f64>,
     #[serde(default)]
@@ -190,8 +175,6 @@ pub struct CalibratedAgentConfig {
     pub temperature_by_options: BTreeMap<String, f64>,
     pub loss_function: String,
     pub metadata: CalibrationMetadata,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub qats: Option<QatsProfile>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cost_weights: BTreeMap<String, f64>,
 }
@@ -202,8 +185,6 @@ pub struct CalibrationTuner {
     model_spec: crate::model::ModelSpec,
     loss: CalibrationLoss,
     bins: usize,
-    enable_qats: bool,
-    qats_gamma: f64,
     cost_weights: BTreeMap<String, f64>,
     min_bucket_samples: usize,
 }
@@ -219,8 +200,6 @@ impl CalibrationTuner {
             model_spec: spec.clone(),
             loss: CalibrationLoss::Nll,
             bins: 10,
-            enable_qats: false,
-            qats_gamma: 0.30,
             cost_weights: BTreeMap::new(),
             min_bucket_samples: DEFAULT_MIN_BUCKET_SAMPLES,
         }
@@ -239,12 +218,6 @@ impl CalibrationTuner {
 
     pub fn with_bins(mut self, bins: usize) -> Self {
         self.bins = bins.max(2);
-        self
-    }
-
-    pub fn with_qats(mut self, enable: bool, gamma: f64) -> Self {
-        self.enable_qats = enable;
-        self.qats_gamma = gamma.clamp(0.01, 1.0);
         self
     }
 
@@ -293,8 +266,6 @@ impl CalibrationTuner {
         type ChoiceBiasEntry = (Vec<String>, String, Vec<(Vec<f64>, usize)>);
         let mut bucket_samples: BTreeMap<String, Vec<ValidationSample>> = BTreeMap::new();
         let mut choice_bias_inputs: BTreeMap<String, ChoiceBiasEntry> = BTreeMap::new();
-        let mut class_features: BTreeMap<String, Vec<Vec<f64>>> = BTreeMap::new();
-        let mut item_features: Vec<Vec<f64>> = Vec::new();
         let mut total_samples_collected = 0;
 
         let labeled_items: Vec<&DataItem> = items
@@ -305,7 +276,6 @@ impl CalibrationTuner {
             crate::model::native::map_items(&labeled_items, |&item| -> Result<_> {
                 let gt_map = item.ground_truth.as_ref().unwrap();
                 let state_text = item.state_text();
-                let feat_vec = self.enable_qats.then(|| vectorize_text(&state_text));
                 let mut item_qs = Vec::new();
 
                 for (qid, q) in questions {
@@ -323,7 +293,7 @@ impl CalibrationTuner {
                     let raw_logits =
                         classifier.compute_question_logits(&state_text, qid, q, &options)?;
 
-                    let (target_idx, target_label, option_weights, choice_keys) = match q.qtype {
+                    let (target_idx, option_weights, choice_keys) = match q.qtype {
                         QuestionType::Choice => {
                             let keys: Vec<String> = if let Some(serde_json::Value::Object(map)) =
                                 &q.criteria
@@ -362,7 +332,7 @@ impl CalibrationTuner {
                                 })
                                 .collect();
                             match opt_idx {
-                                Some(idx) => (idx, target_str.to_string(), weights, Some(keys)),
+                                Some(idx) => (idx, weights, Some(keys)),
                                 None => continue,
                             }
                         }
@@ -373,12 +343,7 @@ impl CalibrationTuner {
                             };
                             let clamped =
                                 (level.round() as usize).min(raw_logits.len().saturating_sub(1));
-                            (
-                                clamped,
-                                clamped.to_string(),
-                                vec![1.0; raw_logits.len()],
-                                None,
-                            )
+                            (clamped, vec![1.0; raw_logits.len()], None)
                         }
                         QuestionType::Noul => {
                             let Some(b) = super::metrics::parse_noul_ground_truth(target_val)
@@ -392,12 +357,7 @@ impl CalibrationTuner {
                                 .or_else(|| self.cost_weights.get(&qid.to_lowercase()))
                                 .copied()
                                 .unwrap_or(1.0);
-                            (
-                                usize::from(b),
-                                if b { "true" } else { "false" }.into(),
-                                vec![w_false, w_true],
-                                None,
-                            )
+                            (usize::from(b), vec![w_false, w_true], None)
                         }
                     };
 
@@ -408,29 +368,17 @@ impl CalibrationTuner {
                         ValidationSample {
                             raw_logits,
                             target_index: target_idx,
-                            target_label,
                             option_weights,
                         },
                     ));
                 }
-                Ok((feat_vec, item_qs))
+                Ok(item_qs)
             })
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
 
-        for (feat_vec, item_qs) in per_item_scored {
-            if let Some(ref fv) = feat_vec {
-                item_features.push(fv.clone());
-            }
+        for item_qs in per_item_scored {
             for (qid, bucket_key, choice_keys, sample) in item_qs {
-                if let Some(ref fv) = feat_vec
-                    && !sample.target_label.is_empty()
-                {
-                    class_features
-                        .entry(format!("{qid}:{}", sample.target_label))
-                        .or_default()
-                        .push(fv.clone());
-                }
                 if include_label_bias && let Some(keys) = choice_keys {
                     let entry = choice_bias_inputs
                         .entry(qid.clone())
@@ -620,61 +568,6 @@ impl CalibrationTuner {
             0.0
         };
 
-        let qats_profile = if self.enable_qats && !class_features.is_empty() {
-            let mut centroids = BTreeMap::new();
-            for (cls, feats) in &class_features {
-                if feats.is_empty() {
-                    continue;
-                }
-                let dim = feats[0].len();
-                let mut mean = vec![0.0f64; dim];
-                for f in feats {
-                    for (i, &v) in f.iter().enumerate() {
-                        mean[i] += v / feats.len() as f64;
-                    }
-                }
-                let norm = mean.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-6);
-                for v in &mut mean {
-                    *v /= norm;
-                }
-                centroids.insert(cls.clone(), mean);
-            }
-
-            let distances: Vec<f64> = item_features
-                .iter()
-                .filter_map(|feat| {
-                    centroids
-                        .values()
-                        .map(|c| euclidean_distance(feat, c))
-                        .fold(f64::INFINITY, f64::min)
-                        .into()
-                })
-                .filter(|d: &f64| d.is_finite())
-                .collect();
-
-            let n_dist = distances.len() as f64;
-            let mean_d = if n_dist > 0.0 {
-                distances.iter().sum::<f64>() / n_dist
-            } else {
-                1.0
-            };
-            let var_d = if n_dist > 1.0 {
-                distances.iter().map(|d| (d - mean_d).powi(2)).sum::<f64>() / (n_dist - 1.0)
-            } else {
-                0.04
-            };
-
-            Some(QatsProfile {
-                enabled: true,
-                gamma: self.qats_gamma,
-                mean_distance: (mean_d * 1000.0).round() / 1000.0,
-                std_distance: (var_d.sqrt().max(0.01) * 1000.0).round() / 1000.0,
-                class_centroids: centroids,
-            })
-        } else {
-            None
-        };
-
         let tuning_duration_ms = start_time.elapsed().as_secs_f64() * 1000.0;
         let avg_raw_brier = if total_sample_weight > 0 {
             bucket_reports
@@ -776,7 +669,6 @@ impl CalibrationTuner {
             average_calibrated_ece: avg_cal_ece,
             overall_improvement_pct: overall_improvement,
             tuning_duration_ms,
-            qats_profile: qats_profile.clone(),
             cost_weights: self.cost_weights.clone(),
             raw_expected_cost,
             calibrated_expected_cost,
@@ -803,7 +695,6 @@ impl CalibrationTuner {
                 improvement_pct: overall_improvement,
                 calibrated_at: crate::engine::metrics::format_utc_iso8601(),
             },
-            qats: qats_profile,
             cost_weights: self.cost_weights.clone(),
         };
 
@@ -849,13 +740,6 @@ impl CalibrationTuner {
         ]);
         out.push_str(&table.to_string());
         out.push('\n');
-
-        if let Some(qats) = &report.qats_profile {
-            out.push_str(&format!(
-                "\n📡 2026 Q-ATS Profile:\n   • Adaptive scaling factor gamma: {:.2}\n   • In-distribution mean distance:  {:.3}\n   • Distance standard deviation:    {:.3}\n   • Tracked class centroids:        {}\n",
-                qats.gamma, qats.mean_distance, qats.std_distance, qats.class_centroids.len()
-            ));
-        }
 
         if !report.cost_weights.is_empty() {
             let weights_str: Vec<String> = report
@@ -1291,7 +1175,6 @@ mod tests {
         let sample = ValidationSample {
             raw_logits: vec![2.0, 0.5, -0.5],
             target_index: 0,
-            target_label: "class_a".into(),
             option_weights: vec![1.0, 1.0, 1.0],
         };
         let (ece, nll, brier) = compute_bucket_metrics(&[sample], 1.0, 5);
@@ -1306,7 +1189,6 @@ mod tests {
             .map(|i| ValidationSample {
                 raw_logits: vec![logit_60, 0.0],
                 target_index: if i < 6 { 0 } else { 1 },
-                target_label: if i < 6 { "a".into() } else { "b".into() },
                 option_weights: vec![1.0, 1.0],
             })
             .collect();
@@ -1327,7 +1209,6 @@ mod tests {
         let sample = ValidationSample {
             raw_logits: vec![1.0, 0.7],
             target_index: 1,
-            target_label: "billing".into(),
             option_weights: vec![1.0, 5.0],
         };
         let raw_cost = compute_expected_asymmetric_cost(std::slice::from_ref(&sample), 1.0, false);

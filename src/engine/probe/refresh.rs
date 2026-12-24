@@ -342,7 +342,6 @@ fn fit_temperatures(
                 Some(ValidationSample {
                     raw_logits: res.answers.get(qid)?.logits.clone()?,
                     target_index: target_index(truth, q.qtype, &probe.labels)?,
-                    target_label: String::new(),
                     option_weights: vec![1.0; probe.labels.len()],
                 })
             })
@@ -470,7 +469,6 @@ mod tests {
         let sample = |i: usize| ValidationSample {
             raw_logits: vec![6.0, 0.0],
             target_index: usize::from(i.is_multiple_of(3)),
-            target_label: String::new(),
             option_weights: vec![1.0; 2],
         };
         let samples: Vec<_> = (0..DEFAULT_MIN_BUCKET_SAMPLES).map(sample).collect();

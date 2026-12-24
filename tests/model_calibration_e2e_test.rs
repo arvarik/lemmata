@@ -30,7 +30,7 @@ fn test_calibration_path_for_heterogeneous_checkpoints() {
 }
 
 #[test]
-fn test_calibrate_and_persist_checkpoints_e2e_with_qats() {
+fn test_calibrate_and_persist_checkpoints_e2e() {
     let items = FileSource::new(Path::new("data/system1_golden_benchmark.jsonl"))
         .read_items()
         .expect("Failed to read golden benchmark items");
@@ -50,7 +50,7 @@ fn test_calibrate_and_persist_checkpoints_e2e_with_qats() {
 
     let reports =
         // The 24-row benchmark is below the default sample minimum, so opt in to fitting it.
-        calibrate_and_persist_checkpoints(&checkpoints, &items, &questions, true, 2, Some(&temp_dir))
+        calibrate_and_persist_checkpoints(&checkpoints, &items, &questions, 2, Some(&temp_dir))
             .expect("calibrate_and_persist_checkpoints failed");
 
     assert_eq!(reports.len(), 4);
@@ -99,14 +99,6 @@ fn test_calibrate_and_persist_checkpoints_e2e_with_qats() {
             .expect("Failed to roundtrip load persisted calibration");
         assert_eq!(loaded.checkpoint, ckpt.repo_id());
 
-        let qats = loaded
-            .qats
-            .as_ref()
-            .expect("Expected Q-ATS profile to be present when enable_qats=true");
-        assert!(qats.enabled);
-        assert!((qats.gamma - 0.30).abs() < 1e-9);
-        assert!(!qats.class_centroids.is_empty());
-
         // Also verify cost_weights and temperature propagation through save/load/apply
         loaded.temperature = 1.15;
         loaded.cost_weights.insert("security".to_string(), 3.0);
@@ -122,7 +114,6 @@ fn test_calibrate_and_persist_checkpoints_e2e_with_qats() {
 
         assert!((config.temperature - 1.15).abs() < 1e-9);
         assert_eq!(config.cost_weights.get("security"), Some(&3.0));
-        assert!(config.qats_profile.is_some());
         for (bucket_key, &temp_val) in &reloaded.temperature_by_options {
             assert_eq!(
                 config.temperature_by_options.get(bucket_key).copied(),
@@ -130,7 +121,7 @@ fn test_calibrate_and_persist_checkpoints_e2e_with_qats() {
             );
         }
 
-        // Verify calibrated classifier runs end-to-end with Q-ATS enabled
+        // Verify calibrated classifier runs end-to-end
         let classifier = LayaClassifier::new(config);
         let decision = classifier
             .classify(&items[0].state, &questions)
@@ -139,4 +130,56 @@ fn test_calibrate_and_persist_checkpoints_e2e_with_qats() {
     }
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+/// `calibrate --adaptive` of v0.1 added a Q-ATS profile to its file, and nothing applies it now. The
+/// file must still give its temperatures, and the user must read why the confidences changed.
+#[test]
+fn a_v0_1_file_with_a_qats_profile_loads_and_says_that_the_profile_is_ignored() {
+    let dir = std::env::temp_dir().join(format!("lemmata_old_qats_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let model = dir.join("models/deberta-v3");
+    std::fs::create_dir_all(&model).unwrap();
+    let old = r#"{
+        "checkpoint": "MoritzLaurer/deberta-v3-large-zeroshot-v2.0",
+        "temperature": 1.0,
+        "temperature_by_options": {"choice:2": 3.5},
+        "loss_function": "nll",
+        "metadata": {"dataset": "val", "samples_evaluated": 72, "raw_mean_ece": 0.09,
+            "calibrated_mean_ece": 0.05, "improvement_pct": 44.4, "calibrated_at": "2026-08-01T00:00:00Z"},
+        "qats": {"enabled": true, "gamma": 0.3, "mean_distance": 0.617, "std_distance": 0.222,
+            "class_centroids": {"department:billing": [0.09, 0.02, 0.02]}}
+    }"#;
+    std::fs::write(dir.join("old.json"), old).unwrap();
+
+    let classify = |config: &str| {
+        let args = "--backend mock classify --text refund --labels billing,technical --format json -c deberta-v3";
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_lemmata"))
+            .current_dir(&dir)
+            .args(args.split(' ').chain(config.split_whitespace()))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{stderr}");
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let answer = &json[0][1]["answers"]["classification"];
+        (answer["confidence"].as_f64().unwrap(), stderr)
+    };
+    let (without, _) = classify("");
+    let exported = classify("--config old.json");
+    std::fs::write(model.join(MODEL_CALIBRATION_FILENAME), old).unwrap();
+    let persisted = classify("");
+
+    for (file, (confidence, stderr)) in [
+        ("old.json", exported),
+        (MODEL_CALIBRATION_FILENAME, persisted),
+    ] {
+        assert!(confidence < without, "{file}: its temperature must apply");
+        let notes: Vec<&str> = stderr.lines().filter(|l| l.contains("Q-ATS")).collect();
+        assert!(
+            notes.len() == 1 && notes[0].contains(file) && notes[0].contains("lemmata calibrate"),
+            "{file}: {stderr}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crate::datasource::DataItem;
 use crate::engine::calibrate::{CalibratedAgentConfig, CalibrationReport, CalibrationTuner};
@@ -99,6 +100,10 @@ pub fn load_checkpoint_calibration_from(dir: &Path) -> Option<CalibratedAgentCon
     }
     let content = std::fs::read_to_string(&path).ok()?;
     serde_json::from_str(&content)
+        .and_then(|profile| {
+            warn_qats_ignored(&path, &profile);
+            serde_json::from_value(profile)
+        })
         .inspect_err(|e| {
             eprintln!(
                 "⚠️  {} is not a calibration profile ({e}), so the model runs without it. Fit it again with `lemmata calibrate --persist-to-model`.",
@@ -106,6 +111,21 @@ pub fn load_checkpoint_calibration_from(dir: &Path) -> Option<CalibratedAgentCon
             )
         })
         .ok()
+}
+
+/// `calibrate --adaptive` of v0.1 saved a Q-ATS profile with the temperatures. Nothing applies it
+/// now, so the confidences differ from v0.1. Says so once per file.
+pub fn warn_qats_ignored(path: &Path, config: &serde_json::Value) {
+    static WARNED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    let has_qats = ["qats", "qats_profile"]
+        .iter()
+        .any(|key| config.get(key).is_some_and(|q| !q.is_null()));
+    if has_qats && WARNED.lock().is_ok_and(|mut w| w.insert(path.into())) {
+        eprintln!(
+            "⚠️  {} holds a Q-ATS profile, which lemmata no longer applies (`calibrate --adaptive` was removed). Its temperatures and cost weights still apply. Fit it again with `lemmata calibrate`.",
+            path.display()
+        );
+    }
 }
 
 /// Apply a persisted `CalibratedAgentConfig` onto a `ClassifierConfig`.
@@ -116,25 +136,22 @@ pub fn apply_persisted_calibration(config: &mut ClassifierConfig, cal: &Calibrat
             .iter()
             .map(|(k, &v)| (k.clone(), v)),
     );
-    config.qats_profile = cal.qats.clone();
     config
         .cost_weights
         .extend(cal.cost_weights.iter().map(|(k, &v)| (k.clone(), v)));
 }
 
-/// Fit post-hoc temperature scaling + optional Q-ATS for each checkpoint and persist `lemmata_calibration.json`.
+/// Fit post-hoc temperature scaling for each checkpoint and persist `lemmata_calibration.json`.
 pub fn calibrate_and_persist_checkpoints(
     checkpoints: &[Checkpoint],
     items: &[DataItem],
     questions: &BTreeMap<String, Question>,
-    enable_qats: bool,
     min_bucket_samples: usize,
     base_dir: Option<&Path>,
 ) -> Result<BTreeMap<String, CalibrationReport>> {
     let mut reports = BTreeMap::new();
     for &ckpt in checkpoints {
         let (report, cfg) = CalibrationTuner::new(ckpt)
-            .with_qats(enable_qats, 0.30)
             .with_min_bucket_samples(min_bucket_samples)
             .fit(items, questions, "golden_benchmark")?;
         let target_dir = match base_dir {

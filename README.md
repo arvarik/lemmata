@@ -422,7 +422,7 @@ lemmata taxonomy bench --schema schema/banking_hierarchy.json --file data/bankin
 ```
 
 ### 18. Automated Temperature Calibration & ECE Tuner (`lemmata calibrate`)
-Tunes per-bucket temperature parameters (`choice:2`, `choice:3-5`, `choice:6-10`, `choice:11+`, `score:3-5`, `noul:2`) from labeled validation sets using Golden-Section optimization to minimize ECE, NLL, or Brier score, with optional Quantile-Adaptive Temperature Scaling (**Q-ATS**). Fitted temperatures stay in [0.5, 5.0]. A bucket with fewer than 30 labeled samples (`--min-bucket-samples`) keeps its prior temperature:
+Tunes per-bucket temperature parameters (`choice:2`, `choice:3-5`, `choice:6-10`, `choice:11+`, `score:3-5`, `noul:2`) from labeled validation sets using Golden-Section optimization to minimize ECE, NLL, or Brier score. Fitted temperatures stay in [0.5, 5.0]. A bucket with fewer than 30 labeled samples (`--min-bucket-samples`) keeps its prior temperature:
 
 ```bash
 # 1. Calibrate temperatures using Negative Log-Likelihood loss and export to config
@@ -432,15 +432,7 @@ lemmata calibrate \
   --loss nll \
   --export-config config/laya_calibrated.json
 
-# 2. Calibrate with Quantile-Adaptive Temperature Scaling (Q-ATS)
-lemmata calibrate \
-  --val-data data/customer_support.jsonl \
-  --schema schema/questions.json \
-  --adaptive \
-  --adaptive-gamma 0.30 \
-  --export-config config/laya_qats.json
-
-# 3. Also correct the model's preference for some labels (needs labelled data you will not test on)
+# 2. Also correct the model's preference for some labels (needs labelled data you will not test on)
 lemmata calibrate \
   -c eurobert \
   --val-data data/train_sample.jsonl \

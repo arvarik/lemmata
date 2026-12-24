@@ -207,14 +207,7 @@ fn apply_calibrated_config(
     config
         .temperature_by_options
         .extend(numbers("temperature_by_options")?);
-    if let Some(qats) = val
-        .get("qats")
-        .or_else(|| val.get("qats_profile"))
-        .filter(|q| !q.is_null())
-    {
-        let profile = serde_json::from_value(qats.clone()).with_context(|| malformed("qats"))?;
-        config.qats_profile = Some(profile);
-    }
+    lemmata::engine::model_calibration::warn_qats_ignored(cfg_path, &val);
     for (label, weight) in numbers("cost_weights")? {
         config.cost_weights.insert(label.to_lowercase(), weight);
     }
