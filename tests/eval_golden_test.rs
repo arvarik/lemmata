@@ -1,7 +1,7 @@
 //! Golden numbers for every loop that scores decisions against labels.
 //!
-//! Each of these loops has its own scoring code. They will move to one shared `EvalEngine`, and
-//! this file makes sure that a number changes only on purpose. Every loop in `LOOPS` runs on the
+//! Most of these loops score with the shared `EvalEngine`, and the table names the others. This
+//! file makes sure that a number changes only on purpose. Every loop in `LOOPS` runs on the
 //! cases of `tests/fixtures/eval_golden/cases.json`, and its report must equal the committed one.
 //!
 //! - `golden_mock.json` comes from the keyword mock, which needs no weights. Platforms differ in
