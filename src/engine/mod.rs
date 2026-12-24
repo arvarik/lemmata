@@ -12,6 +12,7 @@ pub mod experiment;
 pub mod explain;
 pub mod features;
 pub mod guardrail;
+pub mod guide;
 pub mod hierarchical;
 pub mod learn;
 pub mod learn_visuals;
@@ -61,16 +62,18 @@ pub use evaluator::{BaselineComparison, Evaluator};
 pub use experiment::{ArenaDisagreement, ExperimentRunner, ModelArenaEntry, ModelArenaReport};
 pub use explain::AttributionEngine;
 pub use guardrail::{AuditRecord, GuardAction, GuardrailEngine, GuardrailPolicy, PolicyRule};
+pub use guide::{
+    SAMPLE_FILES, WorkflowRecipe, build_workflow_recipes, print_workflow_guide, write_sample_files,
+};
 pub use hierarchical::{
     HierarchicalBenchResult, HierarchicalDecisionResult, HierarchicalRouter, HierarchicalStep,
 };
 pub use learn::{
     CurriculumPhase, GlossaryEntry, LiveLabOutput, PhaseLesson, QuizQuestion, ReadingResource,
-    SAMPLE_FILES, WorkflowRecipe, build_all_quiz_questions, build_glossary, build_phase_lesson,
-    build_reading_list, build_workflow_recipes, print_all_phases, print_curriculum_overview,
-    print_glossary, print_phase_lesson, print_reading_list, print_workflow_guide,
-    run_interactive_session, run_interactive_session_with_reader, run_quiz_non_interactive,
-    write_sample_files,
+    build_all_quiz_questions, build_glossary, build_phase_lesson, build_reading_list,
+    print_all_phases, print_curriculum_overview, print_glossary, print_phase_lesson,
+    print_reading_list, run_interactive_session, run_interactive_session_with_reader,
+    run_quiz_non_interactive,
 };
 pub use learn_visuals::{
     c_blue, c_bold, c_cyan, c_dim, c_green, c_magenta, c_red, c_strike_red, c_yellow,

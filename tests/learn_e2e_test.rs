@@ -3,9 +3,8 @@ use std::str::FromStr;
 
 use lemmata::engine::learn::{
     CurriculumPhase, build_all_quiz_questions, build_glossary, build_phase_lesson,
-    build_reading_list, build_workflow_recipes, print_curriculum_overview, print_glossary,
-    print_phase_lesson, print_reading_list, print_workflow_guide,
-    run_interactive_session_with_reader, run_quiz_non_interactive,
+    build_reading_list, print_curriculum_overview, print_glossary, print_phase_lesson,
+    print_reading_list, run_interactive_session_with_reader, run_quiz_non_interactive,
 };
 
 #[test]
@@ -202,7 +201,7 @@ fn test_build_all_five_phase_lessons_and_live_labs() {
 }
 
 #[test]
-fn test_glossary_and_workflow_recipes_and_quizzes() {
+fn test_glossary_and_quizzes() {
     let glossary = build_glossary();
     assert!(glossary.len() >= 15);
     assert!(
@@ -214,20 +213,6 @@ fn test_glossary_and_workflow_recipes_and_quizzes() {
         glossary
             .iter()
             .any(|g| g.term.contains("Q-ATS") && g.cli_flag_or_cmd.contains("calibrate"))
-    );
-
-    let recipes = build_workflow_recipes();
-    assert_eq!(recipes.len(), 5);
-    let slugs: Vec<&str> = recipes.iter().map(|r| r.slug.as_str()).collect();
-    assert_eq!(
-        slugs,
-        vec![
-            "quickstart",
-            "arena",
-            "calibration",
-            "scaling",
-            "production"
-        ]
     );
 
     let quizzes = build_all_quiz_questions();
@@ -246,7 +231,6 @@ fn test_glossary_and_workflow_recipes_and_quizzes() {
     print_glossary(Some("conformal"));
     print_reading_list(None);
     print_reading_list(Some(1));
-    print_workflow_guide(Some("calibration"));
     run_quiz_non_interactive(Some(2));
 }
 
