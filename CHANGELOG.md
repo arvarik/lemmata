@@ -10,7 +10,8 @@ The first part of 0.2: one evaluation engine for the commands that score answers
 - **`eval --min-macro-f1` and `--max-nll`**, two more CI gates. A gate on a metric that does not apply fails.
 - **`eval --predictions-out`** writes every answer with its label and probabilities as JSON lines.
 - **`ensemble --fit-weights`** fits on yes/no, score, and multi-label questions too, not only on single-label choice. The lowest probability that counts is now 5e-5, so one confident mistake no longer decides the weights. That gives other weights on a schema with only choice questions too.
-- **Downloads without Python and without the `hf` CLI.** `lemmata download` fetches models over HTTPS with a built-in client. It continues an interrupted download and checks the SHA-256 of the weights. A model that lemmata cannot run, or one with sharded weights, is refused before its weights are fetched. An update with new weights says to calibrate again. `--dry-run` lists the files and their sizes.
+- **Downloads without Python and without the `hf` CLI.** `lemmata models download` fetches models over HTTPS with a built-in client. It continues an interrupted download and checks the SHA-256 of the weights. A model that lemmata cannot run, or one with sharded weights, is refused before its weights are fetched. An update with new weights says to calibrate again. `--dry-run` lists the files and their sizes, `--subfolder` takes a model from a folder of its repo, and `--raw` fetches a model that lemmata cannot run, for another program.
+- **`lemmata models search`, `import`, and `push`** search the Hub, copy a model from a folder or from the Hugging Face cache, and publish a fine-tuned model. `push` sends nothing without `--yes`.
 - **`--models-dir` and `LEMMATA_MODELS_DIR`** name the directory of the downloaded checkpoints.
 
 ### Changed: commands with a new name

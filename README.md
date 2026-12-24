@@ -216,6 +216,7 @@ lemmata models download english --dry-run
 lemmata models download multilingual
 # Any ModernBERT, DeBERTa-v2/v3, EuroBERT, NeoBERT, or Laya-compatible encoder on the Hub
 lemmata models download hf:answerdotai/ModernBERT-base
+# --subfolder takes a model from a folder of its repo. --raw fetches one that lemmata cannot run
 
 # The family, head, size, and length limit of a local model, and the commands it works with
 lemmata models inspect multilingual
