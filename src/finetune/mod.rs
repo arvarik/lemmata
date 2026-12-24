@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::FromStr;
@@ -18,12 +18,11 @@ use crate::datasource::trajectory::{
     raw_input_transform,
 };
 use crate::datasource::{DataItem, DataSource, FileSource};
-use crate::engine::compute_schema_hash;
-use crate::engine::dataset::leakage_texts;
 use crate::engine::metrics::{
     is_ground_truth_for, parse_noul_ground_truth, parse_score_ground_truth,
     resolve_ground_truth_for_question,
 };
+use crate::engine::{TrainedInputsFilter, compute_schema_hash};
 use crate::model::adapter::{allow_base_mismatch, refuse_stale_artifact};
 use crate::model::{
     Checkpoint, ChunkStrategy, HfRepo, MergeReport, ModelSpec, Question, QuestionType,
@@ -33,10 +32,6 @@ use crate::model::{
 
 /// Embedded PEP 723 self-bootstrapping training script (`uv run train.py`).
 pub const TRAIN_PY_TEMPLATE: &str = include_str!("templates/train.py");
-
-/// Binary magic header for `trained_inputs.sha256.bin` (shared with `engine::dataset`).
-pub const FILTER_MAGIC: &[u8; 8] = crate::engine::dataset::TRAINED_FILTER_MAGIC;
-const LEGACY_FILTER_MAGIC: &[u8; 8] = b"LMFTFLT1";
 
 /// Fine-tuning adaptation strategy on the external GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,208 +128,6 @@ pub fn canonical_json_string<T: Serialize>(value: &T) -> Result<String> {
     let raw = serde_json::to_value(value)?;
     let sorted = canonical_sorted_json_value(&raw);
     Ok(serde_json::to_string(&sorted)?)
-}
-
-/// Extract model-visible state text from a `serde_json::Value`, unwrapping single-key
-/// `{"text": "..."}` wrappers and preserving JSON object insertion order (`preserve_order`)
-/// identically to `DataItem::state_text()` and `train.py::extract_state_text`.
-pub fn canonical_value_state_text(state: &serde_json::Value) -> String {
-    crate::datasource::traits::state_to_text(state).into_owned()
-}
-
-/// Extract canonical state text from a `DataItem`.
-pub fn canonical_item_state_text(item: &DataItem) -> String {
-    canonical_value_state_text(&item.state)
-}
-
-/// Normalize state text (BOM/NUL stripped, Unicode lowercased, whitespace-collapsed)
-/// identically across `dataset`, `finetune`, `train.py`, and `paired_eval`.
-pub fn normalize_state_text(text: &str) -> String {
-    crate::engine::dataset::normalize_state_for_leakage(text)
-}
-
-/// Compute the little-endian `u64` prefix of `SHA-256(text.as_bytes())`.
-pub fn sha256_u64_le(text: &str) -> u64 {
-    let digest = Sha256::digest(text.as_bytes());
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&digest[..8]);
-    u64::from_le_bytes(bytes)
-}
-
-/// Sorted binary filter (`trained_inputs.sha256.bin`) storing exact and normalized `u64`
-/// SHA-256 prefixes of all `train ∪ val ∪ cal` state texts for sub-millisecond leakage checks.
-#[derive(Debug, Clone, Default)]
-pub struct TrainedInputsFilter {
-    pub exact_hashes: Vec<u64>,
-    pub norm_hashes: Vec<u64>,
-}
-
-/// Result of checking evaluation items against `TrainedInputsFilter`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct FilterLeakageCheck {
-    pub tested_items: usize,
-    pub exact_leaked_ids: Vec<String>,
-    pub normalized_leaked_ids: Vec<String>,
-}
-
-impl FilterLeakageCheck {
-    pub fn has_leakage(&self) -> bool {
-        !self.exact_leaked_ids.is_empty() || !self.normalized_leaked_ids.is_empty()
-    }
-}
-
-impl TrainedInputsFilter {
-    /// Build a deduplicated, sorted filter over `items`.
-    pub fn from_items(items: &[DataItem]) -> Self {
-        let mut exact = BTreeSet::new();
-        let mut norm = BTreeSet::new();
-        for st in items.iter().flat_map(leakage_texts) {
-            let nm = normalize_state_text(&st);
-            exact.insert(sha256_u64_le(&st));
-            if !nm.is_empty() {
-                norm.insert(sha256_u64_le(&nm));
-            }
-        }
-        Self {
-            exact_hashes: exact.into_iter().collect(),
-            norm_hashes: norm.into_iter().collect(),
-        }
-    }
-
-    /// Merge another filter into `self`, keeping both arrays sorted and deduplicated.
-    pub fn extend_from(&mut self, other: &Self) {
-        let exact: BTreeSet<u64> = self
-            .exact_hashes
-            .iter()
-            .chain(&other.exact_hashes)
-            .copied()
-            .collect();
-        let norm: BTreeSet<u64> = self
-            .norm_hashes
-            .iter()
-            .chain(&other.norm_hashes)
-            .copied()
-            .collect();
-        self.exact_hashes = exact.into_iter().collect();
-        self.norm_hashes = norm.into_iter().collect();
-    }
-
-    /// Serialize to `trained_inputs.sha256.bin` (`LMFTFLT1` header + sorted `u64` arrays).
-    pub fn write(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("bin.tmp");
-        {
-            let mut f = std::io::BufWriter::new(File::create(&tmp)?);
-            f.write_all(FILTER_MAGIC)?;
-            f.write_all(&(self.exact_hashes.len() as u64).to_le_bytes())?;
-            f.write_all(&(self.norm_hashes.len() as u64).to_le_bytes())?;
-            for &v in &self.exact_hashes {
-                f.write_all(&v.to_le_bytes())?;
-            }
-            for &v in &self.norm_hashes {
-                f.write_all(&v.to_le_bytes())?;
-            }
-            f.flush()?;
-        }
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    }
-
-    /// Load `trained_inputs.sha256.bin` from disk.
-    pub fn read(path: &Path) -> Result<Self> {
-        let mut buf = Vec::new();
-        File::open(path)
-            .with_context(|| format!("Failed to open leakage filter {}", path.display()))?
-            .read_to_end(&mut buf)?;
-
-        if buf.len() >= 24 && (&buf[..8] == FILTER_MAGIC || &buf[..8] == LEGACY_FILTER_MAGIC) {
-            let n_exact = u64::from_le_bytes(buf[8..16].try_into().unwrap()) as usize;
-            let n_norm = u64::from_le_bytes(buf[16..24].try_into().unwrap()) as usize;
-            let expected_bytes = 24usize
-                .checked_add(
-                    n_exact
-                        .checked_add(n_norm)
-                        .and_then(|n| n.checked_mul(8))
-                        .ok_or_else(|| anyhow!("Overflow in filter header counts"))?,
-                )
-                .ok_or_else(|| anyhow!("Overflow in filter byte size"))?;
-            if buf.len() != expected_bytes {
-                bail!(
-                    "Corrupted {}: expected {} bytes from header, got {}",
-                    path.display(),
-                    expected_bytes,
-                    buf.len()
-                );
-            }
-            let mut exact_hashes = Vec::with_capacity(n_exact);
-            let mut cursor = 24;
-            for _ in 0..n_exact {
-                exact_hashes.push(u64::from_le_bytes(
-                    buf[cursor..cursor + 8].try_into().unwrap(),
-                ));
-                cursor += 8;
-            }
-            let mut norm_hashes = Vec::with_capacity(n_norm);
-            for _ in 0..n_norm {
-                norm_hashes.push(u64::from_le_bytes(
-                    buf[cursor..cursor + 8].try_into().unwrap(),
-                ));
-                cursor += 8;
-            }
-            exact_hashes.sort_unstable();
-            norm_hashes.sort_unstable();
-            Ok(Self {
-                exact_hashes,
-                norm_hashes,
-            })
-        } else if buf.len().is_multiple_of(8) {
-            let count = buf.len() / 8;
-            let mut hashes = Vec::with_capacity(count);
-            for i in 0..count {
-                hashes.push(u64::from_le_bytes(
-                    buf[i * 8..(i + 1) * 8].try_into().unwrap(),
-                ));
-            }
-            hashes.sort_unstable();
-            Ok(Self {
-                exact_hashes: hashes.clone(),
-                norm_hashes: hashes,
-            })
-        } else {
-            bail!(
-                "Invalid binary leakage filter {} (size {} bytes)",
-                path.display(),
-                buf.len()
-            )
-        }
-    }
-
-    /// Binary-search every item in `items` against `exact_hashes` and `norm_hashes` in `<1 ms`.
-    pub fn check_items(&self, items: &[DataItem]) -> FilterLeakageCheck {
-        let mut exact_leaked_ids = Vec::new();
-        let mut normalized_leaked_ids = Vec::new();
-        for item in items {
-            let texts = leakage_texts(item);
-            let known = |set: &[u64], text: &str| set.binary_search(&sha256_u64_le(text)).is_ok();
-            if texts.iter().any(|t| known(&self.exact_hashes, t)) {
-                exact_leaked_ids.push(item.id.clone());
-                continue;
-            }
-            if texts
-                .iter()
-                .any(|t| known(&self.norm_hashes, &normalize_state_text(t)))
-            {
-                normalized_leaked_ids.push(item.id.clone());
-            }
-        }
-        FilterLeakageCheck {
-            tested_items: items.len(),
-            exact_leaked_ids,
-            normalized_leaked_ids,
-        }
-    }
 }
 
 /// Recommended PEFT architecture defaults for a `Checkpoint`.
@@ -549,8 +342,7 @@ fn compute_state_merkle(items: &[DataItem]) -> String {
     let mut digests: Vec<String> = items
         .iter()
         .map(|it| {
-            let st = canonical_item_state_text(it);
-            Sha256::digest(st.as_bytes())
+            Sha256::digest(it.state_text().as_bytes())
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>()
@@ -1311,12 +1103,12 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         held_out.extend_from(&filter_of([None, Some(&val_items), cal_items.as_deref()]));
         teacher.extend(teacher_rows(&train_items));
     }
-    let repeats = held_out.check_items(&teacher);
-    if repeats.has_leakage() {
+    let repeats = held_out.check_overlap(&teacher);
+    if repeats.has_overlap() {
         let mut ids: Vec<&String> = repeats
-            .exact_leaked_ids
+            .exact_overlap_ids
             .iter()
-            .chain(&repeats.normalized_leaked_ids)
+            .chain(&repeats.normalized_overlap_ids)
             .collect();
         ids.sort();
         ids.dedup();
@@ -1334,16 +1126,16 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
 
     let expected_test_file_sha256 = if let Some(ref ts) = test_src {
         let check = |test_items: &[DataItem]| -> Result<()> {
-            let leak = filter.check_items(test_items);
-            if leak.has_leakage() {
+            let leak = filter.check_overlap(test_items);
+            if leak.has_overlap() {
                 bail!(
                     "Preflight leakage check FAILED before bundle creation: {} exact and {} normalized state collisions found between train/val/cal and test split {} (e.g. {:?}). Re-run `lemmata dataset split`.",
-                    leak.exact_leaked_ids.len(),
-                    leak.normalized_leaked_ids.len(),
+                    leak.exact_overlap_ids.len(),
+                    leak.normalized_overlap_ids.len(),
                     ts.display(),
-                    leak.exact_leaked_ids
+                    leak.exact_overlap_ids
                         .iter()
-                        .chain(&leak.normalized_leaked_ids)
+                        .chain(&leak.normalized_overlap_ids)
                         .take(5)
                         .collect::<Vec<_>>()
                 );
@@ -1893,20 +1685,20 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
         split_hashes_verified = Some(!split_collision);
 
         if filter_path.exists() {
-            let filter = TrainedInputsFilter::read(&filter_path)?;
-            let check = filter.check_items(&test_items);
+            let filter = TrainedInputsFilter::load_from_file(&filter_path)?;
+            let check = filter.check_overlap(&test_items);
             row_leakage_checked = true;
-            if check.has_leakage() {
-                for id in &check.exact_leaked_ids {
+            if check.has_overlap() {
+                for id in &check.exact_overlap_ids {
                     leaked_item_ids.push(format!("{id} (exact)"));
                 }
-                for id in &check.normalized_leaked_ids {
+                for id in &check.normalized_overlap_ids {
                     leaked_item_ids.push(format!("{id} (normalized)"));
                 }
                 errors.push(format!(
                     "ROW-LEVEL DATA LEAKAGE DETECTED: {} exact and {} normalized test items in {} were present in train/val/cal during fine-tuning!",
-                    check.exact_leaked_ids.len(),
-                    check.normalized_leaked_ids.len(),
+                    check.exact_overlap_ids.len(),
+                    check.normalized_overlap_ids.len(),
                     test_path.display()
                 ));
             }
@@ -1918,7 +1710,7 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
         }
     } else if filter_path.exists() {
         // Still validate binary integrity of `trained_inputs.sha256.bin` even when no test file is given.
-        let _ = TrainedInputsFilter::read(&filter_path)?;
+        let _ = TrainedInputsFilter::load_from_file(&filter_path)?;
     }
 
     let valid = errors.is_empty();
@@ -2002,20 +1794,20 @@ pub fn guard_eval_against_training_leakage(
     // Even if `test_file` was `None` (e.g. directory or in-memory items), check `test_items` against `trained_inputs.sha256.bin`.
     let filter_path = active_dir.join("trained_inputs.sha256.bin");
     if !report.row_leakage_checked && filter_path.exists() && !test_items.is_empty() {
-        let filter = TrainedInputsFilter::read(&filter_path)?;
-        let check = filter.check_items(test_items);
+        let filter = TrainedInputsFilter::load_from_file(&filter_path)?;
+        let check = filter.check_overlap(test_items);
         report.row_leakage_checked = true;
-        if check.has_leakage() {
-            for id in &check.exact_leaked_ids {
+        if check.has_overlap() {
+            for id in &check.exact_overlap_ids {
                 report.leaked_item_ids.push(format!("{id} (exact)"));
             }
-            for id in &check.normalized_leaked_ids {
+            for id in &check.normalized_overlap_ids {
                 report.leaked_item_ids.push(format!("{id} (normalized)"));
             }
             report.errors.push(format!(
                 "ROW-LEVEL DATA LEAKAGE DETECTED: {} exact and {} normalized evaluation items were seen during fine-tuning!",
-                check.exact_leaked_ids.len(),
-                check.normalized_leaked_ids.len()
+                check.exact_overlap_ids.len(),
+                check.normalized_overlap_ids.len()
             ));
             report.valid = false;
         }

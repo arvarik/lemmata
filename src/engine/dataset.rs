@@ -358,6 +358,18 @@ impl TrainedInputsFilter {
         }
     }
 
+    /// Add the hashes of `other`, keeping both lists sorted and unique.
+    pub fn extend_from(&mut self, other: &Self) {
+        for (hashes, more) in [
+            (&mut self.exact_prefixes, &other.exact_prefixes),
+            (&mut self.normalized_prefixes, &other.normalized_prefixes),
+        ] {
+            hashes.extend(more);
+            hashes.sort_unstable();
+            hashes.dedup();
+        }
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let total_bytes = 24 + 8 * (self.exact_prefixes.len() + self.normalized_prefixes.len());
         let mut out = Vec::with_capacity(total_bytes);
@@ -447,7 +459,7 @@ impl TrainedInputsFilter {
     pub fn load_from_file(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path)
             .with_context(|| format!("Failed to read filter {}", path.display()))?;
-        Self::from_bytes(&bytes)
+        Self::from_bytes(&bytes).with_context(|| format!("Invalid filter {}", path.display()))
     }
 
     pub fn check_overlap(&self, test_items: &[DataItem]) -> LeakageOverlapReport {

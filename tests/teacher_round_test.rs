@@ -632,9 +632,10 @@ fn tier_2_distills_the_teacher_rows_and_never_trains_on_test() {
     assert_eq!(manifest["distillation"]["gold_rows"], 2, "{manifest}");
 
     // The teacher rows' states are in the trained-inputs filter, and no test row is.
-    let filter =
-        lemmata::finetune::TrainedInputsFilter::read(&artifacts.join("trained_inputs.sha256.bin"))
-            .unwrap();
+    let filter = lemmata::engine::TrainedInputsFilter::load_from_file(
+        &artifacts.join("trained_inputs.sha256.bin"),
+    )
+    .unwrap();
     let item = |r: &Value| {
         lemmata::datasource::DataItem::new(r["id"].as_str().unwrap(), r["state"].clone(), "x")
     };
@@ -643,12 +644,12 @@ fn tier_2_distills_the_teacher_rows_and_never_trains_on_test() {
         .map(item)
         .collect();
     assert_eq!(teacher.len(), 10);
-    assert_eq!(filter.check_items(&teacher).exact_leaked_ids.len(), 10);
+    assert_eq!(filter.check_overlap(&teacher).exact_overlap_ids.len(), 10);
     let test: Vec<_> = read_jsonl(&dir.join("splits/test.jsonl"))
         .iter()
         .map(item)
         .collect();
-    assert!(!filter.check_items(&test).has_leakage());
+    assert!(!filter.check_overlap(&test).has_overlap());
     let rounds: Vec<Value> = read_jsonl(&dir.join("runs/ledger.jsonl"))
         .into_iter()
         .filter(|r| r["kind"] == "teacher_round")

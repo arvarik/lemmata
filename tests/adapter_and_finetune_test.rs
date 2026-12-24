@@ -7,9 +7,9 @@ use candle_core::{DType, Device, Tensor};
 use serde_json::json;
 
 use lemmata::datasource::{DataItem, DataSource};
-use lemmata::engine::{ClassifierConfig, LayaClassifier, fingerprint};
+use lemmata::engine::{ClassifierConfig, LayaClassifier, TrainedInputsFilter, fingerprint};
 use lemmata::finetune::{
-    CudaBackend, FinetuneMethod, PrepareOptions, TrainedInputsFilter, VerifyArtifactOptions,
+    CudaBackend, FinetuneMethod, PrepareOptions, VerifyArtifactOptions,
     guard_eval_against_training_leakage, merge_finetuned_adapter, peft_defaults_for,
     prepare_bundle, pull_artifacts, push_bundle, verify_artifact,
 };
@@ -1042,9 +1042,10 @@ fn finetune_prepare_train_py_validation_and_five_layer_verify_leakage_guards() {
 
     // Verify byte-for-byte parity between Python-emitted `trained_inputs.sha256.bin` and Rust `TrainedInputsFilter`!
     let py_filter =
-        TrainedInputsFilter::read(&artifacts_dir.join("trained_inputs.sha256.bin")).unwrap();
-    assert_eq!(py_filter.exact_hashes.len(), 4);
-    assert_eq!(py_filter.norm_hashes.len(), 4);
+        TrainedInputsFilter::load_from_file(&artifacts_dir.join("trained_inputs.sha256.bin"))
+            .unwrap();
+    assert_eq!(py_filter.exact_prefixes.len(), 4);
+    assert_eq!(py_filter.normalized_prefixes.len(), 4);
 
     // 4. Simulate completed adapter + calibration + manifest in `artifacts_dir`
     let dev = Device::Cpu;
@@ -1370,10 +1371,8 @@ fn regression_preserve_order_state_parity_merge_force_and_nli_max_len() {
         leaked_items[0].state_text(),
         "{\"z_key\":\"refund\",\"a_key\":\"invoice\"}"
     );
-    let ds_filter = lemmata::engine::TrainedInputsFilter::load_from_file(
-        &art_dir.join("dry_run_inputs.sha256.bin"),
-    )
-    .unwrap();
+    let ds_filter =
+        TrainedInputsFilter::load_from_file(&art_dir.join("dry_run_inputs.sha256.bin")).unwrap();
     let ov = ds_filter.check_overlap(&leaked_items);
     assert_eq!(
         ov.exact_overlap_ids,
