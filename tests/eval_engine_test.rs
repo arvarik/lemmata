@@ -1093,3 +1093,32 @@ fn test_and_report_save_the_answers_and_fail_on_a_gate() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bench_times_one_request_or_a_batch() {
+    let run = |args: &[&str]| {
+        let args = [&["--json", "--iterations", "2", "--warmup", "1"], args].concat();
+        let (ok, json, errors) = lemmata("bench", &args);
+        assert!(ok, "{errors}");
+        json
+    };
+    let (one, batch) = (run(&[]), run(&["--mode", "batched"]));
+    let items = one["total_items"].as_u64().unwrap();
+    for (json, mode) in [(&one, "sequential"), (&batch, "batched")] {
+        assert_eq!(json["mode"], mode);
+        assert_eq!(json["total_items"], items);
+        for rate in ["items_per_sec", "decisions_per_sec", "tokens_per_sec"] {
+            assert!(json[rate].as_f64().unwrap() > 0.0, "{mode}: {rate}");
+        }
+        // The mock runs on no GPU.
+        assert!(json["peak_vram_mib"].is_null() && json["gpu_batch"].is_null());
+        #[cfg(unix)]
+        assert!(json["peak_rss_mib"].as_f64().unwrap() > 1.0);
+    }
+    // An item of a batch has no latency of its own.
+    assert!(one["latency_p50_ms"].is_f64() && batch["latency_p50_ms"].is_null());
+
+    let cold = run(&["--include-cold-load"]);
+    assert_eq!(cold["total_items"], items + 1);
+    assert_eq!(cold["cold_load_included"], true);
+}

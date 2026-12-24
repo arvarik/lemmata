@@ -1,6 +1,8 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+use crate::benchmark::BenchMode;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "lemmata",
@@ -125,7 +127,10 @@ pub enum Commands {
     )]
     Test(TestArgs),
 
-    /// Benchmark classification throughput and latency percentiles
+    /// Time a model: the latency of one request, or the throughput of a batch, with its memory
+    #[command(
+        after_help = "Examples:\n  lemmata bench --file data/customer_support.jsonl --schema schema/questions.json\n  lemmata --gpu-batch 16 bench --mode batched --file data/customer_support.jsonl --schema schema/questions.json --json"
+    )]
     Bench(BenchArgs),
 
     /// Display System 1 model architecture specifications and local environment status
@@ -637,6 +642,11 @@ pub struct BenchArgs {
     #[arg(short, long)]
     pub schema: Option<PathBuf>,
 
+    /// What to time: one item at a time, for the latency of a request, or all items at once, for
+    /// the throughput. On a GPU, --gpu-batch sets how many items one forward pass scores
+    #[arg(long, value_enum, default_value = "sequential")]
+    pub mode: BenchMode,
+
     /// Number of benchmark passes over the dataset
     #[arg(short, long, default_value_t = 10)]
     pub iterations: usize,
@@ -654,6 +664,25 @@ pub struct BenchArgs {
         default_value = "english"
     )]
     pub checkpoint: String,
+
+    /// Score with an ensemble file from `lemmata ensemble --export-ensemble`, in place of -c and
+    /// --adapter. Its members are served as they were trained
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["checkpoint", "adapter", "probe", "config"])]
+    pub ensemble: Option<PathBuf>,
+
+    /// Probe or probe bundle from `lemmata probe fit` or `probe refresh`. Each probe replaces
+    /// zero-shot scoring for its question
+    #[arg(long)]
+    pub probe: Option<PathBuf>,
+
+    /// Path to custom JSON model/agent config (e.g. calibrated config with temperature & cost_weights)
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
+    /// Count the first answer, which loads the weights, in the latencies and the throughput. The
+    /// output shows its time in any case
+    #[arg(long)]
+    pub include_cold_load: bool,
 
     /// Output benchmark metrics as JSON
     #[arg(long)]
