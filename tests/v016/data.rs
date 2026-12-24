@@ -5,7 +5,7 @@ use lemmata::datasource::{DataItem, DataSource, DirectorySource, FileSource};
 use lemmata::engine::{
     CheckSeverity, DatasetVerifier, DatasetVerifyConfig, TrainedInputsFilter, read_dataset_items,
 };
-use lemmata::model::Question;
+use lemmata::model::{Question, clean_email_body};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -468,6 +468,37 @@ fn unusable_rows_are_counted_and_named_by_line() {
         assert_eq!(report["imported_items"], 3, "{report}");
         assert_eq!(report["total_rows_read"], 4, "{report}");
     }
+}
+
+/// Each of these mails lost real text to the cleaner.
+#[test]
+fn clean_email_keeps_what_the_customer_wrote() {
+    let mails = [
+        // One legal-sounding word is not a legal notice.
+        "Hello,\n\nYour app shows our confidential price list to everyone.\n\nPlease fix this today.",
+        "We received this invoice in error, please cancel it.",
+        "The package intended for the recipient in Lyon never arrived.",
+        // A backslash and an `n` are not a line break.
+        r"The build fails in C:\new\nightly with \n in the log.",
+        // A lone `From:` line starts no quoted mail.
+        "Please change my train.\nFrom: Berlin\nTo: Munich\nDate: 3 May\nThe old ticket is cancelled.",
+        // Thanks at the start of a short mail is not a signature.
+        "Hi team\nThanks for the quick fix yesterday\nBut the export still fails\nPlease look at it today",
+        "Hello again,\nThanks\nThe export button is broken again",
+    ];
+    let lost: Vec<_> = mails
+        .iter()
+        .map(|mail| (mail, clean_email_body(mail, 4000)))
+        .filter(|(mail, cleaned)| cleaned != *mail)
+        .collect();
+    assert!(lost.is_empty(), "{lost:#?}");
+
+    let mail = "The export fails.\n\nThanks, Anna\nHead of Sales, Acme\n+1 555 0100 | www.acme.example\n\n\
+        This email and any attachments are confidential and may be privileged. If you are not the \
+        intended recipient, please notify the sender.\n\n\
+        ________________________________\nFrom: Support <help@acme.example>\nSent: Monday, March 4, 2024\n\
+        To: Anna\nSubject: RE: Export\n\nOld answer";
+    assert_eq!(clean_email_body(mail, 4000), "The export fails.");
 }
 
 /// `dataset verify` calls a noul label malformed exactly when the metrics cannot read it.
