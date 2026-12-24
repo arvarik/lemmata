@@ -6,13 +6,13 @@ use anyhow::{Context, Result, bail};
 use comfy_table::{Cell, Color, Table};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::attest::{from_hex, to_hex};
 use super::classifier::{ClassifierConfig, LayaClassifier};
 use super::dataset::TrainedInputsFilter;
-use super::eval::{Interval, Predictions, wilson};
+use super::eval::{Interval, Predictions, cluster_key, wilson};
 use super::metrics::label_warning;
 use super::probe::probe_labels;
 use crate::datasource::DataItem;
@@ -112,17 +112,42 @@ pub(crate) fn mass_before(ranked: &[(usize, f64)], label: usize) -> f64 {
     before.fold(0.0, |mass, o| mass + o.1)
 }
 
-/// The score that at least `1 - alpha` of new items stay within, from the scores of labelled items.
-/// Every score is within 1.0, the answer for too few items, and none is within -1.0, for alpha 1.
-pub(crate) fn conformal_quantile(mut scores: Vec<f64>, alpha: f64) -> f64 {
-    scores.sort_by(f64::total_cmp);
-    let n = scores.len();
-    let rank = ((n + 1) as f64 * (1.0 - alpha) - 1e-10).ceil().max(0.0) as usize;
-    match rank {
-        0 => -1.0,
-        rank if rank > n => 1.0,
-        rank => scores[rank - 1],
+/// The smallest number that the score of a new item is above with a probability of at most `rate`,
+/// from the group and the score of each known item. It is infinite when there are too few groups.
+///
+/// The items of one group, such as three wordings of one case, have similar scores, and a new item
+/// belongs to a new group. So a group counts once, however many items share its weight, and so does
+/// the new one, which may be above all others (hierarchical conformal prediction, Lee, Barber, and
+/// Willett 2023). With one item per group, this is split conformal prediction.
+pub(crate) fn group_quantile<G: Ord>(scores: impl IntoIterator<Item = (G, f64)>, rate: f64) -> f64 {
+    let mut items: Vec<(G, f64)> = scores.into_iter().collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    let (mut groups, mut weighted) = (0, Vec::with_capacity(items.len()));
+    for group in items.chunk_by(|a, b| a.0 == b.0) {
+        groups += 1;
+        weighted.extend(group.iter().map(|item| (item.1, 1.0 / group.len() as f64)));
     }
+    weighted.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // The margin absorbs the rounding of products such as 20 * 0.05, and of the weights.
+    let most = (groups + 1) as f64 * rate + 1e-9;
+    let (mut quantile, mut above) = (f64::INFINITY, 1.0);
+    for (score, weight) in weighted.into_iter().chain([(f64::NEG_INFINITY, 0.0)]) {
+        if above > most {
+            break;
+        }
+        (quantile, above) = (score, above + weight);
+    }
+    quantile
+}
+
+/// The score that at least `1 - alpha` of new items stay within, from the group and the score of
+/// each labelled item. Every score is within 1.0, the answer for too few groups, and none is within
+/// -1.0, for alpha 1.
+pub(crate) fn conformal_quantile<G: Ord>(
+    scores: impl IntoIterator<Item = (G, f64)>,
+    alpha: f64,
+) -> f64 {
+    group_quantile(scores, alpha).clamp(-1.0, 1.0)
 }
 
 /// The labels that score at most `quantile`, the most probable first.
@@ -160,7 +185,8 @@ pub(crate) fn prediction_sets(
     results.iter().map(|(_, result)| sets_of(result)).collect()
 }
 
-/// With fewer labelled items than this, only sets of every label keep the promise of `alpha`.
+/// With fewer groups of labelled items than this, only sets of every label keep the promise of
+/// `alpha`.
 pub(crate) fn min_calibration_items(alpha: f64) -> usize {
     ((1.0 / alpha).ceil() as usize).saturating_sub(1)
 }
@@ -185,6 +211,11 @@ fn scorer(config: &ClassifierConfig) -> Result<(String, String)> {
             h.update(serde_json::to_vec(probe.as_ref())?);
         }
         let Some(ensemble) = &config.ensemble else {
+            // The checkpoint in `config` says nothing about the model of a Python worker.
+            if let Some(id) = config.external_id() {
+                h.update(id);
+                return Ok(false);
+            }
             let spec = config.model_spec();
             h.update(spec.portable_fingerprint()?);
             return Ok(!native::uses_native(spec.family, &spec.base_weights_dir()));
@@ -304,16 +335,24 @@ impl ConformalProfile {
             );
         }
         let (mut q_hat, mut labelled_items) = (BTreeMap::new(), BTreeMap::new());
+        let groups = items.iter().enumerate();
+        let groups: Vec<String> = groups.map(|(row, i)| cluster_key(i, row)).collect();
         for (qid, answers) in read_answers(classifier, items, questions)? {
-            let scores: Vec<f64> = answers.scores().into_iter().flatten().collect();
+            let scores = groups.iter().zip(answers.scores());
+            let scores: Vec<(&String, f64)> = scores.filter_map(|(g, s)| Some((g, s?))).collect();
             let (n, needed) = (scores.len(), min_calibration_items(alpha));
             if n == 0 {
                 eprintln!("⚠️  No item has a usable label for '{qid}', so it gets no sets.");
                 continue;
             }
-            if n < needed {
+            let groups = scores.iter().map(|s| s.0).collect::<BTreeSet<_>>().len();
+            if groups < needed {
+                let of = match groups < n {
+                    true => format!(" in {groups} groups (`leakage_group_id`)"),
+                    false => String::new(),
+                };
                 eprintln!(
-                    "⚠️  '{qid}' has {n} labelled items, and alpha {alpha} takes at least {needed}. Each of its sets holds every label."
+                    "⚠️  '{qid}' has {n} labelled items{of}, and alpha {alpha} takes at least {needed}. Each of its sets holds every label."
                 );
             }
             q_hat.insert(qid.clone(), conformal_quantile(scores, alpha));
@@ -474,13 +513,13 @@ impl ConformalEngine {
                 "No labeled ground-truth targets found matching question options in calibration dataset"
             );
         }
-        let q_hat = conformal_quantile(scores.clone(), alpha);
+        let q_hat = conformal_quantile(scores.iter().copied().enumerate(), alpha);
         // From 4 labels on, an item's own score stays out of its quantile.
         let quantile = |own: &Option<f64>| match own {
             Some(own) if scores.len() >= 4 => {
                 let mut others = scores.clone();
                 others.remove(others.partition_point(|score| score < own));
-                conformal_quantile(others, alpha)
+                conformal_quantile(others.into_iter().enumerate(), alpha)
             }
             _ => q_hat,
         };
@@ -610,10 +649,19 @@ mod tests {
     #[test]
     fn the_quantile_has_the_rank_that_n_plus_one_items_need() {
         // 4 scores: rank ceil(5 * (1 - alpha)).
-        let quantile = |alpha| conformal_quantile(vec![0.6, 0.0, 0.3, 0.1], alpha);
+        let scores = [0.6, 0.0, 0.3, 0.1];
+        let quantile = |alpha| conformal_quantile(scores.into_iter().enumerate(), alpha);
         assert_eq!(quantile(0.2), 0.6);
         assert_eq!(quantile(0.5), 0.3);
         assert_eq!(quantile(0.1), 1.0, "4 scores cannot show 90 %");
         assert_eq!(quantile(1.0), -1.0);
+
+        // Three groups weigh 1 of 4 each, and so does the new one. The first has two scores.
+        let quantile =
+            |alpha| conformal_quantile(["a", "b", "a", "c"].into_iter().zip(scores), alpha);
+        assert_eq!(quantile(0.2), 1.0, "3 groups cannot show 80 %");
+        assert_eq!(quantile(0.374), 0.6);
+        assert_eq!(quantile(0.375), 0.3);
+        assert_eq!(quantile(0.5), 0.1);
     }
 }

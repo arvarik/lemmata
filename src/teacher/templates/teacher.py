@@ -742,6 +742,8 @@ def say(out, spend, started):
 
 
 def main():
+    # lemmata starts `uv` in the folder of this script. The paths of the user are relative to theirs.
+    os.chdir(os.environ.pop("LEMMATA_STARTED_IN", "."))
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--teacher", help="<provider>:<model>, as listed above")
     parser.add_argument("--concurrency", type=int, default=8, help="requests in flight at a time")

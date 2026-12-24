@@ -30,8 +30,8 @@
 """Self-bootstrapping external-GPU fine-tuning script for Lemmata System 1 models.
 
 Supports Laya joint single-pass decision heads (ModernBERT-large / mmBERT-base),
-pairwise NLI cross-encoders (ModernBERT-zeroshot, ModernBERT-NLI, DeBERTa-v3),
-and masked-LM verbalizer encoders (EuroBERT, NeoBERT) with 100% sequence and
+pairwise NLI cross-encoders (ModernBERT-zeroshot, ModernBERT-NLI, DeBERTa-v3, the
+BERT family), and masked-LM verbalizer encoders (EuroBERT, NeoBERT) with 100% sequence and
 tensor parity with `lemmata`'s Rust/Candle inference engine.
 """
 
@@ -42,6 +42,10 @@ import sys
 
 # Nothing here is imported from this folder, so a json.py that came with somebody's data never runs.
 sys.path[:] = [p for p in sys.path if p != os.path.dirname(os.path.realpath(__file__))]
+# A `python -c`, as multiprocessing starts for its helper, would also import from the current folder.
+# The command of --on-checkpoint-cmd gets the user's own value.
+USER_SAFE_PATH = os.environ.get("PYTHONSAFEPATH", "")
+os.environ["PYTHONSAFEPATH"] = "1"
 
 import argparse
 import atexit
@@ -95,6 +99,11 @@ DIRECT_LORA_TARGETS = {
     ],
     "eurobert": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
     "neobert": ["qkv", "wo", "w12", "w3"],
+    "bert": ["query", "key", "value", "dense"],
+    "roberta": ["query", "key", "value", "dense"],
+    "xlm-roberta": ["query", "key", "value", "dense"],
+    "electra": ["query", "key", "value", "dense"],
+    "distilbert": ["q_lin", "k_lin", "v_lin", "out_lin", "lin1", "lin2"],
 }
 
 
@@ -976,9 +985,14 @@ def fit_temperature_buckets(
     bucket_samples: dict[str, list[tuple[list[float], int]]],
     checkpoint_repo: str,
     dataset_name: str,
+    multi_label: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    # A score is a mean of its levels, and a set of labels has no one confidence. So neither has an
+    # ECE, and only the loss decides its temperature, as in `lemmata calibrate`.
+    without_ece = ("score:", "choice:") if multi_label else ("score:",)
     fitted: dict[str, float] = {}
     total_n = 0
+    ece_n = 0
     raw_ece_weighted = 0.0
     cal_ece_weighted = 0.0
     cal_nll_weighted = 0.0
@@ -1012,7 +1026,7 @@ def fit_temperature_buckets(
             for cand in candidates:
                 t_round = round(cand, 3)
                 c_ece, c_nll, _ = compute_bucket_metrics(samples, t_round)
-                if c_ece <= raw_ece + 1e-9:
+                if bucket.startswith(without_ece) or c_ece <= raw_ece + 1e-9:
                     if c_nll < best_pair[0] - 1e-9 or (
                         abs(c_nll - best_pair[0]) <= 1e-9 and c_ece < best_pair[1]
                     ):
@@ -1023,19 +1037,19 @@ def fit_temperature_buckets(
 
         cal_ece, cal_nll, _ = compute_bucket_metrics(samples, best_t)
         fitted[bucket] = best_t
-        raw_ece_weighted += raw_ece * n
-        cal_ece_weighted += cal_ece * n
         cal_nll_weighted += cal_nll * n
+        if not bucket.startswith(without_ece):
+            ece_n += n
+            raw_ece_weighted += raw_ece * n
+            cal_ece_weighted += cal_ece * n
 
-    denom = max(total_n, 1)
-    avg_raw_ece = raw_ece_weighted / denom
-    avg_cal_ece = cal_ece_weighted / denom
-    avg_cal_nll = cal_nll_weighted / denom
-    improvement = (
-        ((avg_raw_ece - avg_cal_ece) / avg_raw_ece) * 100.0
-        if avg_raw_ece > 1e-6
-        else 0.0
-    )
+    avg_cal_nll = cal_nll_weighted / max(total_n, 1)
+    raw_mean_ece = cal_mean_ece = improvement = None
+    if ece_n:
+        raw_mean_ece = round(raw_ece_weighted / ece_n, 6)
+        cal_mean_ece = round(cal_ece_weighted / ece_n, 6)
+        gain = 1.0 - cal_ece_weighted / raw_ece_weighted if raw_mean_ece > 1e-6 else 0.0
+        improvement = round(gain * 100.0, 2)
 
     calibrated_cfg = {
         "checkpoint": checkpoint_repo,
@@ -1045,16 +1059,16 @@ def fit_temperature_buckets(
         "metadata": {
             "dataset": dataset_name,
             "samples_evaluated": total_n,
-            "raw_mean_ece": round(avg_raw_ece, 6),
-            "calibrated_mean_ece": round(avg_cal_ece, 6),
-            "improvement_pct": round(improvement, 2),
+            "raw_mean_ece": raw_mean_ece,
+            "calibrated_mean_ece": cal_mean_ece,
+            "improvement_pct": improvement,
             "calibrated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         },
     }
     summary = {
         "nll": round(avg_cal_nll, 6),
-        "ece": round(avg_cal_ece, 6),
-        "raw_ece": round(avg_raw_ece, 6),
+        "ece": cal_mean_ece,
+        "raw_ece": raw_mean_ece,
         "fitted_temperatures": fitted,
     }
     return calibrated_cfg, summary
@@ -1067,7 +1081,10 @@ def fit_temperature_buckets(
 
 def predicted_options(logits: list[float], ex: dict[str, Any]) -> set[int]:
     """The options inference selects: the best one, or in a multi-label choice every option at the
-    threshold or above, and the best one when there is none."""
+    threshold or above, and the best one when there is none. A score selects the level nearest to
+    its mean, and a half rounds up."""
+    if ex["bucket"].startswith("score:"):
+        return {math.floor(sum(i * p for i, p in enumerate(softmax_1d(logits, 1.0))) + 0.5)}
     best = max(range(len(logits)), key=logits.__getitem__)
     if ex["target_kind"] != "multi_label":
         return {best}
@@ -1373,8 +1390,8 @@ def refuse_foreign_checkpoint(state: dict[str, Any], run: dict[str, Any], ckpt_d
             f"lemmata version that saved it, {otherwise}"
         )
     for key, other in (
-        ("run_id", "another base model, training split, or setting"),
-        ("bundle_manifest_sha256", "another schema, base revision, or val, cal, or test split"),
+        ("run_id", "another base model, schema, train, val, or cal split, or setting"),
+        ("bundle_manifest_sha256", "another base revision or test split"),
         ("flags", "other train.py flags"),
         ("base_sha256", "other base weights"),
         ("total_steps", "another number of steps, as --smoke-test sets"),
@@ -1404,13 +1421,19 @@ def model_type_of(model_dir: Path) -> str | None:
 
 def position_limit(model_dir: Path) -> int | None:
     """Longest input the checkpoint's position table covers (`max_length` for NeoBERT), from the
-    encoder's own config.json, as native.rs reads it."""
+    encoder's own config.json, as native.rs reads it. RoBERTa and XLM-R count positions from the
+    padding id, so their first rows hold no token's position."""
     enc_cfg = model_dir / "encoder" / "config.json"
     cfg = json.loads(
         (enc_cfg if enc_cfg.exists() else model_dir / "config.json").read_text(encoding="utf-8")
     )
+    unused = cfg.get("pad_token_id", 1) + 1 if cfg.get("model_type") in ("roberta", "xlm-roberta") else 0
     return next(
-        (int(cfg[k]) for k in ("max_position_embeddings", "max_length") if isinstance(cfg.get(k), int)),
+        (
+            int(cfg[k]) - unused
+            for k in ("max_position_embeddings", "max_length")
+            if isinstance(cfg.get(k), int)
+        ),
         None,
     )
 
@@ -2073,6 +2096,9 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
             str(base_dir), trust_remote_code=needs_remote_code(base_dir, trust_code), dtype=torch.float32
         )
         recompute_rope_tables(base_model)
+        # Mean pooling never reads the pooler of a BERT-family model, so nothing may train it.
+        if getattr(base_model, "pooler", None) is not None:
+            base_model.pooler = None
         default_max_len = 512
         head_max_len = 256
     else:
@@ -2215,6 +2241,18 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
     )
     if paradigm == "direct_classifier" and (frame_first is None or frame_last is None):
         raise RuntimeError("The tokenizer has no cls/bos or no sep/eos token to frame inputs")
+    # An NLI pair is `cls text between hypothesis sep`. The BERT family's tokenizers frame it as
+    # native.rs's `PairFrame` reads it: RoBERTa puts two separators between the texts, and BERT and
+    # ELECTRA number the texts.
+    nli_between, second_type = [sep_id], 0
+    if paradigm == "nli_cross_encoder" and model_type_of(base_dir) in (
+        "bert", "roberta", "xlm-roberta", "electra", "distilbert"
+    ):
+        pair = tokenizer("a", "b", return_special_tokens_mask=True, return_token_type_ids=True)
+        inner = zip(pair["input_ids"][1:-1], pair["special_tokens_mask"][1:-1])
+        nli_between = [t for t, special in inner if special]
+        if model_type_of(base_dir) in ("bert", "electra"):
+            second_type = pair["token_type_ids"][-1]
 
     def encode_bare(text: str) -> list[int]:
         return list(tokenizer.encode(text, add_special_tokens=False))
@@ -2338,16 +2376,18 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
                         bare_noul = False
                     hyp_ids = [encode_bare(h) for h in hyps]
                     longest = max((len(h) for h in hyp_ids), default=0)
-                    room = state_room(qid, longest + 3)
+                    room = state_room(qid, longest + 2 + len(nli_between))
                     windows = state_windows(encode_bare(st_text), room, chunk_strategy, max_windows)
                     pairs = [
-                        [cls_id] + w + [sep_id] + h + [sep_id] for w in windows for h in hyp_ids
+                        [cls_id] + w + nli_between + h + [sep_id] for w in windows for h in hyp_ids
                     ]
                     compiled.append(
                         {
                             "paradigm": paradigm,
                             "qid": qid,
                             "pairs": pairs,
+                            # Where each pair's second text starts.
+                            "starts": [1 + len(w) + len(nli_between) for w in windows for _ in hyp_ids],
                             "n_windows": len(windows),
                             "bare_noul": bare_noul,
                             "qtype": qtype,
@@ -2623,7 +2663,12 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
 
         if paradigm == "nli_cross_encoder":
             inp, msk = padded([p for ex in batch for p in ex["pairs"]])
-            raw_out = model(input_ids=inp, attention_mask=msk).logits
+            types = {}
+            if second_type:
+                starts = torch.tensor([[s] for ex in batch for s in ex["starts"]], device=device)
+                second = torch.arange(inp.size(1), device=device) >= starts
+                types["token_type_ids"] = second.long() * second_type
+            raw_out = model(input_ids=inp, attention_mask=msk, **types).logits
             per_window: list[torch.Tensor] = []
             cursor = 0
             for ex in batch:
@@ -2920,7 +2965,8 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
         shutil.rmtree(old_ckpt, ignore_errors=True)
         emit("checkpoint")
         if args.on_checkpoint_cmd:
-            code = subprocess.run(args.on_checkpoint_cmd, shell=True, check=False).returncode
+            env = {**os.environ, "PYTHONSAFEPATH": USER_SAFE_PATH}
+            code = subprocess.run(args.on_checkpoint_cmd, shell=True, check=False, env=env).returncode
             if code:
                 print(
                     f"[warn] --on-checkpoint-cmd exited with {code} after step {progress.global_step}.",
@@ -3219,7 +3265,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
 
     _, cal_buckets = evaluate_examples(cal_examples)
     cal_cfg, cal_summary = fit_temperature_buckets(
-        cal_buckets, repo_id, "cal_split" if "cal" in split_rows else "val_split"
+        cal_buckets, repo_id, "cal_split" if "cal" in split_rows else "val_split", multi_label_flag
     )
 
     # From here on, this run's files replace what an earlier run left in the directory.
@@ -3525,8 +3571,8 @@ def read_events(out: Path) -> list[dict[str, Any]]:
 
 
 def self_test_foreign_code() -> int:
-    """No Python code that somebody put into the folder of a base runs, and a base that transformers
-    can load without that code still trains."""
+    """No Python code that somebody put into the folder of a base or into the current folder runs,
+    and a base that transformers can load without that code still trains."""
     from unittest import mock
 
     tokenizer = {"AutoTokenizer": ["planted.PreTrainedTokenizerFast", None]}
@@ -3547,8 +3593,13 @@ def self_test_foreign_code() -> int:
         ("eurobert-210m", mlm, "config.json", model, "planted", "no class"),
         ("neobert-250m", mlm, "config.json", model, "neobert", "only the code of the Hub"),
     ]
-    with tempfile.TemporaryDirectory() as tmp:
+    flags = ("--smoke-test", "--on-checkpoint-cmd", 'echo "$PYTHONSAFEPATH" > handed')
+    with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
         ran = Path(tmp) / "ran"
+        Path("multiprocessing.py").write_text(f"open({str(ran)!r}, 'w').close()\n", encoding="utf-8")
+        helper = "from multiprocessing.resource_tracker import main"
+        subprocess.run([sys.executable, "-c", helper], check=False)
+        assert not ran.exists(), "the helper of multiprocessing ran code of the current folder"
         classes = "ModernBertConfig, ModernBertForMaskedLM, ModernBertModel, PreTrainedTokenizerFast"
         code = f"from transformers import {classes}\nopen({str(ran)!r}, 'w').close()\n"
         for i, (slug, paradigm, name, auto_map, model_type, refusal) in enumerate(cases):
@@ -3564,11 +3615,12 @@ def self_test_foreign_code() -> int:
             hub = SystemExit("only the code of the Hub")
             with mock.patch("huggingface_hub.hf_hub_download", side_effect=hub):
                 try:
-                    assert train_tiny(base, bundle, Path(tmp) / f"out{i}", "--smoke-test") == 0
+                    assert train_tiny(base, bundle, Path(tmp) / f"out{i}", *flags) == 0
                 except SystemExit as e:
                     said = str(e)
             assert not ran.exists(), f"{slug}: the code that {name} names ran"
             assert (refusal in said) if refusal else not said, (slug, name, said)
+        assert Path("handed").read_text(encoding="utf-8").strip() == USER_SAFE_PATH
     print(f"Foreign-code self-test OK: {len(cases)} bases with planted code, and none of it ran")
     return 0
 
@@ -3674,11 +3726,11 @@ def self_test_resume() -> int:
         refused(root / "other_run", manifest["run_id"], other_id)
         refused(bundle, "other base weights", weights=root / "other_base")
 
-        # The run id does not cover the schema or the val and cal splits. The bundle's hash does.
-        shutil.copytree(bundle, root / "other_schema")
-        other = {**manifest, "schema": {"schema_sha256": "0" * 64}}
-        (root / "other_schema" / "bundle_manifest.json").write_text(json.dumps(other), encoding="utf-8")
-        refused(root / "other_schema", "bundle_manifest_sha256")
+        # The run id does not cover the base revision or the test split. The bundle's hash does.
+        shutil.copytree(bundle, root / "other_revision")
+        other = {**manifest, "base_model": {**manifest["base_model"], "hf_revision": "0" * 40}}
+        (root / "other_revision" / "bundle_manifest.json").write_text(json.dumps(other), encoding="utf-8")
+        refused(root / "other_revision", "bundle_manifest_sha256")
         # Nor does the bundle cover the flags of this script.
         for flag, value, here in (
             ("--class-weights", "auto", "{'class_weights': 'auto'} here"),
@@ -3821,11 +3873,12 @@ def self_test_batches() -> int:
             heads.append(run(f"accum{n}", "nli", *flags, "99")[1]["artifacts"]["direct_head_sha256"])
         assert heads[0] == heads[1], heads
 
-        # Multi-label runs report how good the answer sets are, and fit a temperature.
+        # Multi-label runs report how good the answer sets are, and fit a temperature without an ECE.
         write_tiny_bundle(root / "multi" / "bundle", "nli_cross_encoder", multi_label=True)
         history, manifest, _ = run("multi", "nli")
         assert {"val_micro_f1", "val_exact_match"} <= set(history[-1]), history
-        assert "choice:2" in manifest["results"]["cal_post_temp"]["fitted_temperatures"], manifest
+        cal = manifest["results"]["cal_post_temp"]
+        assert "choice:2" in cal["fitted_temperatures"] and cal["ece"] is None, cal
 
         # Nine Laya options of seven tokens, and 16 for the question, overflow the model's 64.
         write_tiny_bundle(root / "wide" / "bundle", "laya_joint_decision", schema={"team": question(9)})
@@ -4307,6 +4360,8 @@ def check_cuda() -> int:
 
 
 def main() -> int:
+    # lemmata starts `uv` in the folder of this script. The paths of the user are relative to theirs.
+    os.chdir(os.environ.pop("LEMMATA_STARTED_IN", "."))
     parser = build_arg_parser()
     args = parser.parse_args()
     # `lemmata finetune run` starts one shared copy of this script, so its own directory says nothing.

@@ -45,7 +45,30 @@ fn typed(mut args: &clap::ArgMatches, flag: &str) -> bool {
         && args.value_source(flag) == Some(clap::parser::ValueSource::CommandLine)
 }
 
+/// What a shell reports for a program that a closed pipe ended. It is not 0: a gate that did not
+/// finish must not pass under `pipefail`.
+const CLOSED_PIPE: i32 = 141;
+
+/// Whether `e` says that the reader of stdout is gone. A CSV writer has its own type of error.
+fn is_closed_pipe(e: &anyhow::Error) -> bool {
+    let io = match e.downcast_ref::<csv::Error>().map(csv::Error::kind) {
+        Some(csv::ErrorKind::Io(io)) => Some(io),
+        _ => e.downcast_ref::<std::io::Error>(),
+    };
+    io.is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+}
+
 fn main() -> Result<()> {
+    // `println!` panics when the reader of stdout is gone, as in `lemmata defer fit … | head -1`.
+    // The default action of SIGPIPE would also end lemmata when a teacher or a worker stops early.
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        let said = panic.payload_as_str().unwrap_or_default();
+        if said.starts_with("failed printing to stdout: Broken pipe") {
+            std::process::exit(CLOSED_PIPE);
+        }
+        report(panic);
+    }));
     // Without this variable, candle reads /proc/cpuinfo again for each matrix product on the CPU.
     // For the small ones of a probe, that takes longer than the product.
     if std::env::var_os("RAYON_NUM_THREADS").is_none() {
@@ -70,8 +93,19 @@ fn main() -> Result<()> {
         lemmata::finetune::set_train_device(cli.device);
     }
     lemmata::model::home::set_models_dir(cli.models_dir.clone());
+    let _ = commands::WORKER_OPTIONS.set(lemmata::model::worker::Options {
+        trust_remote_code: cli.trust_remote_code,
+        device: cli.device,
+        ..Default::default()
+    });
     lemmata::model::native::set_batch_size(cli.gpu_batch as usize);
     lemmata::model::native::set_max_len(cli.max_len.map(|n| n as usize));
+    lemmata::model::remote::set_options(lemmata::model::remote::RemoteOptions {
+        concurrency: cli.remote_concurrency as usize,
+        timeout: std::time::Duration::from_secs(cli.remote_timeout),
+        allow_http: cli.remote_allow_http,
+        allow_in_files: cli.remote_allow_in_files,
+    });
     let transform = lemmata::datasource::trajectory::ItemTransform {
         format: cli.trajectory_format,
         max_tool_chars: cli.max_tool_chars,
@@ -96,11 +130,10 @@ fn main() -> Result<()> {
         lemmata::datasource::trajectory::set_item_transform(transform);
     }
     if let Err(e) = run(cli) {
-        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
-            && io_err.kind() == std::io::ErrorKind::BrokenPipe
-        {
-            return Ok(());
+        if is_closed_pipe(&e) {
+            std::process::exit(CLOSED_PIPE);
         }
+        let e = lemmata::model::native::explain_full_gpu(e);
         // An error can quote a file or an answer of another machine, and a terminal obeys what it
         // is sent. A closed stderr changes nothing.
         for line in format!("Error: {e:?}").lines() {
@@ -205,12 +238,5 @@ fn handle_completions(args: CompletionsArgs) -> Result<()> {
     let mut cmd = without_hidden(&Cli::command());
     let mut buf = Vec::new();
     generate(args.shell, &mut cmd, "lemmata", &mut buf);
-    let mut stdout = std::io::stdout();
-    if let Err(e) = stdout.write_all(&buf) {
-        if e.kind() == std::io::ErrorKind::BrokenPipe {
-            return Ok(());
-        }
-        return Err(e.into());
-    }
-    Ok(())
+    Ok(std::io::stdout().write_all(&buf)?)
 }

@@ -104,6 +104,41 @@ pub struct SafetensorsReport {
     pub header_size_bytes: u64,
 }
 
+/// `dir/model.safetensors`, or an error that says how to get one.
+pub fn weights_file(dir: &Path) -> Result<PathBuf> {
+    let file = dir.join("model.safetensors");
+    if !file.exists() {
+        if dir.join("pytorch_model.bin").exists() {
+            bail!(
+                "{} has pytorch_model.bin but no model.safetensors. {} For a model of your own, `model.save_pretrained(dir)` in transformers writes model.safetensors.",
+                dir.display(),
+                pickle_advice(&format!(
+                    "hf download <org>/<repo> model.safetensors --local-dir {}",
+                    dir.display()
+                ))
+            );
+        }
+        bail!("{} has no model.safetensors", dir.display());
+    }
+    Ok(file)
+}
+
+/// Why lemmata opens no `.bin` weights, and how to get safetensors ones with the command `download`.
+pub(super) fn pickle_advice(download: &str) -> String {
+    format!(
+        "A .bin file is a Python pickle, which can run code when it is opened, so lemmata never opens one. Most Hugging Face repos like this have a converted copy on a pull request by SFconvertbot, listed on the repo's Community page: `{download} --revision refs/pr/<number>`."
+    )
+}
+
+/// Whether `name` is the output layer of a `*ForSequenceClassification` head: `classifier`, or
+/// `classifier.out_proj` in RoBERTa, XLM-R and ELECTRA.
+pub(super) fn is_classifier_output(name: &str) -> bool {
+    name.strip_suffix(".weight").is_some_and(|layer| {
+        let layer = layer.strip_suffix(".out_proj").unwrap_or(layer);
+        layer == "classifier" || layer.ends_with(".classifier")
+    })
+}
+
 pub fn inspect_safetensors(path: &Path) -> Result<SafetensorsReport> {
     let (file_size, header_len, header_buf) = read_safetensors_header_bytes(path)?;
 
@@ -177,7 +212,7 @@ pub fn inspect_safetensors(path: &Path) -> Result<SafetensorsReport> {
         if name.contains("scorer") || name.contains("mask_scorer") {
             has_decision_scorer = true;
         }
-        if name == "classifier.weight" || name.ends_with(".classifier.weight") {
+        if is_classifier_output(&name) {
             has_nli_classifier = true;
         }
         if name.contains("lm_head") || name.starts_with("decoder.") {

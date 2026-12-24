@@ -8,7 +8,7 @@
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::datasource::DataItem;
 use crate::engine::attest::model_provenance_id;
@@ -205,14 +205,24 @@ impl CascadeRouter {
         if let Some(warning) = label_warning(&invalid) {
             eprintln!("⚠️  {warning}");
         }
-        let samples = defer_samples(&predictions, &judged).into_iter().flatten();
-        let samples: Vec<(f64, bool)> = samples.collect();
+        let rows = predictions.rows.iter().map(|row| row.cluster.as_str());
+        let samples = rows.zip(defer_samples(&predictions, &judged));
+        let (groups, samples): (BTreeSet<&str>, Vec<(f64, bool)>) =
+            samples.filter_map(|(group, s)| Some((group, s?))).unzip();
         if samples.is_empty() {
             bail!("No labelled items with ground truth found. `defer fit` needs labelled data");
         }
+        // The binomial bound takes the items as independent, and the items of a group are not.
+        if groups.len() < samples.len() {
+            eprintln!(
+                "⚠️  The {} labelled items come from {} groups (`leakage_group_id`), and the accuracy bound counts each item as independent. It is too confident for items of new groups.",
+                samples.len(),
+                groups.len()
+            );
+        }
         let cfg = classifier.config();
-        let name = match &cfg.ensemble {
-            Some(ensemble) => ensemble.id(),
+        let name = match cfg.external_id() {
+            Some(id) => id,
             None => model_provenance_id(&cfg.model_spec())?,
         };
         Ok(DeferFit {

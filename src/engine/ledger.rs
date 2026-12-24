@@ -1410,7 +1410,9 @@ mod tests {
             r.split_eval = "val".into();
             r.metrics.nll = Some(nll);
         }
-        records.push(LedgerRecord::new("climb_failed", "failed", "english"));
+        let mut failed = LedgerRecord::new("climb_failed", "failed", "english");
+        failed.split_eval = "-".into();
+        records.push(failed);
         let front = |bound: &str| -> Vec<String> {
             let bound = [bound.parse().unwrap()];
             let rows = board_rows(records.clone(), Metric::Accuracy, &bound, true);

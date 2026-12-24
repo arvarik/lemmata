@@ -434,18 +434,10 @@ fn test_positional_classify_auto_explain_and_download_all_e2e() {
     assert_ne!(parsed_exp["contrast_choice"].as_str(), Some("technical"));
     assert!(!parsed_exp["attributions"].as_array().unwrap().is_empty());
 
-    // 3. `lemmata download --all --verify-only` checks all 8 local System 1 checkpoints
-    let all_present = [
-        lemmata::model::Checkpoint::English,
-        lemmata::model::Checkpoint::Multilingual,
-        lemmata::model::Checkpoint::TypedDecisions,
-        lemmata::model::Checkpoint::ModernBertZeroShot,
-        lemmata::model::Checkpoint::DebertaV3ZeroShot,
-        lemmata::model::Checkpoint::EuroBert,
-        lemmata::model::Checkpoint::NeoBert,
-    ]
-    .iter()
-    .all(|c| c.local_dir().join("model.safetensors").exists());
+    // 3. `lemmata download --all --verify-only` checks every local System 1 checkpoint
+    let all_present = lemmata::model::Checkpoint::downloadable_checkpoints()
+        .iter()
+        .all(|c| c.local_dir().join("model.safetensors").exists());
 
     let out_dl = Command::new(bin)
         .env("LEMMATA_BACKEND", "mock")
@@ -462,9 +454,34 @@ fn test_positional_classify_auto_explain_and_download_all_e2e() {
     assert!(combined_out.contains("MoritzLaurer/deberta-v3-large-zeroshot-v2.0"));
     assert!(combined_out.contains("EuroBERT/EuroBERT-210m"));
     assert!(combined_out.contains("chandar-lab/NeoBERT"));
+    assert!(combined_out.contains("cross-encoder/nli-MiniLM2-L6-H768"));
     if all_present {
         assert!(out_dl.status.success());
     }
+}
+
+/// A label can hold a colon, and `explain` takes the first part of one as its name, as `eval` does.
+#[test]
+fn test_explain_labels_with_a_colon() {
+    let explain = |text: &str, labels: &str, target: &[&str]| -> serde_json::Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_lemmata"))
+            .env("LEMMATA_BACKEND", "mock")
+            .args(["explain", text, "--model", "english", "--json"])
+            .args(["--labels", labels])
+            .args(target)
+            .output()
+            .unwrap();
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let keys = "api:billing,api:limits";
+    let v = explain("My invoice is wrong", keys, &["--target", "api:limits"]);
+    assert_eq!(v["target_choice"], "api:limits", "{v}");
+    assert_eq!(v["contrast_choice"], "api:billing", "{v}");
+
+    let described = "billing: refunds,tech: bugs";
+    let v = explain("My invoice is wrong", described, &["--target", "tech"]);
+    assert_eq!(v["target_choice"], "tech: bugs", "{v}");
+    assert_eq!(v["contrast_choice"], "billing: refunds", "{v}");
 }
 
 /// Without weights, `native` exits 1 and names the download command, and `auto` says that its
@@ -562,6 +579,21 @@ fn test_gpu_doctor_json() {
     assert!(v["disks"].is_array(), "{v}");
     assert!(v["lemmata_cuda"]["ok"].is_boolean(), "{v}");
     assert_eq!(v["hf_auth"], true, "{v}");
+}
+
+/// `gpu setup` writes this folder to `.env.lemmata`, which a shell in another folder loads.
+#[test]
+fn test_gpu_setup_takes_a_relative_nvme_dir_from_here() {
+    let here = std::env::temp_dir().canonicalize().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_lemmata"))
+        .current_dir(&here)
+        .args(["gpu", "setup", "--dry-run", "--no-warm-uv"])
+        .args(["--nvme-dir", "scratch"])
+        .output()
+        .unwrap();
+    let caches = format!("caches under {}", here.join("scratch/lemmata").display());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(&caches), "{stdout}");
 }
 
 /// Two `classify --receipts` runs append to one log and continue its hash chain.
@@ -931,4 +963,37 @@ fn serving_warns_when_items_are_transformed_unlike_training() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(bare.contains("--trajectory-format"), "{bare}");
     assert!(!same.contains("--trajectory-format"), "{same}");
+}
+
+/// As in `lemmata … | head -1`, but the reader is gone from the start.
+#[test]
+fn a_closed_pipe_ends_a_command_quietly_and_never_as_a_success() {
+    let dir = std::env::temp_dir().join(format!("lemmata_pipe_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // More CSV than its writer holds back until the end.
+    let rows = "{\"text\": \"refund\"}\n".repeat(200);
+    std::fs::write(dir.join("many.jsonl"), rows).unwrap();
+    let repo = env!("CARGO_MANIFEST_DIR");
+    let schema = format!("{repo}/schema/questions.json");
+    let labelled = format!("{repo}/data/customer_support.jsonl");
+    // `println!` panics, a CSV writer has its own type of error, and the last one returns the
+    // error of stdout as it is.
+    for command in [
+        format!("defer fit --schema {schema} --file {labelled}"),
+        format!("classify --schema {schema} --file many.jsonl --format csv"),
+        "completions bash".to_string(),
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = Command::new(env!("CARGO_BIN_EXE_lemmata"))
+            .env("LEMMATA_BACKEND", "mock")
+            .current_dir(&dir)
+            .args(command.split(' '))
+            .stdout(writer)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!((out.status.code(), &*said), (Some(141), ""), "{command}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

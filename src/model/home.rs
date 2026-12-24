@@ -4,12 +4,14 @@
 //! download ask [`checkpoint_dir`], so all commands agree on one copy. A path given to `-c` is
 //! used as it is.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use anyhow::{Result, bail};
 
+use super::adapter::sha256_file;
 use super::hub::SourceRecord;
 
 static MODELS_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -57,11 +59,38 @@ pub(super) const CONFIGS: [&str; 4] = [
     "lemmata_calibration.json",
 ];
 
+/// Whether `dir` is in the `./models` where lemmata looks although the user named no place. It is
+/// part of the current folder, which can be the project of someone else.
+pub fn is_unnamed(dir: &Path) -> bool {
+    let named = std::env::var_os("LEMMATA_MODELS_DIR").is_some_and(|dir| !dir.is_empty());
+    !named && models_dir().is_none() && dir.starts_with("models")
+}
+
+/// The copy of `name` in `./models` that lemmata does not take by that name: a Python worker loads
+/// it, and `--trust-remote-code` is not for what the current folder brings (see [`is_unnamed`]).
+pub fn passed_over(name: &str) -> Option<PathBuf> {
+    let dir = Path::new("models").join(name);
+    (is_unnamed(&dir) && super::worker::loads(name, &dir)).then_some(dir)
+}
+
+/// What to tell a user who looks for `name`, when the only copy is one that is [`passed_over`].
+pub fn passed_over_hint(name: &str) -> String {
+    passed_over(name).map_or_else(String::new, |dir| {
+        format!(
+            " lemmata does not take the copy in {} by this name: the current folder can be the project of someone else, and the Python code of a model can do everything that you can do. If you trust that copy, name it by its path, or pass `--models-dir models`.",
+            dir.display()
+        )
+    })
+}
+
 /// The directory of the checkpoint `name`, such as `laya/multilingual` or `hf/<org>--<repo>`: in
 /// the first home that has it complete, else in part, else in the last home. A download goes to
-/// the same directory.
+/// the same directory. A copy that is [`passed_over`] does not count.
 pub fn checkpoint_dir(name: &str) -> PathBuf {
     let mut dirs: Vec<PathBuf> = model_homes().iter().map(|home| home.join(name)).collect();
+    if dirs.len() > 1 && passed_over(name).is_some() {
+        dirs.remove(0);
+    }
     // Only the files of `dir` itself count: a folder in it can be another checkpoint.
     let has = |dir: &Path, files: &[&str]| files.iter().any(|file| dir.join(file).exists());
     // lemmata's record of a download is written last. Weights alone cannot be loaded, and the
@@ -124,11 +153,17 @@ pub fn hf_cli_record(dir: &Path, name: &str) -> Option<(String, Option<String>)>
 /// The SHA-256 of `model.safetensors` in `dir`, from the record of its download. `None` without a
 /// record, or when the weights were written after it, so that it does not describe them.
 pub fn recorded_weights(dir: &Path) -> Option<String> {
-    let written = |name: &str| dir.join(name).metadata().ok()?.modified().ok();
-    if written(WEIGHTS[0])? > written(SourceRecord::FILE)? {
+    if is_newer_than_record(dir, WEIGHTS[0])? {
         return None;
     }
     SourceRecord::load(dir)?.files.remove(WEIGHTS[0])
+}
+
+/// Whether the file `name` in `dir` was written after the record of its download. `None` when one
+/// of the two is not there.
+pub(super) fn is_newer_than_record(dir: &Path, name: &str) -> Option<bool> {
+    let written = |name: &str| dir.join(name).metadata().ok()?.modified().ok();
+    Some(written(name)? > written(SourceRecord::FILE)?)
 }
 
 /// What a cache of computed results keeps of the weights in `dir`: the SHA-256 that their download
@@ -138,6 +173,18 @@ pub fn weights_stamp(dir: &Path) -> Option<String> {
     recorded_weights(dir).or_else(|| {
         let file = dir.join(WEIGHTS[0]).metadata().ok()?;
         Some(format!("{}|{:?}", file.len(), file.modified().ok()))
+    })
+}
+
+/// The SHA-256 of the weights in `dir`: the one that their download recorded, else the one of the
+/// file. A process reads each file once, because a climb loads one base many times.
+pub fn weights_sha256(dir: &Path) -> Option<String> {
+    static READ: Mutex<BTreeMap<(PathBuf, String), Option<String>>> = Mutex::new(BTreeMap::new());
+    recorded_weights(dir).or_else(|| {
+        let file = (dir.to_path_buf(), weights_stamp(dir)?);
+        let mut read = READ.lock().unwrap_or_else(PoisonError::into_inner);
+        let sha256 = || sha256_file(&dir.join(WEIGHTS[0])).ok();
+        read.entry(file).or_insert_with(sha256).clone()
     })
 }
 

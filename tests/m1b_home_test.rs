@@ -449,22 +449,33 @@ fn an_adapter_is_refused_on_retrained_weights_with_the_header_of_its_base() {
         let adapter = ModelSpec::resolve(base.to_str().unwrap(), Some(&lora));
         adapter.map_err(|e| format!("{e:#}"))
     };
-    on_base().unwrap();
-    for recorded in [true, false] {
-        install(&base, 2.0, recorded);
+    let refused = || {
         let err = on_base().unwrap_err();
-        assert!(
-            err.contains("was trained on a base with weights SHA-256"),
-            "{err}"
-        );
-    }
-    install(&base, 1.0, false);
+        let says = "was trained on a base with weights SHA-256";
+        assert!(err.contains(says), "{err}");
+    };
     on_base().unwrap();
-    // The record of a download is believed: a start does not read gigabytes.
+    install(&base, 2.0, true);
+    refused();
+    // The file is newer than the record of the download, so the file itself tells.
+    install_over(&base, 1.0);
+    on_base().unwrap();
+    install_over(&base, 2.0);
+    refused();
+
+    // No start reads gigabytes when a download recorded them,
     install(&base, 1.0, true);
     let record = read(&base.join("lemmata_source.json"));
     install(&base, 2.0, false);
     write(&base.join("lemmata_source.json"), &record);
+    on_base().unwrap();
+    // and else a process reads the same file once. `climb run` read it for each load of an adapter.
+    install(&base, 1.0, false);
+    on_base().unwrap();
+    let read_at = weights.metadata().unwrap().modified().unwrap();
+    install(&base, 2.0, false);
+    let file = std::fs::File::options().append(true).open(&weights);
+    file.unwrap().set_modified(read_at).unwrap();
     on_base().unwrap();
 }
 
@@ -534,6 +545,7 @@ fn new_weights_with_the_old_header_are_another_model() {
         family: Checkpoint::English,
         model_dir: Some(dir.clone()),
         adapter_dir: None,
+        remote: None,
     };
     // What a probe, a policy, and the answer cache keep of the model.
     let ids = || {
@@ -736,6 +748,7 @@ fn a_config_cannot_write_to_the_terminal() {
         family: Checkpoint::English,
         model_dir: Some(dir),
         adapter_dir: None,
+        remote: None,
     };
     let id = spec.display_model_id();
     assert!(id.starts_with("local:m@v2:"), "{id:?}");

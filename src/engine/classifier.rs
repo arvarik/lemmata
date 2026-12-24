@@ -5,6 +5,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::datasource::{DataItem, EvidenceUnit};
+use crate::model::remote::{RemoteReply, RemoteSpec};
+use crate::model::worker::Worker;
 use crate::model::{
     Checkpoint, DecisionAnswer, DecisionModel, DecisionResult, Question, QuestionType,
     estimate_tokens,
@@ -41,10 +43,17 @@ pub struct ClassifierConfig {
     /// questions.
     #[serde(skip)]
     pub probe: Option<std::sync::Arc<crate::engine::probe::ProbeBundle>>,
+    /// The server that answers, for [`Checkpoint::Remote`]. Never read from a file.
+    #[serde(skip)]
+    pub remote: Option<RemoteSpec>,
     /// A pooled ensemble that scores in place of this one model (`--ensemble`); see
     /// [`crate::engine::ConsensusEngine::into_config`].
     #[serde(skip)]
     pub ensemble: Option<std::sync::Arc<crate::engine::ConsensusEngine>>,
+    /// A model that its authors' own Python code runs, in a worker process, in place of this one;
+    /// see [`Self::with_worker`].
+    #[serde(skip)]
+    pub worker: Option<std::sync::Arc<Worker>>,
 }
 
 /// `temperature_by_options` from the `rl_agent_config.json` in `dir`.
@@ -86,7 +95,9 @@ impl ClassifierConfig {
             hypothesis_template: None,
             chunk_strategy: crate::model::ChunkStrategy::default(),
             probe: None,
+            remote: None,
             ensemble: None,
+            worker: None,
         };
         if let Some(cal) = crate::engine::model_calibration::load_checkpoint_calibration(checkpoint)
         {
@@ -98,6 +109,13 @@ impl ClassifierConfig {
     /// Construct a `ClassifierConfig` from a unified `ModelSpec` (supporting custom local
     /// checkpoint directories and/or PEFT adapters, resetting stale zero-shot temperatures).
     pub fn with_model_spec(spec: &crate::model::ModelSpec) -> Self {
+        if let Some(remote) = &spec.remote {
+            return Self {
+                remote: Some(remote.clone()),
+                model_id_override: Some(spec.display_model_id()),
+                ..Self::with_checkpoint(spec.family)
+            };
+        }
         if !spec.is_custom_or_adapted() {
             return Self::with_checkpoint(spec.family);
         }
@@ -132,7 +150,9 @@ impl ClassifierConfig {
                 .map(|c| c.strategy)
                 .unwrap_or_default(),
             probe: None,
+            remote: None,
             ensemble: None,
+            worker: None,
         };
 
         if let Some(cal) = crate::engine::model_calibration::load_model_calibration(spec) {
@@ -150,6 +170,37 @@ impl ClassifierConfig {
         self.probe = Some(bundle);
     }
 
+    /// `worker` scores in place of lemmata's own models. Its probabilities are final, so no
+    /// temperature or calibration of another model applies.
+    pub fn with_worker(worker: Worker) -> Self {
+        let mut cfg = Self::with_checkpoint(Checkpoint::English);
+        cfg.temperature = 1.0;
+        cfg.temperature_by_options.clear();
+        cfg.cost_weights.clear();
+        cfg.local_weights_path = None;
+        cfg.is_custom_model = true;
+        cfg.model_id_override = Some(worker.model_id());
+        cfg.worker = Some(std::sync::Arc::new(worker));
+        cfg
+    }
+
+    /// What names the model when it is not one that lemmata loads: an ensemble's id, the identity
+    /// of a model on a server, or the repository and commit of a Python worker's model.
+    pub fn external_id(&self) -> Option<String> {
+        match (&self.ensemble, &self.remote) {
+            (Some(ensemble), _) => Some(ensemble.id()),
+            (None, Some(_)) => self.model_id_override.clone(),
+            (None, None) => Some(self.worker.as_ref()?.model_id()),
+        }
+    }
+
+    /// The model that calibrations and reports name: [`Self::external_id`], or the checkpoint's
+    /// repository.
+    pub fn recorded_model(&self) -> String {
+        let external = self.external_id();
+        external.unwrap_or_else(|| self.checkpoint.repo_id().to_string())
+    }
+
     /// Reconstruct the `ModelSpec` corresponding to this configuration.
     pub fn model_spec(&self) -> crate::model::ModelSpec {
         let model_dir = if self.is_custom_model {
@@ -164,6 +215,22 @@ impl ClassifierConfig {
             family: self.checkpoint,
             model_dir,
             adapter_dir: self.adapter_path.clone(),
+            remote: self.remote.clone(),
+        }
+    }
+
+    /// Whether a server answers, for this model or for a member of the ensemble.
+    pub fn asks_server(&self) -> bool {
+        let mut members = self.ensemble.iter().flat_map(|e| e.member_classifiers());
+        self.remote.is_some() || members.any(|m| m.config().asks_server())
+    }
+
+    /// Where the model runs, for the header of a report.
+    pub fn device(&self) -> String {
+        match (&self.remote, &self.worker) {
+            (Some(_), _) => "a server".to_string(),
+            (None, Some(worker)) => worker.ready().device.clone(),
+            (None, None) => crate::model::native::device_label(),
         }
     }
 
@@ -197,6 +264,33 @@ pub fn confidence_from_probs(probs: &[f64]) -> f64 {
         .map(|&p| p * p.ln())
         .sum::<f64>();
     (1.0 - ent / (k as f64).ln().max(1e-9)).clamp(0.0, 1.0)
+}
+
+/// `ln p`, which stands in for the logits that a server does not send: it gives the same answers at
+/// every temperature.
+fn log_probs(p: &[f64]) -> Vec<f64> {
+    p.iter().map(|p| p.max(1e-9).ln()).collect()
+}
+
+/// A server's answers as scores, in the order of the questions.
+fn remote_scores(reply: &RemoteReply) -> Vec<Option<crate::model::native::Scored>> {
+    let mut input_tokens = reply.input_tokens;
+    let answers = reply.probabilities.values();
+    answers
+        .map(|p| {
+            Some(crate::model::native::Scored {
+                logits: log_probs(p),
+                input_tokens: std::mem::take(&mut input_tokens),
+                evidence: Vec::new(),
+            })
+        })
+        .collect()
+}
+
+/// An item's answer with its id, which an error names too.
+fn named(item: &DataItem, result: Result<DecisionResult>) -> Result<(String, DecisionResult)> {
+    let result = result.with_context(|| format!("Item '{}'", item.id))?;
+    Ok((item.id.clone(), result))
 }
 
 /// What `classify` settles about one item before scoring it.
@@ -367,6 +461,29 @@ impl LayaClassifier {
             .ok_or_else(|| anyhow::anyhow!("Failed to extract decision answer"))
     }
 
+    /// The Python worker that scores in place of lemmata's own models, if any.
+    fn worker(&self) -> Result<Option<&Worker>> {
+        let c = &self.config;
+        let Some(worker) = c.worker.as_deref() else {
+            return Ok(None);
+        };
+        if c.multi_label
+            || c.temperature != 1.0
+            || !c.temperature_by_options.is_empty()
+            || !c.cost_weights.is_empty()
+            || c.hypothesis_template.is_some()
+            || c.chunk_strategy != crate::model::ChunkStrategy::default()
+            || crate::model::native::max_len_override().is_some()
+            || c.probe.is_some()
+        {
+            bail!(
+                "{} reads the whole input and gives its own final probabilities, so --multi-label, --temperature, --config, --hypothesis-template, --chunk-strategy, --max-len, and --probe cannot apply to it. Leave them out.",
+                worker.model_id()
+            );
+        }
+        Ok(Some(worker))
+    }
+
     /// Perform a single forward pass over all questions for a given state input.
     pub fn classify(
         &self,
@@ -375,6 +492,9 @@ impl LayaClassifier {
     ) -> Result<DecisionResult> {
         if let Some(ensemble) = &self.config.ensemble {
             return ensemble.classify(state, questions);
+        }
+        if let Some(worker) = self.worker()? {
+            return Ok(worker.decide([state], questions)?.remove(0)?);
         }
         self.classify_with_units(state, &[], questions)
     }
@@ -387,6 +507,12 @@ impl LayaClassifier {
         units: &[EvidenceUnit],
         questions: &BTreeMap<String, Question>,
     ) -> Result<DecisionResult> {
+        if self.config.remote.is_some() {
+            let mut item = DataItem::new("text", state.clone(), "");
+            item.evidence_units = units.to_vec();
+            let (_, result) = self.classify_each(&[item], questions)?.remove(0)?;
+            return Ok(result);
+        }
         let plan = self.plan(state, questions)?;
         let start = Instant::now();
         let batched = self
@@ -430,7 +556,7 @@ impl LayaClassifier {
         let dir = self.weights_dir(active_ckpt);
         let adir = self.adapter_dir(active_ckpt);
         let native = crate::model::native::uses_native(active_ckpt, &dir);
-        if native {
+        if native && self.config.remote.is_none() {
             crate::model::native::shared_with_adapter(active_ckpt, &dir, adir)?;
         }
         // Native models score every question in one call (Laya batches them in one forward pass).
@@ -565,15 +691,17 @@ impl LayaClassifier {
                     self.score_options(state_text, q, Some(qid), options, active_ckpt, true)?
                 }
             };
+            let scored = self.numbers(scored, active_ckpt)?;
             total_tokens += scored.input_tokens;
             let evidence = crate::model::chunking::top_evidence(scored.evidence, state_text, units);
             let raw_logits = scored.logits;
-            let logits_out = Some(
+            // A server sends no logits, and an energy score of `ln p` would always be 0.
+            let logits_out = self.config.remote.is_none().then(|| {
                 raw_logits
                     .iter()
                     .map(|z| (z * 10000.0).round() / 10000.0)
-                    .collect(),
-            );
+                    .collect()
+            });
 
             // Temperature scaling per Laya RLCD calibration
             let temp_key = self.get_temperature_bucket(q.qtype, k);
@@ -707,6 +835,7 @@ impl LayaClassifier {
                                 act_probability: Some(
                                     (act_probability * 10000.0).round() / 10000.0,
                                 ),
+                                ..Default::default()
                             },
                         );
                     } else {
@@ -746,6 +875,7 @@ impl LayaClassifier {
                                 act_probability: Some(
                                     (act_probability * 10000.0).round() / 10000.0,
                                 ),
+                                ..Default::default()
                             },
                         );
                     }
@@ -769,6 +899,7 @@ impl LayaClassifier {
                             logits: logits_out.clone(),
                             evidence,
                             act_probability: Some((act_probability * 10000.0).round() / 10000.0),
+                            ..Default::default()
                         },
                     );
                 }
@@ -805,6 +936,7 @@ impl LayaClassifier {
                             logits: logits_out.clone(),
                             evidence,
                             act_probability: Some((act_probability * 10000.0).round() / 10000.0),
+                            ..Default::default()
                         },
                     );
                 }
@@ -815,12 +947,7 @@ impl LayaClassifier {
         let latency_ms = elapsed.as_secs_f64() * 1000.0;
 
         // Label simulated results so they cannot pass for model output in logs or audit receipts.
-        let base_label = self
-            .config
-            .model_id_override
-            .as_deref()
-            .filter(|_| active_ckpt == self.config.checkpoint)
-            .unwrap_or_else(|| active_ckpt.repo_id());
+        let base_label = self.model_label(active_ckpt);
         let model = if native {
             base_label.to_string()
         } else {
@@ -834,6 +961,30 @@ impl LayaClassifier {
         })
     }
 
+    /// The model that an answer of `ckpt` names.
+    fn model_label(&self, ckpt: Checkpoint) -> &str {
+        let given = self.config.model_id_override.as_deref();
+        given
+            .filter(|_| ckpt == self.config.checkpoint)
+            .unwrap_or_else(|| ckpt.repo_id())
+    }
+
+    /// The scores that `ckpt` gave, or an error when one of them is not a number, as damaged
+    /// weights and wrong values in config.json give. An answer would still come out of them.
+    fn numbers(
+        &self,
+        scored: crate::model::native::Scored,
+        ckpt: Checkpoint,
+    ) -> Result<crate::model::native::Scored> {
+        if !scored.logits.iter().all(|z| z.is_finite()) {
+            bail!(
+                "{} computed a score that is not a number, so there is no answer. Its weights or its config.json are damaged: download it again, or train it again.",
+                self.model_label(ckpt)
+            );
+        }
+        Ok(scored)
+    }
+
     /// Classify a collection of DataItems: in parallel on the CPU, and in batches of
     /// `--gpu-batch` items on a GPU.
     pub fn classify_batch(
@@ -841,19 +992,82 @@ impl LayaClassifier {
         items: &[DataItem],
         questions: &BTreeMap<String, Question>,
     ) -> Result<Vec<(String, DecisionResult)>> {
+        self.classify_each(items, questions)?.into_iter().collect()
+    }
+
+    /// [`Self::classify_batch`] with one result per item, so one without an answer does not take
+    /// the others' answers away. An ensemble answers every item, or none.
+    pub fn classify_each(
+        &self,
+        items: &[DataItem],
+        questions: &BTreeMap<String, Question>,
+    ) -> Result<Vec<Result<(String, DecisionResult)>>> {
         if let Some(ensemble) = &self.config.ensemble {
-            return ensemble.classify_batch(items, questions);
+            let results = ensemble.classify_batch(items, questions)?;
+            return Ok(results.into_iter().map(Ok).collect());
         }
-        let size = crate::model::native::batch_size();
-        if crate::model::native::runs_on_gpu() && size > 1 {
-            return self.classify_in_batches(items, questions, size);
+        if let Some(worker) = self.worker()? {
+            let decisions = worker.decide(items.iter().map(|item| &item.state), questions)?;
+            let results = items.iter().zip(decisions);
+            let results = results.map(|(item, d)| named(item, d.map_err(Into::into)));
+            return Ok(results.collect());
         }
-        crate::model::native::map_items(items, |item| {
-            let res = self.classify_with_units(&item.state, &item.evidence_units, questions)?;
-            Ok((item.id.clone(), res))
-        })
-        .into_iter()
-        .collect()
+        let Some(remote) = &self.config.remote else {
+            let size = crate::model::native::batch_size();
+            if crate::model::native::runs_on_gpu() && size > 1 {
+                return self.classify_in_batches(items, questions, size);
+            }
+            // This loads the model. One that does not load stops here, and not once per item.
+            if let Some(first) = items.first() {
+                self.plan(&first.state, questions)?;
+            }
+            return Ok(crate::model::native::map_items(items, |item| {
+                let units = &item.evidence_units;
+                named(
+                    item,
+                    self.classify_with_units(&item.state, units, questions),
+                )
+            }));
+        };
+        if self.config.multi_label && questions.values().any(|q| q.qtype == QuestionType::Choice) {
+            bail!(
+                "--multi-label scores each option on its own, and a server divides 1 between them. Ask one noul question per label instead."
+            );
+        }
+        if self.config.probe.is_some() {
+            bail!("A probe reads the embeddings of a local model, and {remote} is on a server.");
+        }
+        let plans = items
+            .iter()
+            .map(|item| self.plan(&item.state, questions))
+            .collect::<Result<Vec<_>>>()?;
+        let texts: Vec<String> = plans.iter().map(|p| p.state_text.clone()).collect();
+        let replies = crate::model::remote::shared(remote)?.ask_batch(&texts, questions);
+
+        static CUT: std::sync::Once = std::sync::Once::new();
+        if replies.iter().flatten().any(|reply| reply.truncated) {
+            CUT.call_once(|| eprintln!("⚠️  The server cut a text to fit its model."));
+        }
+        let results = items.iter().zip(&plans).zip(replies);
+        Ok(results
+            .map(|((item, plan), reply)| {
+                let reply = reply.with_context(|| format!("Item '{}'", item.id))?;
+                let start = Instant::now()
+                    .checked_sub(reply.latency)
+                    .unwrap_or_else(Instant::now);
+                let scored = remote_scores(&reply);
+                let mut result =
+                    self.finish(plan, &item.evidence_units, questions, scored, start)?;
+                // The server would rather not decide these, so its best guess goes to a person.
+                for id in &reply.abstained {
+                    if let Some(answer) = result.answers.get_mut(id) {
+                        answer.abstained = true;
+                        answer.act_probability = Some(1.0);
+                    }
+                }
+                Ok((item.id.clone(), result))
+            })
+            .collect())
     }
 
     /// Classify `size` items at a time, scoring each group's questions in one batched call per
@@ -863,7 +1077,7 @@ impl LayaClassifier {
         items: &[DataItem],
         questions: &BTreeMap<String, Question>,
         size: usize,
-    ) -> Result<Vec<(String, DecisionResult)>> {
+    ) -> Result<Vec<Result<(String, DecisionResult)>>> {
         let mut out = Vec::with_capacity(items.len());
         for chunk in items.chunks(size.max(1)) {
             let plans = chunk
@@ -878,10 +1092,9 @@ impl LayaClassifier {
                 let start = Instant::now()
                     .checked_sub(share)
                     .unwrap_or_else(Instant::now);
-                out.push((
-                    item.id.clone(),
-                    self.finish(plan, &item.evidence_units, questions, batched, start)?,
-                ));
+                let units = &item.evidence_units;
+                let result = self.finish(plan, units, questions, batched, start);
+                out.push(named(item, result));
             }
         }
         Ok(out)
@@ -1039,6 +1252,36 @@ impl LayaClassifier {
             .logits)
     }
 
+    /// The raw logits of the questions that go with each item. A server gets all of `questions` for
+    /// an item in one request, as `classify` asks them: a model can answer a question differently
+    /// beside others.
+    pub fn compute_logits(
+        &self,
+        items: &[(&DataItem, Vec<&str>)],
+        questions: &BTreeMap<String, Question>,
+    ) -> Result<Vec<Vec<Vec<f64>>>> {
+        let Some(remote) = &self.config.remote else {
+            let score = |(item, qids): &(&DataItem, Vec<&str>)| -> Result<Vec<Vec<f64>>> {
+                let text = item.state_text();
+                let one = |qid: &&str| {
+                    let q = &questions[*qid];
+                    self.compute_question_logits(&text, qid, q, &q.render_options())
+                };
+                qids.iter().map(one).collect()
+            };
+            let logits = crate::model::native::map_items(items, score);
+            return logits.into_iter().collect();
+        };
+        let texts: Vec<String> = items.iter().map(|(i, _)| i.state_text().into()).collect();
+        let replies = crate::model::remote::shared(remote)?.ask_batch(&texts, questions);
+        let of_item = |((item, qids), reply): (&(&DataItem, Vec<&str>), Result<RemoteReply>)| {
+            let reply = reply.with_context(|| format!("Item '{}'", item.id))?;
+            let of = |qid: &&str| log_probs(&reply.probabilities[*qid]);
+            Ok(qids.iter().map(of).collect())
+        };
+        items.iter().zip(replies).map(of_item).collect()
+    }
+
     /// Score `options` for `ckpt`. `chunked` applies the configured chunk strategy to long text.
     ///
     /// The real model splits its own input on tokenizer tokens. The mock splits text on the
@@ -1068,7 +1311,8 @@ impl LayaClassifier {
         let dir = self.weights_dir(ckpt);
         let adir = self.adapter_dir(ckpt);
         if native::uses_native(ckpt, &dir) {
-            return native::shared_with_adapter(ckpt, &dir, adir)?.score(&native::ScoreRequest {
+            let model = native::shared_with_adapter(ckpt, &dir, adir)?;
+            let scored = model.score(&native::ScoreRequest {
                 state: state_text,
                 question: q,
                 question_id: qid,
@@ -1076,7 +1320,8 @@ impl LayaClassifier {
                 strategy,
                 hypothesis_template: self.config.hypothesis_template.as_deref(),
                 multi_label: self.config.multi_label,
-            });
+            })?;
+            return self.numbers(scored, ckpt);
         }
         native::warn_simulated(ckpt, &dir);
 
@@ -2164,6 +2409,8 @@ impl LayaClassifier {
         let is_latin_ext = script_reason == "latin_extended";
         let is_euro_script = matches!(script_reason, "latin_extended" | "cyrillic");
         match ckpt {
+            // `uses_native` keeps the mock away from a server's model.
+            Checkpoint::Remote => score,
             Checkpoint::English | Checkpoint::AutoRoute => {
                 if is_non_latin {
                     score * 0.28 + 0.05 * (4usize.saturating_sub(opt_idx)) as f64
@@ -2223,7 +2470,7 @@ impl LayaClassifier {
                     score * 0.95 + ((opt_idx as f64 * 0.08) % 0.15)
                 }
             }
-            Checkpoint::ModernBertNli => {
+            Checkpoint::ModernBertNli | Checkpoint::MiniLmNli => {
                 if is_non_latin {
                     score * 0.24
                 } else {
@@ -2290,6 +2537,7 @@ mod tests {
             family: Checkpoint::English,
             model_dir: Some(dir.clone()),
             adapter_dir: None,
+            remote: None,
         };
         let cfg = ClassifierConfig::with_model_spec(&spec);
         std::fs::remove_dir_all(&dir).ok();
@@ -2336,6 +2584,7 @@ mod tests {
                 family: Checkpoint::English,
                 model_dir: Some(dir.clone()),
                 adapter_dir: None,
+                remote: None,
             },
         ));
         let ctx = ("text", Checkpoint::English, true, dir.as_path());

@@ -3,7 +3,7 @@
 use anyhow::Result;
 
 use lemmata::cli::ExplainArgs;
-use lemmata::engine::{AttributionEngine, LayaClassifier};
+use lemmata::engine::{AttributionEngine, LayaClassifier, QuestionJudge};
 use lemmata::{create_inline_question, load_questions_from_file};
 
 use super::resolve_model_spec;
@@ -51,29 +51,19 @@ pub fn handle_explain(args: ExplainArgs) -> Result<()> {
         .get(qid)
         .ok_or_else(|| anyhow::anyhow!("Question '{}' not found in schema", qid))?;
 
-    let opt_keys: Vec<String> = match question.qtype {
-        lemmata::model::QuestionType::Score => (0..question.render_options().len())
-            .map(|i| i.to_string())
-            .collect(),
-        lemmata::model::QuestionType::Noul => vec!["false".into(), "true".into()],
-        lemmata::model::QuestionType::Choice => question
-            .render_options()
-            .iter()
-            .map(|o| {
-                o.split(':')
-                    .next()
-                    .unwrap_or(o)
-                    .trim()
-                    .trim_matches('"')
-                    .to_string()
-            })
-            .collect(),
-    };
+    // The label that a typed name stands for: `billing` can name `billing: refunds`.
+    let judge = QuestionJudge::new(qid, question, &Default::default());
+    let opt_keys = judge.labels();
+    let label = |name: &String| judge.find(name).map_or(name, |i| &opt_keys[i]).clone();
+    let (target, contrast) = (
+        args.target.as_ref().map(label),
+        args.contrast.as_ref().map(label),
+    );
 
     let classifier = LayaClassifier::with_model_spec(&spec);
     let has_opt = |cand: &str| opt_keys.iter().any(|k| k.eq_ignore_ascii_case(cand));
 
-    let (raw_target, raw_contrast, user_specified) = match (&args.target, &args.contrast) {
+    let (raw_target, raw_contrast, user_specified) = match (&target, &contrast) {
         (Some(t), Some(c)) => (t.clone(), c.clone(), true),
         (t_opt, c_opt) => {
             let ans = classifier.classify_single(text, question)?;

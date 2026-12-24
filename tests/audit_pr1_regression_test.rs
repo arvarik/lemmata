@@ -272,6 +272,7 @@ fn test_defer_ieee754_boundary_and_empty_samples_safety() {
                 act_probability: Some(0.15),
                 logits: Some(vec![1.7346, 0.0]),
                 evidence: None,
+                ..Default::default()
             },
         )]),
         input_tokens: 5,
@@ -372,6 +373,7 @@ fn test_attest_exact_float_bits_and_multi_label_selected_labels() {
                 act_probability: Some(0.0876543),
                 logits: None,
                 evidence: None,
+                ..Default::default()
             },
         )]),
         input_tokens: 4,

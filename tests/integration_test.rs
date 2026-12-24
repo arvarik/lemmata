@@ -681,6 +681,7 @@ fn schema_optimize_fits_a_question_into_the_head_budget_of_the_model() {
     assert!(ok, "{err}");
     assert!(out.contains("dept: 117 -> 100 tokens"), "{out}");
     assert!(err.contains("'reason' takes"), "{err}");
+    assert!(err.contains("The model cuts"), "{err}");
     assert!(err.contains("1 option(s) of 'kind'"), "{err}");
     let short = std::fs::read_to_string(&output).unwrap();
     let short: serde_json::Value = serde_json::from_str(&short).unwrap();
@@ -689,6 +690,13 @@ fn schema_optimize_fits_a_question_into_the_head_budget_of_the_model() {
     for qid in ["dept", "kind", "reason"] {
         assert_eq!(short[qid]["criteria"], expected[qid]["criteria"], "{qid}");
     }
+
+    // The 92 tokens of this question fit into the model, and only the budget is too small.
+    let kind = serde_json::json!({"kind": schema["kind"]});
+    std::fs::write(&input, kind.to_string()).unwrap();
+    let (ok, _, err) = optimize(&["-c", model.to_str().unwrap(), "--budget", "20"]);
+    assert!(ok && err.contains("takes 92 tokens"), "{err}");
+    assert!(!err.contains("The model cuts"), "{err}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

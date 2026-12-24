@@ -2,7 +2,7 @@
 //!
 //! - Laya: the ModernBERT/mmBERT encoder plus the Laya decision head, ported from the reference
 //!   code that ships with each checkpoint (`rl_agent_api.py` and `rl_common.py`).
-//! - NLI zero-shot cross-encoders: ModernBERT and DeBERTa-v3 sequence classifiers.
+//! - NLI zero-shot cross-encoders: ModernBERT, DeBERTa-v3 and BERT-family sequence classifiers.
 //!
 //! `tests/native_parity_test.rs` compares both with the Python reference code.
 
@@ -21,7 +21,9 @@ use candle_transformers::models::debertav2::{
 use candle_transformers::models::modernbert::{Config as EncoderConfig, ModernBert};
 use tokenizers::Tokenizer;
 
+use super::bert::{self, BertClassifier};
 use super::chunking::{window_evidence, window_weights};
+use super::safetensors::weights_file;
 use super::{Checkpoint, ChunkStrategy, Evidence, Question, QuestionType, pool_window_logits};
 
 /// Upstream `build_sequence` keeps at most this many tokens per option text.
@@ -73,7 +75,26 @@ fn cuda_device() -> Result<Device> {
             .with_context(|| format!("LEMMATA_CUDA_ORDINAL={v} is not a GPU index"))?,
         Err(_) => 0,
     };
-    Device::new_cuda(ordinal).map_err(|e| anyhow!("no CUDA GPU {ordinal}: {e}"))
+    Device::new_cuda(ordinal).with_context(|| format!("cannot use CUDA GPU {ordinal}"))
+}
+
+/// Whether the driver had no GPU memory left for the model or a batch.
+fn is_gpu_full(e: &anyhow::Error) -> bool {
+    // CUDA_ERROR_OUT_OF_MEMORY, or Metal's kIOGPUCommandBufferCallbackErrorOutOfMemory.
+    e.chain()
+        .filter_map(|cause| cause.downcast_ref::<candle_core::Error>())
+        .any(|cause| {
+            let text = cause.to_string().replace('_', "").to_lowercase();
+            text.contains("outofmemory")
+        })
+}
+
+/// Adds what to do when the GPU is full, which the driver's error does not say.
+pub fn explain_full_gpu(e: anyhow::Error) -> anyhow::Error {
+    if !is_gpu_full(&e) {
+        return e;
+    }
+    e.context("The GPU has no memory left. Stop the other programs that use it, give --gpu-batch a smaller number, or run on the CPU with --device cpu")
 }
 
 static BACKEND: AtomicU8 = AtomicU8::new(Backend::Mock as u8);
@@ -116,7 +137,7 @@ pub fn device_label() -> String {
         Ok(DeviceLocation::Cuda { gpu_id }) => format!("CUDA:{gpu_id}"),
         Ok(DeviceLocation::Metal { .. }) => "Metal".into(),
         Ok(DeviceLocation::Cpu) => "CPU".into(),
-        Err(e) => format!("unavailable ({e})"),
+        Err(e) => format!("unavailable ({e:#})"),
     }
 }
 
@@ -158,8 +179,6 @@ pub(super) fn window_len(
     asked.or(trained).unwrap_or(default).min(limit)
 }
 
-/// Positions a model can read: its position table, or 4096 for DeBERTa-v2 without absolute
-/// positions (relative attention only).
 /// The sliding-window cap a model was fine-tuned with (0: none).
 fn trained_max_windows(manifest: Option<&super::adapter::TrainingManifest>) -> usize {
     manifest
@@ -167,13 +186,24 @@ fn trained_max_windows(manifest: Option<&super::adapter::TrainingManifest>) -> u
         .map_or(0, |c| c.max_windows)
 }
 
-pub(super) fn position_limit(cfg: &serde_json::Value) -> Option<usize> {
+/// The most tokens the model that `cfg`, its config.json, describes can read at once.
+pub(crate) fn position_limit(cfg: &serde_json::Value) -> Option<usize> {
     // DeBERTa without absolute positions could read further, but candle's DeBERTa cuts its
     // position-id table, which holds `max_position_embeddings` entries, to the input length.
-    ["max_position_embeddings", "max_length"]
+    let rows = ["max_position_embeddings", "max_length"]
         .iter()
-        .find_map(|k| cfg.get(*k)?.as_u64())
-        .map(|n| n as usize)
+        .find_map(|k| cfg.get(*k)?.as_u64())?;
+    // RoBERTa and XLM-R count positions from the padding id, so rows 0 to that id hold no
+    // token's position: 514 rows read 512 tokens.
+    let unused = match cfg.get("model_type").and_then(|v| v.as_str()) {
+        Some("roberta" | "xlm-roberta") => cfg
+            .get("pad_token_id")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .saturating_add(1),
+        _ => 0,
+    };
+    Some(rows.saturating_sub(unused) as usize)
 }
 
 /// Padded tokens one forward pass may hold. Larger batches run in several passes, so memory
@@ -234,6 +264,7 @@ pub fn has_native_impl(ckpt: Checkpoint) -> bool {
             | Checkpoint::DebertaV3ZeroShot
             | Checkpoint::EuroBert
             | Checkpoint::NeoBert
+            | Checkpoint::MiniLmNli
     )
 }
 
@@ -249,6 +280,10 @@ pub fn native_available(ckpt: Checkpoint) -> bool {
 
 /// Whether scoring for `ckpt` (weights in `dir`) runs the real model under the active backend.
 pub fn uses_native(ckpt: Checkpoint, dir: &Path) -> bool {
+    // The mock's answers must never pass for a server's.
+    if ckpt == Checkpoint::Remote {
+        return true;
+    }
     match backend() {
         Backend::Mock => false,
         Backend::Native => true,
@@ -324,7 +359,7 @@ fn open_model_vb(
     VarBuilder<'static>,
     Option<Arc<super::adapter::PeftBackend>>,
 )> {
-    let st_path = dir.join("model.safetensors");
+    let st_path = weights_file(dir)?;
     if let Some(adir) = adapter_dir {
         let peft = Arc::new(super::adapter::PeftBackend::open(&st_path, adir)?);
         let vb = peft.into_var_builder(DType::F32, device);
@@ -339,6 +374,32 @@ fn open_model_vb(
 /// Load the model in `dir` once per process and share it across threads.
 pub fn shared(ckpt: Checkpoint, dir: &Path) -> Result<Arc<NativeModel>> {
     shared_with_adapter(ckpt, dir, None)
+}
+
+/// What did not load, and what to do about it.
+fn load_error(
+    e: anyhow::Error,
+    ckpt: Checkpoint,
+    dir: &Path,
+    adapter_dir: Option<&Path>,
+) -> anyhow::Error {
+    let what = match adapter_dir {
+        Some(adir) => format!(
+            "Failed to load {} with adapter {}",
+            dir.display(),
+            adir.display()
+        ),
+        // `ckpt` is only the family of another directory's model. And when the GPU is full, the
+        // files are there, so a download does not help.
+        None if dir != ckpt.local_dir() || is_gpu_full(&e) => {
+            format!("Failed to load {}", dir.display())
+        }
+        None => format!(
+            "Failed to load {ckpt} from {}. Run `lemmata models download {ckpt}` first, or pass `--backend mock` to simulate it.",
+            dir.display()
+        ),
+    };
+    e.context(what)
 }
 
 /// Load the model in `dir` (optionally with a PEFT `adapter_dir` merged in F32 at load time)
@@ -378,32 +439,24 @@ pub fn shared_with_adapter(
                 MlmModel::load_with_adapter(ckpt, dir, adapter_dir)
                     .map(|m| NativeModel::Mlm(Box::new(m)))
             }
-            _ => NliModel::load_with_adapter(dir, adapter_dir)
-                .map(|m| NativeModel::Nli(Box::new(m))),
+            Checkpoint::Remote => Err(anyhow!(
+                "this needs the weights, and the model is on a server. Use a local model"
+            )),
+            _ => {
+                NliModel::load_with_adapter(dir, adapter_dir).map(|m| NativeModel::Nli(Box::new(m)))
+            }
         }
     }
-    .with_context(|| {
-        match adapter_dir {
-            Some(adir) => format!(
-                "Failed to load {ckpt} from {} with adapter {}",
-                dir.display(),
-                adir.display()
-            ),
-            None => format!(
-                "Failed to load {ckpt} from {}. Run `lemmata models download {ckpt}` first, or pass `--backend mock` to simulate it.",
-                dir.display()
-            ),
-        }
-    })?;
+    .map_err(|e| load_error(e, ckpt, dir, adapter_dir))?;
     match adapter_dir {
         Some(adir) => eprintln!(
-            "🔧 Loaded {ckpt} from {} + adapter {} in {:.0} ms",
+            "🔧 Loaded {} + adapter {} in {:.0} ms",
             dir.display(),
             adir.display(),
             started.elapsed().as_secs_f64() * 1000.0
         ),
         None => eprintln!(
-            "🔧 Loaded {ckpt} from {} in {:.0} ms",
+            "🔧 Loaded {} in {:.0} ms",
             dir.display(),
             started.elapsed().as_secs_f64() * 1000.0
         ),
@@ -473,7 +526,7 @@ impl NativeModel {
                 let ids = m.encode(text)?;
                 state_windows_capped(&ids, m.max_len.saturating_sub(2), strategy, m.max_windows)
                     .iter()
-                    .map(|w| m.mean_hidden(&framed(m.cls_id, w, m.sep_id)))
+                    .map(|w| m.mean_hidden(&framed(m.frame.first, w, m.frame.last)))
                     .collect::<Result<_>>()?
             }
             Self::Mlm(m) => {
@@ -495,6 +548,11 @@ impl NativeModel {
             for (m, v) in mean.iter_mut().zip(w) {
                 *m += v / n;
             }
+        }
+        if !mean.iter().all(|v| v.is_finite()) {
+            bail!(
+                "The model computed an embedding that is not a number. Its weights or its config.json are damaged: download it again, or train it again."
+            );
         }
         Ok(mean)
     }
@@ -624,6 +682,66 @@ pub(super) fn framed(first: u32, body: &[u32], last: u32) -> Vec<u32> {
     ids
 }
 
+/// `seqs` padded to the longest one, (batch, seq), and their attention mask (F32, 1 on real
+/// tokens). `vocab` is the number of tokens in the model's table: an id past it is an error, because
+/// on a GPU that lookup breaks every later call of the process.
+pub(super) fn padded(seqs: &[Vec<u32>], vocab: usize, device: &Device) -> Result<(Tensor, Tensor)> {
+    if let Some(id) = seqs.iter().flatten().find(|&&id| id as usize >= vocab) {
+        bail!(
+            "tokenizer.json has a token with id {id}, but the model reads ids below {vocab}. They are not from the same model: download it again."
+        );
+    }
+    let len = seqs.iter().map(Vec::len).max().unwrap_or(0);
+    let mut ids = Vec::with_capacity(seqs.len() * len);
+    let mut mask = Vec::with_capacity(seqs.len() * len);
+    for seq in seqs {
+        ids.extend_from_slice(seq);
+        // The mask hides the padding from attention and from the pooling, so its id is moot.
+        ids.extend(std::iter::repeat_n(0, len - seq.len()));
+        mask.extend((0..len).map(|i| if i < seq.len() { 1f32 } else { 0f32 }));
+    }
+    let shape = (seqs.len(), len);
+    Ok((
+        Tensor::from_vec(ids, shape, device)?,
+        Tensor::from_vec(mask, shape, device)?,
+    ))
+}
+
+/// The special tokens around two texts, `first text between.. second last`, and the second text's
+/// token type.
+pub(super) struct PairFrame {
+    pub(super) first: u32,
+    pub(super) between: Vec<u32>,
+    pub(super) last: u32,
+    second_type: u32,
+}
+
+impl PairFrame {
+    /// The frame that `tokenizer` itself puts around two texts. RoBERTa's has two separators
+    /// between them, and transformers names some tokenizers' special tokens in code, so their
+    /// tokenizer_config.json does not.
+    pub(super) fn of(tokenizer: &Tokenizer) -> Result<Self> {
+        let pair = tokenizer.encode(("a", "b"), true).map_err(|e| anyhow!(e))?;
+        let special: Vec<usize> = (0..pair.len())
+            .filter(|&i| pair.get_special_tokens_mask()[i] == 1)
+            .collect();
+        let ids = pair.get_ids();
+        match special[..] {
+            [0, ref between @ .., last] if last + 1 == ids.len() && !between.is_empty() => {
+                Ok(Self {
+                    first: ids[0],
+                    between: between.iter().map(|&i| ids[i]).collect(),
+                    last: ids[last],
+                    second_type: pair.get_type_ids()[last],
+                })
+            }
+            _ => {
+                bail!("tokenizer.json puts no special tokens before, between, and after two texts")
+            }
+        }
+    }
+}
+
 /// Mean over tokens of a ModernBERT encoder's final hidden states for one unpadded sequence.
 fn mean_hidden(encoder: &ModernBert, device: &Device, ids: &[u32]) -> Result<Vec<f32>> {
     let input = Tensor::new(ids, device)?.unsqueeze(0)?;
@@ -737,7 +855,7 @@ pub(super) fn read_json(path: &Path) -> Result<serde_json::Value> {
     serde_json::from_str(&text).with_context(|| format!("Malformed JSON in {}", path.display()))
 }
 
-fn json_usize(v: &serde_json::Value, key: &str) -> Result<usize> {
+pub(super) fn json_usize(v: &serde_json::Value, key: &str) -> Result<usize> {
     v.get(key)
         .and_then(|x| x.as_u64())
         .map(|x| x as usize)
@@ -1254,6 +1372,7 @@ enum NliBackbone {
         pooler: Box<DebertaV2ContextPooler>,
         classifier: Linear,
     },
+    Bert(Box<BertClassifier>),
 }
 
 /// A zero-shot NLI cross-encoder: scores (text, hypothesis) pairs as entailment.
@@ -1262,16 +1381,16 @@ pub struct NliModel {
     backbone: NliBackbone,
     entail: usize,
     not_entail: usize,
-    cls_id: u32,
-    sep_id: u32,
-    pad_id: u32,
+    frame: PairFrame,
+    vocab: usize,
     max_len: usize,
     max_windows: usize,
     device: Device,
 }
 
 impl NliModel {
-    /// Load a Hugging Face `*ForSequenceClassification` NLI directory (ModernBERT or DeBERTa-v2/v3).
+    /// Load a Hugging Face `*ForSequenceClassification` NLI directory (ModernBERT, DeBERTa-v2/v3, or
+    /// the BERT family).
     pub fn load(dir: &Path) -> Result<Self> {
         Self::load_with_adapter(dir, None)
     }
@@ -1302,17 +1421,46 @@ impl NliModel {
             .iter()
             .filter_map(|(k, v)| Some((k.parse().ok()?, v.as_str()?.to_lowercase())))
             .collect();
+        if let Some((i, label)) = labels.iter().find(|(i, _)| *i >= labels.len()) {
+            bail!(
+                "id2label in config.json gives '{label}' the number {i}, but it has only {} labels, which count from 0. Correct it, or download the model again.",
+                labels.len()
+            );
+        }
         let find =
             |pred: &dyn Fn(&str) -> bool| labels.iter().find(|(_, l)| pred(l)).map(|(i, _)| *i);
-        let entail = find(&|l| l.starts_with("entail"))
-            .ok_or_else(|| anyhow!("id2label has no entailment label"))?;
+        let entail = find(&|l| l.starts_with("entail")).ok_or_else(|| {
+            anyhow!(
+                "id2label in config.json names no entailment label, so this classifier is not an NLI head. `lemmata finetune run --direct-head` trains a new head per question on its encoder."
+            )
+        })?;
         let not_entail = find(&|l| l.starts_with("contra") || l.starts_with("not"))
             .or_else(|| labels.iter().map(|(i, _)| *i).find(|&i| i != entail))
             .ok_or_else(|| anyhow!("id2label needs a second label"))?;
 
+        let model_type = cfg.get("model_type").and_then(|v| v.as_str());
+        let frame = if model_type.is_some_and(|t| bert::MODEL_TYPES.contains(&t)) {
+            PairFrame::of(&tokenizer)?
+        } else {
+            PairFrame {
+                first: special("cls_token")?,
+                between: vec![special("sep_token")?],
+                last: special("sep_token")?,
+                second_type: 0,
+            }
+        };
+        // BERT and ELECTRA look the type up in a table, and a GPU breaks on a lookup past it too.
+        let types = json_usize(&cfg, "type_vocab_size").unwrap_or(2);
+        if matches!(model_type, Some("bert" | "electra")) && frame.second_type as usize >= types {
+            bail!(
+                "tokenizer.json gives the second of two texts type {}, but the model reads types below {types}. They are not from the same model: download it again.",
+                frame.second_type
+            );
+        }
+
         let device = device()?;
         let (vb, peft) = open_model_vb(dir, adapter_dir, &device)?;
-        let backbone = match cfg.get("model_type").and_then(|v| v.as_str()) {
+        let backbone = match model_type {
             Some("modernbert") => {
                 let enc_cfg = encoder_config(&cfg)?;
                 let d = enc_cfg.hidden_size;
@@ -1337,6 +1485,9 @@ impl NliModel {
                     classifier,
                 }
             }
+            Some(family) if bert::MODEL_TYPES.contains(&family) => NliBackbone::Bert(Box::new(
+                BertClassifier::load(&cfg, labels.len(), vb.clone())?,
+            )),
             other => bail!("unsupported NLI model_type {other:?}"),
         };
 
@@ -1364,9 +1515,8 @@ impl NliModel {
             backbone,
             entail,
             not_entail,
-            cls_id: special("cls_token")?,
-            sep_id: special("sep_token")?,
-            pad_id: special("pad_token")?,
+            frame,
+            vocab: json_usize(&cfg, "vocab_size")?,
             max_len,
             max_windows: trained_max_windows(manifest.as_ref()),
             tokenizer,
@@ -1383,37 +1533,54 @@ impl NliModel {
             .to_vec())
     }
 
-    /// `[CLS] text [SEP] hypothesis [SEP]`, with only the text cut to fit (`only_first`).
+    /// `[CLS] text [SEP] hypothesis [SEP]`, or RoBERTa's `<s> text </s></s> hypothesis </s>`, with
+    /// only the text cut to fit (`only_first`).
     pub fn pair_ids(&self, text: &str, hypothesis: &str) -> Result<Vec<u32>> {
         let hyp = self.encode(hypothesis)?;
         let text = self.encode(text)?;
-        let room = self.max_len.saturating_sub(hyp.len() + 3);
+        let room = self.room(hyp.len());
         Ok(self.join(&text[..text.len().min(room)], &hyp))
     }
 
+    /// Tokens left for the text beside a hypothesis of `hyp` tokens.
+    fn room(&self, hyp: usize) -> usize {
+        self.max_len
+            .saturating_sub(hyp + 2 + self.frame.between.len())
+    }
+
     fn join(&self, text: &[u32], hyp: &[u32]) -> Vec<u32> {
-        let mut ids = Vec::with_capacity(text.len() + hyp.len() + 3);
-        ids.push(self.cls_id);
-        ids.extend_from_slice(text);
-        ids.push(self.sep_id);
-        ids.extend_from_slice(hyp);
-        ids.push(self.sep_id);
-        ids
+        let f = &self.frame;
+        [&[f.first], text, &f.between, hyp, &[f.last]].concat()
+    }
+
+    /// The token types of padded pairs, which BERT and ELECTRA read: 0 up to the hypothesis.
+    fn token_types(&self, seqs: &[Vec<u32>], len: usize) -> Result<Tensor> {
+        let types: Vec<u32> = seqs
+            .iter()
+            .flat_map(|seq| {
+                // The text can hold separators of its own, so take the last one before the end.
+                // ponytail: one in a hypothesis moves the boundary. Pass the boundary along with
+                // the ids if schemas ever hold a separator's text.
+                let body = &seq[..seq.len().saturating_sub(1)];
+                let end = body.iter().rposition(|&id| id == self.frame.last);
+                (0..len).map(move |i| match end {
+                    Some(end) if i > end => self.frame.second_type,
+                    _ => 0,
+                })
+            })
+            .collect();
+        Ok(Tensor::from_vec(types, (seqs.len(), len), &self.device)?)
     }
 
     /// Mean over tokens of the encoder's final hidden states for one unpadded sequence.
     fn mean_hidden(&self, ids: &[u32]) -> Result<Vec<f32>> {
-        match &self.backbone {
-            NliBackbone::ModernBert { encoder, .. } => mean_hidden(encoder, &self.device, ids),
-            NliBackbone::Deberta { encoder, .. } => {
-                let input = Tensor::new(ids, &self.device)?.unsqueeze(0)?;
-                Ok(encoder
-                    .forward(&input, None, None)?
-                    .squeeze(0)?
-                    .mean(0)?
-                    .to_vec1::<f32>()?)
-            }
-        }
+        let (input, mask) = padded(&[ids.to_vec()], self.vocab, &self.device)?;
+        let h = match &self.backbone {
+            NliBackbone::ModernBert { encoder, .. } => encoder.forward(&input, &mask)?,
+            NliBackbone::Deberta { encoder, .. } => encoder.forward(&input, None, None)?,
+            NliBackbone::Bert(m) => m.encoder.forward(&input, None, None)?,
+        };
+        Ok(h.squeeze(0)?.mean(0)?.to_vec1::<f32>()?)
     }
 
     /// Raw classifier logits for one encoded pair, in `id2label` order.
@@ -1429,17 +1596,7 @@ impl NliModel {
     }
 
     fn forward_pass(&self, seqs: &[Vec<u32>]) -> Result<Vec<Vec<f64>>> {
-        let len = seqs.iter().map(Vec::len).max().unwrap_or(0);
-        let mut ids = Vec::with_capacity(seqs.len() * len);
-        let mut mask = Vec::with_capacity(seqs.len() * len);
-        for seq in seqs {
-            ids.extend_from_slice(seq);
-            ids.extend(std::iter::repeat_n(self.pad_id, len - seq.len()));
-            mask.extend((0..len).map(|i| u8::from(i < seq.len())));
-        }
-        let shape = (seqs.len(), len);
-        let input = Tensor::from_vec(ids, shape, &self.device)?;
-        let mask = Tensor::from_vec(mask, shape, &self.device)?;
+        let (input, mask) = padded(seqs, self.vocab, &self.device)?;
         let logits = match &self.backbone {
             NliBackbone::ModernBert {
                 encoder,
@@ -1448,7 +1605,6 @@ impl NliModel {
                 classifier,
                 mean_pool,
             } => {
-                let mask = mask.to_dtype(DType::F32)?;
                 let h = encoder.forward(&input, &mask)?;
                 let pooled = if *mean_pool {
                     let m = mask.unsqueeze(2)?;
@@ -1469,6 +1625,10 @@ impl NliModel {
             } => {
                 let h = encoder.forward(&input, None, Some(mask.to_dtype(DType::I64)?))?;
                 pooler.forward(&h)?.apply(classifier)?
+            }
+            NliBackbone::Bert(m) => {
+                let types = self.token_types(seqs, input.dim(1)?)?;
+                m.forward(&input, Some(&mask), Some(&types))?
             }
         };
         Ok(logits
@@ -1515,7 +1675,7 @@ impl NliModel {
                 .map(|h| self.encode(h))
                 .collect::<Result<Vec<_>>>()?;
             let longest = hyp_ids.iter().map(Vec::len).max().unwrap_or(0);
-            let room = self.max_len.saturating_sub(longest + 3);
+            let room = self.room(longest);
             let (windows, spans) = text_windows(
                 &self.tokenizer,
                 req.state,
@@ -1954,6 +2114,26 @@ mod tests {
     }
 
     #[test]
+    fn a_full_gpu_is_no_reason_to_download_the_model() {
+        let english = Checkpoint::English;
+        let said = |driver: &str| {
+            let e = candle_core::Error::Cuda(driver.into()).bt();
+            let e = load_error(e.into(), english, &english.local_dir(), None);
+            format!("{:#}", explain_full_gpu(e))
+        };
+        let full = said("DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")");
+        assert!(full.starts_with("The GPU has no memory left."), "{full}");
+        for part in ["--gpu-batch", "--device cpu", "Failed to load "] {
+            assert!(full.contains(part), "{full}");
+        }
+        assert!(!full.contains("download"), "{full}");
+        let other = said("DriverError(CUDA_ERROR_INVALID_DEVICE, \"invalid device ordinal\")");
+        assert!(!other.contains("no memory"), "{other}");
+        let download = format!("`lemmata models download {english}`");
+        assert!(other.contains(&download), "{other}");
+    }
+
+    #[test]
     fn window_len_takes_max_len_then_the_trained_length_then_the_default() {
         // (--max-len, trained, default, limit) -> tokens per window
         assert_eq!(window_len(None, None, 512, 8192), 512);
@@ -1978,6 +2158,12 @@ mod tests {
             Some(4096)
         );
         assert_eq!(position_limit(&serde_json::json!({})), None);
+        // RoBERTa numbers positions from the padding id (1 by default) + 1.
+        let mut roberta =
+            serde_json::json!({"model_type": "roberta", "max_position_embeddings": 514});
+        assert_eq!(position_limit(&roberta), Some(512));
+        roberta["pad_token_id"] = u64::MAX.into();
+        assert_eq!(position_limit(&roberta), Some(0));
     }
 
     #[test]

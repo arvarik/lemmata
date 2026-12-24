@@ -170,18 +170,41 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
         }
     }
 
+    let mut failure = None;
     if !miss_items.is_empty() {
-        let batch_misses = classifier.classify_batch(&miss_items, &questions)?;
-        for ((idx, text), (id, res)) in miss_indices.into_iter().zip(miss_texts).zip(batch_misses) {
-            if let Some(c) = &mut cache {
-                c.insert(&text, &schema_hash, &res);
+        let batch_misses = classifier.classify_each(&miss_items, &questions)?;
+        for ((idx, text), result) in miss_indices.into_iter().zip(miss_texts).zip(batch_misses) {
+            match result {
+                Ok((id, res)) => {
+                    if let Some(c) = &mut cache {
+                        c.insert(&text, &schema_hash, &res);
+                    }
+                    raw_slots[idx] = Some((id, res));
+                }
+                // The first error tells why: a server that fails gets no more requests.
+                Err(e) => failure = failure.or(Some(e)),
             }
-            raw_slots[idx] = Some((id, res));
         }
     }
 
-    let raw_results: Vec<(String, lemmata::model::DecisionResult)> =
-        raw_slots.into_iter().flatten().collect();
+    // When an item has no answer, the other answers are saved and written, and then the command
+    // fails. Only the items that have an answer go on, so that both lists keep the same order.
+    let asked = items.len();
+    let (items, raw_results): (Vec<DataItem>, Vec<(String, lemmata::model::DecisionResult)>) =
+        std::iter::zip(items, raw_slots)
+            .filter_map(|(item, slot)| Some((item, slot?)))
+            .unzip();
+    if raw_results.is_empty()
+        && let Some(e) = failure
+    {
+        return Err(e);
+    }
+    let failure = failure.map(|e| {
+        let without = asked - raw_results.len();
+        e.context(format!(
+            "{without} of {asked} items have no answer, and the output holds the others"
+        ))
+    });
 
     if let Some(c) = &cache {
         // The answers are paid for: print them even when they cannot be saved.
@@ -369,7 +392,7 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
         }
     }
 
-    Ok(())
+    failure.map_or(Ok(()), Err)
 }
 
 fn format_answer_value(ans: &lemmata::model::DecisionAnswer, sep: &str) -> String {

@@ -375,9 +375,19 @@ fn safetensors(name: &str, shape: &[usize]) -> Vec<u8> {
 
 /// A ModernBERT with this architecture and weight, and files that lemmata never downloads.
 fn modernbert(architecture: &str, weight: &str) -> BTreeMap<&'static str, Vec<u8>> {
-    let config = json!({"model_type": "modernbert", "architectures": [architecture],
+    encoder("modernbert", 8192, architecture, weight)
+}
+
+fn encoder(
+    model_type: &str,
+    positions: usize,
+    architecture: &str,
+    weight: &str,
+) -> BTreeMap<&'static str, Vec<u8>> {
+    let config = json!({"model_type": model_type, "architectures": [architecture],
         "hidden_size": 8, "num_hidden_layers": 1, "num_attention_heads": 1, "vocab_size": 100,
-        "max_position_embeddings": 8192, "id2label": {"0": "entailment", "1": "not_entailment"}});
+        "max_position_embeddings": positions,
+        "id2label": {"0": "entailment", "1": "not_entailment"}});
     BTreeMap::from([
         ("config.json", config.to_string().into_bytes()),
         ("tokenizer.json", b"{}".to_vec()),
@@ -1147,7 +1157,7 @@ fn list_shows_the_recommended_models_without_the_network() {
     let user = User::new("list", &hub);
     let list = user.json(&["list"]);
     let models = list["models"].as_array().unwrap();
-    assert_eq!(models.len(), 13);
+    assert_eq!(models.len(), 14);
     for model in models {
         for key in ["model", "repo_id", "parameters", "license", "runs_in"] {
             assert!(model[key].is_string(), "{key}: {model}");
@@ -1281,6 +1291,137 @@ fn download_plans_first_and_keeps_two_models_apart() {
     assert!(error.is_err(), "{error:?}");
 }
 
+/// Each model type of the BERT family, as an NLI model and as a base encoder.
+#[test]
+fn the_bert_family_downloads_and_shows_the_commands_that_run_it() {
+    for (model_type, class, output, positions) in [
+        ("bert", "Bert", "classifier", 512),
+        ("roberta", "Roberta", "classifier.out_proj", 514),
+        ("xlm-roberta", "XLMRoberta", "classifier.out_proj", 514),
+        ("electra", "Electra", "classifier.out_proj", 512),
+        ("distilbert", "DistilBert", "classifier", 512),
+    ] {
+        for (head, weight, works) in [
+            (
+                "ForSequenceClassification",
+                output,
+                [true, true, false, false],
+            ),
+            (
+                "Model",
+                "embeddings.word_embeddings",
+                [false, true, false, false],
+            ),
+        ] {
+            let (class, weight) = (format!("{class}{head}"), format!("{weight}.weight"));
+            let hub = hub_of(encoder(model_type, positions, &class, &weight));
+            let user = User::new(&class, &hub);
+            let info = user.json(&["info", "hf:org/model"]);
+            assert_eq!(info["runs_in_lemmata"], true, "{class}: {info}");
+            assert_eq!(info["needs_fine_tuning"], head == "Model", "{class}");
+            let text = user.models(&["download", "hf:org/model"]).unwrap();
+            let ready = format!("({model_type}). Use it with `-c hf:org/model`");
+            assert!(text.contains(&ready), "{text}");
+            let model = user.json(&["inspect", "hf:org/model"]);
+            assert_eq!(model["family"], model_type);
+            // RoBERTa's table has two rows that no token uses.
+            assert_eq!(model["max_length_limit"], 512, "{class}");
+            let commands = model["commands"].as_array().unwrap().iter();
+            let runs: Vec<_> = commands.map(|c| c["works"].as_bool().unwrap()).collect();
+            assert_eq!(runs, works, "{class}: {model}");
+            let list = user.json(&["list"]);
+            let mut models = list["models"].as_array().unwrap().iter();
+            let listed = models.find(|m| m["model"] == "hf:org/model").unwrap();
+            let runs_in = match head == "Model" {
+                true => "lemmata, once fine-tuned",
+                false => "lemmata",
+            };
+            assert_eq!(listed["runs_in"], runs_in, "{class}");
+        }
+    }
+
+    // A sentiment model has no answer to an NLI question, but its encoder can learn one.
+    let class = "BertForSequenceClassification";
+    let mut sentiment = encoder("bert", 512, class, "classifier.weight");
+    let config = String::from_utf8(sentiment["config.json"].clone()).unwrap();
+    let config = config.replace("entailment", "joy");
+    sentiment.insert("config.json", config.into_bytes());
+    let user = User::new("sentiment", &hub_of(sentiment));
+    let text = user.models(&["info", "hf:org/model"]).unwrap();
+    assert!(text.contains("finetune run --direct-head"), "{text}");
+}
+
+/// Only the Python code of its authors runs this model, so it comes whole, also when another trainer
+/// than train.py trains it. Every command that names it says which flag it needs.
+#[test]
+fn a_model_with_code_of_its_own_comes_whole_and_names_the_flag() {
+    let config = json!({"architectures": ["NemotronForDecision"], "model_type": "ministral3",
+        "dtype": "bfloat16",
+        "auto_map": {"AutoModel": "modeling_nemotron_decision.NemotronForDecision"}});
+    let index = json!({"metadata": {"total_size": 17_000_000_000u64},
+        "weight_map": {"x": "a.safetensors"}});
+    let files = BTreeMap::from([
+        ("config.json", config.to_string().into_bytes()),
+        (
+            "model.safetensors.index.json",
+            index.to_string().into_bytes(),
+        ),
+        ("a.safetensors", safetensors("x", &[2, 8])),
+        (
+            "modeling_nemotron_decision.py",
+            b"raise SystemExit".to_vec(),
+        ),
+    ]);
+    let user = User::new("own-code", &hub_of(files.clone()));
+    let text = user.models(&["info", "hf:org/model"]).unwrap();
+    assert!(text.contains("with --trust-remote-code"), "{text}");
+    let info = user.json(&["info", "hf:org/model"]);
+    assert_eq!(info["needs_trust_remote_code"], true, "{info}");
+
+    let text = user.models(&["download", "hf:org/model"]).unwrap();
+    assert!(
+        text.contains("`-c hf:org/model --trust-remote-code`"),
+        "{text}"
+    );
+    let mut want: Vec<&str> = files.keys().copied().collect();
+    want.push("lemmata_source.json");
+    want.sort_unstable();
+    let dir = user.path("models/hf/org--model");
+    assert_eq!(names(&dir), want);
+
+    let runs_in = || {
+        let list = user.json(&["list"]);
+        let mut models = list["models"].as_array().unwrap().iter();
+        let model = models.find(|m| m["model"] == "hf:org/model").unwrap();
+        model["runs_in"].clone()
+    };
+    assert_eq!(runs_in(), "lemmata, with --trust-remote-code");
+    let model = user.json(&["inspect", "hf:org/model"]);
+    let takes = &model["commands"][0];
+    let commands = json!(["classify", "eval", "defer", "conformal"]);
+    assert_eq!(
+        (&takes["commands"], &takes["works"]),
+        (&commands, &json!(true))
+    );
+    assert!(
+        takes["note"]
+            .as_str()
+            .unwrap()
+            .contains("--trust-remote-code")
+    );
+
+    // The download recorded which files the model has, so one that is gone is noticed.
+    std::fs::remove_file(dir.join("a.safetensors")).unwrap();
+    // The record of someone else's folder can hold any name. `run` finds an escape character.
+    let mut record = read_json(&dir.join("lemmata_source.json"));
+    record["files"]["b\u{1b}[2J.json"] = json!("0");
+    write(&dir.join("lemmata_source.json"), record.to_string());
+    let error = user.models(&["inspect", "hf:org/model"]).unwrap_err();
+    let missing = "lemmata needs a.safetensors, b.json";
+    assert!(error.contains(missing), "{error}");
+    assert_eq!(runs_in(), Value::Null);
+}
+
 /// A GPU host downloads the weights of a base that is too large for train.py, so they stay there.
 #[test]
 fn download_leaves_the_weights_of_a_base_for_another_trainer() {
@@ -1318,4 +1459,10 @@ fn download_leaves_the_weights_of_a_base_for_another_trainer() {
         COMMIT
     );
     assert!(!hub.take().iter().any(|r| r.what.ends_with("a.safetensors")));
+    // It is whole for the one command that takes it.
+    let text = user.models(&["inspect", "hf:org/model"]).unwrap();
+    assert!(
+        text.contains("✅ finetune run\n     Axolotl trains it on a GPU host"),
+        "{text}"
+    );
 }

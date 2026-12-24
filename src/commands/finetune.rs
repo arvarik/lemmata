@@ -240,9 +240,12 @@ pub fn handle_finetune(args: FinetuneArgs, max_len: Option<u32>) -> Result<()> {
                 let train = if external.exists() {
                     shell_line(["sh".into(), external.display().to_string()].into_iter())
                 } else {
-                    lemmata::finetune::train_command(
-                        &report.bundle_dir.join("train.py"),
-                        &opts.train_args,
+                    let bundle = report.bundle_dir.display().to_string();
+                    // `uv` starts in the bundle, and train.py reads the paths from this folder.
+                    format!(
+                        "(cd {} && LEMMATA_STARTED_IN=\"$OLDPWD\" {})",
+                        lemmata::finetune::shell_quote(&bundle),
+                        lemmata::finetune::train_command(&opts.train_args)
                     )
                 };
                 println!(

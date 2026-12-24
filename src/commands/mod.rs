@@ -33,7 +33,7 @@ use lemmata::datasource::{DataItem, DataSource};
 use lemmata::engine::cache::write_output;
 use lemmata::engine::ledger::LedgerRecord;
 use lemmata::engine::{ClassifierConfig, ConsensusEngine};
-use lemmata::model::{Checkpoint, ModelSpec};
+use lemmata::model::{Checkpoint, HfRepo, ModelSpec, home, native, worker};
 use lemmata::{create_inline_question, load_questions_from_file};
 
 /// The one line that a command of 0.1 with a new name prints before it runs.
@@ -103,7 +103,7 @@ fn chunk_strategy_arg(arg: &str) -> Result<Option<lemmata::model::ChunkStrategy>
 }
 
 fn resolve_model_spec(checkpoint: &str, adapter: Option<&std::path::Path>) -> Result<ModelSpec> {
-    ModelSpec::resolve(checkpoint, adapter)
+    ModelSpec::resolve_or_connect(checkpoint, adapter)
 }
 
 /// `--probe FILE`: a probe bundle, or a single probe read as a bundle of one. An explicit
@@ -113,6 +113,42 @@ fn use_probe(config: &mut ClassifierConfig, path: Option<&std::path::Path>) -> R
         config.use_probes(lemmata::engine::ProbeBundle::load(path)?.into());
     }
     Ok(())
+}
+
+/// `--trust-remote-code` and `--device`, for a model that a Python worker runs.
+pub static WORKER_OPTIONS: std::sync::OnceLock<worker::Options> = std::sync::OnceLock::new();
+
+/// The Python worker for `-c`, when lemmata's own loaders cannot read that model.
+fn start_worker(
+    checkpoint: &str,
+    adapter: Option<&std::path::Path>,
+) -> Result<Option<worker::Worker>> {
+    let checkpoint = checkpoint.trim();
+    let hf = match HfRepo::parse(checkpoint) {
+        Ok(hf) if Checkpoint::from_str(checkpoint).is_err() => hf,
+        // A built-in name is never a folder, and `ModelSpec` reads `<base>+<adapter>`.
+        _ => return Ok(None),
+    };
+    let dir = match &hf {
+        Some(hf) => hf.local_dir(),
+        None => std::path::PathBuf::from(checkpoint),
+    };
+    if !worker::serves(&dir) {
+        return Ok(None);
+    }
+    if let Some(hf) = &hf
+        && home::is_unnamed(&dir)
+    {
+        let hint = home::passed_over_hint(&hf.local_subdir());
+        bail!("{checkpoint} is in no other place than the current folder.{hint}");
+    }
+    if adapter.is_some() || native::backend() == native::Backend::Mock {
+        bail!(
+            "--adapter and --backend mock cannot apply to {checkpoint}, which the Python code of its authors runs. Leave them out."
+        );
+    }
+    let options = WORKER_OPTIONS.get().cloned().unwrap_or_default();
+    worker::Worker::start(&dir, &options).map(Some)
 }
 
 /// What a command scores with: the pooled ensemble of `--ensemble FILE`, else the one model of
@@ -127,11 +163,14 @@ fn scoring_model(
             let engine = ConsensusEngine::load(path)?;
             (engine.members().to_vec(), engine.into_config())
         }
-        None => {
-            let spec = resolve_model_spec(checkpoint, adapter)?;
-            let config = ClassifierConfig::with_model_spec(&spec);
-            (vec![spec], config)
-        }
+        None => match start_worker(checkpoint, adapter)? {
+            Some(worker) => (Vec::new(), ClassifierConfig::with_worker(worker)),
+            None => {
+                let spec = resolve_model_spec(checkpoint, adapter)?;
+                let config = ClassifierConfig::with_model_spec(&spec);
+                (vec![spec], config)
+            }
+        },
     })
 }
 
@@ -303,6 +342,13 @@ fn apply_calibrated_config(
     override_base_temp: bool,
 ) -> Result<()> {
     let val: serde_json::Value = serde_json::from_reader(std::fs::File::open(cfg_path)?)?;
+    let model = config.recorded_model();
+    if let Some(fitted) = val["checkpoint"].as_str().filter(|fitted| *fitted != model) {
+        eprintln!(
+            "⚠️  {} was fitted for {fitted}, not {model}. Its temperatures may not fit this model.",
+            cfg_path.display()
+        );
+    }
     let malformed = |key: &str| format!("{}: malformed `{key}`", cfg_path.display());
     let numbers = |key: &str| -> Result<std::collections::BTreeMap<String, f64>> {
         let map = val.get(key).cloned().unwrap_or_default();

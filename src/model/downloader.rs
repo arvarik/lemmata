@@ -8,6 +8,7 @@ use super::checkpoint::Checkpoint;
 use super::direct::HEAD_WEIGHTS;
 use super::home;
 use super::hub::{Hub, Plan, SourceRecord};
+use super::safetensors::pickle_advice;
 use crate::finetune::external::{BaseFacts, Trainer, choose_trainer};
 
 /// A Hugging Face model repo named on the command line as `hf:<org>/<repo>`. A model home keeps
@@ -73,22 +74,37 @@ impl HfRepo {
             .all(|name| dir.join(name).exists());
         if !dir.join("config.json").exists() && !is_laya {
             bail!(
-                "{self} is not in {} (no config.json). Run `lemmata models download {self}`.",
-                dir.display()
+                "{self} is not in {} (no config.json). Run `lemmata models download {self}`.{}",
+                dir.display(),
+                home::passed_over_hint(&self.local_subdir())
             );
+        }
+        if super::worker::serves(dir) {
+            // Its authors' code reads the other files, and the worker checks them by their record.
+            let missing = super::worker::missing_files(dir);
+            if !missing.is_empty() {
+                bail!(
+                    "{self} in {} has no {}. Run `lemmata models download {self}`.",
+                    dir.display(),
+                    missing.join(", ")
+                );
+            }
+            return Ok(());
         }
         if !dir.join("model.safetensors").exists() {
             if dir.join("model.safetensors.index.json").exists() {
                 bail!(self.sharded());
             }
             bail!(
-                "{self} has no model.safetensors (it may ship only PyTorch .bin weights), and lemmata's native loaders read model.safetensors only. Convert the weights to safetensors, or pick a repo that has them."
+                "{self} has no model.safetensors. {}",
+                pickle_advice(&format!("lemmata models download {self}"))
             );
         }
         if !dir.join("tokenizer.json").exists() && !dir.join("tokenizer/tokenizer.json").exists() {
             bail!(
-                "{self} has no tokenizer.json in {}, and lemmata's native loaders need a fast tokenizer file.",
-                dir.display()
+                "{self} has no tokenizer.json in {dir}, and lemmata's native loaders need that file. If the repo has another tokenizer file, such as vocab.txt, transformers converts it: `uv run --no-project --with transformers python -c \"from transformers import AutoTokenizer; AutoTokenizer.from_pretrained('{repo}').save_pretrained('{dir}')\"`.",
+                dir = dir.display(),
+                repo = self.repo_id()
             );
         }
         Ok(())
@@ -100,6 +116,26 @@ impl HfRepo {
         if dir.join("adapter_config.json").exists() && !dir.join("model.safetensors").exists() {
             return Ok(format!(
                 "{self} is ready in {at}. It is an adapter: use it with `--adapter {at}`."
+            ));
+        }
+        if self.to_string() == super::worker::VEGA_READER {
+            let home = self.local_dir();
+            return Ok(match dir == home {
+                true => format!("{self} is ready in {at}. vega-U reads its input with it."),
+                false => format!(
+                    "{self} is ready in {at}. vega-U reads its input with a copy in {}, and not with this one.",
+                    home.display()
+                ),
+            });
+        }
+        if super::worker::serves(dir) {
+            self.verify_download(dir)?;
+            let name = match dir == self.local_dir() {
+                true => self.to_string(),
+                false => at.to_string(),
+            };
+            return Ok(format!(
+                "{self} is ready in {at}. Only the Python code of its authors can run it. Read that code, and if you trust it, use the model with `-c {name} --trust-remote-code`."
             ));
         }
         if let Ok(base) = BaseFacts::read(dir)
@@ -124,7 +160,8 @@ impl HfRepo {
         };
         let mut text = format!(
             "{self} is ready in {at} ({}). Use it with `-c {name}`.",
-            family.model_type()
+            super::adapter::config_model_type(dir)
+                .unwrap_or_else(|| family.model_type().to_string())
         );
         if super::adapter::is_base_encoder(dir) {
             text.push_str(&format!(
@@ -233,7 +270,10 @@ fn warn_of_new_weights(dir: &Path, before: &[SystemTime]) {
 /// lemmata cannot load shards, so say so before gigabytes are here.
 pub fn refuse_shards(plan: &Plan) -> Result<()> {
     let index = |name: &str| name.ends_with(".safetensors.index.json");
-    if plan.files.iter().any(|f| index(&f.name)) {
+    // Only a model that a Python worker runs comes with Python files, and that worker loads shards.
+    let by_worker = plan.repo.to_string() == super::worker::VEGA_READER
+        || plan.files.iter().any(|f| f.name.ends_with(".py"));
+    if !by_worker && plan.files.iter().any(|f| index(&f.name)) {
         bail!(
             "{} `lemmata models download --raw` fetches the shards as they are.",
             plan.repo.sharded()
@@ -700,7 +740,8 @@ mod hf_repo_tests {
         }
         let err = check().unwrap_err();
         assert!(
-            err.contains("no model.safetensors") && err.contains(".bin"),
+            err.contains("no model.safetensors")
+                && err.contains("`lemmata models download hf:acme/enc --revision refs/pr/"),
             "{err}"
         );
         std::fs::write(dir.join("model.safetensors.index.json"), "{}").unwrap();

@@ -128,6 +128,7 @@ fn make_synthetic_answer(
         act_probability: Some(1.0 - confidence),
         logits: Some(raw_logits),
         evidence: None,
+        ..Default::default()
     }
 }
 
@@ -1072,6 +1073,7 @@ fn paired_eval_enforces_five_layer_leakage_guard_and_tamper_detection() {
         family: Checkpoint::English,
         model_dir: None,
         adapter_dir: Some(art_dir.clone()),
+        remote: None,
     };
     let engine = ConsensusEngine::new([member, Checkpoint::DebertaV3ZeroShot.into()]);
     let leaky_member = engine.member_names()[0].clone();

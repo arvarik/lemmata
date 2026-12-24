@@ -14,7 +14,7 @@ All notable changes to lemmata are listed here. The format follows [Keep a Chang
 - **A training goes on after a crash or a `kill -9`.** `train.py` saved a checkpoint only when it was asked to stop. Now it also saves one after a validation and at least every 10 minutes (`--save-every-mins`, `--save-every-eval`). A run that was killed and resumed gives the same weights as one that never stopped.
 - **A batch that does not fit into the memory of the GPU no longer ends the training.** `train.py` halves it and accumulates the gradients.
 - **`finetune run --device mps`** trains on the GPU of an Apple Silicon Mac, and is the default there. Also new for `finetune prepare` and `finetune run`: `--lr-head`, `--metrics-out`, `--tensorboard`, and `--wandb`.
-- **`finetune` for decision models of 4B to 27B parameters.** Axolotl trains T-Decision-1 (`--qlora` for 4-bit weights), NVIDIA NeMo AutoModel trains Nemotron 3.5 Decision, and `--trainer-cmd` trains any other `hf:` base. lemmata prepares the data and the config, writes `events.jsonl`, and verifies the result. It cannot run these models yet.
+- **`finetune` for decision models of 4B to 27B parameters.** Axolotl trains T-Decision-1 (`--qlora` for 4-bit weights), NVIDIA NeMo AutoModel trains Nemotron 3.5 Decision, and `--trainer-cmd` trains any other `hf:` base. lemmata prepares the data and the config, writes `events.jsonl`, and verifies the result. It cannot run a model that it trained this way yet.
 - **`eval --min-macro-f1` and `--max-nll`**, two more CI gates. A gate on a metric that does not apply fails.
 - **`eval --predictions-out`** writes every answer with its label and probabilities as JSON lines.
 - **`ensemble --fit-weights`** fits on yes/no, score, and multi-label questions too, not only on single-label choice. The lowest probability that counts is now 5e-5, so one confident mistake no longer decides the weights. That gives other weights on a schema with only choice questions too.
@@ -44,6 +44,20 @@ All notable changes to lemmata are listed here. The format follows [Keep a Chang
 - **`schemas` in a stage of a climb plan** tries other words for the same questions and options, on stock models and on fine-tunes.
 - **`climb run --provider aws`** trains the fine-tunes of a stage at the same time on instances in your own AWS account, within one `--budget-usd`. `--max-parallel` and `--pack` say how many and on how many machines, and `--prune-after-epoch` gives up those that fall behind.
 - **`climb` keeps the answers of every run** in `runs/climb/preds`. `climb diff` no longer runs the models again. It shows the errors that the second run made with the highest confidence, and the items that it newly gets right.
+
+### Added: more models
+- **BERT, RoBERTa, XLM-R, ELECTRA, and DistilBERT run natively.** An NLI model of these families classifies without training. Any other one gets one linear head per question with `finetune run`. Embeddings, probes, and adapters work too: `lemmata models download hf:<org>/<repo>`, then `-c hf:<org>/<repo>`.
+- **`minilm-nli`**, the smallest NLI checkpoint: 82M parameters, English, Apache-2.0.
+- **Decision models that need the Python code of their authors** run with `--trust-remote-code`: vllm-sr Decision 1.0, Decision 2.0, and d3, NVIDIA Nemotron 3.5 Decision, and vega-U. lemmata refuses them until you allow that code, and runs only the commit that it downloaded. SECURITY.md says what this protects, and what it does not.
+- **A model on a server.** `-c 'https://host|model'` asks a server that speaks System One (`POST /v1/systemone`), such as vLLM or Ollama, in `classify`, `eval`, `bench`, `compare`, `calibrate`, `conformal`, `defer`, `ensemble`, `explain`, `taxonomy`, and `climb`. `LEMMATA_REMOTE_API_KEY` holds its API key. Receipts and reports say that nobody checked its weights. This was tested only against mock servers.
+- `lemmata models info` says whether a model needs a fine-tune or `--trust-remote-code` before it classifies. It reads that in the model's config, and no longer in its tags.
+
+### Changed: how a model loads
+- A token id past the vocabulary of the model is an error. On an NVIDIA GPU, it broke every later answer of the run.
+- A classifier that is not an NLI model is refused with the command that can use its encoder.
+- A Hub repo without `model.safetensors` or `tokenizer.json` is refused with the command that gets or makes that file.
+- The line `Loaded` names the directory of the model.
+- A model that computes something that is not a number, for example because its weights are damaged, gives an error that names the item and the model. It gave an answer with the confidence 0.25.
 
 ### Changed: commands with a new name
 The old names work until v0.3, with the same flags and exit codes. Each one prints one line on stderr that names the new command. The text tables are not those of 0.1.6, so a script must read the JSON.
@@ -83,6 +97,8 @@ The old names work until v0.3, with the same flags and exit codes. Each one prin
   - `defer fit` gives the accuracy of a threshold that keeps no item as `null`, not 0.
   - `calibrate --loss ece` fits scores and label sets on their NLL, because they have no ECE. Cost weights no longer weight its rows.
 - **`compare --paired` and `climb finalize` ask a stock base for label sets when the candidate serves them**, and the report says so. A base that gives one label lost to a multi-label fine-tune by the form of its answers. A base that was trained for one label stays as it is, unless you give `--multi-label`.
+  - `climb run` asks every stock model for sets when the gold labels of val are sets, and fits it on cal for them. It asked for one label, so a multi-label fine-tune won for no reason, and a cal split with only sets stopped the stock model.
+  - `climb init` writes `multi_label` into the fine-tunes when the gold labels of train are sets. They learned only from the rows with one label.
 - **`probe refresh` and `teacher round` measure val as `test` does**, so their gate can decide otherwise than before.
   - A question with label sets counts. It was left out.
   - Score questions no longer count in the ECE, which is `null` for a schema with nothing else.
@@ -120,6 +136,7 @@ The old names work until v0.3, with the same flags and exit codes. Each one prin
 ### Changed: fine-tuning
 - **A fine-tune starts sooner.** Every new `--out` made its own Python environment, and Python compiled PyTorch again in each. Runs with the same `train.py` now share one, and `lemmata gpu setup` prepares it.
 - **The CUDA wheels and gradient checkpointing are no longer part of the run id**, so a run can go on with `--resume` on another GPU host. Every run id is therefore new, and **a checkpoint of 0.1.6 or older cannot be resumed**: finish such a run with the old version.
+- **The schema and the val and cal splits are part of the run id now.** Two runs that differed only there had one id, and so one remote folder and one name in the ledger.
 - `--resume` also refuses other base weights with the same shapes, and other values of the flags that change the model when `train.py` is started by hand.
 - **The run ledger has the val metrics of every fine-tune**, also without `--auto-eval`. `eval_source` says who measured them: `train_py_val` or `candle_val`.
 - `--lr` also moves the learning rate of the heads, which keeps its ratio to the encoder's. Give `--lr-head 1e-4` for the old rate.
@@ -128,7 +145,12 @@ The old names work until v0.3, with the same flags and exit codes. Each one prin
 
 ### Fixed
 - **A score label outside the levels of its question trained as the nearest level.** It is left out, and a warning counts such labels.
-- **Two `train.py` in one directory mixed their checkpoints.** The second one now stops with a message.
+- **A choice key that holds a colon, such as `api:billing`, was read as `api`.** With a description, `--class-weights` and `teacher_probs` refused such a key. In a schema with several questions, a label column that does not name its question lost these labels. `explain` could compare other options than those you named. The whole key counts now. The part before the colon still names an option, but only when no other option shares it.
+- **A direct classifier read the column of another option**, when two keys such as `api:billing` and `api:limits` have the same start and a description was edited after the training. It finds the column by the whole key now.
+- **After a fine-tune, the ECE limited the temperature of scores and label sets**, which have no ECE. `train.py` now fits them on their loss alone and leaves them out of the mean ECE, as `calibrate` does.
+- **`train.py` counted another answer for a score than `eval`**: the most probable level, and not the one nearest to the mean. So the accuracy and the macro-F1 on the val split differed. Early stopping reads the loss, so no training changes.
+- **On a full GPU, the error said to download the model.** It now says that the GPU has no memory left, and what to do.
+- **Two `train.py` in one directory mixed their checkpoints.** The second one now stops with a message, and `finetune run` stops before it changes the bundle or the events of the first one.
 - **The files of an adapter named the folder of the base model on the training machine.** They name its Hub repository now.
 - **`finetune verify`, `finetune prepare`, `eval`, `compare --paired`, and `dataset verify` crashed on a SHA-256 in a manifest that was not ASCII text.** They now say that it is not the right one.
 - **A training on the CPU stopped when another program had filled the GPU.** PyTorch opened the GPU for it too. It does not now.
@@ -154,6 +176,7 @@ The old names work until v0.3, with the same flags and exit codes. Each one prin
 - A missing API key or region is one line, and not a Python traceback.
 - **A GPU host trained on the newest commit of a built-in checkpoint**, not on the one that was downloaded and checked. For `multilingual` and `typed-decisions` it also looked for a folder that their repos do not have. `finetune prepare` pins the commit, and warns when nothing recorded it.
 - **`english+<adapter>` used another base without a message** when the adapter was not trained on `english`. `compare`, `ensemble`, and `experiment` refuse it, as `classify` does.
+- **`--adapter` refused a PEFT adapter whose `fan_in_fan_out` is `null`**, which is what Axolotl writes. It counts as false now, as in PEFT.
 - **lemmata could change files in the Hugging Face cache** through a link in a model directory, with `finetune merge` or `calibrate --persist-to-model`. Other projects read that cache. lemmata now replaces a file and never writes through a link, and it refuses a target directory in that cache.
 - **A model outside `models/` took its temperatures from `./models/laya`.** They come from the model's own directory.
 - **A probe was used when nothing could tell whether it was fitted on that model.** That is an error now.
@@ -164,7 +187,9 @@ The old names work until v0.3, with the same flags and exit codes. Each one prin
 - **`--clean-email` left the notice "intended only for the person or entity to which it is addressed" in the text**, and a signature whose first line reads like a sentence.
 - **Two long ids could become one.** Only the first 16 digits or so are left of a whole number that has 20 digits or more in JSON, so two parcel numbers read as the same id. A warning now counts such rows. Write these numbers as text, in quotes.
 - **A JSON file such as `{"rows": [...]}` became one item, with the labels in its text**, when one element of the list was no object, such as a `null` at its end. Its rows are read as those of a plain list now.
-- **A CSV file with `;` between its columns was read as one column**, with the labels in the text. Excel writes such files in many countries. Its columns are read now, and a line on stderr says so.
+- **A CSV file with `;` between its columns was read as one column**, with the labels in the text. Excel writes such files in many countries. Its columns are read now, and a warning says so.
+- **One item that the model could not read took the answers of all others away.** `classify` now writes the others, and then fails and says how many items have no answer.
+- **A command whose reader goes away**, as in `lemmata defer fit … | head -1`, ends quietly with exit code 141. It ended with a panic, or with exit code 0.
 - **`dataset split --no-cal` left the `cal.jsonl` of an earlier split in the folder**, whose rows can be in the new `train.jsonl` too. A split now refuses a folder that has a split file which it does not write, and names the file.
 - **A binary column of a Parquet file became the text `b'caf\xc3\xa9'`.** It is read as UTF-8 now.
 - **`--dir` left out a folder without a message**, if its name was `target` or if it could not be read. The first is a warning now, and the second an error.
@@ -174,6 +199,7 @@ The old names work until v0.3, with the same flags and exit codes. Each one prin
 - **After an update of a model, `--cache` gave the answers of the old weights**, and probes, OOD profiles, and ensembles that were fitted on them still loaded. Only the header of the weights counted, and a retrained model has the header of the old one. The fingerprint now covers the SHA-256 that the download recorded. `defer run` warns when its policy was fitted on other weights, also for a built-in checkpoint. Files that were fitted before stay valid. `--embedding-cache` of `probe fit` had the same fault.
 - **An adapter loaded on retrained weights of its base without a message**, for the same reason. An adapter that this version trains names the SHA-256 of its base. On other weights it is an error now, and with `--allow-base-mismatch` a warning.
 - **`download --target-dir models/laya` was ignored**, because the default had the same text. So was `--local-dir models/laya` of `info`.
+- **`gpu setup --nvme-dir` wrote a relative folder to `.env.lemmata` as it was typed**, so a shell in another folder put its caches there. It writes the whole path now.
 - **A Hugging Face repo in the layout of Laya, without a `config.json` at its root**, was downloaded in full, and then no `-c` could use it.
 - **A `model.safetensors` alone in `./models` hid a complete copy in the user's cache.** Weights count only beside a config or the record of their download.
 - **An error message could send control characters of a downloaded file to the terminal.** They are left out.
@@ -183,7 +209,9 @@ The old names work until v0.3, with the same flags and exit codes. Each one prin
 - **New weights at the path of a climb candidate kept the score of the old ones** with `--resume`. They are scored as a new trial.
 - **Two `climb run` in one directory** scored and trained every candidate twice. The second one now stops.
 - **`calibrate`, `defer fit`, and `ensemble --fit-weights` took the items that a fine-tuned model was trained on.** The model is surer of them than of new ones, so the temperatures were too low, a policy kept answers that the model gets wrong, and its weight in an ensemble was too high. The commands stop now, and `--allow-leakage` goes on. The whole `val` or `cal` split still passes.
+- **`ood fit --fpr 0.05` flagged 11 to 48 % of new items** when its file held several wordings of each case, or rows that a fine-tuned model was trained on. Items with the same `leakage_group_id` count once now, in `conformal fit` too, `ood fit` refuses training rows as `conformal fit` does, and `defer fit` warns that its bound counts every item.
 - **`experiment` checked only the candidate for training on the test split.** A fine-tuned `--base` that had trained on it looked better than it is. Both are checked now.
+- **`dataset doctor --find-label-errors`, `probe fit`, `probe refresh`, and `teacher round` fitted one probe after the other.** From about four labels, each small matrix product was also split over all threads, and waited for the slowest one. The fits run in parallel now, and the probes are the same, bit for bit.
 
 ### Removed
 Each of these commands and flags ends with exit code 2, and the error names what replaces it.
@@ -201,7 +229,8 @@ From the Rust library: the guardrail policy engine, the web page reader, the opt
 - **An API key could reach the screen and the files of `teacher label`**, when a provider repeats it in an error, such as `Invalid token: Bearer <key>`. The answer journal and `<name>.rejected.jsonl` are files that people share. teacher.py now writes `***` for it. Look for your key in the files of earlier versions, and replace it if you find it.
 - **A Parquet file could run code from the folder that you were in.** lemmata reads Parquet with `python3` or `uv`, and started them there. Python then imported a planted `json.py` or `pyarrow.py`, and `uv` ran the Python of a planted `.venv` or installed pyarrow from the index that a planted `uv.toml` names. In 0.1.6 this was `dataset import`. Both now start in `/`.
 - **A warning could send an escape sequence from a data file to the terminal**, such as one in an id or a label. Warnings and tables show plain text now.
-- **`train.py` ran a `json.py` that already was in the folder of its bundle**, such as `runs/ft_latest/bundle` in somebody's data. It imports nothing from there now.
+- **The project of another person could choose what `uv` installs and runs for `finetune run`, the command of a bundle, and the teacher**: with a `.venv`, a `uv.toml`, a `pyproject.toml`, a `.python-version`, or a `train.py.lock`. `uv` looked for them in the folder that you were in and in the folders above it, and `uv run` started the Python of that `.venv`. It starts in lemmata's own folder now, beside empty ones. Your own `~/.config/uv/uv.toml` counts, so put the package index of your company there, or set `UV_DEFAULT_INDEX`.
+- **`train.py` ran a `json.py` that already was in the folder of its bundle**, such as `runs/ft_latest/bundle` in somebody's data. It imports nothing from there now. The Python processes that it starts import nothing from the folder that you are in, where a planted `multiprocessing.py` ran.
 
 ## [0.1.6] - 2026-12-24
 

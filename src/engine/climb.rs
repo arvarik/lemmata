@@ -258,7 +258,8 @@ impl ClimbPlan {
             for c in &stage.candidates {
                 match (&c.eval, &c.finetune) {
                     (Some(spec), None) => {
-                        check_eval_spec(spec).with_context(|| format!("Candidate {}", c.id))?;
+                        check_eval_spec(spec, path)
+                            .with_context(|| format!("Candidate {}", c.id))?;
                     }
                     (None, Some(_)) => {}
                     _ => bail!("Candidate {} needs either `eval` or `finetune`", c.id),
@@ -594,7 +595,7 @@ pub struct InitOptions {
 }
 
 /// Stock encoders by the name `-c` takes, and whether a starter plan fine-tunes them.
-const ENCODERS: [(Checkpoint, &str, bool); 8] = [
+const ENCODERS: [(Checkpoint, &str, bool); 9] = [
     (Checkpoint::English, "english", false),
     (Checkpoint::Multilingual, "multilingual", false),
     (Checkpoint::TypedDecisions, "typed-decisions", true),
@@ -603,6 +604,7 @@ const ENCODERS: [(Checkpoint, &str, bool); 8] = [
     (Checkpoint::ModernBertNli, "modernbert-nli", true),
     (Checkpoint::EuroBert, "eurobert", true),
     (Checkpoint::NeoBert, "neobert", false),
+    (Checkpoint::MiniLmNli, "minilm-nli", false),
 ];
 
 /// `climb init`: write a starter plan, and say what is in it. Stage 0 scores the installed
@@ -627,6 +629,7 @@ pub fn init(o: &InitOptions) -> Result<String> {
     )?
     .tokenizer
     .state_tokens_p95;
+    let label_sets = bench::has_label_sets(&train["train"], &questions);
     let gpu = crate::gpu::gpus().into_iter().next();
     let batch = gpu
         .as_ref()
@@ -658,7 +661,11 @@ pub fn init(o: &InitOptions) -> Result<String> {
             let limit = located.family.context_window().min(
                 crate::finetune::position_limit(&located.base_weights_dir()).unwrap_or(usize::MAX),
             );
-            finetunes.push(sized(spec, limit, p95, batch));
+            let mut candidate = sized(spec, limit, p95, batch);
+            if label_sets && let Some(settings) = &mut candidate.finetune {
+                settings.insert("multi_label".into(), json!(true));
+            }
+            finetunes.push(candidate);
         }
     }
     if baselines.is_empty() && finetunes.is_empty() {
@@ -673,6 +680,9 @@ pub fn init(o: &InitOptions) -> Result<String> {
         finetunes.len(),
         gpu.as_ref().map_or("the CPU", |g| g.name.as_str())
     );
+    if label_sets {
+        summary += ". The gold labels are sets, so each fine-tune learns sets (multi_label)";
+    }
     let mut plan = ClimbPlan {
         version: PLAN_VERSION,
         split_dir: o.split_dir.clone(),
@@ -844,6 +854,15 @@ pub fn run(opts: &RunOptions) -> Result<ClimbOutcome> {
             Vec::from_iter(ids).join(" and ")
         );
     }
+    if b.label_sets
+        && listed
+            .iter()
+            .any(|c| c.eval.as_deref().is_some_and(is_stock))
+    {
+        println!(
+            "ℹ️  The gold labels of val are sets, so each stock model is asked for a set of labels. Pass --multi-label where you serve one"
+        );
+    }
     if listed.iter().any(|c| c.finetune.is_some()) {
         b.own_leaks = b.leaks_of_fine_tunes(opts.allow_leakage)?;
     }
@@ -943,9 +962,16 @@ fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<
         "transform": crate::datasource::trajectory::item_transform().record(),
         "max_len": crate::model::native::max_len_override(),
     });
-    let key = |c: &Candidate| match &c.schema {
-        None => ledger::content_id(&c.id, &(c, &inputs)),
-        Some(path) => ledger::content_id(&c.id, &(c, &inputs, &b.wordings[path].sha)),
+    let key = |c: &Candidate| {
+        let id = match &c.schema {
+            None => ledger::content_id(&c.id, &(c, &inputs)),
+            Some(path) => ledger::content_id(&c.id, &(c, &inputs, &b.wordings[path].sha)),
+        };
+        match b.label_sets && c.eval.as_deref().is_some_and(is_stock) {
+            // An older lemmata asked it for one label. That run does not stand for this one.
+            true => ledger::content_id(&c.id, &(id, "label sets")),
+            false => id,
+        }
     };
     if !opts.resume {
         let records = ledger::read(&plan.ledger)?;
@@ -1011,7 +1037,7 @@ fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<
             }
             // Other weights at the path of an `eval` candidate are another model, and another trial.
             if let Some(old) = old.filter(|_| run.cand.eval.is_some())
-                && let Some(now) = changed(old)
+                && let Some(now) = changed(old, &plan.ledger)
             {
                 run.run_id = ledger::content_id(&run.cand.id, &(&old.run_id, now));
                 if known(&run.run_id).is_none() {
@@ -1443,20 +1469,24 @@ fn is_ensemble_file(spec: &str) -> bool {
     ConsensusEngine::is_ensemble_file(Path::new(spec))
 }
 
-/// Whether a run scored a stock model as downloaded: no ensemble, adapter, or fine-tuned weights.
+/// Whether a run scored a stock model.
 fn is_zero_shot(r: &LedgerRecord) -> bool {
-    r.kind == "climb"
-        && !is_ensemble_file(&r.model_spec)
-        && ModelSpec::resolve(&r.model_spec, None).is_ok_and(|m| m.is_zero_shot())
+    r.kind == "climb" && is_stock(&r.model_spec)
+}
+
+/// Whether `spec` is a stock model as downloaded: no ensemble, adapter, or fine-tuned weights, and
+/// not on a server.
+fn is_stock(spec: &str) -> bool {
+    !is_ensemble_file(spec) && ModelSpec::resolve(spec, None).is_ok_and(|m| m.is_zero_shot())
 }
 
 /// An eval candidate's model is there before anything runs: an ensemble file (read when it is
 /// scored), or a model or adapter that resolves.
-fn check_eval_spec(spec: &str) -> Result<()> {
+fn check_eval_spec(spec: &str, plan: &Path) -> Result<()> {
     if is_ensemble_file(spec) {
         return Ok(());
     }
-    ModelSpec::resolve(spec, None).map(drop)
+    ModelSpec::resolve_in_file(spec, plan).map(drop)
 }
 
 /// What `secs` of training on this host cost.
@@ -1612,6 +1642,12 @@ fn ensemble_top_k(
         println!("ℹ️  Fewer than 2 models scored on val: no ensemble to pool");
         return Ok(None);
     }
+    if b.label_sets && top.iter().all(|r| is_stock(&r.model_spec)) {
+        println!(
+            "ℹ️  The gold labels are sets, and an ensemble file asks its stock models for one label: no ensemble to pool"
+        );
+        return Ok(None);
+    }
     let (items, sha) = b.cal()?;
     let ids: Vec<&str> = top.iter().map(|r| r.run_id.as_str()).collect();
     let id = format!("ensemble_top{}", top.len());
@@ -1630,7 +1666,7 @@ fn ensemble_top_k(
     let members: Vec<String> = top.iter().map(|r| r.model_spec.clone()).collect();
     let specs = members
         .iter()
-        .map(|m| ModelSpec::resolve(m, None))
+        .map(|m| ModelSpec::resolve_in_file(m, &b.plan.ledger))
         .collect::<Result<Vec<_>>>()?;
     let engine = ConsensusEngine::new(specs);
     let questions = b.questions_of(&top[0])?;

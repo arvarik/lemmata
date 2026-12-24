@@ -11,7 +11,8 @@
 //!
 //! `tests/direct_classifier_test.rs` compares the logits with PyTorch.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cell::LazyCell;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -26,15 +27,17 @@ use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
 
 use super::adapter::PeftBackend;
+use super::bert::{self, Bert};
 use super::chunking::window_evidence;
 use super::eurobert::EuroBert;
 use super::native::{
-    ScoreRequest, Scored, Windows, device, encoder_config, framed, in_passes, load_tokenizer,
-    pooled, read_json, text_windows,
+    PairFrame, ScoreRequest, Scored, Windows, device, encoder_config, framed, in_passes,
+    json_usize, load_tokenizer, padded, pooled, read_json, text_windows,
 };
 use super::neobert::NeoBert;
-use super::safetensors::inspect_safetensors;
+use super::safetensors::{inspect_safetensors, weights_file};
 use super::{ChunkStrategy, Question, QuestionType};
+use crate::engine::eval::QuestionJudge;
 
 /// The head configuration in a direct classifier's artifacts directory.
 pub const HEAD_CONFIG: &str = "lemmata_head_config.json";
@@ -115,6 +118,7 @@ enum Encoder {
     Deberta(Box<DebertaV2Model>),
     EuroBert(EuroBert),
     NeoBert(NeoBert),
+    Bert(Bert),
 }
 
 impl Encoder {
@@ -125,6 +129,7 @@ impl Encoder {
             Self::Deberta(m) => m.forward(ids, None, Some(mask.to_dtype(DType::I64)?))?,
             Self::EuroBert(m) => m.forward(ids, Some(mask))?,
             Self::NeoBert(m) => m.forward(ids, Some(mask))?,
+            Self::Bert(m) => m.forward(ids, Some(mask), None)?,
         })
     }
 }
@@ -140,6 +145,7 @@ pub struct DirectModel {
     /// token, then its sep token, else its eos token. EuroBERT, for one, defines only bos and eos.
     first: u32,
     last: u32,
+    vocab: usize,
     max_len: usize,
     /// Most sliding windows per text (0: no limit), as in training.
     max_windows: usize,
@@ -179,7 +185,9 @@ impl DirectModel {
                 base_dir.display()
             );
         }
-        let hidden = cfg.get("hidden_size").and_then(Value::as_u64).unwrap_or(0) as usize;
+        // DistilBERT calls it `dim`.
+        let hidden = cfg.get("hidden_size").or_else(|| cfg.get("dim"));
+        let hidden = hidden.and_then(Value::as_u64).unwrap_or(0) as usize;
         if hidden != head_cfg.hidden_size {
             bail!(
                 "The heads in {} read {}-dimensional states, but the encoder in {} has hidden_size {hidden}",
@@ -192,26 +200,25 @@ impl DirectModel {
 
         let tokenizer = load_tokenizer(&base_dir.join("tokenizer.json"))?;
         let tok_cfg = read_json(&base_dir.join("tokenizer_config.json"))?;
-        let special = |keys: [&str; 2]| -> Result<u32> {
-            let tok = keys
-                .iter()
-                .find_map(|k| {
-                    let v = tok_cfg.get(*k)?;
-                    v.as_str().or_else(|| v.get("content")?.as_str())
-                })
-                .ok_or_else(|| {
-                    anyhow!(
+        let special = |keys: [&str; 2], framed: fn(PairFrame) -> u32| -> Result<u32> {
+            let tok = keys.iter().find_map(|k| {
+                let v = tok_cfg.get(*k)?;
+                v.as_str().or_else(|| v.get("content")?.as_str())
+            });
+            let Some(tok) = tok else {
+                return PairFrame::of(&tokenizer).map(framed).with_context(|| {
+                    format!(
                         "tokenizer_config.json defines neither {} nor {}",
-                        keys[0],
-                        keys[1]
+                        keys[0], keys[1]
                     )
-                })?;
+                });
+            };
             tokenizer
                 .token_to_id(tok)
                 .ok_or_else(|| anyhow!("'{tok}' is not in the vocabulary"))
         };
-        let first = special(["cls_token", "bos_token"])?;
-        let last = special(["sep_token", "eos_token"])?;
+        let first = special(["cls_token", "bos_token"], |f| f.first)?;
+        let last = special(["sep_token", "eos_token"], |f| f.last)?;
 
         let device = device()?;
         let (vb, peft) = encoder_weights(base_dir, artifacts_dir, embeddings, &device)?;
@@ -226,6 +233,7 @@ impl DirectModel {
                 Encoder::Deberta(Box::new(DebertaV2Model::load(vb, &deb_cfg)?))
             }
             "eurobert" => Encoder::EuroBert(EuroBert::load_with_vb(base_dir, vb, device.clone())?),
+            family if bert::MODEL_TYPES.contains(&family) => Encoder::Bert(Bert::load(&cfg, vb)?),
             _ => Encoder::NeoBert(NeoBert::load_with_vb(base_dir, vb, device.clone())?),
         };
         if let Some(p) = peft {
@@ -280,6 +288,7 @@ impl DirectModel {
             questions,
             first,
             last,
+            vocab: json_usize(&cfg, "vocab_size")?,
             max_len: direct_max_len(manifest.as_ref(), &cfg),
             max_windows,
             multi_label: head_cfg.multi_label,
@@ -442,18 +451,7 @@ impl DirectModel {
 
     /// Mean of the last hidden states over each sequence's real tokens, (batch, hidden).
     fn pooled(&self, seqs: &[Vec<u32>]) -> Result<Tensor> {
-        let t = seqs.iter().map(Vec::len).max().unwrap_or(0);
-        let mut ids = Vec::with_capacity(seqs.len() * t);
-        let mut mask = Vec::with_capacity(seqs.len() * t);
-        for seq in seqs {
-            ids.extend_from_slice(seq);
-            // The mask hides the padding from attention and from the mean, so its id is moot.
-            ids.extend(std::iter::repeat_n(0, t - seq.len()));
-            mask.extend((0..t).map(|i| if i < seq.len() { 1f32 } else { 0f32 }));
-        }
-        let shape = (seqs.len(), t);
-        let ids = Tensor::from_vec(ids, shape, &self.device)?;
-        let mask = Tensor::from_vec(mask, shape, &self.device)?;
+        let (ids, mask) = padded(seqs, self.vocab, &self.device)?;
         let h = self.encoder.forward(&ids, &mask)?;
         let m = mask.unsqueeze(2)?;
         Ok(h.broadcast_mul(&m)?.sum(1)?.broadcast_div(&m.sum(1)?)?)
@@ -484,14 +482,18 @@ fn encoder_weights(
     embeddings: &str,
     device: &Device,
 ) -> Result<(VarBuilder<'static>, Option<Arc<PeftBackend>>)> {
-    let base = base_dir.join("model.safetensors");
     if artifacts_dir.join("adapter_config.json").exists() {
+        let base = weights_file(base_dir)?;
         let prefix = tensor_prefix(&base, embeddings)?;
         let peft = Arc::new(PeftBackend::open_under(&base, artifacts_dir, &prefix)?);
         return Ok((peft.into_var_builder(DType::F32, device), Some(peft)));
     }
     let tuned = artifacts_dir.join("model.safetensors");
-    let file = if tuned.exists() { tuned } else { base };
+    let file = if tuned.exists() {
+        tuned
+    } else {
+        weights_file(base_dir)?
+    };
     let prefix = tensor_prefix(&file, embeddings)?;
     // SAFETY: the file is memory-mapped read-only and is not modified while lemmata runs.
     let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[&file], DType::F32, device)? };
@@ -505,8 +507,10 @@ fn embeddings_tensor(model_type: &str) -> Result<&'static str> {
         "deberta-v2" => "embeddings.word_embeddings.weight",
         "eurobert" => "embed_tokens.weight",
         "neobert" => "encoder.weight",
+        family if bert::MODEL_TYPES.contains(&family) => "embeddings.word_embeddings.weight",
         other => bail!(
-            "Direct classifiers run on modernbert, deberta-v2, eurobert or neobert encoders, not {other}"
+            "Direct classifiers run on modernbert, deberta-v2, eurobert, neobert, {} encoders, not {other}",
+            bert::MODEL_TYPES.join(", ")
         ),
     })
 }
@@ -544,8 +548,8 @@ fn tensor_prefix(file: &Path, embeddings: &str) -> Result<String> {
 
 /// The head columns that score `options`, which come from `q.render_options()` (for a
 /// choice, some of them may be left out, in any order). A choice option matches the head option with
-/// the same text, else the same key (the text before the first ':'), so a head saved with bare
-/// keys or with since-edited descriptions still reads. A score or noul option is its position in
+/// the same text, else the only one with its key, so a head saved with bare keys or with
+/// since-edited descriptions still reads. A score or noul option is its position in
 /// `q.render_options()`: only the position names the level or the answer.
 fn columns(head: &Head, q: &Question, options: &[String]) -> Result<Vec<usize>> {
     let rendered = q.render_options();
@@ -558,15 +562,30 @@ fn columns(head: &Head, q: &Question, options: &[String]) -> Result<Vec<usize>> 
             rendered.len()
         );
     }
-    let key = |s: &str| s.split_once(':').map_or(s, |(k, _)| k).trim().to_string();
+    // The option of `q` that each head option names. `api:limits` can be a key, and `api` another
+    // one, so the longest part that ends at a colon counts.
+    let named = LazyCell::new(|| {
+        let judge = QuestionJudge::new(&head.id, q, &BTreeMap::new());
+        let option = |h: &String| {
+            let mut ends = h.rmatch_indices(':').map(|(end, _)| end);
+            judge
+                .find(h)
+                .or_else(|| ends.find_map(|end| judge.find(&h[..end])))
+        };
+        head.options.iter().map(option).collect::<Vec<_>>()
+    });
     options
         .iter()
         .map(|o| {
+            let position = |list: &[String]| list.iter().position(|other| other == o);
             let j = if q.qtype == QuestionType::Choice {
-                let exact = head.options.iter().position(|h| h == o);
-                exact.or_else(|| head.options.iter().position(|h| key(h) == key(o)))
+                position(&head.options).or_else(|| {
+                    let option = position(&rendered);
+                    let mut same = (0..named.len()).filter(|&j| option.is_some() && named[j] == option);
+                    same.next().filter(|_| same.next().is_none())
+                })
             } else {
-                rendered.iter().position(|r| r == o)
+                position(&rendered)
             };
             j.map(|j| head.offset + j).ok_or_else(|| {
                 anyhow!(
@@ -949,6 +968,42 @@ mod tests {
             assert!(err.to_string().contains("has 3 options"), "{err}");
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn an_edited_description_keeps_the_column_of_its_key() {
+        let read = |trained: [&str; 2], criteria: Value| {
+            let head = Head {
+                id: "team".into(),
+                qtype: QuestionType::Choice,
+                options: trained.map(String::from).to_vec(),
+                offset: 0,
+            };
+            let q = json!({"type": "choice", "instructions": "Team?", "criteria": criteria});
+            let q: Question = serde_json::from_value(q).unwrap();
+            columns(&head, &q, &q.render_options()).ok()
+        };
+        // Both keys begin with `api`, and both options read the head of the first one.
+        let trained = ["api:billing: Invoices", "api:limits: Quotas"];
+        let edited = json!({"api:limits": "Quotas and rates", "api:billing": "Refunds too"});
+        assert_eq!(read(trained, edited), Some(vec![1, 0]));
+        // One key is the start of the other one.
+        let edited = json!({"api:limits": "Quotas and rates", "api": "All else"});
+        assert_eq!(
+            read(["api:limits: Quotas", "api: Rest"], edited),
+            Some(vec![0, 1])
+        );
+        // `--labels "billing: refunds,sales"` gives keys that hold their description.
+        let inline = json!({"billing: refunds": null, "sales": null});
+        assert_eq!(
+            read(["sales: Orders", "billing: Invoices"], inline),
+            Some(vec![1, 0])
+        );
+        // `api` could be either of them.
+        assert_eq!(
+            read(trained, json!({"api": "All of it", "sales": null})),
+            None
+        );
     }
 
     #[test]

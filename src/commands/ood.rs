@@ -7,7 +7,7 @@ use lemmata::engine::{LayaClassifier, OodDetector};
 use lemmata::ui::clean;
 use lemmata::{load_questions_from_file, resolve_data_source};
 
-use super::{ensure_parent_dir, keep_inputs, resolve_model_spec, write_output};
+use super::{ensure_parent_dir, guard_fit, keep_inputs, resolve_model_spec, write_output};
 
 pub fn handle_ood(args: lemmata::cli::OodArgs) -> Result<()> {
     match args.action {
@@ -29,6 +29,13 @@ pub fn handle_ood(args: lemmata::cli::OodArgs) -> Result<()> {
             let items =
                 resolve_data_source(std::path::Path::new("data"), Some(&a.file), false, None)?
                     .read_items_for(&questions)?;
+            guard_fit(
+                std::slice::from_ref(&spec),
+                &a.file,
+                &items,
+                "the profile would flag too many new items",
+                a.allow_leakage,
+            )?;
             let name = a
                 .file
                 .file_stem()

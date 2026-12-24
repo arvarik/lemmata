@@ -23,6 +23,11 @@ pub fn handle_calibrate(args: CalibrateArgs) -> Result<()> {
     keep_data_dir(&outputs, &*source)?;
     let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
     let checkpoint = spec.family;
+    if args.persist_to_model && spec.remote.is_some() {
+        bail!(
+            "--persist-to-model saves beside a model's weights, and this one is on a server. Write a file with --export-config, and pass it with --config."
+        );
+    }
     let loss = args
         .loss
         .parse::<CalibrationLoss>()

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::datasource::DataItem;
-use crate::engine::classifier::LayaClassifier;
+use crate::engine::classifier::{ClassifierConfig, LayaClassifier};
 use crate::engine::eval::{InvalidLabel, QuestionJudge, number};
 use crate::engine::metrics::{
     P_FLOOR, calculate_ece, label_warning, resolve_ground_truth_for_question,
@@ -206,6 +206,7 @@ pub struct CalibrationTuner {
     bins: usize,
     cost_weights: BTreeMap<String, f64>,
     min_bucket_samples: usize,
+    label_sets: bool,
 }
 
 impl CalibrationTuner {
@@ -221,7 +222,15 @@ impl CalibrationTuner {
             bins: 10,
             cost_weights: BTreeMap::new(),
             min_bucket_samples: DEFAULT_MIN_BUCKET_SAMPLES,
+            label_sets: false,
         }
+    }
+
+    /// Fit a stock model for sets of labels, as `--multi-label` asks it. One that was trained on
+    /// sets is fitted for them anyway.
+    pub fn with_label_sets(mut self, sets: bool) -> Self {
+        self.label_sets = sets;
+        self
     }
 
     /// Buckets with fewer labeled samples keep their prior temperature.
@@ -280,7 +289,9 @@ impl CalibrationTuner {
         }
 
         let start_time = Instant::now();
-        let classifier = LayaClassifier::with_model_spec(&self.model_spec);
+        let mut config = ClassifierConfig::with_model_spec(&self.model_spec);
+        config.multi_label |= self.label_sets;
+        let classifier = LayaClassifier::new(config);
 
         let is_set =
             |q: &Question| classifier.config().multi_label && q.qtype == QuestionType::Choice;
@@ -329,16 +340,11 @@ impl CalibrationTuner {
             );
         }
 
-        let logits = crate::model::native::map_items(&labelled, |(item, labels)| {
-            let state_text = item.state_text();
-            let of_question = |(qid, _): &(&str, Vec<usize>)| {
-                let q = &questions[*qid];
-                classifier.compute_question_logits(&state_text, qid, q, &q.render_options())
-            };
-            labels.iter().map(of_question).collect::<Result<Vec<_>>>()
-        })
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
+        let asked: Vec<(&DataItem, Vec<&str>)> = labelled
+            .iter()
+            .map(|(item, labels)| (*item, labels.iter().map(|(qid, _)| *qid).collect()))
+            .collect();
+        let logits = classifier.compute_logits(&asked, questions)?;
 
         let weight = |key: &str| self.cost_weights.get(&key.to_lowercase()).copied();
         let bucket_of =
@@ -630,7 +636,7 @@ impl CalibrationTuner {
         };
 
         let config = CalibratedAgentConfig {
-            checkpoint: self.checkpoint.repo_id().to_string(),
+            checkpoint: classifier.config().recorded_model(),
             temperature: 1.0,
             temperature_by_options: fitted_temperatures,
             loss_function: format!("{:?}", self.loss).to_lowercase(),

@@ -85,6 +85,7 @@ fn native_answers_do_not_depend_on_how_they_are_computed() {
         }
         // A GPU scores items in groups: one forward call covers every question of every item.
         let grouped = clf.classify_in_batches(&items, &questions, 2).unwrap();
+        let grouped: Vec<_> = grouped.into_iter().map(Result::unwrap).collect();
         assert_eq!(
             grouped.len(),
             items.len(),
@@ -127,6 +128,7 @@ fn native_answers_do_not_depend_on_how_they_are_computed() {
             Checkpoint::DebertaV3ZeroShot
                 | Checkpoint::ModernBertZeroShot
                 | Checkpoint::ModernBertNli
+                | Checkpoint::MiniLmNli
         ) {
             let mut reordered = questions.clone();
             reordered.retain(|k, _| k == "department");
@@ -177,6 +179,7 @@ fn multi_label_serving_changes_only_choice_answers() {
         Checkpoint::ModernBertZeroShot,
         Checkpoint::DebertaV3ZeroShot,
         Checkpoint::ModernBertNli,
+        Checkpoint::MiniLmNli,
     ];
     for ckpt in nli.into_iter().filter(|&c| native_available(c)) {
         let single = LayaClassifier::with_checkpoint(ckpt);

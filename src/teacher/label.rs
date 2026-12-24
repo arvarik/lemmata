@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::datasource::DataItem;
+use crate::engine::cache::{uv_run, write_script};
 use crate::engine::metrics::cohens_kappa;
 use crate::engine::{
     DeterministicRng, TrainedInputsFilter, choice_labels, compute_item_set_digest,
@@ -176,16 +177,15 @@ impl Teacher {
                 price_out_per_mtok,
                 prices_file,
             } => {
-                // The mock provider needs no packages, so plain python3 runs it, without uv.
                 let mut c = if spec.starts_with("mock:") {
-                    Command::new("python3")
-                } else {
-                    let mut c = Command::new("uv");
-                    c.arg("run");
+                    // It needs no packages, so plain python3 runs it, without uv.
+                    let mut c = Command::new("python3");
+                    c.arg(teacher_py_path()?);
                     c
+                } else {
+                    uv_run("uv", &[], &teacher_py_path()?)?
                 };
-                c.arg(teacher_py_path()?)
-                    .arg("--teacher")
+                c.arg("--teacher")
                     .arg(spec)
                     .arg("--samples")
                     .arg(samples.to_string())
@@ -1008,17 +1008,9 @@ fn kill(child: &mut Child) {
 /// teacher.py, written to `<cache>/teacher/teacher-<12 hex of its SHA-256>.py` when missing or
 /// changed.
 fn teacher_py_path() -> Result<PathBuf> {
-    let dir = crate::engine::cache_dir().join("teacher");
-    let path = dir.join(format!(
-        "teacher-{}.py",
-        &sha256_hex(TEACHER_PY.as_bytes())[..12]
-    ));
-    if std::fs::read(&path).ok().as_deref() != Some(TEACHER_PY.as_bytes()) {
-        std::fs::create_dir_all(&dir)?;
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&tmp, TEACHER_PY)?;
-        std::fs::rename(&tmp, &path)?;
-    }
+    let name = format!("teacher-{}.py", &sha256_hex(TEACHER_PY.as_bytes())[..12]);
+    let path = crate::engine::cache_dir().join("teacher").join(name);
+    write_script(&path, TEACHER_PY.as_bytes())?;
     Ok(path)
 }
 

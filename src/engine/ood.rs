@@ -4,9 +4,10 @@
 //! distance of the text's embedding to the nearest class of the fitted items. A text's score is the
 //! larger of the two, each in standard deviations above its in-distribution mean, so either signal
 //! can flag a text and neither can cancel the other. The threshold is a quantile of the scores that
-//! the fitted items get from fits that left them out, which is why `--fpr` also holds for new items.
+//! the fitted items get from fits that left out their whole group, which is why `--fpr` also holds
+//! for new items.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -17,7 +18,9 @@ use crate::datasource::DataItem;
 use crate::engine::attest::GuardAction;
 use crate::engine::cache::write_output;
 use crate::engine::classifier::LayaClassifier;
+use crate::engine::conformal::group_quantile;
 use crate::engine::dataset::DeterministicRng;
+use crate::engine::eval::cluster_key;
 use crate::engine::metrics::{
     fnv1a64, parse_noul_ground_truth, parse_score_ground_truth, resolve_ground_truth_for_question,
 };
@@ -26,7 +29,7 @@ use crate::model::{Checkpoint, DecisionResult, ModelSpec, Question, QuestionType
 
 /// The file format. Profiles whose distance read hashed words have no `kind`.
 pub const PROFILE_KIND: &str = "lemmata-ood-v2";
-/// Folds of the held-out scores. Up to this many items, each fold leaves out one item.
+/// Folds of the held-out scores. Up to this many groups of items, each fold leaves out one group.
 const FOLDS: usize = 20;
 /// Items that shape the covariance. With 256 of 800 items, the Laya checkpoints told foreign text
 /// apart as well as with 512, and a profile stays at a few MB.
@@ -352,7 +355,8 @@ impl OodDetector {
     }
 
     /// Fit a profile on in-distribution `items`, labelled for `target_qid` or not. It flags about
-    /// `fpr` of new items like them.
+    /// `fpr` of new items like them. The model must not be trained on them: it is surer of what it
+    /// has seen, and the profile would flag too many new items.
     pub fn fit(
         name: impl Into<String>,
         items: &[DataItem],
@@ -369,12 +373,18 @@ impl OodDetector {
             bail!("Question '{target_qid}' has no options, so it has no logits to read");
         }
         let spec = classifier.config().model_spec();
-        if spec.family == Checkpoint::AutoRoute {
+        if matches!(spec.family, Checkpoint::AutoRoute | Checkpoint::Remote) {
             bail!(
-                "An OOD profile reads one model's logits and embeddings. Choose a checkpoint other than route."
+                "An OOD profile reads one model's logits and embeddings. Choose a local checkpoint other than route. A model on a server sends neither."
             );
         }
-        let rank = threshold_rank(items.len(), fpr)?;
+        let groups = items.iter().enumerate();
+        let groups: Vec<String> = groups.map(|(row, i)| cluster_key(i, row)).collect();
+        ensure_enough(
+            items.len(),
+            groups.iter().collect::<BTreeSet<_>>().len(),
+            fpr,
+        )?;
 
         // One pass for the logits and one for the embedding. Laya, NLI, and masked-LM models score
         // the text together with the question, so their scoring pass has no embedding of the text.
@@ -386,6 +396,7 @@ impl OodDetector {
         // row, a fold would hold one topic only.
         let mut order: Vec<usize> = (0..items.len()).collect();
         DeterministicRng::new(42).shuffle(&mut order);
+        let groups: Vec<&str> = order.iter().map(|&i| groups[i].as_str()).collect();
         let mut energies = Vec::with_capacity(items.len());
         let mut rows: Vec<(&str, &[f32])> = Vec::with_capacity(items.len());
         for i in order {
@@ -400,15 +411,11 @@ impl OodDetector {
             rows.push((class.map_or("unknown", String::as_str), &embeddings[i]));
         }
 
-        let distances = held_out_distances(&rows);
+        let distances = held_out_distances(&rows, &groups);
         let (energy, distance) = (Scale::of(&energies), Scale::of(&distances));
-        let mut scores: Vec<f64> = energies
-            .iter()
-            .zip(&distances)
-            .map(|(&e, &d)| larger(energy.z(e), distance.z(d)))
-            .collect();
-        scores.sort_by(|a, b| b.total_cmp(a));
-        let threshold = scores[rank - 1];
+        let scores = energies.iter().zip(&distances);
+        let scores = scores.map(|(&e, &d)| larger(energy.z(e), distance.z(d)));
+        let threshold = group_quantile(groups.iter().zip(scores), fpr);
         let model = model_id(&spec);
         if !threshold.is_finite() {
             bail!("{model} gave logits or embeddings that are not finite numbers for these items");
@@ -500,42 +507,52 @@ impl OodDetector {
     }
 }
 
-/// Which of the items' held-out scores, from the highest, is the threshold for `fpr`. As in split
-/// conformal prediction, a new item from the same distribution is above the `k`-th highest of `n`
-/// scores with a probability of at most `k / (n + 1)`.
-fn threshold_rank(items: usize, fpr: f64) -> Result<usize> {
+/// Refuse an `fpr` that so few items cannot hold. Items of one group count once.
+fn ensure_enough(items: usize, groups: usize, fpr: f64) -> Result<()> {
     if !(fpr > 0.0 && fpr < 1.0) {
         bail!("--fpr must be above 0 and below 1, not {fpr}");
     }
-    // The margins absorb the rounding of products such as 20 * 0.05.
+    // The margin absorbs the rounding of quotients such as 1 / 0.05.
     let needed = ((1.0 / fpr - 1.0 - 1e-9).ceil() as usize).max(2);
-    if items < needed {
-        let least = (1000.0 / (items + 1) as f64).ceil() / 1000.0;
-        let or = match items {
+    if groups < needed {
+        let least = (1000.0 / (groups + 1) as f64).ceil() / 1000.0;
+        let or = match groups {
             0 | 1 => String::new(),
             _ => format!(", or pass --fpr {least} or more"),
         };
+        if groups < items {
+            bail!(
+                "--fpr {fpr} takes in-distribution items from at least {needed} groups (`leakage_group_id`), and the {items} items are from {groups}. Add items from other groups{or}."
+            );
+        }
         bail!(
             "--fpr {fpr} takes at least {needed} in-distribution items, and there are {items}. Add items{or}."
         );
     }
-    Ok((((items + 1) as f64 * fpr + 1e-6) as usize).clamp(1, items))
+    Ok(())
 }
 
-/// Each row's distance to the nearest class of a fit on the other folds. The rows that shape a
-/// centroid lie closer to it than new ones do, so distances from one fit would be too small.
-fn held_out_distances(rows: &[(&str, &[f32])]) -> Vec<f64> {
-    let folds = rows.len().min(FOLDS);
+/// Each row's distance to the nearest class of a fit on the other folds, which hold no row of its
+/// group. The rows that shape a centroid lie closer to it than new ones do, and so do the rows that
+/// are like them, so distances from one fit would be too small.
+fn held_out_distances<G: Ord>(rows: &[(&str, &[f32])], groups: &[G]) -> Vec<f64> {
+    let mut numbers = BTreeMap::new();
+    for group in groups {
+        let next = numbers.len();
+        numbers.entry(group).or_insert(next);
+    }
+    let folds = numbers.len().min(FOLDS);
+    let fold_of: Vec<usize> = groups.iter().map(|group| numbers[group] % folds).collect();
     let spaces: Vec<EmbeddingSpace> = (0..folds)
         .into_par_iter()
         .map(|fold| {
-            let kept = rows.iter().enumerate().filter(|(i, _)| i % folds != fold);
-            EmbeddingSpace::fit(&kept.map(|(_, row)| *row).collect::<Vec<_>>())
+            let kept = rows.iter().zip(&fold_of).filter(|(_, of)| **of != fold);
+            EmbeddingSpace::fit(&kept.map(|(row, _)| *row).collect::<Vec<_>>())
         })
         .collect();
     rows.par_iter()
-        .enumerate()
-        .map(|(i, (_, x))| spaces[i % folds].nearest(x).0)
+        .zip(&fold_of)
+        .map(|((_, x), fold)| spaces[*fold].nearest(x).0)
         .collect()
 }
 
@@ -671,6 +688,14 @@ mod tests {
         assert_eq!(class, "a");
         assert!((distance - dot(&v, &y).sqrt()).abs() < 1e-4 * distance);
     }
+
+    /// The rank, from the highest, of the threshold of `items` scores that each have their own group.
+    fn threshold_rank(items: usize, fpr: f64) -> Result<usize> {
+        ensure_enough(items, items, fpr)?;
+        let scores = (0..items).map(|i| (i, i as f64));
+        Ok(items - group_quantile(scores, fpr) as usize)
+    }
+
     #[test]
     fn the_rank_and_the_items_that_a_rate_takes() {
         for (items, fpr, rank) in [
@@ -685,6 +710,43 @@ mod tests {
         for (items, fpr) in [(18, 0.05), (98, 0.01), (1, 0.6), (50, 0.0), (50, 1.0)] {
             assert!(threshold_rank(items, fpr).is_err(), "{items} {fpr}");
         }
+    }
+
+    #[test]
+    fn the_rate_holds_for_new_groups_only_when_a_group_counts_once() {
+        // Three rows of a group lie close together, like three wordings of one case.
+        let mut rng = DeterministicRng::new(42);
+        let mut sample = |groups: usize| -> Vec<Vec<f32>> {
+            let mut rows = Vec::new();
+            for _ in 0..groups {
+                let place: Vec<f64> = (0..32).map(|_| 1.0 + rng.next_f64()).collect();
+                for _ in 0..3 {
+                    let row = place.iter().map(|at| (at + 0.1 * rng.next_f64()) as f32);
+                    let mut row: Vec<f32> = row.collect();
+                    scale_to_one(&mut row);
+                    rows.push(row);
+                }
+            }
+            rows
+        };
+        // The share of rows of new groups that are above the threshold: with folds and a threshold
+        // by group, and with those by row.
+        let (mut by_group, mut by_row) = (0.0, 0.0);
+        for _ in 0..20 {
+            let (known, new) = (sample(19), sample(19));
+            let known: Vec<(&str, &[f32])> = known.iter().map(|x| ("a", &x[..])).collect();
+            let space = EmbeddingSpace::fit(&known);
+            let flagged = |groups: &[usize]| {
+                let distances = held_out_distances(&known, groups);
+                let threshold = group_quantile(groups.iter().zip(distances), 0.1);
+                let above = new.iter().filter(|x| space.nearest(x).0 > threshold);
+                above.count() as f64 / (new.len() * 20) as f64
+            };
+            by_group += flagged(&(0..known.len()).map(|row| row / 3).collect::<Vec<_>>());
+            by_row += flagged(&(0..known.len()).collect::<Vec<_>>());
+        }
+        let found = format!("by group {by_group}, by row {by_row}");
+        assert!((0.04..0.13).contains(&by_group) && by_row > 0.5, "{found}");
     }
 
     #[test]

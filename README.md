@@ -31,7 +31,7 @@ Latency and accuracy figures above are Convai's own measurements on a Tesla T4, 
 
 ### Inference backends
 
-lemmata runs every checkpoint's real weights natively with [candle](https://github.com/huggingface/candle). On macOS it runs models on the Metal GPU, and does CPU matrix math through Apple's Accelerate framework. Linux runs on the CPU, or on an NVIDIA GPU with the CUDA 12 build. `tests/native_probe_test.rs` fits a probe and classifies through it. `tests/native_robustness_test.rs` checks every installed model's answers on hostile inputs (empty, mask tokens, control characters, mixed scripts, very long text). `tests/native_consistency_test.rs` checks that answers do not change across repeated calls, batch and single calls, a question asked alone or with others, chunk strategies on short text, and (for NLI) option order. Parity tests compare each port with its Python reference: `tests/native_parity_test.rs` (Laya against the upstream code, NLI models against `transformers`), `tests/eurobert_parity_test.rs`, and `tests/neobert_parity_test.rs` (against the models' own `trust_remote_code` files).
+lemmata runs every checkpoint's real weights natively with [candle](https://github.com/huggingface/candle). On macOS it runs models on the Metal GPU, and does CPU matrix math through Apple's Accelerate framework. Linux runs on the CPU, or on an NVIDIA GPU with the CUDA 12 build. `tests/native_probe_test.rs` fits a probe and classifies through it. `tests/native_robustness_test.rs` checks every installed model's answers on hostile inputs (empty, mask tokens, control characters, mixed scripts, very long text). `tests/native_consistency_test.rs` checks that answers do not change across repeated calls, batch and single calls, a question asked alone or with others, chunk strategies on short text, and (for NLI) option order. Parity tests compare each port with its Python reference: `tests/native_parity_test.rs` (Laya against the upstream code, NLI models against `transformers`), `tests/bert_parity_test.rs` (the BERT family against `transformers`), `tests/eurobert_parity_test.rs`, and `tests/neobert_parity_test.rs` (against the models' own `trust_remote_code` files).
 
 | `--backend` (or `LEMMATA_BACKEND`) | Behavior |
 |---|---|
@@ -67,12 +67,12 @@ The robustness, consistency, and probe tests pass on both devices (`LEMMATA_DEVI
 | How lemmata scores options | Checkpoints |
 |---|---|
 | Laya decision head | `english`, `multilingual`, `typed-decisions` |
-| NLI zero-shot cross-encoder | `modernbert-zeroshot`, `modernbert-nli`, `deberta-v3` |
+| NLI zero-shot cross-encoder | `modernbert-zeroshot`, `modernbert-nli`, `deberta-v3`, `minilm-nli` |
 | Masked-LM label words | `eurobert`, `neobert` |
 
 **Laya checkpoints with many options:** the decision head fits all option texts into 192 (English) or 256 tokens. Upstream shrinks every option evenly when they overflow, which cuts Banking77's 77 labels to 2 tokens each. lemmata instead scores groups of options that fit, then scores the leading options together in a final round. Eliminated options rank below every finalist.
 
-**NLI checkpoints** score each option as the hypothesis "This text is about {label}." (with the option's description in parentheses when it has one), paired with the text and cut to 512 tokens. All of a question's hypotheses run as one padded batch. Choice and score options use the entailment logit, which the zero-shot pipeline softmaxes across labels. A `noul` question uses its statement as the hypothesis.
+**NLI checkpoints** score each option as the hypothesis "This text is about {label}." (with the option's description in parentheses when it has one), paired with the text and cut to 512 tokens. All of a question's hypotheses run as one padded batch. Choice and score options use the entailment logit, which the zero-shot pipeline softmaxes across labels. A `noul` question uses its statement as the hypothesis. `minilm-nli` is the smallest one: 82M parameters, English only.
 
 **Masked-LM checkpoints** are pretrained encoders without a classification head, so lemmata uses cloze scoring (Schick & Schütze 2021). The prompt is `{text}\nQuestion: {instructions}\nAnswer:` with one mask per label token. An option's score is the log-probability of its label tokens (their sum), minus the same score for the content-free input "N/A" (contextual calibration, Zhao et al. 2021). Without that subtraction, common words such as "other" win regardless of the text. The prompt does not list the options, because the model then copies whichever option has the right number of tokens. `noul` uses the words "no" and "yes", and `score` uses each level's description. Input is capped at 2048 tokens, because the full attention matrix at 8k tokens needs gigabytes.
 
@@ -103,6 +103,7 @@ The repo's own sets are small, so treat these as smoke checks. The Golden column
 | `deberta-v3` | 83.3% | 83.3% |
 | `eurobert` | 55.6% | 55.6% |
 | `neobert` | 72.2% | 44.4% |
+| `minilm-nli` | 56.9% | 77.8% |
 
 What the table shows:
 - Laya leads on topic classification, which Convai lists as an in-task family for Laya. On the golden set, `typed-decisions` and `deberta-v3` tie at 83.3%.
@@ -214,7 +215,7 @@ lemmata models info hf:answerdotai/ModernBERT-base
 # A built-in checkpoint. --dry-run lists the files and their sizes, and downloads nothing
 lemmata models download english --dry-run
 lemmata models download multilingual
-# Any ModernBERT, DeBERTa-v2/v3, EuroBERT, NeoBERT, or Laya-compatible encoder on the Hub
+# Any ModernBERT, DeBERTa-v2/v3, BERT, RoBERTa, XLM-R, ELECTRA, DistilBERT, EuroBERT, NeoBERT, or Laya-compatible encoder on the Hub
 lemmata models download hf:answerdotai/ModernBERT-base
 # --subfolder takes a model from a folder of its repo. --raw fetches one that lemmata cannot run
 
@@ -228,10 +229,57 @@ lemmata models push runs/ft_v1/artifacts --repo my-org/my-model
 lemmata looks for a checkpoint in these places and uses the first one that has it:
 
 1. `--models-dir <DIR>`, a global flag, else `$LEMMATA_MODELS_DIR`. When one of them is set, lemmata looks in no other place, and new downloads go there.
-2. `./models/`.
+2. `./models/`. An `hf:` model that needs the Python code of its authors is never taken from here, because the folder can come with the project of someone else. Name it by its path instead.
 3. `~/.cache/lemmata/models/` (`$XDG_CACHE_HOME/lemmata/models/`). New downloads go here.
 
 `-c <path>` uses the model in that directory. lemmata never writes into `~/.cache/huggingface/hub`.
+
+#### BERT, RoBERTa, XLM-R, ELECTRA, and DistilBERT
+
+An NLI model of these families classifies without training, and `minilm-nli` is the smallest built-in one. Any other model of them first needs a fine-tune, which trains one linear head per question. `lemmata models info hf:<org>/<repo>` says which case it is, and `lemmata models inspect` lists the commands that take a downloaded one.
+
+These models read at most 512 tokens at a time, so `--chunk-strategy` decides what happens to a longer text. lemmata reads the weights from `model.safetensors` and the tokenizer from `tokenizer.json`. It never opens a `.bin` file, which is a Python pickle and can run code. When a repo lacks one of the two files, the error names the command that gets it.
+
+#### Models that need the Python code of their authors
+
+Some decision models run only with their authors' own Python code. lemmata runs that code in a Python process on this machine, and only after you allow it: with `--trust-remote-code`, or with a line in `~/.config/lemmata/trusted_models.toml` that allows exactly the files that you read. The refusal prints that line. **The code can do everything that you can do, so read it first** (see [SECURITY.md](SECURITY.md)).
+
+```bash
+lemmata models download hf:vllm-sr/d3-edge
+lemmata classify -c hf:vllm-sr/d3-edge --trust-remote-code --file data/customer_support.jsonl --schema schema/questions.json
+```
+
+| Model | Longest input in tokens |
+|---|---|
+| `hf:vllm-sr/Decision-1.0-Kai-0.6B`, `hf:vllm-sr/Decision-1.0-Eos-0.8B` | 1,024 and 16,384 |
+| `hf:vllm-sr/Decision-2.0-Kai-0.6B`, `hf:vllm-sr/Decision-2.0-Eos-0.8B` | 8,192 and 16,384 |
+| `hf:vllm-sr/d3-edge`, `d3-lite`, `d3-nano`, `d3.1-nano` | no limit |
+| `hf:nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16` (17 GB of weights) | 131,072 |
+| `hf:nandakishorm/vega-U` (its code is the package `vegaml`) | 73,728 |
+
+- `classify`, `eval` without timed passes, `defer`, and `conformal` take these models. Every other command says that it does not.
+- The first start needs `uv` and the network, and installs PyTorch (about 7 GB with CUDA). Later starts are offline. `--device auto` takes the first NVIDIA GPU, else the CPU.
+- lemmata runs only the commit that `lemmata models download` recorded. At each start it checks the hashes of its code and configs, and of weights that are newer than that record.
+- An input that is too long is an error for that item, and never a cut text.
+- vega-U reads its input with a second model, so download `hf:Qwen/Qwen3.5-0.8B` too. Its answers have `abstained` when the model itself did not decide, and `unbound` when the input is unlike its calibration data.
+
+#### Models on a server
+
+`-c 'https://host|model'` asks a model that a server runs. The server must speak System One (`POST /v1/systemone`). lemmata follows the public documentation of vLLM, the vLLM Semantic Router, Ollama, and laya-serve. It was tested only against mock servers, and not yet against a real one:
+
+```bash
+# A server on this machine
+lemmata eval --file data/customer_support.jsonl --schema schema/questions.json -c 'http://127.0.0.1:8000|my-model'
+# A server on another machine, with an API key and a revision that you vouch for
+export LEMMATA_REMOTE_API_KEY=...
+lemmata classify --file data/customer_support.jsonl --schema schema/questions.json -c 'https://models.example.com|my-model|2026-12-01'
+```
+
+- **What is sent.** One request per item, with its text and the questions of the schema, never the labels. `explain` sends one request per word of the text, and `taxonomy` one per question on its way down. The first request is a fixed question without your text. The key goes only to that server, and lemmata follows no redirect.
+- **What it costs.** A request that fails in a way that can pass is sent again, at most 4 times in all, and a server can bill each one. `bench` asks each item 10 times by default (`--iterations`), after 3 warm-up passes. lemmata does not know the server's prices: the costs in the ledger and in `defer` are the time at `--gpu-hourly-usd`, and `climb --budget-usd` counts trainings only.
+- **Which model answered.** No server proves which weights it runs. Receipts and reports name the model `remote:<server>:<model>:<revision>` and say `remote_unverified`. `--cache` saves answers for a later run only when you state a revision (the third part of `-c`).
+- **What is refused.** All that needs the weights: `probe`, `ood`, `dataset doctor`, `finetune`, `models`, and `--adapter`. Also a choice with several labels, `http://` to another machine (`--remote-allow-http` allows it), and a server that a climb plan, a ledger, or an ensemble file names (`--remote-allow-in-files` allows it). A reply that is incomplete, or whose `choice` or `noul` contradicts its probabilities, is an error, never a result. lemmata computes a score from the probabilities, so it can differ from the server's `score`.
+- `--remote-concurrency` (4) is the number of requests at the same time, and `--remote-timeout` (120) is the seconds for one request.
 
 ### Classify (`lemmata classify`)
 Reads a file, a folder (`data/` without `--file`), standard input, or one text. A schema holds the questions, and `--labels` asks one choice question without a schema:
@@ -345,7 +393,7 @@ lemmata calibrate \
 
 `--persist-to-model` saves the calibration for the model, and every later command then uses it without `--config`.
 
-`calibrate`, `defer fit`, `conformal fit`, and `ensemble --fit-weights` stop at items that a fine-tuned model was trained on, because it is surer of them than of new ones. Its whole `val` or `cal` split passes.
+`calibrate`, `defer fit`, `conformal fit`, `ensemble --fit-weights`, and `ood fit` stop at items that a fine-tuned model was trained on, because it is surer of them than of new ones. Its whole `val` or `cal` split passes.
 
 `--fit-label-bias` fits one bias per choice label that maximizes the likelihood of the labelled answers (vector scaling with a bias term, Guo et al. 2017), and exports it as `cost_weights`. Zero-shot models favor some label words regardless of the text, and the bias removes that prior. Temperatures do not change which option wins, but the bias does.
 
@@ -449,7 +497,7 @@ lemmata defer run -c typed-decisions --file data/customer_support.jsonl --schema
 ```
 
 ### Items that Do Not Belong (`lemmata ood`)
-`ood fit` fits an out-of-distribution profile on in-distribution items, from two signals: the free energy of one question's logits, and the Mahalanobis distance between the item's embedding from the frozen encoder and the nearest class centroid (the labels of that question name the classes, and an unlabelled item joins the class that the model picks). An item's score is the larger of the two z-scores. One threshold comes from 20 cross-fitting folds, so that new in-distribution items are flagged at the rate `--fpr` (default 0.05). That is an average: one profile from 100 items can flag 2% to 9%. It needs at least 19 items for 0.05, and 99 for 0.01. A low rate of false alarms does not mean that all foreign text is found: text on a near topic can pass, so score some of your own foreign examples before you rely on it. The profile records the model, and `ood score` refuses another model's profile, because both signals depend on the model.
+`ood fit` fits an out-of-distribution profile on in-distribution items, from two signals: the free energy of one question's logits, and the Mahalanobis distance between the item's embedding from the frozen encoder and the nearest class centroid (the labels of that question name the classes, and an unlabelled item joins the class that the model picks). An item's score is the larger of the two z-scores. One threshold comes from 20 cross-fitting folds, so that new in-distribution items are flagged at the rate `--fpr` (default 0.05). That is an average: one profile from 100 items can flag 2% to 9%. It needs at least 19 items for 0.05, and 99 for 0.01. Rows with the same `leakage_group_id`, such as three wordings of one case, count as one item, here and in `conformal fit`, so the rate holds for new cases. A low rate of false alarms does not mean that all foreign text is found: text on a near topic can pass, so score some of your own foreign examples before you rely on it. The profile records the model, and `ood score` refuses another model's profile, because both signals depend on the model.
 
 ```bash
 lemmata ood fit -f data/system1_golden_benchmark.jsonl -s schema/system1_benchmark_questions.json --question department -o runs/ood.json
@@ -567,7 +615,7 @@ lemmata dataset doctor -f splits/train.jsonl -s schema/questions.json \
 `--compare-to` reports label shift (total variation and chi-square), length shift (KS and PSI), embedding shift (centroid distance and MMD, each with a permutation p-value), unknown words, and new or missing columns. Each line says what its number means and from which value it matters.
 
 ### External-GPU Fine-Tuning & Native PEFT Adapters (`lemmata finetune`)
-Generates a self-bootstrapping PEP 723 `uv run` bundle (`train.py` + `bundle_manifest.json` + `train`/`val`/`cal` splits, strictly excluding `test.jsonl`) for external CUDA GPUs (`L4`, `A10G`, `L40S`, `A100`, `H100`), supporting all three native architectures (Laya joint decision head, ModernBERT/DeBERTa-v3 NLI cross-encoders, and EuroBERT/NeoBERT MLM verbalizers) with **rsLoRA**, **DoRA**, or full fine-tuning, NEFTune, AWS Spot `SIGTERM`/IMDSv2 checkpoint resume, and post-training temperature calibration.
+Generates a self-bootstrapping PEP 723 `uv run` bundle (`train.py` + `bundle_manifest.json` + `train`/`val`/`cal` splits, strictly excluding `test.jsonl`) for external CUDA GPUs (`L4`, `A10G`, `L40S`, `A100`, `H100`), supporting all three native architectures (Laya joint decision head, ModernBERT/DeBERTa-v3/BERT-family NLI cross-encoders, and EuroBERT/NeoBERT MLM verbalizers) with **rsLoRA**, **DoRA**, or full fine-tuning, NEFTune, AWS Spot `SIGTERM`/IMDSv2 checkpoint resume, and post-training temperature calibration.
 
 Pulled PEFT adapters (`adapter_config.json` + `adapter_model.safetensors`, typically 5–20 MB) fold directly into `candle` weights in `F32` at load time via `--adapter <DIR>` across `classify`, `eval`, `calibrate`, `conformal`, `defer`, `explain`, and `bench` with zero runtime latency overhead, or merge permanently via `lemmata finetune merge`:
 
@@ -668,7 +716,7 @@ rm ~/.config/lemmata/providers.toml
 
 #### Any encoder, and long inputs
 
-`-c hf:<org>/<repo>` works wherever `-c` does once `lemmata models download hf:<org>/<repo>` has fetched it. A base encoder without a task head (such as `answerdotai/ModernBERT-base`) gets one linear head per question on its pooled output (`--direct-head` asks for that on any non-Laya model). lemmata refuses to classify with a bare base encoder and prints the command that fine-tunes it. `train.py` never runs Python code from an `hf:` repository, and trains on the commit that `lemmata models download` fetched. It also keeps transformers from fetching precompiled kernels from the Hub (`USE_HUB_KERNELS=YES` allows them), and refuses an `hf:` base whose `config.json` asks for one, for `flash_attention_*`, or for a quantization method.
+`-c hf:<org>/<repo>` works wherever `-c` does once `lemmata models download hf:<org>/<repo>` has fetched it. A base encoder without a task head (such as `answerdotai/ModernBERT-base` or `FacebookAI/roberta-base`) gets one linear head per question on its pooled output (`--direct-head` asks for that on any non-Laya model). lemmata refuses to classify with a bare base encoder and prints the command that fine-tunes it. `train.py` never runs Python code from an `hf:` repository, and trains on the commit that `lemmata models download` fetched. It also keeps transformers from fetching precompiled kernels from the Hub (`USE_HUB_KERNELS=YES` allows them), and refuses an `hf:` base whose `config.json` asks for one, for `flash_attention_*`, or for a quantization method.
 
 `--max-len` (up to 8192 and the model's own limit) sets the tokens per window. For a longer text, `--chunk-strategy` picks what the model reads:
 - `truncate-prefix` reads the start.
@@ -699,7 +747,7 @@ lemmata models download hf:t-tech/T-Decision-1-4B
 lemmata finetune run -c hf:t-tech/T-Decision-1-4B --qlora --split-dir splits --schema schema/questions.json --out runs/t4b
 ```
 
-`lemmata models download` fetches the config and the tokenizer of the first two, and the GPU host downloads the weights. The trainer comes at a pinned version, and the checkpoint that does best on the validation rows is the result. An interrupted run starts again from the beginning. lemmata picks an instance type from the size, the method, and the longest prompt, and writes it to `bundle/external.json`. `--provider aws` rents that one, On-Demand. A `--trainer-cmd` needs `--instance-type` there, and finds only the bundle and what it downloads itself. After `finetune prepare`, train on your own GPU host with `sh bundle/run_external.sh`. lemmata verifies the result, and cannot run these models yet.
+`lemmata models download` fetches only the config and the tokenizer of T-Decision-1, and the GPU host downloads the weights. It fetches all of Nemotron, because lemmata can [run it](#models-that-need-the-python-code-of-their-authors). The trainer comes at a pinned version, and the checkpoint that does best on the validation rows is the result. An interrupted run starts again from the beginning. lemmata picks an instance type from the size, the method, and the longest prompt, and writes it to `bundle/external.json`. `--provider aws` rents that one, On-Demand. A `--trainer-cmd` needs `--instance-type` there, and finds only the bundle and what it downloads itself. After `finetune prepare`, train on your own GPU host with `sh bundle/run_external.sh`. lemmata verifies the result. It cannot run a fine-tuned one yet.
 
 #### Teacher rows and distillation
 
@@ -780,7 +828,7 @@ Fields that you can add to `climb.json`:
 | `"seeds": [1, 2, 3]` in a stage | Trains each fine-tune once per seed, and ranks it by the mean. The champion is the best seed that keeps the constraints itself. |
 | `"schemas": ["b.json"]` in a stage | Runs the stage's models again with the words of `b.json`, which asks the same questions with the same options. One candidate can have its own `"schema"`. |
 
-The best of many runs looks good by luck alone. So `climb run` ends with a paired test of the champion against the best stock model, and multiplies its p-value by the number of models that were ranked on the same rows (Bonferroni's correction). A fine-tune also picks its best checkpoint on val, so its score there is a little better than on new data. With `confirm_fraction`, the test uses the held-out rows, which did neither, and the number is that of all models that they may ever have judged, also under another `confirm_fraction`.
+The best of many runs looks good by luck alone. So `climb run` ends with a paired test of the champion against the best stock model, and multiplies its p-value by the number of models that were ranked on the same rows (Bonferroni's correction). A fine-tune also picks its best checkpoint on val, so its score there is a little better than on new data. With `confirm_fraction`, the test uses the held-out rows, which did neither, and the number is that of all models that they may ever have judged, also under another `confirm_fraction`. Where the gold labels are sets, stock models are asked for sets too. Pass `--multi-label` when you serve one.
 
 Each run keeps its answers in `runs/climb/preds`, so `diff` and the comparisons do not run the model again. Every run is scored on test with the `--max-len` that ranked it. New weights of an `eval` candidate, or of the checkpoint under its adapter, are another model: `--resume` scores them as a new trial. One `climb run` at a time works in a directory.
 

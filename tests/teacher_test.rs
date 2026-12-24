@@ -684,7 +684,8 @@ fn label_with_stand_ins(dir: &Path, teacher: &str, extra: &[&str]) -> Command {
     use std::os::unix::fs::PermissionsExt;
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(bin.join("uv"), "#!/bin/sh\nshift\nexec python3 \"$@\"\n").unwrap();
+    let uv = "#!/bin/sh\n[ -f .venv/pyvenv.cfg ] || exit 9\nshift\nexec python3 \"$@\"\n";
+    std::fs::write(bin.join("uv"), uv).unwrap();
     std::fs::set_permissions(bin.join("uv"), std::fs::Permissions::from_mode(0o755)).unwrap();
     let path = std::env::var("PATH").unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_lemmata"));
@@ -722,6 +723,12 @@ fn label_refuses_an_unpriced_model_under_a_budget() {
     );
     assert!(!err.contains("Traceback"), "{err}");
     assert!(read_jsonl(&dir.join("labeled.jsonl")).is_empty());
+    // `uv` takes the nearest of each, so no folder above teacher.py has a say in what it runs.
+    let guards = ["uv.toml", "pyproject.toml", ".python-version"];
+    for name in guards.into_iter().chain([".venv/pyvenv.cfg"]) {
+        let file = dir.join("cache/teacher").join(name);
+        assert_eq!(std::fs::read(file).unwrap(), b"");
+    }
 }
 
 #[test]

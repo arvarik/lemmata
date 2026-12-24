@@ -39,6 +39,7 @@ fn answer(qtype: QuestionType, probabilities: &[(&str, f64)]) -> DecisionAnswer 
         act_probability: None,
         logits: None,
         evidence: None,
+        ..Default::default()
     }
 }
 

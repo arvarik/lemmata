@@ -23,6 +23,7 @@ fn test_head_paradigm_mapping_all_checkpoints() {
         Checkpoint::ModernBertZeroShot,
         Checkpoint::DebertaV3ZeroShot,
         Checkpoint::ModernBertNli,
+        Checkpoint::MiniLmNli,
     ] {
         let p = head_paradigm_for(ckpt);
         assert_eq!(p, HeadParadigm::PairwiseNliCrossEncoder);

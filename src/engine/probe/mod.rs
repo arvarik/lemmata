@@ -498,8 +498,10 @@ pub fn fit_probe_bundle(
             opts.teacher_weight
         );
     }
-    if spec.family == Checkpoint::AutoRoute {
-        bail!("A probe reads one model's embeddings. Choose a checkpoint other than route.");
+    if matches!(spec.family, Checkpoint::AutoRoute | Checkpoint::Remote) {
+        bail!(
+            "A probe reads one model's embeddings. Choose a local checkpoint other than route. A model on a server sends none."
+        );
     }
     let multi_label_model = crate::engine::ClassifierConfig::with_model_spec(spec).multi_label;
     let wanted: Vec<&String> = match &opts.only {
@@ -1048,6 +1050,7 @@ mod tests {
             family: Checkpoint::English,
             model_dir: Some(dir.clone()),
             adapter_dir: None,
+            remote: None,
         };
         let install = |value: f32, minutes: u64| {
             let path = dir.join("model.safetensors");

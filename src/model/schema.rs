@@ -2,10 +2,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Primitive question types supported natively by Laya System 1 models.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum QuestionType {
     /// Pick one label from a set of discrete candidates.
+    #[default]
     Choice,
     /// Return an ordinal rubric value (e.g. 0 to 4).
     Score,
@@ -183,7 +184,7 @@ pub fn estimate_tokens(text: &str) -> usize {
 }
 
 /// The answer returned by Laya for a single question.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DecisionAnswer {
     #[serde(rename = "type")]
     pub qtype: QuestionType,
@@ -214,6 +215,14 @@ pub struct DecisionAnswer {
     /// in several windows (sliding windows over a long text).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Vec<Evidence>>,
+    /// The model itself did not decide: it is less sure than its own calibrated threshold. Only a
+    /// model that flags its answers sets this (vega-U, or one on a server), or an ensemble with
+    /// such an answer of a member.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub abstained: bool,
+    /// Whether the input is unlike the data that the model was calibrated on. Only vega-U sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unbound: Option<bool>,
 }
 
 /// One window of a state read in several windows: where it is, how much the window pooling

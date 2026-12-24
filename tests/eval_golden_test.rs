@@ -139,6 +139,7 @@ impl Case {
                 family,
                 model_dir: model_dir.map(PathBuf::from),
                 adapter_dir: None,
+                remote: None,
             })
             .collect();
         let literal = rows[0].get("decisions").is_some();

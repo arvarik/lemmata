@@ -261,6 +261,34 @@ fn a_profile_refuses_its_own_items_and_another_model() {
     dir.refused(&select, "old.json is empty");
 }
 
+/// Two wordings of one ticket say little more than one.
+#[test]
+fn the_calibration_items_of_a_group_count_once() {
+    let dir = Dir::new("groups");
+    let pairs = (0..24).map(|i| {
+        let mut row = ticket(i);
+        row["metadata"] = json!({"leakage_group_id": format!("case {}", i / 2)});
+        row
+    });
+    dir.write("pairs.jsonl", pairs);
+    // 24 items can show 95 %, and 12 cannot. Then each set holds every label.
+    let fit = |file| format!("conformal fit -f {file} -s schema.json --alpha 0.05 -o out.json");
+    dir.ok(&fit("splits/cal.jsonl"));
+    assert!(dir.read("out.json")["q_hat"]["dept"].as_f64() < Some(1.0));
+    let (_, stderr) = dir.ok(&fit("pairs.jsonl"));
+    assert!(
+        stderr.contains("24 labelled items in 12 groups"),
+        "{stderr}"
+    );
+    assert_eq!(dir.read("out.json")["q_hat"]["dept"], 1.0);
+
+    // `defer fit` keeps its bound, and says what it takes for granted.
+    let fit = |file| format!("defer fit -v {file} -s schema.json --target-accuracy 0.01");
+    let warning = "24 labelled items come from 12 groups";
+    assert!(!dir.ok(&fit("splits/cal.jsonl")).1.contains("groups"));
+    assert!(dir.ok(&fit("pairs.jsonl")).1.contains(warning));
+}
+
 /// A model is surer of its training items than of new ones. So sets that are fitted on them are too
 /// small, a policy keeps wrong answers, temperatures are too low, and a weight is too high.
 #[test]
@@ -299,6 +327,7 @@ fn no_fit_takes_the_items_that_the_model_was_trained_on() {
         "defer fit -v splits/cal.jsonl -s schema.json --target-accuracy 0.01",
         "calibrate -v splits/cal.jsonl -s schema.json",
         "ensemble --fit-weights splits/cal.jsonl -s schema.json -f test.jsonl",
+        "ood fit -f splits/cal.jsonl -s schema.json --question dept -o ood.json",
     ];
     let fits = fits.map(|fit| {
         // An ensemble has two members or more.

@@ -46,6 +46,16 @@ pub enum Checkpoint {
     /// Zero-shot NLI encoder baseline for System 1 comparison.
     #[serde(rename = "tasksource/ModernBERT-large-nli")]
     ModernBertNli,
+
+    /// MiniLMv2-L6 NLI cross-encoder, a small RoBERTa (82M params, 512 context), and the family
+    /// of every BERT, RoBERTa, XLM-R, ELECTRA and DistilBERT model: one module runs them all.
+    #[serde(rename = "cross-encoder/nli-MiniLM2-L6-H768")]
+    MiniLmNli,
+
+    /// A model on a server, which `ModelSpec::remote` names. It has no weights here, so a command
+    /// that needs them fails instead of using another model's.
+    #[serde(rename = "remote")]
+    Remote,
 }
 
 impl Checkpoint {
@@ -60,6 +70,8 @@ impl Checkpoint {
             Self::EuroBert => "EuroBERT/EuroBERT-210m",
             Self::NeoBert => "chandar-lab/NeoBERT",
             Self::ModernBertNli => "tasksource/ModernBERT-large-nli",
+            Self::MiniLmNli => "cross-encoder/nli-MiniLM2-L6-H768",
+            Self::Remote => "remote",
         }
     }
 
@@ -74,6 +86,8 @@ impl Checkpoint {
             Self::EuroBert => "eurobert-210m",
             Self::NeoBert => "neobert-250m",
             Self::ModernBertNli => "modernbert-nli",
+            Self::MiniLmNli => "minilm-nli",
+            Self::Remote => "remote",
         }
     }
 
@@ -86,6 +100,8 @@ impl Checkpoint {
             Self::DebertaV3ZeroShot => "DeBERTa-v3-large (NLI)",
             Self::EuroBert => "EuroBERT-210m (RoPE/SwiGLU)",
             Self::NeoBert => "NeoBERT-250M (RoPE/SwiGLU)",
+            Self::MiniLmNli => "MiniLMv2-L6 (NLI)",
+            Self::Remote => "on a server",
         }
     }
 
@@ -98,20 +114,23 @@ impl Checkpoint {
             Self::DebertaV3ZeroShot => "435M",
             Self::EuroBert => "210M",
             Self::NeoBert => "250M",
+            Self::MiniLmNli => "82M",
+            Self::Remote => "?",
         }
     }
 
     pub fn context_window(&self) -> usize {
         match self {
-            Self::English | Self::ModernBertNli | Self::DebertaV3ZeroShot => 512,
+            Self::English | Self::ModernBertNli | Self::DebertaV3ZeroShot | Self::MiniLmNli => 512,
             Self::Multilingual | Self::TypedDecisions | Self::AutoRoute => 1024,
             Self::NeoBert => 4096,
-            Self::ModernBertZeroShot | Self::EuroBert => 8192,
+            Self::ModernBertZeroShot | Self::EuroBert | Self::Remote => 8192,
         }
     }
 
     /// `model_type` in the checkpoint's config.json (Laya's root config.json says `laya`). A
-    /// directory's family is detected from it, so the two agree for every model lemmata loads.
+    /// directory's family is detected from it, so the two agree for every model lemmata loads,
+    /// except in the `MiniLmNli` family, which holds five types.
     pub fn model_type(&self) -> &'static str {
         match self {
             Self::English | Self::Multilingual | Self::TypedDecisions | Self::AutoRoute => "laya",
@@ -119,6 +138,8 @@ impl Checkpoint {
             Self::DebertaV3ZeroShot => "deberta-v2",
             Self::EuroBert => "eurobert",
             Self::NeoBert => "neobert",
+            Self::MiniLmNli => "roberta",
+            Self::Remote => "remote",
         }
     }
 
@@ -130,7 +151,9 @@ impl Checkpoint {
             | Self::AutoRoute
             | Self::DebertaV3ZeroShot
             | Self::EuroBert
-            | Self::NeoBert => 256,
+            | Self::NeoBert
+            | Self::MiniLmNli
+            | Self::Remote => 256,
             Self::ModernBertZeroShot => 512,
             Self::ModernBertNli => 128,
         }
@@ -155,6 +178,10 @@ impl Checkpoint {
             Self::DebertaV3ZeroShot => "deberta-v3",
             Self::EuroBert => "eurobert",
             Self::NeoBert => "neobert",
+            Self::MiniLmNli => "minilm-nli",
+            // It has no files. The path is absolute, so that no folder of a model home, with its
+            // calibration or training manifest, is taken for the one of a server's model.
+            Self::Remote => "/nonexistent",
         }
     }
 
@@ -178,7 +205,9 @@ impl Checkpoint {
             | Self::DebertaV3ZeroShot
             | Self::ModernBertNli
             | Self::EuroBert
-            | Self::NeoBert => [1.0, 1.0, 1.0],
+            | Self::NeoBert
+            | Self::MiniLmNli
+            | Self::Remote => [1.0, 1.0, 1.0],
         }
     }
 
@@ -198,7 +227,9 @@ impl Checkpoint {
             | Self::ModernBertZeroShot
             | Self::DebertaV3ZeroShot
             | Self::EuroBert
-            | Self::NeoBert => HashMap::new(),
+            | Self::NeoBert
+            | Self::MiniLmNli
+            | Self::Remote => HashMap::new(),
         }
     }
 
@@ -267,6 +298,7 @@ impl Checkpoint {
             Self::ModernBertNli,
             Self::EuroBert,
             Self::NeoBert,
+            Self::MiniLmNli,
         ]
     }
 
@@ -281,6 +313,7 @@ impl Checkpoint {
             Self::EuroBert,
             Self::NeoBert,
             Self::ModernBertNli,
+            Self::MiniLmNli,
         ]
     }
 }
@@ -338,8 +371,9 @@ impl std::str::FromStr for Checkpoint {
             | "nli"
             | "modernbert-large-nli"
             | "tasksource/modernbert-large-nli" => Ok(Self::ModernBertNli),
+            "minilm-nli" | "cross-encoder/nli-minilm2-l6-h768" => Ok(Self::MiniLmNli),
             other => Err(format!(
-                "Unknown checkpoint '{}'. Options: english, multilingual, typed-decisions, route, modernbert-zeroshot, deberta-v3, eurobert, neobert, modernbert-nli",
+                "Unknown checkpoint '{}'. Options: english, multilingual, typed-decisions, route, modernbert-zeroshot, deberta-v3, eurobert, neobert, modernbert-nli, minilm-nli",
                 other
             )),
         }

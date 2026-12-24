@@ -2,7 +2,7 @@
 //! standalone PEFT merger, and zero-crate `rsync` / `aws s3` transport helpers.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -19,8 +19,9 @@ use crate::datasource::trajectory::{
     raw_input_transform,
 };
 use crate::datasource::{DataItem, DataSource, FileSource};
-use crate::engine::cache::replace_file;
+use crate::engine::cache::{uv_run, write_script};
 use crate::engine::dataset::short_digest;
+use crate::engine::eval::QuestionJudge;
 use crate::engine::metrics::{
     is_ground_truth_for, parse_noul_ground_truth, parse_score_ground_truth,
     resolve_ground_truth_for_question,
@@ -162,7 +163,7 @@ pub fn peft_defaults_for(
     if direct {
         if ckpt.model_type() == "laya" {
             bail!(
-                "{ckpt} is a Laya checkpoint with its own joint decision head; direct heads need a bare encoder (modernbert, deberta-v3, eurobert, neobert, or an hf:<org>/<repo> encoder)"
+                "{ckpt} is a Laya checkpoint with its own joint decision head; direct heads need a bare encoder (modernbert, deberta-v3, eurobert, neobert, minilm-nli, or an hf:<org>/<repo> encoder)"
             );
         }
         // The encoder layers the native paradigm adapts; the base's own head is not used.
@@ -245,9 +246,24 @@ pub fn peft_defaults_for(
             default_lr_lora: 2.0e-4,
             default_lr_head: 1.0e-4,
         }),
+        // The layers of BERT, RoBERTa, XLM-R and ELECTRA, then DistilBERT's, and the heads of all
+        // five. train.py keeps the names that the base has.
+        Checkpoint::MiniLmNli => Ok(ParadigmPeftDefaults {
+            paradigm: "nli_cross_encoder",
+            target_modules: s(&[
+                "query", "key", "value", "dense", "q_lin", "k_lin", "v_lin", "out_lin", "lin1",
+                "lin2",
+            ]),
+            modules_to_save: s(&["pooler", "pre_classifier", "classifier"]),
+            default_lr_lora: 1.5e-4,
+            default_lr_head: 1.0e-4,
+        }),
         Checkpoint::AutoRoute => bail!(
-            "Cannot fine-tune meta-router 'route' directly. Pick a concrete checkpoint such as 'english', 'multilingual', 'typed-decisions', 'modernbert-zeroshot', 'deberta-v3', 'eurobert', or 'neobert'."
+            "Cannot fine-tune meta-router 'route' directly. Pick a concrete checkpoint such as 'english', 'multilingual', 'typed-decisions', 'modernbert-zeroshot', 'deberta-v3', 'eurobert', 'neobert', or 'minilm-nli'."
         ),
+        Checkpoint::Remote => {
+            bail!("Fine-tuning needs local weights, and this model is on a server")
+        }
     }
 }
 
@@ -480,7 +496,7 @@ fn render_run_md(
     train_args: &[String],
 ) -> String {
     let out_disp = out_dir.display();
-    let train = train_command(Path::new("train.py"), train_args);
+    let train = train_command(train_args);
     format!(
         "# Lemmata Fine-Tuning Bundle: `{run_id}`\n\n\
          - **Base Checkpoint**: `{repo}` (`{backbone}`)\n\
@@ -489,7 +505,7 @@ fn render_run_md(
          ## 1. Local Preflight / Smoke Test (Optional)\n\
          ```bash\n\
          python3 {out_disp}/bundle/train.py --dry-validate\n\
-         uv run {out_disp}/bundle/train.py --smoke-test --cpu\n\
+         (cd {out_disp}/bundle && uv run train.py --smoke-test --cpu)\n\
          ```\n\n\
          ## 2. Run on External AWS GPU (`g6.xlarge` L4 / `g5.xlarge` A10G / `g6e.xlarge` L40S)\n\
          ```bash\n\
@@ -511,12 +527,13 @@ fn render_run_md(
     )
 }
 
-/// The shell command that trains with `script` and these flags of train.py.
-pub fn train_command(script: &Path, train_args: &[String]) -> String {
+/// The shell command that trains with these flags of train.py. It must start in the bundle: `uv`
+/// would also read the settings of another folder.
+pub fn train_command(train_args: &[String]) -> String {
     let words = ["uv".to_string(), "run".to_string()]
         .into_iter()
         .chain(uv_with(train_args))
-        .chain([script.display().to_string()])
+        .chain(["train.py".to_string()])
         .chain(train_args.iter().cloned());
     words.map(|w| shell_quote(&w)).collect::<Vec<_>>().join(" ")
 }
@@ -555,9 +572,8 @@ fn dir_files_bytes_recursive(dir: &Path) -> u64 {
     sum
 }
 
-/// The longest input `dir`'s position table covers, read as train.py's `position_limit` reads
-/// it: the encoder's own config.json, `max_position_embeddings` or NeoBERT's `max_length`.
-/// `None` when the base is not on this machine.
+/// The longest input the model in `dir` reads, from the encoder's own config.json, as train.py's
+/// `position_limit` finds it. `None` when the base is not on this machine.
 pub(crate) fn position_limit(dir: &Path) -> Option<usize> {
     let encoder = dir.join("encoder/config.json");
     let cfg = if encoder.exists() {
@@ -566,27 +582,20 @@ pub(crate) fn position_limit(dir: &Path) -> Option<usize> {
         dir.join("config.json")
     };
     let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(cfg).ok()?).ok()?;
-    ["max_position_embeddings", "max_length"]
-        .iter()
-        .find_map(|k| cfg[k].as_u64())
-        .map(|n| n as usize)
+    crate::model::native::position_limit(&cfg)
 }
 
-/// The index of the option of `q` that `name` names, as train.py reads ground truth: a choice's
-/// key or text, a score level's number, a noul's true/false (yes/no, 1/0).
-fn option_index(q: &Question, name: &str) -> Option<usize> {
+/// The index of the option that `name` names in the question of `judge`: a choice's key or text, a
+/// score level's number, a noul's true/false (yes/no, 1/0).
+fn option_index(judge: &QuestionJudge, name: &str) -> Option<usize> {
     let n = name.trim().to_lowercase();
-    let rendered = q.render_options();
-    match q.qtype {
-        QuestionType::Choice => rendered.iter().position(|o| {
-            let key = o.split(':').next().unwrap_or(o).trim();
-            o.to_lowercase() == n || key.to_lowercase() == n
-        }),
+    match judge.qtype() {
+        QuestionType::Choice => judge.find(name),
         QuestionType::Score => n
             .parse::<f64>()
             .ok()
             .map(f64::round)
-            .filter(|v| *v >= 0.0 && *v < rendered.len() as f64)
+            .filter(|v| *v >= 0.0 && *v < judge.labels().len() as f64)
             .map(|v| v as usize),
         QuestionType::Noul => match n.as_str() {
             "false" | "no" | "0" => Some(0),
@@ -638,10 +647,11 @@ fn check_teacher_fields(
             let dist = dist.as_object().ok_or_else(|| {
                 anyhow!("row {row}: teacher_probs.{qid} must be an object {{option: probability}}")
             })?;
+            let judge = QuestionJudge::new(qid, q, &BTreeMap::new());
             let mut seen = BTreeSet::new();
             let mut sum = 0.0;
             for (name, p) in dist {
-                let i = option_index(q, name).ok_or_else(|| {
+                let i = option_index(&judge, name).ok_or_else(|| {
                     anyhow!(
                         "row {row}: teacher_probs.{qid}: '{name}' is not an option of '{qid}' (options: {})",
                         q.render_options().join(" | ")
@@ -715,8 +725,9 @@ fn parse_class_weights(
         let options = options.as_object().ok_or_else(|| {
             anyhow!("--class-weights: '{qid}' needs an object {{option: weight}}")
         })?;
+        let judge = QuestionJudge::new(qid, q, &BTreeMap::new());
         for (name, w) in options {
-            if option_index(q, name).is_none() {
+            if option_index(&judge, name).is_none() {
                 bail!(
                     "--class-weights: '{name}' is not an option of '{qid}' (options: {})",
                     q.render_options().join(" | ")
@@ -908,7 +919,7 @@ pub fn check_training_setup(opts: &PrepareOptions) -> Result<TrainingSetup> {
         Some(n) if !(1..=8192).contains(&n) => bail!("--max-len must be 1 to 8192, not {n}"),
         Some(n) => match position_limit {
             Some(limit) if n > limit => bail!(
-                "--max-len {n} is more than {slug} reads: its config.json has {limit} positions"
+                "--max-len {n} is more than {slug} reads: its config.json has positions for {limit} tokens"
             ),
             _ => n,
         },
@@ -1405,17 +1416,17 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         "max_windows": opts.max_windows,
     });
 
-    // Deterministic short hash over the base, train sha, and every training setting: two
-    // configurations on the same data never share a run id. How the host trains is not part of it:
-    // a Spot replacement that needs other wheels or gradient checkpointing resumes the same run.
+    // Deterministic short hash over the base, the schema, the splits, and every training setting,
+    // because a remote folder and the ledger name a model by it. How the host trains is not part of
+    // it: a Spot replacement that needs other wheels or gradient checkpointing resumes the same run.
     let mut trained = hyperparameters.clone();
     if let Some(settings) = trained.as_object_mut() {
         settings.retain(|k, _| !matches!(k.as_str(), "cuda_wheel" | "grad_checkpointing"));
     }
     let mut id_seed = format!(
-        "{}|{}|{}|{}|{}|{max_len}|{head_budget}|{}",
+        "{}|{schema_sha256}|{}|{}|{}|{}|{max_len}|{head_budget}|{}",
         repo_id,
-        splits_map["train"].file_sha256,
+        canonical_json_string(&splits_map)?,
         canonical_json_string(&method)?,
         canonical_json_string(&trained)?,
         canonical_json_string(&chunking)?,
@@ -1439,6 +1450,9 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         id_hex
     );
 
+    // The base's own type: one checkpoint family can hold several.
+    let model_type = crate::model::adapter::config_model_type(&base_dir)
+        .unwrap_or_else(|| ckpt.model_type().to_string());
     let bundle_manifest = BundleManifest {
         manifest_version: TRAINING_MANIFEST_VERSION.to_string(),
         run_id: run_id.clone(),
@@ -1450,7 +1464,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
             "hf_revision": hf_revision,
             "local_subdir": local_subdir.unwrap_or_default(),
             "paradigm": defaults.paradigm,
-            "model_type": ckpt.model_type(),
+            "model_type": model_type,
             "local_base_header_sha256": local_base_header_sha256,
             "max_len": max_len,
             "head_max_len": head_budget,
@@ -1472,8 +1486,9 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         serde_json::to_string_pretty(&bundle_manifest)?,
     )?;
 
+    // What it writes beside train.py also counts for `run_external.sh`, which starts `uv` in here.
     let train_py_path = bundle_dir.join("train.py");
-    std::fs::write(&train_py_path, render_train_py(opts.cuda))?;
+    write_script(&train_py_path, render_train_py(opts.cuda).as_bytes())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1488,7 +1503,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
             &run_id,
             &repo_id,
             if opts.hf.is_some() {
-                ckpt.model_type()
+                &model_type
             } else {
                 ckpt.backbone()
             },
@@ -2339,13 +2354,25 @@ pub(crate) fn shared_train_py(cache: &Path, cuda: CudaBackend) -> Result<PathBuf
         .join("trainers")
         .join(&sha256_hex(text.as_bytes())[..12]);
     let path = dir.join("train.py");
-    if !std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("Cannot create {}", dir.display()))?;
-        // This renames a new file into place, so it never writes through a link.
-        replace_file(&path, |out| Ok(out.write_all(text.as_bytes())?))?;
-    }
+    write_script(&path, text.as_bytes())?;
     Ok(path)
+}
+
+/// Refuses `out` while a train.py trains into it. The lock is the one that train.py itself takes
+/// (`only_trainer`), so it has to be free again when one starts.
+fn lock_artifacts(out: &Path) -> Result<Option<File>> {
+    let dir = out.join("artifacts");
+    // No training made the directory yet. Windows opens none, and train.py has no lock there.
+    let Ok(lock) = File::open(&dir) else {
+        return Ok(None);
+    };
+    if let Err(TryLockError::WouldBlock) = lock.try_lock() {
+        bail!(
+            "Another train.py still writes to {}. Wait until it ends, or stop it, or give this run another --out.",
+            dir.display()
+        );
+    }
+    Ok(Some(lock)) // on a file system without locks too, as in train.py
 }
 
 /// Prepare the bundle, train it with `uv run train.py`, and verify the artifact. The base
@@ -2365,6 +2392,8 @@ pub fn run(opts: &RunOptions) -> Result<RunOutcome> {
             bail!("--s3-backup needs the AWS CLI (`aws`), and it does not run here");
         }
     }
+    // Held while the bundle, the checkpoints, and the events change.
+    let lock = lock_artifacts(&opts.prepare.out_dir)?;
     let report = prepare_bundle(&opts.prepare)?;
     for w in &report.warnings {
         println!("⚠️  {w}");
@@ -2389,17 +2418,15 @@ pub fn run(opts: &RunOptions) -> Result<RunOutcome> {
         // Whoever follows the events must not take an earlier run's for this one's.
         std::fs::remove_file(out.join("artifacts/events.jsonl")).ok();
     }
-    let mut cmd = Command::new("uv");
-    cmd.arg("run").args(uv_with(&opts.train_args));
-    let bundled = report.bundle_dir.join("train.py");
     let shared = shared_train_py(&cache_dir(), opts.prepare.cuda);
-    cmd.arg(shared.unwrap_or_else(|e| {
+    let script = shared.unwrap_or_else(|e| {
         println!(
             "⚠️  This run starts later, because Python has to compile PyTorch again: {e:#}. Set \
              LEMMATA_CACHE_DIR to a directory that you can write to."
         );
-        bundled
-    }));
+        report.bundle_dir.join("train.py")
+    });
+    let mut cmd = uv_run("uv", &uv_with(&opts.train_args), &script)?;
     cmd.arg("--bundle-dir").arg(&report.bundle_dir);
     cmd.args(&opts.train_args);
     if let Some(dir) = &base {
@@ -2411,6 +2438,7 @@ pub fn run(opts: &RunOptions) -> Result<RunOutcome> {
     // A resumed run finds the events of its earlier attempt. They are read now, and never shown.
     let mut events = EventTail::new(out.join("artifacts/events.jsonl"));
     let _ = events.read();
+    drop(lock); // train.py takes it now
     let mut child = cmd.spawn().map_err(|e| {
         anyhow!("Cannot run `uv` ({e}). Install it with `lemmata gpu setup` or `curl -LsSf https://astral.sh/uv/install.sh | sh`.")
     })?;
@@ -2753,6 +2781,19 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The key was cut at its first colon, so no name matched it, and `api` took the first option.
+    #[test]
+    fn class_weights_name_a_choice_key_with_a_colon() {
+        let team = serde_json::json!({"type": "choice", "instructions": "Team",
+            "criteria": {"api:billing": "Invoices", "api:limits": "Quotas"}});
+        let team: Question = serde_json::from_value(team).unwrap();
+        let questions = BTreeMap::from([("team".to_string(), team)]);
+        let parse = |weights| parse_class_weights(weights, &questions);
+        assert!(parse(r#"{"team": {"API:limits": 2}}"#).is_ok());
+        let shared = parse(r#"{"team": {"api": 2}}"#).unwrap_err();
+        assert!(shared.to_string().contains("not an option"), "{shared}");
+    }
+
     #[test]
     fn verify_finds_an_hf_base_where_lemmata_download_put_it() {
         assert_eq!(
@@ -2835,8 +2876,16 @@ mod tests {
             assert_eq!(d.target_modules, py[ckpt.model_type()], "{ckpt}");
             assert!(d.modules_to_save.is_empty(), "{ckpt}");
         }
-        let names: BTreeSet<_> = direct.iter().map(|c| c.model_type().to_string()).collect();
-        assert_eq!(names, py.keys().cloned().collect());
+        // The BERT family is one checkpoint with the layer names of its five types.
+        let types = crate::model::bert::MODEL_TYPES;
+        let bert = peft_defaults_for(Checkpoint::MiniLmNli, false, true).unwrap();
+        let layers: BTreeSet<_> = types.iter().flat_map(|t| &py[*t]).collect();
+        assert_eq!(bert.target_modules.iter().collect::<BTreeSet<_>>(), layers);
+        let names = direct.iter().map(Checkpoint::model_type).chain(types);
+        assert_eq!(
+            names.collect::<BTreeSet<_>>(),
+            py.keys().map(String::as_str).collect()
+        );
         let laya = peft_defaults_for(Checkpoint::English, false, true).unwrap_err();
         assert!(laya.to_string().contains("Laya"), "{laya}");
         assert_eq!(Checkpoint::Multilingual.model_type(), "laya");

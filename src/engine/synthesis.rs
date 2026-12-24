@@ -542,8 +542,13 @@ impl SchemaKnapsackOptimizer {
             let after = head + options.iter().sum::<usize>();
             let read = tokens_read(head, &options);
             if read > budget {
+                let cut = if read > self.head_max_len {
+                    " The model cuts the instructions, or reads the options in rounds."
+                } else {
+                    ""
+                };
                 result.notes.push(format!(
-                    "'{qid}' takes {read} tokens, {head} of them for its instructions, and {budget} fit. The model cuts the instructions, or reads the options in rounds. Shorten the instructions or the names of the options, or group the options with `lemmata taxonomy`"
+                    "'{qid}' takes {read} tokens, {head} of them for its instructions, and the budget is {budget}.{cut} Shorten the instructions or the options by hand, or group the options with `lemmata taxonomy`"
                 ));
             }
             let long = options.iter().filter(|&&o| o > LONGEST_OPTION).count();
@@ -580,8 +585,7 @@ impl SchemaKnapsackOptimizer {
     }
 
     /// Drops clauses of the descriptions of `q`, and returns how many. Each option keeps one. If
-    /// that is too much for `budget`, the model reads the options in rounds, so every description
-    /// keeps what the model reads of an option.
+    /// that is too much for `budget`, every description keeps all that the model reads of an option.
     fn shorten(&self, q: &mut Question, budget: usize) -> Result<usize> {
         let original = q.clone();
         let (head, tokens) = self.tokens(q)?;

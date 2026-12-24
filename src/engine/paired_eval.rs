@@ -1419,7 +1419,7 @@ impl PairedExperimentRunner {
         };
         let audit = |p: &ExperimentParticipant, asked, trained_from| {
             let check = |spec: &ModelSpec, art_dir: Option<&Path>| {
-                verify_experiment_provenance_with_base_dir(
+                let mut report = verify_experiment_provenance_with_base_dir(
                     test_items,
                     test_path,
                     asked,
@@ -1428,7 +1428,15 @@ impl PairedExperimentRunner {
                     art_dir,
                     Some(&spec.base_weights_dir()),
                     config.allow_leakage,
-                )
+                )?;
+                if spec.remote.is_some() {
+                    report.verified = false;
+                    report.warnings.push(format!(
+                        "{} is on a server, so nobody can check that it was not trained on these test items",
+                        spec.display_model_id()
+                    ));
+                }
+                Ok(report)
             };
             let model = p.classifier.config();
             match model.ensemble.as_deref() {
@@ -1441,7 +1449,8 @@ impl PairedExperimentRunner {
         let base_id = base.classifier.config().checkpoint.repo_id();
         let mut provenance = audit(candidate, asked[1], Some(base_id))?;
         // A baseline that trained on the test rows looks better than it is.
-        if base.classifier.config().ensemble.is_some() || artifacts(base).is_some() {
+        let model = base.classifier.config();
+        if model.ensemble.is_some() || model.remote.is_some() || artifacts(base).is_some() {
             let mut own = audit(base, asked[0], None)
                 .with_context(|| format!("The baseline {}", base.label))?;
             // Those about the data came with the candidate.
@@ -2351,12 +2360,13 @@ fn fit_on_cal(
 ) -> Result<FittedPostHocCalibration> {
     let judges = cal.judges();
     let (judged, _) = cal.judged()?;
-    let mut scores: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut scores: BTreeMap<String, Vec<(&str, f64)>> = BTreeMap::new();
     for answer in judged.iter().filter(|a| !a.judged.multi_label) {
         let ranked = ranked_options(judges[answer.question_id].labels(), answer.answer);
         let score = mass_before(&ranked, answer.judged.gold[0]);
         let of_question = scores.entry(answer.question_id.to_string());
-        of_question.or_default().push(score);
+        let group = cal.rows[answer.row].cluster.as_str();
+        of_question.or_default().push((group, score));
     }
     let samples = defer_samples(cal, &judged).into_iter().flatten();
     let deferral = fit_samples(

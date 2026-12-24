@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::engine::eval::InvalidLabel;
+use crate::engine::probe::choice_labels;
 use crate::model::{DecisionAnswer, Question, QuestionType};
 use crate::ui::clean;
 
@@ -192,11 +193,12 @@ pub fn resolve_ground_truth_for_question<'a>(
     }
     match question.qtype {
         QuestionType::Choice => {
-            let options = question.render_options();
+            // The whole label too: it can hold a colon itself, such as `api:billing`.
+            let names = [choice_labels(question), question.render_options()].concat();
             let option_matches = |target_str: &str| {
-                options.iter().any(|opt| {
-                    let opt_key = opt.split(':').next().unwrap_or(opt).trim();
-                    opt_key.eq_ignore_ascii_case(target_str) || opt.eq_ignore_ascii_case(target_str)
+                names.iter().any(|name| {
+                    let first = name.split(':').next().unwrap_or(name).trim();
+                    first.eq_ignore_ascii_case(target_str) || name.eq_ignore_ascii_case(target_str)
                 })
             };
             match default_val {
@@ -433,6 +435,16 @@ mod tests {
         assert_eq!(
             resolve_ground_truth_for_question(Some(&gt), "dept", &q_choice, 1),
             Some(&serde_json::json!("billing"))
+        );
+
+        // A label that holds a colon itself.
+        let q_choice = serde_json::json!({"type": "choice", "instructions": "Team",
+            "criteria": {"api:billing": "Invoices", "api:limits": "Quotas"}});
+        let q_choice: Question = serde_json::from_value(q_choice).unwrap();
+        gt.insert("default".to_string(), serde_json::json!("api:limits"));
+        assert_eq!(
+            resolve_ground_truth_for_question(Some(&gt), "team", &q_choice, 2),
+            Some(&serde_json::json!("api:limits"))
         );
     }
 }
