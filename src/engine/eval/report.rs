@@ -7,8 +7,8 @@ use anyhow::Result;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::judge::QuestionJudge;
-use super::predictions::{InvalidLabel, JudgedAnswer, Predictions};
+use super::judge::{Judged, QuestionJudge};
+use super::predictions::{InvalidLabel, JudgedAnswer, Prediction, Predictions};
 use crate::engine::dataset::DeterministicRng;
 use crate::engine::metrics::calculate_ece;
 use crate::engine::slicing::SliceBy;
@@ -55,6 +55,8 @@ pub struct EvalReport {
     pub items_sha256: String,
     /// Items in the data, with or without gold labels.
     pub items: usize,
+    /// Questions that the model did not answer, over all items. The metrics leave them out.
+    pub unanswered: usize,
     /// Answers without a gold label. The metrics leave them out.
     pub unlabelled: usize,
     /// Answers whose gold label the schema does not have. The metrics leave them out too, so
@@ -125,10 +127,13 @@ pub struct Metrics {
     pub ace: Option<f64>,
     /// The largest gap of a bin of `ece`.
     pub mce: Option<f64>,
-    /// Mean of [`Judged::confidence`](super::Judged::confidence), 0 to 1.
+    /// Mean of the answers' `confidence` field, 0 to 1. That field also counts how many options
+    /// there are and how the probability spreads over them, so do not compare it with `accuracy`:
+    /// the reliability bins have the mean probability.
     pub avg_confidence: Option<f64>,
-    /// Area under the risk-coverage curve, 0 to 1: the error rate of the most confident answers,
-    /// averaged over every number of them. Lower is better.
+    /// Area under the risk-coverage curve, 0 to 1: the error rate of the answers with the highest
+    /// [`Judged::top_probability`](super::Judged::top_probability), averaged over every number of
+    /// them. Lower is better.
     pub aurc: Option<f64>,
     /// `aurc` minus that of a perfect ranking, which puts every wrong answer last. At least 0.
     pub excess_aurc: Option<f64>,
@@ -144,6 +149,7 @@ pub struct Metrics {
 pub struct QuestionReport {
     #[serde(rename = "type")]
     pub qtype: QuestionType,
+    pub unanswered: usize,
     pub unlabelled: usize,
     pub invalid_label_count: usize,
     #[serde(flatten)]
@@ -199,15 +205,15 @@ pub struct ReliabilityBin {
     pub gap: Option<f64>,
 }
 
-/// What stays when only the most confident answers are kept.
+/// What stays when only the answers with the highest top probabilities are kept.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoverageLevel {
     /// Share of the answers to keep: 0.1, 0.2, and so on to 1.
     pub coverage: f64,
     /// Answers kept: `coverage` of them, rounded up.
     pub count: usize,
-    /// The lowest confidence among them.
-    pub min_confidence: f64,
+    /// The lowest [`Judged::top_probability`](super::Judged::top_probability) among them.
+    pub min_probability: f64,
     /// Their accuracy. Answers that tie with the last one kept count with their mean accuracy.
     pub accuracy: f64,
 }
@@ -276,12 +282,15 @@ impl Predictions {
         let questions = by_question
             .par_iter()
             .map(|(&qid, answers)| {
+                let has_answer = |row: &&Prediction| row.answers.contains_key(qid);
+                let answered = self.rows.iter().filter(has_answer).count();
                 let count = invalid.iter().filter(|i| i.question_id == qid).count();
                 let (metrics, labels) = groups.measure(answers);
                 let labels = &labels[groups.labels[qid].clone()];
                 let mut question = question_report(&judges[qid], answers, metrics, labels);
                 question.invalid_label_count = count;
-                question.unlabelled = self.rows.len() - answers.len() - count;
+                question.unanswered = self.rows.len() - answered;
+                question.unlabelled = answered - answers.len() - count;
                 (qid.to_string(), question)
             })
             .collect::<BTreeMap<_, _>>();
@@ -313,6 +322,7 @@ impl Predictions {
             data_sha256: header.data_sha256.clone(),
             items_sha256: header.items_sha256.clone(),
             items: self.rows.len(),
+            unanswered: questions.values().map(|q| q.unanswered).sum(),
             unlabelled: questions.values().map(|q| q.unlabelled).sum(),
             invalid_label_count,
             invalid_labels: invalid,
@@ -328,7 +338,7 @@ impl Predictions {
                 max_ms: latencies[latencies.len() - 1],
             }),
             reliability: reliability(&all),
-            risk_coverage: risk_coverage(&ranked(&all)),
+            risk_coverage: risk_coverage(&ranked(&all, |j| j.top_probability)),
             questions,
             slice_by: options.slice_by.clone(),
             slices,
@@ -402,7 +412,7 @@ impl<'a> Groups<'a> {
             .sum();
         let labels: usize = sets().map(|j| j.gold.len() + j.predicted.len()).sum();
 
-        let ranked_answers = ranked(answers);
+        let ranked_answers = ranked(answers, |j| j.top_probability);
         let aurc = mean(risks(&ranked_answers));
         let right = judged().filter(|j| j.correct).count();
         let perfect = (1..=answers.len()).map(|k| k.saturating_sub(right) as f64 / k as f64);
@@ -430,13 +440,13 @@ impl<'a> Groups<'a> {
             nll_ci95,
             brier_score: mean(judged().filter_map(|j| j.brier)),
             ece: expected_calibration_error(&single),
-            ace: equal_mass_error(&ranked(&single)),
+            ace: equal_mass_error(&ranked(&single, |j| j.confidence)),
             mce: reliability(&single)
                 .iter()
                 .filter_map(|b| b.gap)
                 .map(f64::abs)
                 .reduce(f64::max),
-            avg_confidence: mean(judged().map(|j| j.confidence)),
+            avg_confidence: mean(answers.iter().map(|a| a.answer.confidence)),
             excess_aurc: aurc
                 .zip(mean(perfect))
                 .map(|(area, best)| (area - best).max(0.0)),
@@ -623,6 +633,7 @@ fn question_report(
 
     QuestionReport {
         qtype: judge.qtype(),
+        unanswered: 0,
         unlabelled: 0,
         invalid_label_count: 0,
         metrics,
@@ -630,7 +641,7 @@ fn question_report(
         confusion,
         confused_pairs,
         reliability: reliability(answers),
-        risk_coverage: risk_coverage(&ranked(answers)),
+        risk_coverage: risk_coverage(&ranked(answers, |j| j.top_probability)),
         thresholds: Curve::new(answers.iter()).map(|c| c.thresholds(judge.noul_costs())),
     }
 }
@@ -685,12 +696,12 @@ fn reliability(answers: &[&JudgedAnswer]) -> Vec<ReliabilityBin> {
     bins.into_iter().enumerate().map(bin).collect()
 }
 
-/// Confidence and correctness of the answers, most confident first. Answers with the same
-/// confidence have no order among them, so each takes the share of them that is correct.
-fn ranked(answers: &[&JudgedAnswer]) -> Vec<(f64, f64)> {
+/// The probability that `by` takes and the correctness of the answers, highest first. Answers with
+/// the same probability have no order among them, so each takes the share of them that is correct.
+fn ranked(answers: &[&JudgedAnswer], by: fn(&Judged) -> f64) -> Vec<(f64, f64)> {
     let mut ranked: Vec<(f64, f64)> = answers
         .iter()
-        .map(|a| (a.judged.confidence, f64::from(a.judged.correct)))
+        .map(|a| (by(&a.judged), f64::from(a.judged.correct)))
         .collect();
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
     for tied in ranked.chunk_by_mut(|a, b| a.0 == b.0) {
@@ -700,7 +711,7 @@ fn ranked(answers: &[&JudgedAnswer]) -> Vec<(f64, f64)> {
     ranked
 }
 
-/// The error rate of the `k` most confident answers, for every `k` from 1.
+/// The error rate of the first `k` answers, for every `k` from 1.
 fn risks(ranked: &[(f64, f64)]) -> impl Iterator<Item = f64> {
     ranked.iter().enumerate().scan(0.0, |wrong, (i, answer)| {
         *wrong += 1.0 - answer.1;
@@ -715,7 +726,7 @@ fn risk_coverage(ranked: &[(f64, f64)]) -> Vec<CoverageLevel> {
         CoverageLevel {
             coverage: tenth as f64 / 10.0,
             count,
-            min_confidence: ranked[count - 1].0,
+            min_probability: ranked[count - 1].0,
             accuracy: 1.0 - risks[count - 1],
         }
     };

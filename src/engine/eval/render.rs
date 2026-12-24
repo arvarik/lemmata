@@ -226,14 +226,14 @@ impl EvalReport {
         ));
         sections.push(Section::new(
             "Accuracy of the most confident answers",
-            &["Coverage", "Answers", "Lowest confidence", "Accuracy"],
+            &["Coverage", "Answers", "Lowest probability", "Accuracy"],
             self.risk_coverage
                 .iter()
                 .map(|level| {
                     vec![
                         format!("{:.0}%", level.coverage * 100.0),
                         level.count.to_string(),
-                        number(Some(level.min_confidence)),
+                        number(Some(level.min_probability)),
                         number(Some(level.accuracy)),
                     ]
                 })
@@ -248,6 +248,12 @@ impl EvalReport {
             "{} items, {} judged answers, {} without a gold label.",
             self.items, self.overall.sample_count, self.unlabelled
         )];
+        if self.unanswered > 0 {
+            notes.push(format!(
+                "The model left {} questions without an answer. The metrics leave them out.",
+                self.unanswered
+            ));
+        }
         if self.invalid_label_count > 0 {
             notes.push(format!(
                 "{} gold labels are not in the schema. Their answers are not judged:",

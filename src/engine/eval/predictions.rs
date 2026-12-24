@@ -87,6 +87,7 @@ pub struct Prediction {
     /// The item's short fields, for [`SliceBy::Field`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, String>,
+    /// The answers by question. A question that the model did not answer is not here.
     pub answers: BTreeMap<String, PredictedAnswer>,
 }
 
@@ -221,11 +222,10 @@ impl Predictions {
             let mut answers = BTreeMap::new();
             for (qid, question) in questions {
                 let judge = &judges[qid.as_str()];
+                let Some(answer) = result.answers.get(qid).filter(|a| has_value(a)) else {
+                    continue;
+                };
                 let predict = || -> Result<PredictedAnswer> {
-                    let answer = result
-                        .answers
-                        .get(qid)
-                        .context("the model gave no answer")?;
                     let set = answer.selected_labels.is_some();
                     let label = judge.value(&judge.predicted(answer)?, set);
                     judge.probabilities(answer)?;
@@ -313,9 +313,10 @@ impl Predictions {
         let (mut judged, mut invalid) = (Vec::new(), Vec::new());
         for (row, prediction) in self.rows.iter().enumerate() {
             for (&question_id, judge) in &judges {
+                let Some(p) = prediction.answers.get(question_id) else {
+                    continue;
+                };
                 let at = || format!("Item '{}', question '{question_id}'", prediction.id);
-                let p = prediction.answers.get(question_id);
-                let p = p.context("there is no answer").with_context(at)?;
                 match judge.gold(p.gold.as_ref()) {
                     Ok(None) => {}
                     Err(reason) => invalid.push(InvalidLabel {
@@ -353,6 +354,14 @@ impl Predictions {
             })
             .collect()
     }
+}
+
+/// Whether `answer` says anything: a label, a set, a level, or a probability of true.
+fn has_value(answer: &DecisionAnswer) -> bool {
+    answer.choice.is_some()
+        || answer.selected_labels.is_some()
+        || answer.score.is_some()
+        || answer.noul.is_some()
 }
 
 fn judges<'a>(

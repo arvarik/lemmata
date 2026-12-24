@@ -36,6 +36,7 @@ pub struct Judged {
     /// A set is compared, because the answer or the gold label is one.
     pub multi_label: bool,
     /// `predicted` equals `gold`. A set must match exactly, without a missing or an extra label.
+    /// A `score` is right when `score_error` is below 0.5, so a tie between two levels is not.
     pub correct: bool,
     /// The model's probability that `predicted` is right, 0 to 1. This is
     /// [`winning_probability`](crate::engine::metrics::winning_probability): the largest option
@@ -43,6 +44,9 @@ pub struct Judged {
     /// It leaves the cost weights out of a `noul` probability too. For a set, it is the largest
     /// label probability.
     pub confidence: f64,
+    /// The largest probability that the answer gives an option, 0 to 1, with the cost weights of a
+    /// `noul`. `defer` keeps the answers where it is high, so the risk-coverage curve ranks by it.
+    pub top_probability: f64,
     /// The probability of the gold label, 0 to 1. `None` for a set.
     pub p_gold: Option<f64>,
     /// Negative natural log of the gold label's probability, 0 to 9.9 (see [`P_FLOOR`]). For a
@@ -241,7 +245,14 @@ impl QuestionJudge {
             None => None,
         };
         Ok(Judged {
-            correct: predicted == gold.labels,
+            correct: match score_error {
+                Some(error) => error < 0.5,
+                None => predicted == gold.labels,
+            },
+            top_probability: match answer.noul {
+                Some(p) if self.qtype == QuestionType::Noul => p.max(1.0 - p),
+                _ => largest,
+            },
             confidence: match predicted.as_slice() {
                 [one] if !is_set => probs[*one],
                 _ => largest,

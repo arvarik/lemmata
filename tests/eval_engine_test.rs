@@ -172,15 +172,16 @@ fn answers_are_judged_by_the_metric_spec() {
     let s = score(&[0.1, 0.2, 0.3, 0.4]);
     let j = judged(&levels(4), &s, json!("1"));
     assert_eq!((j.predicted, j.gold, j.correct), (vec![2], vec![1], false));
-    assert_eq!(j.confidence, 0.3);
+    assert_eq!((j.confidence, j.top_probability), (0.3, 0.4));
     close(j.score_error, 1.0);
     close(Some(j.soft_accuracy), 1.0 - 1.0 / 3.0);
     close(j.nll, -0.2f64.ln());
     close(j.brier, 0.01 + 0.64 + 0.09 + 0.16);
-    // A mean of raters lies between two levels.
-    let j = judged(&levels(4), &s, json!(1.5));
+    // A mean of raters lies between two levels. Half a level away is too far.
+    let j = judged(&levels(4), &s, json!(1.6));
     assert!(j.correct);
-    close(j.score_error, 0.5);
+    close(j.score_error, 0.4);
+    assert!(!judged(&levels(4), &s, json!(1.5)).correct);
     // With 2 levels, one level is the whole scale.
     let j = judged(&levels(2), &score(&[0.25, 0.75]), json!(0));
     close(Some(j.soft_accuracy), 0.25);
@@ -482,7 +483,7 @@ fn tied_answers_have_no_order() {
     close(m.ace, (0.1 + 0.3 + 0.3 + 0.6) / 4.0);
     let half = &report.risk_coverage[4];
     assert_eq!(
-        (half.coverage, half.count, half.min_confidence),
+        (half.coverage, half.count, half.min_probability),
         (0.5, 2, 0.8)
     );
     close(Some(half.accuracy), 0.75);
@@ -491,6 +492,52 @@ fn tied_answers_have_no_order() {
     let reversed = evaluate(&q, &rows).report.overall;
     close(reversed.aurc, m.aurc.unwrap());
     close(reversed.ace, m.ace.unwrap());
+
+    // `defer` ranks by the largest option probability, and so does the AURC. The first answer is
+    // level 1, which has probability 0, and it is right. The second is level 1 with 0.3, and it is
+    // wrong. Their largest probabilities are 0.5 and 0.45. ECE uses the answer's probability.
+    let rows = [
+        (json!(1), score(&[0.5, 0.0, 0.5])),
+        (json!(0), score(&[0.45, 0.3, 0.25])),
+    ];
+    let report = evaluate(&levels(3), &rows).report;
+    close(report.overall.aurc, (0.0 + 0.5) / 2.0);
+    assert_eq!(report.risk_coverage[0].min_probability, 0.5);
+    close(report.overall.ece, (1.0 + 0.3) / 2.0);
+}
+
+#[test]
+fn questions_without_an_answer_are_counted_and_left_out() {
+    let q = labels(&["a", "b"]);
+    let a = choice(&[("a", 0.7), ("b", 0.3)]);
+    let Evaluation {
+        mut predictions,
+        report,
+    } = evaluate(
+        &q,
+        &[
+            (json!("a"), a.clone()),
+            // An answer without a label is none.
+            (json!("a"), answer(QuestionType::Choice, &[])),
+            (json!("b"), a),
+        ],
+    );
+    let counts = |r: &EvalReport| (r.items, r.unanswered, r.unlabelled, r.overall.sample_count);
+    assert_eq!(counts(&report), (3, 1, 0, 2));
+    assert_eq!(report.questions["q"].unanswered, 1);
+    assert_eq!(report.overall.accuracy, Some(0.5));
+    // The answers keep their own confidence field, here always 0.123.
+    close(report.overall.avg_confidence, 0.123);
+    assert!(
+        report
+            .to_table()
+            .contains("left 1 questions without an answer")
+    );
+
+    // The same in a predictions file.
+    predictions.rows[2].answers.clear();
+    let report = predictions.report(&EvalOptions::default()).unwrap();
+    assert_eq!(counts(&report), (3, 2, 0, 1));
 }
 
 #[test]
@@ -830,7 +877,6 @@ fn results_that_do_not_fit_the_items_or_the_schema_are_refused() {
     for (results, message) in [
         (Vec::new(), "0 results for 1 items"),
         (result("y", &[("q", good.clone())]), "is for item 'y'"),
-        (result("x", &[]), "gave no answer"),
         (result("x", &[("q", noul(0.5))]), "Noul answer to a Choice"),
         (result("x", &[("q", choice(&[("z", 1.0)]))]), "no label 'z'"),
         (result("x", &[("q", choice(&[("a", 1.0)]))]), "for 'b'"),
