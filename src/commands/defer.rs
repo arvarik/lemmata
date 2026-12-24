@@ -7,16 +7,26 @@ use lemmata::cli::{DeferArgs, DeferCommands, OutputFormat};
 use lemmata::datasource::trajectory::prepare_file_items;
 use lemmata::datasource::{DataSource, FileSource};
 use lemmata::engine::ledger::{LedgerRecord, Rates, record_run};
-use lemmata::engine::{CascadeConfig, CascadeRouter, LayaClassifier};
+use lemmata::engine::{CascadeConfig, CascadeRouter, LayaClassifier, model_provenance_id};
 use lemmata::{load_questions_from_file, resolve_data_source};
 
 use super::{
-    load_probe, load_questions_or_inline, log_status, model_name, scored_on, scoring_model,
-    spec_arg, write_json_file,
+    keep_inputs, load_probe, load_questions_or_inline, log_status, model_name, scored_on,
+    scoring_model, write_json_file,
 };
 
 fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
-    let (_, config) = scoring_model(
+    let inputs = [
+        ("--val-data", Some(&*args.val_data)),
+        ("--schema", Some(&*args.schema)),
+        ("--probe", args.probe.as_deref()),
+        ("--ensemble", args.ensemble.as_deref()),
+    ];
+    keep_inputs(
+        &[("--export-policy", args.export_policy.as_deref())],
+        &inputs,
+    )?;
+    let (specs, config) = scoring_model(
         &args.checkpoint,
         args.adapter.as_deref(),
         args.ensemble.as_deref(),
@@ -112,7 +122,7 @@ fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
     };
     let spec_str = match &args.ensemble {
         Some(file) => file.display().to_string(),
-        None => spec_arg(&args.checkpoint, args.adapter.as_deref()),
+        None => specs[0].as_arg(&args.checkpoint, args.adapter.as_deref()),
     };
     if let Some(rec) = LedgerRecord::from_defer(&fit, &spec_str, &rates) {
         record_run(&args.ledger, &scored_on(rec, &args.val_data)?);
@@ -143,13 +153,20 @@ pub fn handle_defer(args: DeferArgs) -> Result<()> {
                 (Some(path), _) => {
                     let policy: lemmata::engine::DeferPolicy =
                         serde_json::from_reader(std::fs::File::open(path)?)?;
-                    let same_checkpoint = config.ensemble.is_none()
-                        && (policy.checkpoint == config.checkpoint.repo_id()
-                            || config.model_spec().is_recorded_as(&policy.checkpoint)?);
-                    if policy.checkpoint != name && !same_checkpoint {
+                    let fitted_for = &policy.checkpoint;
+                    // Lemmata 0.1.6 named only the repo of the base, also for an adapter.
+                    let (is_same, name) = match &config.ensemble {
+                        Some(pool) => (pool.is_recorded_as(fitted_for), name),
+                        None => {
+                            let spec = config.model_spec();
+                            let is_same = fitted_for == config.checkpoint.repo_id()
+                                || spec.is_recorded_as(fitted_for)?;
+                            (is_same, model_provenance_id(&spec)?)
+                        }
+                    };
+                    if !is_same {
                         eprintln!(
-                            "⚠️  The policy was fitted for {}, not {name}. Its accuracy bound does not carry over.",
-                            policy.checkpoint
+                            "⚠️  The policy was fitted for {fitted_for}, not {name}. Its accuracy bound does not carry over."
                         );
                     }
                     policy.threshold

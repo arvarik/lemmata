@@ -636,7 +636,7 @@ fn a_missing_checkpoint_is_not_verified_by_a_subfolder() {
     let dl = Downloader {
         cli: HfCli::named("hf"),
     };
-    let ready = |ckpt| dl.verify_checkpoint(ckpt, &tmp).unwrap().is_valid;
+    let ready = |ckpt| dl.verify_checkpoint(ckpt, Some(&tmp)).unwrap().is_valid;
     assert!(ready(Checkpoint::Multilingual));
     assert!(!ready(Checkpoint::English));
     assert!(!ready(Checkpoint::AutoRoute));
@@ -655,6 +655,10 @@ fn the_inventory_lists_hf_downloads() {
     let out = Command::new(env!("CARGO_BIN_EXE_lemmata"))
         .args(["info", "--inventory", "--json"])
         .current_dir(&tmp)
+        // Without the models of the user who runs this test.
+        .env("HOME", &tmp)
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("LEMMATA_MODELS_DIR")
         .output()
         .unwrap();
     let models: Value = serde_json::from_slice(&out.stdout).unwrap();

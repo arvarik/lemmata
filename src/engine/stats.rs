@@ -3,11 +3,12 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::benchmark::{BenchMode, BenchmarkRunner};
 use crate::datasource::DataItem;
+use crate::engine::cache::write_output;
 use crate::engine::classifier::LayaClassifier;
 use crate::engine::eval::{
     CoverageLevel, EvalEngine, EvalOptions, EvalReport, Evaluation, LabelReport, Latency, Section,
@@ -569,11 +570,7 @@ impl StatsEngine {
             _ => Self::format_json(report)?,
         };
 
-        std::fs::write(destination, content).with_context(|| {
-            format!("Failed to export stats report to {}", destination.display())
-        })?;
-
-        Ok(())
+        write_output(destination, content)
     }
 }
 

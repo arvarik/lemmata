@@ -7,9 +7,32 @@ All notable changes to lemmata are listed here. The format follows [Keep a Chang
 The first part of 0.2: one evaluation engine for the commands that score answers, and the removal of features that did not work on real data.
 
 ### Added
-- **`test --min-macro-f1` and `--max-nll`**, two more CI gates. A gate on a metric that does not apply fails.
-- **`test --predictions-out` and `report --predictions-out`** write every answer with its label and probabilities, so that a later comparison does not run the model again.
+- **`eval --min-macro-f1` and `--max-nll`**, two more CI gates. A gate on a metric that does not apply fails.
+- **`eval --predictions-out`** writes every answer with its label and probabilities as JSON lines.
 - **`ensemble --fit-weights`** fits on yes/no, score, and multi-label questions too, not only on single-label choice. The lowest probability that counts is now 5e-5, so one confident mistake no longer decides the weights. That gives other weights on a schema with only choice questions too.
+- **Downloads without Python and without the `hf` CLI.** `lemmata models download` fetches models over HTTPS with a built-in client. It continues an interrupted download and checks the SHA-256 of the weights. A model that lemmata cannot run, or one with sharded weights, is refused before its weights are fetched. An update with new weights says to calibrate again. `--dry-run` lists the files and their sizes, `--subfolder` takes a model from a folder of its repo, and `--raw` fetches a model that lemmata cannot run, for another program.
+- **`lemmata models search`, `import`, and `push`** search the Hub, copy a model from a folder or from the Hugging Face cache, and publish a fine-tuned model. `push` sends nothing without `--yes`.
+- **`--models-dir` and `LEMMATA_MODELS_DIR`** name the directory of the downloaded checkpoints.
+
+### Changed: commands with a new name
+The old names work until v0.3, with the same flags and exit codes. Each one prints one line on stderr that names the new command. The text tables are not those of 0.1.6, so a script must read the JSON.
+
+| 0.1.6 | Now |
+|---|---|
+| `lemmata download -c MODEL`, `lemmata pull` | `lemmata models download MODEL` |
+| `lemmata download --verify-only -c MODEL` | `lemmata models inspect MODEL` |
+| `lemmata info`, `lemmata info -c MODEL`, `lemmata info --inventory` | `lemmata models` |
+| `lemmata info --inspect-dir DIR`, `lemmata info --local-dir DIR` | `lemmata models inspect DIR` |
+| `lemmata inspect -c MODEL` | `lemmata models inspect MODEL` |
+| `lemmata test ...` | `lemmata eval ...` |
+| `lemmata report ...` | `lemmata eval --iterations 3 --warmup 2 ...` |
+| `lemmata experiment ...`, `lemmata ab ...` | `lemmata compare --paired ...` |
+| `lemmata teacher refresh ...` | `lemmata probe refresh ...` |
+
+- **`eval` is `test` and `report` in one command.** It has the flags, the text, and the gates of `test`, and `--format`, `--output`, and the timed passes of `report`. `--format json` gives the JSON of `test --json`, and `--iterations` adds `speed`, `uncertainty`, and `performance` to it. The JSON, CSV, and compact formats of `report` stay as they were only under that name. A path of `--output` that ends in `.html` gets a web page, also from `report`, which wrote JSON to it.
+- **`compare --paired`** takes every flag of `experiment`. Without `--paired`, `compare` ranks models side by side, as before.
+- **`lemmata models` lists the recommended models.** In 0.1.6 it was a second name of `info`, so a script that reads its output has to change. It has no `-c`, `--inventory`, `--inspect-dir`, or `--local-dir` any more, and the error names what replaces each one.
+- **`finetune run --auto-eval` scores with `eval`.** `val_report.json` beside the artifacts is now the JSON of `eval`: the metrics are at the top level, and the timed passes are in `speed`. It was the JSON of `report`, so a script that reads the file has to change.
 
 ### Changed: numbers that differ from 0.1.6
 - **`test` and `report` print the same number for the same metric.** They had two scoring loops with other rules. The table at the top of `tests/eval_golden_test.rs` holds the definition of every metric.
@@ -36,22 +59,47 @@ The first part of 0.2: one evaluation engine for the commands that score answers
 - **`ood fit` and `ood score` read the embeddings of the frozen encoder.** They measured the distance on hashed words, and `--fpr 0.05` flagged 11 to 12 % of new support tickets that belong. One threshold for both signals now keeps the rate. A profile from an older version is refused, with the command that fits a new one.
 - **An ensemble answers yes at a probability of exactly 0.5**, as every other command does, and a tie goes to the first option of the schema. Its latency is the sum of its members' times in every path, because they run one after the other.
 
+### Changed: where models and temperatures are
+- **New downloads go to `~/.cache/lemmata/models`** (`$XDG_CACHE_HOME/lemmata/models`), so that every working directory finds them. A checkpoint that is already in `./models/` is still used, and is updated there.
+- **`lemmata download` gets only the checkpoint that you name.** `english` is 0.8 GB, not 2.2 GB. Its repository also has copies of `multilingual` and `typed-decisions`, so download these by name.
+- **`calibrate --persist-to-model` on a read-only model** writes to `~/.config/lemmata/calibrations`. lemmata applies that file only to the same weights.
+- `gpu doctor` says whether it found a Hugging Face token. It does not ask the Hub about it.
+
 ### Fixed
 - **The minimum Rust version is 1.94.** `Cargo.toml` said 1.89, but `candle-core` 0.11.1 does not compile on x86-64 before 1.94.
 - **Every gate passed on an empty file.** `test` and `report` printed a warning and ended without an error when the data source had no items. They fail now.
 - **`test --baseline X --save-baseline X` saved a run that had failed its gates**, and the next run was compared with that one. A baseline is now saved only when every gate passes.
-- **`test --save-baseline` and `report --output` replaced an input file** when both paths were the same. They refuse the path of a file that the command reads.
+- **An output could replace a file that the command reads**, when both paths were the same: with `test`, `report`, `experiment`, `classify`, `ensemble`, `calibrate`, `defer fit`, `ood`, `probe fit`, `schema infer`, and `taxonomy run`. They refuse that path now, also when `--data-dir` finds the file. They also refuse two outputs with one path, because the second one replaced the first.
+- **`experiment` could decide a verdict on a question with a few labels.** For macro-F1, the floor of `--min-eval-units` counted the items of all questions together, so a question with 4 labelled items could give `REGRESSED`, and one with 8 `PROMOTE`. The floor now holds for the question with the fewest.
+- **`experiment` with several `--candidate` did not correct for their number**, so each more equal model was one more chance of a false `PROMOTE`. A promotion now needs p-values that are corrected over all the candidates, and the report says how many there were (`candidates_compared`). A regression is still judged for each candidate alone.
+- **`experiment --alpha 5` called every difference significant.** `--alpha`, `--confidence`, and `--target-accuracy` must be between 0 and 1 now.
+- **A command that writes one report, profile, or schema wrote over the old file in place**, so an interrupted run left a damaged file. The new file now replaces the old one when it is complete. The output can still be a link or a device, such as `/dev/stdout`. For `experiment`, a path that cannot be written no longer loses the comparison.
+- **The report of `experiment` said "95% CI" with any `--confidence`.** Its list of flips also left out a score that went from right to wrong within one level, and counted two kinds of flips as one when their labels were the same.
 - **`lemmata ensemble` and `--ensemble` could give two answers to one question.** One picked the answer before the probabilities were rounded, and the other after it, so a near tie went to another option. Both report the same answer now.
 - **`test --slice-by` left out a slice without a judged answer** and did not say so. The table and the JSON (`slices_left_out`, `slice_items_left_out`) now count these slices and their items.
 - **`ood fit` wrote over the old profile in place**, so an interrupted run left a damaged file. The new profile now replaces the old one when it is complete.
 - **A truncated `trained_inputs.sha256.bin` passed the leakage check.** A file cut to 0, 8, or 16 bytes read as a filter that knows no trained row, so `finetune verify` printed PASS on test rows that the model had trained on. It is an error now.
+- **A GPU host trained on the newest commit of a built-in checkpoint**, not on the one that was downloaded and checked. For `multilingual` and `typed-decisions` it also looked for a folder that their repos do not have. `finetune prepare` pins the commit, and warns when nothing recorded it.
+- **`english+<adapter>` used another base without a message** when the adapter was not trained on `english`. `compare`, `ensemble`, and `experiment` refuse it, as `classify` does.
+- **lemmata could change files in the Hugging Face cache** through a link in a model directory, with `finetune merge` or `calibrate --persist-to-model`. Other projects read that cache. lemmata now replaces a file and never writes through a link, and it refuses a target directory in that cache.
+- **A model outside `models/` took its temperatures from `./models/laya`.** They come from the model's own directory.
+- **A probe was used when nothing could tell whether it was fitted on that model.** That is an error now.
+- **After an update of a model, `--cache` gave the answers of the old weights**, and probes, OOD profiles, and ensembles that were fitted on them still loaded. Only the header of the weights counted, and a retrained model has the header of the old one. The fingerprint now covers the SHA-256 that the download recorded. `defer run` warns when its policy was fitted on other weights, also for a built-in checkpoint. Files that were fitted before stay valid. `--embedding-cache` of `probe fit` had the same fault.
+- **`download --target-dir models/laya` was ignored**, because the default had the same text. So was `--local-dir models/laya` of `info`.
+- **A Hugging Face repo in the layout of Laya, without a `config.json` at its root**, was downloaded in full, and then no `-c` could use it.
+- **A `model.safetensors` alone in `./models` hid a complete copy in the user's cache.** Weights count only beside a config or the record of their download.
+- **An error message could send control characters of a downloaded file to the terminal.** They are left out.
 
 ### Removed
+Each of these commands and flags ends with exit code 2, and the error names what replaces it.
+
 - **`lemmata learn`.** `lemmata guide` keeps the workflow recipes, and `guide --samples DIR` the sample files.
+- **`classify --taxonomy`**, with `--path-threshold` and `--beam`. `lemmata taxonomy run --schema FILE` gives the same answers. It has no `--stdin`, `--limit`, `--extensions`, or `--no-recursive`.
 - **`classify --url`.** It read a page with a home-made HTML parser, and could be pointed at local files. Extract the text yourself and pass it as one text: `lemmata classify "$(curl -s URL | your-html-to-text)" --labels billing,technical`. (`--stdin` reads one item per line.)
 - **`--shortlist-k`.** It dropped options by matching words against a fixed list of support-ticket synonyms, and could drop the right one. Schemas with many options run in rounds without it.
 - **`calibrate --adaptive` and `--adaptive-gamma`** (Q-ATS). The scaling read hashed words. Temperatures for each question type and `--fit-label-bias` stay.
-- From the Rust library: the guardrail policy engine, the web page reader, the option shortlist, hashed word features, the MLM prompt renderer, `email_questions`, and the second `TrainedInputsFilter`.
+
+From the Rust library: the guardrail policy engine, the web page reader, the option shortlist, hashed word features, the MLM prompt renderer, `email_questions`, and the second `TrainedInputsFilter`.
 
 ## [0.1.6] - 2026-12-24
 

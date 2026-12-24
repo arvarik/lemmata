@@ -44,6 +44,7 @@
 //! | Score soft accuracy | `1 - min(abs(score - y) / max(levels - 1, 1), 1)` | |
 //! | Kappa of two models | one per question over all items, labelled or not, and their mean. 1 when both give one and the same label throughout | |
 //! | Two models differ (`compare`) | McNemar's exact p over the answers with a label, Holm-adjusted over the models that are compared with the first, is below 0.05 | |
+//! | A model is promoted (`experiment`) | a quality metric with `min_promote_units` units or more is better: its interval is clear of zero, and its p-value, Holm-adjusted over the metrics of all the candidates, is below alpha. The units of macro-F1 are those of the question with the fewest | |
 //! | Escalation rate | share of all answers, with or without a label. `None` when the model gives no act probability | |
 //!
 //! These have no agreed definition yet, and the loops disagree:

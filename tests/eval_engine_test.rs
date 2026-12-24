@@ -1064,11 +1064,24 @@ fn gates_and_their_table_agree() {
 }
 
 #[test]
-fn markdown_keeps_odd_labels_in_their_cells() {
+fn csv_and_markdown_keep_odd_labels_in_their_cells() {
     let odd = "x|y, \"z\"";
     let q = Question::new_choice("Pick.", vec![odd.to_string(), "b".to_string()]);
     let a = choice(&[(odd, 0.7), ("b", 0.3)]);
     let report = evaluate(&q, &[(json!(odd), a.clone()), (json!("b"), a)]).report;
+
+    let text = report.to_csv().unwrap();
+    let mut csv = csv::Reader::from_reader(text.as_bytes());
+    let records: Vec<csv::StringRecord> = csv.records().map(|r| r.unwrap()).collect();
+    let find = |scope: &str, label: &str, metric: &str| {
+        let mut found = records
+            .iter()
+            .filter(|r| &r[0] == scope && &r[2] == label && &r[3] == metric);
+        found.next().unwrap()[4].to_string()
+    };
+    assert_eq!(find("overall", "", "accuracy"), "0.5");
+    assert_eq!(find("overall", "", "score_mae"), "", "not 0");
+    assert_eq!(find("label", odd, "precision"), "0.5");
 
     let markdown = report.to_markdown();
     assert!(markdown.contains("## Labels of q"), "{markdown}");
@@ -1092,14 +1105,18 @@ fn lemmata(command: &str, args: &[&str]) -> (bool, Value, String) {
     run(&[&[command], &BENCHMARK[..], args].concat())
 }
 
-/// Runs `lemmata` on the mock with `args`: whether it succeeded, the JSON of its output, and its
-/// error text.
-fn run(args: &[&str]) -> (bool, Value, String) {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_lemmata"))
+/// Runs `lemmata` on the mock with `args`.
+fn output(args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_lemmata"))
         .args(["--backend", "mock"])
         .args(args)
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+/// [`output`]: whether it succeeded, the JSON of its output, and its error text.
+fn run(args: &[&str]) -> (bool, Value, String) {
+    let out = output(args);
     let json = serde_json::from_slice(&out.stdout).unwrap_or_default();
     let errors = String::from_utf8_lossy(&out.stderr).into_owned();
     (out.status.success(), json, errors)
@@ -1207,6 +1224,10 @@ fn an_output_does_not_replace_an_input() {
     let report = ["report", "--file", &data, "--schema", &schema];
     let test = ["test", "--file", &data, "--schema", &schema];
     let test = [&test[..], &["--baseline", &baseline]].concat();
+    let paired = ["compare", "--paired", "-k", "multilingual", "-f", &data];
+    let folder = ["eval", "--data-dir", dir.to_str().unwrap()];
+    let new = path("new.json");
+    let twice = [&test[..], &["--output", &new]].concat();
     for (command, output, target) in [
         (&test[..], "--predictions-out", &data),
         (&test, "--predictions-out", &baseline),
@@ -1214,12 +1235,81 @@ fn an_output_does_not_replace_an_input() {
         (&test, "--save-baseline", &path("./data.jsonl")),
         (&report, "--output", &link),
         (&report, "--predictions-out", &data),
+        (&paired, "--output", &link),
+        (&folder, "--output", &data),
+        (&folder, "--save-baseline", &data),
+        // The file of another output, which does not exist yet.
+        (&twice, "--save-baseline", &path("./new.json")),
+        (&twice, "--predictions-out", &new),
     ] {
         let (ok, _, errors) = run(&[command, &[output, target]].concat());
         let refused = format!("{output} would replace ");
         assert!(!ok && errors.contains(&refused), "{refused}: {errors}");
     }
+    assert!(!Path::new(&new).exists());
+
+    let file = format!("--file {data} --schema {schema}");
+    let folder = format!("--data-dir {}", dir.display());
+    let mut not_refused = Vec::new();
+    for (command, output) in [
+        (format!("classify {file}"), "--output"),
+        (format!("classify {folder}"), "--output"),
+        (format!("ensemble {folder}"), "--output"),
+        (format!("calibrate {file}"), "--export-config"),
+        (format!("calibrate {folder}"), "--export-config"),
+        (format!("taxonomy run {file}"), "--output"),
+        (format!("defer fit {file}"), "--export-policy"),
+        (format!("ood fit {file}"), "--output"),
+        (
+            format!("ood score --file {data} --profile {baseline}"),
+            "--output",
+        ),
+        (
+            format!("probe fit --data {data} --schema {schema}"),
+            "--output",
+        ),
+        (format!("schema infer --data {data}"), "--output"),
+    ] {
+        let args: Vec<&str> = command.split(' ').chain([output, &data]).collect();
+        let (ok, _, errors) = run(&args);
+        if ok || !errors.contains(&format!("{output} would replace ")) {
+            not_refused.push(format!("{command}: {errors}"));
+        }
+    }
+    assert!(not_refused.is_empty(), "{not_refused:#?}");
     assert_eq!(read(), before);
+    // A missing input is reported as missing.
+    let (ok, _, errors) = run(&["eval", "--file", &new, "--output", &new]);
+    assert!(!ok && !errors.contains("would replace"), "{errors}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A link stays a link, and the file behind it gets the output. `/dev/stdout` is a pipe here.
+#[cfg(unix)]
+#[test]
+fn an_output_can_be_a_link_or_a_pipe() {
+    let dir = temp_dir("linked");
+    let path = |name: &str| dir.join(name).display().to_string();
+    let (file, link) = (path("report-1"), path("latest"));
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let eval = [&["eval"], &BENCHMARK[..]].concat();
+    let paired = "compare --paired -k multilingual --bootstrap-samples 50 --permutations 50";
+    let paired: Vec<&str> = paired.split(' ').chain(BENCHMARK).collect();
+    for (command, flag, text) in [
+        (&eval, "--output", "\"macro_f1\""),
+        (&eval, "--html-out", "<html"),
+        (&eval, "--predictions-out", "\"schema_sha256\""),
+        (&eval, "--save-baseline", "\"macro_f1\""),
+        (&paired, "--output", "\"candidates_compared\""),
+    ] {
+        std::fs::write(&file, "the last run").unwrap();
+        let (ok, _, errors) = run(&[&command[..], &[flag, &link]].concat());
+        assert!(ok && Path::new(&link).is_symlink(), "{flag}: {errors}");
+        assert!(std::fs::read_to_string(&file).unwrap().contains(text));
+        let out = output(&[&command[..], &[flag, "/dev/stdout"]].concat());
+        let printed = String::from_utf8_lossy(&out.stdout);
+        assert!(printed.contains(text) && out.status.success(), "{out:?}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -1,11 +1,16 @@
 use anyhow::{Context, Result, bail};
+use indicatif::HumanBytes;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 use super::checkpoint::Checkpoint;
+use super::direct::HEAD_WEIGHTS;
+use super::home;
+use super::hub::{Hub, Plan, SourceRecord};
 
-/// A Hugging Face model repo named on the command line as `hf:<org>/<repo>`. lemmata keeps its
-/// download in `models/hf/<org>--<repo>`.
+/// A Hugging Face model repo named on the command line as `hf:<org>/<repo>`. A model home keeps
+/// its download in `hf/<org>--<repo>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HfRepo {
     pub org: String,
@@ -48,29 +53,32 @@ impl HfRepo {
         format!("{}/{}", self.org, self.repo)
     }
 
-    /// Where the download lives under `models/`: `hf/<org>--<repo>`.
+    /// Where a model home keeps the download: `hf/<org>--<repo>`.
     pub fn local_subdir(&self) -> String {
         format!("hf/{}--{}", self.org, self.repo)
     }
 
+    /// The directory of the download, or where a new one goes (see [`home::checkpoint_dir`]).
     pub fn local_dir(&self) -> PathBuf {
-        Path::new("models").join(self.local_subdir())
+        home::checkpoint_dir(&self.local_subdir())
     }
 
-    /// Check that `dir` holds what lemmata's native loaders read from this repo: config.json,
-    /// tokenizer.json, and one model.safetensors.
+    /// Check that `dir` holds what lemmata's native loaders read from this repo: config.json (in
+    /// Laya's layout rl_agent_config.json and encoder/config.json), tokenizer.json, and one
+    /// model.safetensors.
     pub fn verify_download(&self, dir: &Path) -> Result<()> {
-        if !dir.join("config.json").exists() {
+        let is_laya = ["rl_agent_config.json", "encoder/config.json"]
+            .iter()
+            .all(|name| dir.join(name).exists());
+        if !dir.join("config.json").exists() && !is_laya {
             bail!(
-                "{self} is not in {} (no config.json). Run `lemmata download -c {self}`.",
+                "{self} is not in {} (no config.json). Run `lemmata models download {self}`.",
                 dir.display()
             );
         }
         if !dir.join("model.safetensors").exists() {
             if dir.join("model.safetensors.index.json").exists() {
-                bail!(
-                    "{self} ships sharded safetensors (model-0000N-of-0000M.safetensors), and lemmata's native loaders read one model.safetensors. Save the model as a single file (transformers: `save_pretrained(dir, max_shard_size=\"100GB\")`) and pass that directory with -c."
-                );
+                bail!(self.sharded());
             }
             bail!(
                 "{self} has no model.safetensors (it may ship only PyTorch .bin weights), and lemmata's native loaders read model.safetensors only. Convert the weights to safetensors, or pick a repo that has them."
@@ -84,12 +92,135 @@ impl HfRepo {
         }
         Ok(())
     }
+
+    /// Check the download in `dir`, and say how to use it.
+    pub fn ready(&self, dir: &Path) -> Result<String> {
+        let at = dir.display();
+        if dir.join("adapter_config.json").exists() && !dir.join("model.safetensors").exists() {
+            return Ok(format!(
+                "{self} is ready in {at}. It is an adapter: use it with `--adapter {at}`."
+            ));
+        }
+        self.verify_download(dir)?;
+        let family = super::adapter::detect_checkpoint_family(dir)?;
+        // A directory outside the model home has no other name than its path.
+        let built_in = Checkpoint::downloadable_checkpoints()
+            .iter()
+            .find(|c| c.repo_id() == self.repo_id() && c.local_dir() == dir);
+        let name = match built_in {
+            Some(checkpoint) => checkpoint.short_name().to_string(),
+            None if dir == self.local_dir() => self.to_string(),
+            None => at.to_string(),
+        };
+        let mut text = format!(
+            "{self} is ready in {at} ({}). Use it with `-c {name}`.",
+            family.model_type()
+        );
+        if super::adapter::is_base_encoder(dir) {
+            text.push_str(&format!(
+                "\n   It is a base encoder without a task head: fine-tune it with `lemmata finetune run -c {self} --split-dir <splits> --schema <schema.json>`, then pass `--adapter <run>/artifacts`."
+            ));
+        }
+        Ok(text)
+    }
+
+    fn sharded(&self) -> String {
+        format!(
+            "{self} ships sharded safetensors (model-0000N-of-0000M.safetensors), and lemmata's native loaders read one model.safetensors. Save the model as a single file (transformers: `save_pretrained(dir, max_shard_size=\"100GB\")`) and pass that directory with -c."
+        )
+    }
 }
 
 impl std::fmt::Display for HfRepo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "hf:{}/{}", self.org, self.repo)
     }
+}
+
+/// Download the checkpoint in `subfolder` (`""` for the root) of `repo` at `revision` (a branch,
+/// tag, or commit) into `dir`, and return what it holds. `raw` also takes a model that lemmata
+/// cannot run. `dry_run` only plans. Nothing goes to stdout: the caller's output may be JSON.
+pub fn download(
+    repo: &HfRepo,
+    revision: &str,
+    subfolder: &str,
+    raw: bool,
+    dir: &Path,
+    dry_run: bool,
+) -> Result<Plan> {
+    // `Hub::download` knows the caches that exist, and this one knows them by their layout.
+    home::refuse_hf_cache(dir)?;
+    let hub = Hub::from_env()?;
+    let plan = hub.plan(repo, revision, subfolder, raw)?;
+    if !raw {
+        refuse_shards(&plan)?;
+    }
+    refuse_other_model(dir, &plan)?;
+    if dry_run {
+        return Ok(plan);
+    }
+    eprintln!(
+        "📥 {repo} at commit {:.12}: {} files, {}, into {}",
+        plan.commit,
+        plan.files.len(),
+        HumanBytes(plan.total_bytes()),
+        dir.display()
+    );
+    let before = weights_written(dir);
+    hub.download(&plan, dir)?;
+    warn_of_new_weights(dir, &before);
+    Ok(plan)
+}
+
+/// When each weights file in `dir` was written. A download keeps the ones that did not change.
+fn weights_written(dir: &Path) -> Vec<SystemTime> {
+    [
+        "model.safetensors",
+        "adapter_model.safetensors",
+        HEAD_WEIGHTS,
+    ]
+    .iter()
+    .filter_map(|name| dir.join(name).metadata().ok()?.modified().ok())
+    .collect()
+}
+
+fn warn_of_new_weights(dir: &Path, before: &[SystemTime]) {
+    if !before.is_empty() && weights_written(dir) != before {
+        eprintln!(
+            "⚠️  {} has new weights. Temperatures, probes, OOD profiles, defer policies, and ensembles that were fitted on the old ones do not fit them. Fit them again (for temperatures: `lemmata calibrate --persist-to-model`).",
+            dir.display()
+        );
+    }
+}
+
+/// lemmata cannot load shards, so say so before gigabytes are here.
+pub fn refuse_shards(plan: &Plan) -> Result<()> {
+    let index = |name: &str| name.ends_with(".safetensors.index.json");
+    if plan.files.iter().any(|f| index(&f.name)) {
+        bail!(
+            "{} `lemmata models download --raw` fetches the shards as they are.",
+            plan.repo.sharded()
+        );
+    }
+    Ok(())
+}
+
+/// A directory holds one checkpoint: a second one would delete the files of the first.
+pub fn refuse_other_model(dir: &Path, plan: &Plan) -> Result<()> {
+    let name = |repo: &str, folder: &str| match folder {
+        "" => repo.to_string(),
+        _ => format!("{repo}/{folder}"),
+    };
+    let new = name(&plan.repo.repo_id(), &plan.subfolder);
+    if let Some(old) = SourceRecord::load(dir).map(|old| name(&old.repo_id, &old.subfolder))
+        && !old.eq_ignore_ascii_case(&new)
+    {
+        bail!(
+            "{} already holds {old}, so {new} needs another directory: pass --target-dir, or delete that one",
+            dir.display()
+        );
+    }
+    Ok(())
 }
 
 /// What lemmata's native loaders read from a Hugging Face repo. The CLI fetches the ones the
@@ -168,12 +299,11 @@ impl HfCli {
         cmd
     }
 
-    /// The arguments of `login` or `whoami`: `hf` keeps them under `auth`, and the older
-    /// `huggingface-cli` does not.
-    fn auth_args<'a>(&self, subcommand: &'a str) -> Vec<&'a str> {
+    /// The subcommand that logs in. `hf` keeps it under `auth`, and `huggingface-cli` does not.
+    fn login(&self) -> &'static str {
         match self.argv.last().is_some_and(|a| a == "huggingface-cli") {
-            true => vec![subcommand],
-            false => vec!["auth", subcommand],
+            true => "login",
+            false => "auth login",
         }
     }
 }
@@ -182,6 +312,49 @@ impl std::fmt::Display for HfCli {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.argv.join(" "))
     }
+}
+
+/// `target_dir`, or without one the directory that `checkpoint` has in a model home.
+fn dir_for(checkpoint: Checkpoint, target_dir: Option<&Path>) -> PathBuf {
+    target_dir.map_or_else(|| checkpoint.local_dir(), Path::to_path_buf)
+}
+
+impl Checkpoint {
+    /// The repos to download for this checkpoint, each with its directory: `route` has two. A
+    /// built-in checkpoint is at the root of a repo of its own.
+    pub fn downloads(self, target_dir: Option<&Path>) -> Vec<(HfRepo, PathBuf)> {
+        if self == Self::AutoRoute {
+            let [english, multilingual] = route_dirs(target_dir);
+            let parts = [(Self::English, english), (Self::Multilingual, multilingual)];
+            let repos = parts.iter().flat_map(|(c, dir)| c.downloads(Some(dir)));
+            return repos.collect();
+        }
+        let (org, repo) = self.repo_id().split_once('/').expect("<org>/<repo>");
+        let (org, repo) = (org.to_string(), repo.to_string());
+        vec![(HfRepo { org, repo }, dir_for(self, target_dir))]
+    }
+}
+
+/// Where `english` and `multilingual` are, the two checkpoints of `route`.
+fn route_dirs(target_dir: Option<&Path>) -> [PathBuf; 2] {
+    match target_dir {
+        None => [Checkpoint::English, Checkpoint::Multilingual].map(|c| c.local_dir()),
+        Some(dir) => [dir.to_path_buf(), dir.join("multilingual")],
+    }
+}
+
+/// Make `dir` ready for a download with the Hugging Face CLI. Its cache is refused, and the
+/// record of a download by [`super::hub::Hub`] is deleted: it would name the wrong commit
+/// afterwards.
+fn prepare_cli_target(dir: &Path) -> Result<()> {
+    home::refuse_hf_cache(dir)?;
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("Failed to create directory: {}", dir.display()))?;
+    // The repo of `english` also holds the folders of the other Laya checkpoints.
+    for ckpt in Checkpoint::laya_checkpoints() {
+        super::adapter::unlink(&dir.join(ckpt.local_subdir()).join(SourceRecord::FILE))?;
+    }
+    Ok(())
 }
 
 pub struct Downloader {
@@ -196,44 +369,23 @@ impl Downloader {
         })
     }
 
-    /// Check if the user is authenticated in Hugging Face CLI.
-    pub fn check_auth(&self) -> Option<String> {
-        let mut whoami = self.cli.command();
-        let output = whoami.args(self.cli.auth_args("whoami")).output().ok()?;
-
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            Some(stdout)
-        } else {
-            None
-        }
-    }
-
-    /// Download a System 1 checkpoint to a local directory.
-    pub fn download(&self, checkpoint: Checkpoint, target_dir: &Path, dry_run: bool) -> Result<()> {
+    /// Download a System 1 checkpoint into `target_dir`, or into its own directory.
+    pub fn download(
+        &self,
+        checkpoint: Checkpoint,
+        target_dir: Option<&Path>,
+        dry_run: bool,
+    ) -> Result<()> {
         if checkpoint == Checkpoint::AutoRoute {
             println!(
                 "⚡ `route` dispatches across English + Multilingual Laya checkpoints; downloading both..."
             );
-            let en_dir = if target_dir == Path::new("models/laya") {
-                Checkpoint::English.local_dir()
-            } else {
-                target_dir.to_path_buf()
-            };
-            let multi_dir = if target_dir == Path::new("models/laya") {
-                Checkpoint::Multilingual.local_dir()
-            } else {
-                target_dir.join("multilingual")
-            };
-            self.download(Checkpoint::English, &en_dir, dry_run)?;
-            return self.download(Checkpoint::Multilingual, &multi_dir, dry_run);
+            let [en_dir, multi_dir] = route_dirs(target_dir);
+            self.download(Checkpoint::English, Some(&en_dir), dry_run)?;
+            return self.download(Checkpoint::Multilingual, Some(&multi_dir), dry_run);
         }
 
-        let effective_dir = if target_dir == Path::new("models/laya") {
-            checkpoint.local_dir()
-        } else {
-            target_dir.to_path_buf()
-        };
+        let effective_dir = dir_for(checkpoint, target_dir);
         let repo_id = checkpoint.repo_id();
         let target_str = effective_dir.display().to_string();
 
@@ -243,11 +395,14 @@ impl Downloader {
         println!("   Context Window:  {} tokens", checkpoint.context_window());
         println!("   Destination:     {}", target_str);
 
-        if let Some(user_info) = self.check_auth() {
-            println!("   HF Auth:         Logged in ({})", user_info);
-        } else {
-            println!("   HF Auth:         No active token found (public download)");
-        }
+        let token = Hub::from_env().is_ok_and(|hub| hub.has_token());
+        println!(
+            "   HF Auth:         {}",
+            match token {
+                true => "Token found",
+                false => "No token found (public download)",
+            }
+        );
 
         if dry_run {
             println!("\n[DRY RUN] Would execute command:");
@@ -258,9 +413,8 @@ impl Downloader {
             return Ok(());
         }
 
-        std::fs::create_dir_all(&effective_dir)
-            .with_context(|| format!("Failed to create directory: {}", target_str))?;
-
+        let before = weights_written(&effective_dir);
+        prepare_cli_target(&effective_dir)?;
         println!("\n📥 Downloading model files via {}...", self.cli);
         let mut cmd = self.cli.command();
         cmd.args([
@@ -289,7 +443,7 @@ impl Downloader {
             );
         }
 
-        let report = self.verify_checkpoint(checkpoint, &effective_dir)?;
+        let report = self.verify_checkpoint(checkpoint, Some(&effective_dir))?;
         if !report.is_valid {
             bail!(
                 "Verification failed after download in {}; missing required files: {:?}",
@@ -301,6 +455,7 @@ impl Downloader {
             "✅ Download and verification complete: {}",
             report.path.display()
         );
+        warn_of_new_weights(&effective_dir, &before);
         Ok(())
     }
 
@@ -325,8 +480,8 @@ impl Downloader {
             println!("[DRY RUN] Would execute command:\n   {shown}");
             return Ok(());
         }
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("Failed to create directory: {}", dir.display()))?;
+        let before = weights_written(dir);
+        prepare_cli_target(dir)?;
         println!("📥 Downloading {hf} into {}...\n   {shown}", dir.display());
         let status = cmd
             .status()
@@ -336,41 +491,23 @@ impl Downloader {
                 "`{shown}` failed with exit code {:?}. Check the repo name and your network; a gated repo needs `{} {}`.",
                 status.code(),
                 self.cli,
-                self.cli.auth_args("login").join(" ")
+                self.cli.login()
             );
         }
-        hf.verify_download(dir)?;
-        let family = super::adapter::detect_checkpoint_family(dir)?;
-        println!(
-            "✅ {hf} is ready in {} ({}). Use it with `-c {hf}`.",
-            dir.display(),
-            family.model_type()
-        );
-        if super::adapter::is_base_encoder(dir) {
-            println!(
-                "   It is a base encoder without a task head: fine-tune it with `lemmata finetune run -c {hf} --split-dir <splits> --schema <schema.json>`, then pass `--adapter <run>/artifacts`."
-            );
-        }
+        println!("✅ {}", hf.ready(dir)?);
+        warn_of_new_weights(dir, &before);
         Ok(())
     }
 
-    /// Verify that essential model files are present for a specific checkpoint under `target_dir`.
+    /// Verify that essential model files are present for a specific checkpoint under `target_dir`,
+    /// or in its own directory.
     pub fn verify_checkpoint(
         &self,
         checkpoint: Checkpoint,
-        target_dir: &Path,
+        target_dir: Option<&Path>,
     ) -> Result<VerificationReport> {
         if checkpoint == Checkpoint::AutoRoute {
-            let en_dir = if target_dir == Path::new("models/laya") {
-                Checkpoint::English.local_dir()
-            } else {
-                target_dir.to_path_buf()
-            };
-            let multi_dir = if target_dir == Path::new("models/laya") {
-                Checkpoint::Multilingual.local_dir()
-            } else {
-                target_dir.join("multilingual")
-            };
+            let [en_dir, multi_dir] = route_dirs(target_dir);
             let mut en_rep = self.verify(&en_dir)?;
             let multi_rep = self.verify(&multi_dir)?;
             for (f, sz) in multi_rep.found {
@@ -382,10 +519,9 @@ impl Downloader {
             en_rep.is_valid = en_rep.missing.is_empty();
             return Ok(en_rep);
         }
-        if target_dir == Path::new("models/laya") {
-            let ckpt_dir = checkpoint.local_dir();
-            return self.verify(&ckpt_dir);
-        }
+        let Some(target_dir) = target_dir else {
+            return self.verify(&checkpoint.local_dir());
+        };
         let sub = checkpoint.local_subdir();
         if !sub.is_empty() && !target_dir.ends_with(sub) {
             let candidate = target_dir.join(sub);
@@ -445,8 +581,24 @@ pub struct VerificationReport {
 
 #[cfg(test)]
 mod hf_repo_tests {
-    use super::HfRepo;
-    use std::path::Path;
+    use super::{Checkpoint, HfRepo, Path};
+
+    #[test]
+    fn every_built_in_checkpoint_names_a_repo() {
+        let dir = Path::new("models/laya");
+        for &c in Checkpoint::downloadable_checkpoints() {
+            let repo = HfRepo::parse(&format!("hf:{}", c.repo_id())).unwrap();
+            assert_eq!(c.downloads(Some(dir)), [(repo.unwrap(), dir.to_path_buf())]);
+        }
+        let [english, multilingual] = &Checkpoint::AutoRoute.downloads(Some(dir))[..] else {
+            panic!("route is two checkpoints");
+        };
+        assert_eq!(*english, Checkpoint::English.downloads(Some(dir))[0]);
+        assert_eq!(
+            *multilingual,
+            Checkpoint::Multilingual.downloads(Some(&dir.join("multilingual")))[0]
+        );
+    }
 
     #[test]
     fn hf_specs_name_a_repo_and_its_download_dir() {
@@ -456,10 +608,7 @@ mod hf_repo_tests {
         assert_eq!(hf.repo_id(), "jhu-clsp/ettin-encoder-17m");
         assert_eq!(hf.to_string(), "hf:jhu-clsp/ettin-encoder-17m");
         assert_eq!(hf.local_subdir(), "hf/jhu-clsp--ettin-encoder-17m");
-        assert_eq!(
-            hf.local_dir(),
-            Path::new("models/hf/jhu-clsp--ettin-encoder-17m")
-        );
+        assert!(hf.local_dir().ends_with(hf.local_subdir()));
         let upper = HfRepo::parse(" HF:answerdotai/ModernBERT-base ").unwrap();
         assert_eq!(upper.unwrap().repo_id(), "answerdotai/ModernBERT-base");
         for not_hf in ["english", "models/hf/a--b", "runs/x/artifacts", ""] {
@@ -467,7 +616,7 @@ mod hf_repo_tests {
         }
     }
 
-    // The names become a directory under models/hf, so nothing may climb out of it, and
+    // The names become a directory of the model home, so nothing may climb out of it, and
     // `<org>--<repo>` must name one repo only (Hugging Face forbids `--` and `..` too).
     #[test]
     fn hf_specs_that_are_not_one_safe_org_and_repo_are_rejected() {
@@ -504,7 +653,7 @@ mod hf_repo_tests {
         assert!(
             check()
                 .unwrap_err()
-                .contains("Run `lemmata download -c hf:acme/enc`")
+                .contains("Run `lemmata models download hf:acme/enc`")
         );
         for f in ["config.json", "tokenizer.json"] {
             std::fs::write(dir.join(f), "{}").unwrap();
@@ -563,8 +712,8 @@ mod hf_cli_tests {
         assert_eq!(cmd.get_args().count(), 3);
         let err = found(&[]).unwrap_err().to_string();
         assert!(err.contains("astral.sh/uv/install.sh"), "{err}");
-        // `huggingface-cli` refuses `auth whoami` and `auth login`.
-        let login = |cli: &str| found(&[cli]).unwrap().auth_args("login").join(" ");
+        // `huggingface-cli` refuses `auth login`.
+        let login = |cli: &str| found(&[cli]).unwrap().login();
         assert_eq!(login("hf"), "auth login");
         assert_eq!(login("uvx"), "auth login");
         assert_eq!(login("huggingface-cli"), "login");

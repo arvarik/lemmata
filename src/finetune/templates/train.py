@@ -1436,7 +1436,7 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
         if sub_dir:
             allow_patterns = [f"{sub_dir}/*"]
         elif not trust_code:
-            # What `lemmata download -c hf:` fetches, at the commit it fetched (`hf_revision`).
+            # What `lemmata models download hf:` fetches, at the commit it fetched (`hf_revision`).
             allow_patterns = [
                 "config.json",
                 "tokenizer.json",

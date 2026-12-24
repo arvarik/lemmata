@@ -2,6 +2,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use crate::model::Question;
 
@@ -122,6 +123,11 @@ pub trait DataSource: Send + Sync {
     /// A source that wraps another one must pass `questions` on.
     fn read_items_for(&self, _questions: &BTreeMap<String, Question>) -> Result<Vec<DataItem>> {
         self.read_items()
+    }
+
+    /// The files that this source finds by itself, so that no output replaces one of them.
+    fn files(&self) -> Vec<PathBuf> {
+        Vec::new()
     }
 }
 

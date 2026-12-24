@@ -152,11 +152,15 @@ pub fn refresh(opts: &RefreshOptions) -> Result<RefreshReport> {
     if let Some(c) = &current
         && !opts.spec.is_recorded_as(&c.fingerprint)?
     {
+        let now = match opts.spec.display_model_id() {
+            // The name of a built-in checkpoint stays when its weights change.
+            now if now == c.model => "the weights that it has now".to_string(),
+            now => now,
+        };
         bail!(
-            "{} holds probes for {}, not {}. Refresh this model into another --out.",
+            "{} holds probes for {}, not {now}. Refresh this model into another --out.",
             bundle_path.display(),
-            c.model,
-            opts.spec.display_model_id()
+            c.model
         );
     }
 

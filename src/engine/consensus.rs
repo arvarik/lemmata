@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use super::attest::model_provenance_id;
 use super::classifier::{ClassifierConfig, LayaClassifier, confidence_from_probs};
 use super::eval::{P_FLOOR, QuestionJudge};
 use super::metrics::resolve_ground_truth_for_question;
@@ -79,7 +80,7 @@ pub struct EnsembleFile {
     /// The members as `-c` takes them. A relative path resolves against the file's directory
     /// first, then the working directory.
     pub members: Vec<String>,
-    /// Each member's [`ModelSpec::display_model_id`], whose `@` fingerprint covers its weights and
+    /// Each member's [`model_provenance_id`], whose `@` fingerprint covers its weights and
     /// adapter. Loading refuses a member that no longer matches.
     pub member_ids: Vec<String>,
     pub weights: Vec<f64>,
@@ -104,6 +105,8 @@ pub struct EnsembleFit {
 pub struct ConsensusEngine {
     members: Vec<ModelSpec>,
     names: Vec<String>,
+    /// The names with a fingerprint, also for a built-in checkpoint.
+    ids: Vec<String>,
     weights: Vec<f64>,
     disagreement_threshold: f64,
     /// Each member served as it was trained (length, chunking, multi-label, calibration).
@@ -117,8 +120,14 @@ impl ConsensusEngine {
     pub fn new<M: Into<ModelSpec>>(members: impl IntoIterator<Item = M>) -> Self {
         let members: Vec<ModelSpec> = members.into_iter().map(Into::into).collect();
         let n = members.len().max(1);
+        let names: Vec<String> = members.iter().map(ModelSpec::display_model_id).collect();
+        let id = |(spec, name): (&ModelSpec, &String)| match spec.is_custom_or_adapted() {
+            true => name.clone(),
+            false => model_provenance_id(spec).unwrap_or_else(|_| name.clone()),
+        };
         Self {
-            names: members.iter().map(ModelSpec::display_model_id).collect(),
+            ids: members.iter().zip(&names).map(id).collect(),
+            names,
             classifiers: members
                 .iter()
                 .map(LayaClassifier::with_model_spec)
@@ -203,7 +212,18 @@ impl ConsensusEngine {
     /// `ensemble:<12 hex>`, from the SHA-256 of the member ids and weights: the model name of
     /// the pool's decisions, receipts, and cache entries.
     pub fn id(&self) -> String {
-        let canonical = serde_json::json!({ "member_ids": self.names, "weights": self.weights });
+        self.id_over(&self.ids)
+    }
+
+    /// Whether `recorded`, the ensemble that a policy names, is this one. Lemmata 0.1.6 left the
+    /// SHA-256 of the members' weights out of the id.
+    pub fn is_recorded_as(&self, recorded: &str) -> bool {
+        let old = self.members.iter().map(ModelSpec::display_model_id_v016);
+        recorded == self.id() || recorded == self.id_over(&old.collect::<Vec<_>>())
+    }
+
+    fn id_over(&self, member_ids: &[String]) -> String {
+        let canonical = serde_json::json!({ "member_ids": member_ids, "weights": self.weights });
         let digest = crate::engine::attest::to_hex(&Sha256::digest(canonical.to_string()));
         format!("ensemble:{}", &digest[..12])
     }
@@ -213,7 +233,7 @@ impl ConsensusEngine {
         EnsembleFile {
             version: 1,
             members,
-            member_ids: self.names.clone(),
+            member_ids: self.ids.clone(),
             weights: self.weights.clone(),
             disagreement_threshold: self.disagreement_threshold,
             fit,
@@ -255,7 +275,7 @@ impl ConsensusEngine {
                 bail!(
                     "Ensemble member {member} changed since {} was written: it was {was} and is now {}. Fit the ensemble again with `lemmata ensemble --export-ensemble`.",
                     path.display(),
-                    spec.display_model_id()
+                    model_provenance_id(spec)?
                 );
             }
         }

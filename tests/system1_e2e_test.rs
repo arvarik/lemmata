@@ -278,7 +278,7 @@ fn test_ensemble_disagreement_and_checkpoint_verification() {
     let laya_dir = Path::new("models/laya");
     if laya_dir.exists() {
         for ckpt in Checkpoint::laya_checkpoints() {
-            let rep = dl.verify_checkpoint(*ckpt, laya_dir).unwrap();
+            let rep = dl.verify_checkpoint(*ckpt, Some(laya_dir)).unwrap();
             assert!(rep.is_valid, "Checkpoint {:?} should verify cleanly", ckpt);
         }
         let st_rep = inspect_safetensors(laya_dir).unwrap();
@@ -361,7 +361,7 @@ fn test_multi_model_system1_golden_benchmark_and_local_checkpoints() {
     ] {
         let dir = ckpt.local_dir();
         if dir.exists() {
-            let rep = dl.verify_checkpoint(ckpt, &dir).unwrap();
+            let rep = dl.verify_checkpoint(ckpt, Some(&dir)).unwrap();
             assert!(rep.is_valid, "Checkpoint {:?} should verify cleanly", ckpt);
             let st = inspect_safetensors(&dir).unwrap();
             assert!(st.has_classifier_head && st.total_parameters > 200_000_000);

@@ -6,8 +6,9 @@ use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches};
 use std::io::Write;
 
-use lemmata::cli::{Cli, Commands, CompletionsArgs};
+use lemmata::cli::{Cli, Commands, CompareCommand, CompletionsArgs};
 use lemmata::datasource::trajectory::unhashed_script;
+use lemmata::model::Checkpoint;
 
 use commands::{
     attest::handle_attest,
@@ -21,12 +22,12 @@ use commands::{
     dataset::handle_dataset,
     defer::handle_defer,
     ensemble::handle_ensemble,
-    eval::{handle_report, handle_test},
+    eval::handle_eval,
     explain::handle_explain,
     finetune::handle_finetune,
     gpu::handle_gpu,
-    guide::{handle_guide, handle_learn},
-    models::{handle_download, handle_info, handle_inspect},
+    guide::handle_guide,
+    models::{handle_download, handle_info, handle_inspect, handle_models},
     ood::handle_ood,
     probe::{handle_probe_fit, handle_probe_refresh},
     schema::handle_schema,
@@ -44,12 +45,26 @@ fn checkpoint_given(mut args: &clap::ArgMatches) -> bool {
 }
 
 fn main() -> Result<()> {
-    let args = Cli::command().get_matches();
+    // Without this variable, candle reads /proc/cpuinfo again for each matrix product on the CPU.
+    // For the small ones of a probe, that takes longer than the product.
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        let threads = candle_core::utils::get_num_threads().to_string();
+        // SAFETY: no other thread runs yet.
+        unsafe { std::env::set_var("RAYON_NUM_THREADS", threads) };
+    }
+    let args = Cli::command().try_get_matches().unwrap_or_else(|error| {
+        let Some(notice) = commands::removal_notice(&error) else {
+            error.exit()
+        };
+        eprintln!("error: {notice}");
+        std::process::exit(2)
+    });
     let cli = Cli::from_arg_matches(&args).unwrap_or_else(|e| e.exit());
     lemmata::model::adapter::set_checkpoint_given(checkpoint_given(&args));
     lemmata::model::adapter::set_allow_base_mismatch(cli.allow_base_mismatch);
     lemmata::model::native::set_backend(cli.backend);
     lemmata::model::native::set_device(cli.device);
+    lemmata::model::home::set_models_dir(cli.models_dir.clone());
     lemmata::model::native::set_batch_size(cli.gpu_batch as usize);
     lemmata::model::native::set_max_len(cli.max_len.map(|n| n as usize));
     let transform = lemmata::datasource::trajectory::ItemTransform {
@@ -81,20 +96,58 @@ fn main() -> Result<()> {
         {
             return Ok(());
         }
-        return Err(e);
+        // The message can quote a downloaded file, and a terminal acts on control characters.
+        let unsafe_char = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
+        let shown = format!("Error: {e:?}").replace(unsafe_char, "");
+        let _ = writeln!(std::io::stderr(), "{shown}");
+        std::process::exit(1);
     }
     Ok(())
 }
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Commands::Download(args) => handle_download(args),
+        Commands::Download(args) => {
+            let new = match args.verify_only {
+                true => "'lemmata models inspect <model>'",
+                false => "'lemmata models download <model>'",
+            };
+            commands::deprecated("download", new);
+            handle_download(args)
+        }
         Commands::Classify(args) => handle_classify(args),
-        Commands::Compare(args) => handle_compare(args),
-        Commands::Test(args) => handle_test(args),
+        Commands::Compare(CompareCommand::Arena(args)) => handle_compare(args),
+        Commands::Compare(CompareCommand::Paired(args)) => handle_experiment(args),
+        Commands::Eval(args) => handle_eval(args, false),
+        Commands::Test(args) => {
+            commands::deprecated("test", "'lemmata eval'");
+            handle_eval(args, false)
+        }
+        Commands::Report(args) => {
+            commands::deprecated("report", "'lemmata eval --iterations 3 --warmup 2'");
+            handle_eval(args, true)
+        }
         Commands::Bench(args) => handle_bench(args),
-        Commands::Info(args) => handle_info(args),
-        Commands::Inspect(args) => handle_inspect(args),
+        Commands::Info(args) => {
+            let name = &args.checkpoint;
+            let is_built_in =
+                name.eq_ignore_ascii_case("all") || name.parse::<Checkpoint>().is_ok();
+            // `models info` asks the Hub, and `info` never did.
+            let new = if args.inspect_dir.is_some() || args.local_dir.is_some() {
+                "'lemmata models inspect DIR'"
+            } else if is_built_in {
+                "'lemmata models list'"
+            } else {
+                "'lemmata models inspect <model>'"
+            };
+            commands::deprecated("info", new);
+            handle_info(args)
+        }
+        Commands::Inspect(args) => {
+            commands::deprecated("inspect", "'lemmata models inspect <model>'");
+            handle_inspect(args)
+        }
+        Commands::Models(args) => handle_models(args),
         Commands::Explain(args) => handle_explain(args),
         Commands::Conformal(args) => handle_conformal(args),
         Commands::Schema(args) => handle_schema(args),
@@ -109,23 +162,40 @@ fn run(cli: Cli) -> Result<()> {
             lemmata::cli::ProbeCommands::Refresh(r) => handle_probe_refresh(r),
         },
         Commands::Ood(args) => handle_ood(args),
-        Commands::Report(args) => handle_report(args),
         Commands::Dataset(args) => handle_dataset(args),
         Commands::Finetune(args) => handle_finetune(args, cli.max_len),
         Commands::Gpu(args) => handle_gpu(args),
-        Commands::Experiment(args) => handle_experiment(args),
+        Commands::Experiment(args) => {
+            commands::deprecated("experiment", "'lemmata compare --paired'");
+            handle_experiment(args)
+        }
         Commands::Teacher(args) => handle_teacher(args, cli.max_len),
         Commands::Climb(args) => handle_climb(args),
-        Commands::Learn(args) => handle_learn(args),
         Commands::Guide(args) => handle_guide(args),
         Commands::Completions(args) => handle_completions(args),
     }
 }
 
+/// The command without its hidden subcommands. clap_complete offers them like the others.
+fn without_hidden(cmd: &clap::Command) -> clap::Command {
+    // clap keeps names as `&'static str`, and the program ends after this.
+    let keep = |s: &str| -> &'static str { s.to_string().leak() };
+    let subcommands = cmd.get_subcommands().filter(|c| !c.is_hide_set());
+    let mut shown = clap::Command::new(keep(cmd.get_name()))
+        .version(cmd.get_version().map(keep))
+        .visible_aliases(cmd.get_visible_aliases().map(keep).collect::<Vec<_>>())
+        .args(cmd.get_arguments().cloned())
+        .subcommands(subcommands.map(without_hidden));
+    if let Some(about) = cmd.get_about() {
+        shown = shown.about(about.clone());
+    }
+    shown
+}
+
 fn handle_completions(args: CompletionsArgs) -> Result<()> {
     use clap_complete::generate;
 
-    let mut cmd = Cli::command();
+    let mut cmd = without_hidden(&Cli::command());
     let mut buf = Vec::new();
     generate(args.shell, &mut cmd, "lemmata", &mut buf);
     let mut stdout = std::io::stdout();

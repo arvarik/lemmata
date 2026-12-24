@@ -476,6 +476,13 @@ pub fn fit_probe_with_spec(
         .ok_or_else(|| anyhow::anyhow!("no probe was fitted for '{qid}'"))
 }
 
+/// The model that the cached embeddings came from. Without the record of a download, `fingerprint`
+/// covers only the header of the weights, which a retrained model keeps.
+fn embedded_by(spec: &ModelSpec, fingerprint: &str) -> String {
+    let stamp = crate::model::home::weights_stamp(&spec.base_weights_dir());
+    format!("{fingerprint}|{}", stamp.unwrap_or_default())
+}
+
 /// Fit one probe per question of `questions` (or of `opts.only`) on labelled `items`, with
 /// `spec`'s real weights. Each item is embedded once, or read from `opts.embedding_cache`.
 pub fn fit_probe_bundle(
@@ -538,7 +545,7 @@ pub fn fit_probe_bundle(
     let (embeddings, embedded_new, embedded_cached) = cache::embed(
         opts.embedding_cache.as_deref(),
         &cache::Key {
-            fingerprint: &fingerprint,
+            fingerprint: &embedded_by(spec, &fingerprint),
             strategy: opts.strategy,
             max_len,
         },
@@ -1011,6 +1018,33 @@ fn fit_linear(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // `--embedding-cache` gave the embeddings of the old weights after a retrain in place.
+    #[test]
+    fn replaced_weights_do_not_use_the_cached_embeddings_of_the_old_ones() {
+        let dir = std::env::temp_dir().join(format!("lemmata_embedded_by_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = ModelSpec {
+            family: Checkpoint::English,
+            model_dir: Some(dir.clone()),
+            adapter_dir: None,
+        };
+        let install = |value: f32, minutes: u64| {
+            let path = dir.join("model.safetensors");
+            let tensor = candle_core::Tensor::new(&[value], &candle_core::Device::Cpu).unwrap();
+            candle_core::safetensors::save(&HashMap::from([("x", tensor)]), &path).unwrap();
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(60 * minutes);
+            let file = std::fs::File::options().append(true).open(&path).unwrap();
+            file.set_modified(time).unwrap();
+            let fingerprint = spec.portable_fingerprint().unwrap();
+            (embedded_by(&spec, &fingerprint), fingerprint)
+        };
+        let (old, new) = (install(1.0, 1), install(2.0, 2));
+        assert_eq!(old.1, new.1, "both have one header");
+        assert_ne!(old.0, new.0);
+        assert_eq!(install(2.0, 2).0, new.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Equal weights for `ys`.
     fn ones(ys: &[usize]) -> Vec<f64> {

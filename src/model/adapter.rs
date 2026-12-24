@@ -338,23 +338,33 @@ impl TrainingManifest {
             .with_context(|| format!("Malformed training manifest in {}", p.display()))
     }
 
+    /// The `training_manifest.json` in `dir`, if there is one. One that cannot be read is an
+    /// error: the checks that need it would be skipped without a word.
+    pub fn load_if_present(dir: &Path) -> Result<Option<Self>> {
+        let path = dir.join("training_manifest.json");
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let malformed = || {
+            format!(
+                "Malformed training manifest in {}. The file is damaged. Copy the artifacts again",
+                path.display()
+            )
+        };
+        let raw = std::fs::read(&path).with_context(malformed)?;
+        let json: serde_json::Value = serde_json::from_slice(&raw).with_context(malformed)?;
+        // Another tool's file of that name, as an `hf:` download can have.
+        if json.get("manifest_version").is_none() {
+            return Ok(None);
+        }
+        serde_json::from_value(json)
+            .map(Some)
+            .with_context(malformed)
+    }
+
     /// Load `training_manifest.json` if present and valid in `dir`.
     pub fn load_opt(dir: &Path) -> Option<Self> {
         Self::load(dir).ok()
-    }
-
-    /// [`Self::load`], or `None` when `dir` has no manifest. A damaged one is an error: every
-    /// check that reads it would be off without a word.
-    fn load_if_present(dir: &Path) -> Result<Option<Self>> {
-        if !dir.join("training_manifest.json").exists() {
-            return Ok(None);
-        }
-        Self::load(dir).map(Some).with_context(|| {
-            format!(
-                "The manifest that names the base model of {} is damaged. Copy the artifacts again",
-                dir.display()
-            )
-        })
     }
 }
 
@@ -431,25 +441,34 @@ impl ModelSpec {
     /// `DecisionResult.model` and signed `DecisionReceipt`s bind cryptographically to the exact
     /// base header, adapter weights, and calibration.
     pub fn display_model_id(&self) -> String {
+        self.display_id_over(self.recorded_weights().as_deref())
+    }
+
+    /// [`Self::display_model_id`] of lemmata 0.1.6, without the SHA-256 of the base weights.
+    pub(crate) fn display_model_id_v016(&self) -> String {
+        self.display_id_over(None)
+    }
+
+    fn display_id_over(&self, weights: Option<&str>) -> String {
         if !self.is_custom_or_adapted() {
             return self.family.repo_id().to_string();
         }
         let whole = self
             .fingerprint_v1()
-            .and_then(|v1| self.fingerprint_v2(&v1, true));
+            .and_then(|v1| self.fingerprint_v2(&v1, weights, true));
         self.display_id_with(whole.ok().as_deref())
     }
 
     fn display_id_with(&self, fingerprint: Option<&str>) -> String {
-        if !self.is_custom_or_adapted() {
-            return self.family.repo_id().to_string();
-        }
         let short_sha = fingerprint
             .map(|fp| {
                 let digits = if fp.starts_with("v2:") { 15 } else { 12 };
                 format!("@{}", &fp[..digits.min(fp.len())])
             })
             .unwrap_or_default();
+        if !self.is_custom_or_adapted() {
+            return format!("{}{short_sha}", self.family.repo_id());
+        }
         let active_dir = self.active_config_dir();
         if let Some(manifest) = TrainingManifest::load_opt(&active_dir)
             && !manifest.run_id.is_empty()
@@ -489,42 +508,92 @@ impl ModelSpec {
         }
     }
 
-    /// Machine-independent SHA-256 fingerprint over the base's safetensors header, the adapter
-    /// weights, a direct classifier's heads, and `training_manifest.json`. `v2:` names what it
-    /// covers. To check one that a file recorded, call [`Self::is_recorded_as`].
+    /// Machine-independent SHA-256 fingerprint over the base's safetensors header and the SHA-256
+    /// that its download recorded, the adapter weights, a direct classifier's heads, and
+    /// `training_manifest.json`. To check one that a file recorded, call [`Self::is_recorded_as`].
     ///
     /// Probes and OOD profiles record it. They read embeddings, so it leaves out the calibration
     /// that `calibrate --persist-to-model` replaces. Policies and ensembles weigh calibrated
     /// probabilities, and record [`Self::display_model_id`], which covers it.
     pub fn portable_fingerprint(&self) -> Result<String> {
-        self.fingerprint_v2(&self.fingerprint_v1()?, false)
+        let weights = self.recorded_weights();
+        self.fingerprint_v2(&self.fingerprint_v1()?, weights.as_deref(), false)
+    }
+
+    /// The fingerprint that models with one shape of base weights share. It does not depend on
+    /// how the weights came here.
+    pub(crate) fn shape_fingerprint(&self) -> Result<String> {
+        self.fingerprint_v2(&self.fingerprint_v1()?, None, false)
     }
 
     /// Whether `recorded`, a fingerprint or a model id that a file kept, is this model's. Files
-    /// from lemmata 0.1.5 and older hold fingerprints that leave the training manifest out. Those
-    /// still count, with one notice per process.
+    /// from older versions, or from a model that no download recorded, hold ones that leave the
+    /// training manifest or the SHA-256 of the base weights out. Those still count, with one
+    /// notice per process.
     pub fn is_recorded_as(&self, recorded: &str) -> Result<bool> {
-        let v1 = self.fingerprint_v1()?;
-        let id = self.display_id_with(Some(&self.fingerprint_v2(&v1, true)?));
-        if recorded == id || recorded == self.fingerprint_v2(&v1, false)? {
+        let is_built_in = !self.is_custom_or_adapted();
+        if is_built_in && recorded == self.family.repo_id() {
             return Ok(true);
         }
-        if recorded != v1 && recorded != self.display_id_with(Some(&v1)) {
-            return Ok(false);
+        let v1 = self.fingerprint_v1()?;
+        let is_over = |weights: Option<&str>| -> Result<bool> {
+            let id = self.fingerprint_v2(&v1, weights, !is_built_in)?;
+            Ok(recorded == self.display_id_with(Some(&id))
+                || recorded == self.fingerprint_v2(&v1, weights, false)?)
+        };
+        let weights = self.recorded_weights();
+        if is_over(weights.as_deref())? {
+            return Ok(true);
+        }
+        let is_older = recorded == v1
+            || recorded == self.display_id_with(Some(&v1))
+            || (weights.is_some() && is_over(None)?);
+        if !is_older {
+            // A copy without the record of the download: only the weights themselves tell.
+            let read = |dir: &Path| sha256_file(&dir.join("model.safetensors")).ok();
+            return match weights.is_none().then(|| self.base_weights_sha256(read)) {
+                Some(Some(sha)) => is_over(Some(&sha)),
+                _ => Ok(false),
+            };
         }
         static NOTICE: Once = Once::new();
         NOTICE.call_once(|| {
             eprintln!(
-                "ℹ️  A file names {} by the fingerprint of lemmata 0.1.5 or older, which does not cover training_manifest.json. It still matches. Fit that file again to record the current fingerprint.",
-                id
+                "ℹ️  A file names {} by an older fingerprint, which does not cover its training manifest or the content of its base weights. It still matches. If the model changed since, fit that file again.",
+                self.display_model_id()
             );
         });
         Ok(true)
     }
 
-    fn fingerprint_v2(&self, v1: &str, with_calibration: bool) -> Result<String> {
+    /// The SHA-256 of the base weights, from the record of their download.
+    fn recorded_weights(&self) -> Option<String> {
+        self.base_weights_sha256(super::home::recorded_weights)
+    }
+
+    /// What `sha256` says of the directory of the base weights. `route` scores with two models.
+    fn base_weights_sha256(&self, sha256: impl Fn(&Path) -> Option<String>) -> Option<String> {
+        match (self.family, &self.model_dir) {
+            (Checkpoint::AutoRoute, None) => [Checkpoint::English, Checkpoint::Multilingual]
+                .iter()
+                .map(|part| sha256(&part.local_dir()))
+                .collect(),
+            _ => sha256(&self.base_weights_dir()),
+        }
+    }
+
+    fn fingerprint_v2(
+        &self,
+        v1: &str,
+        weights: Option<&str>,
+        with_calibration: bool,
+    ) -> Result<String> {
         let mut h = Sha256::new();
         h.update(v1.as_bytes());
+        if let Some(sha) = weights {
+            h.update(b"|base_sha:");
+            h.update(sha.as_bytes());
+        }
         let path = self.active_config_dir().join("training_manifest.json");
         if path.exists() {
             let mut text = std::fs::read_to_string(&path)?;
@@ -603,6 +672,21 @@ impl ModelSpec {
         Self::locate_with(checkpoint_arg, adapter_arg, given, allow_base_mismatch())
     }
 
+    /// The `-c` and `--adapter` that gave this model as one argument, which the ledger records and
+    /// `-c` takes.
+    pub fn as_arg(&self, checkpoint: &str, adapter: Option<&Path>) -> String {
+        let checkpoint = checkpoint.trim();
+        let Some(adapter) = adapter else {
+            return checkpoint.to_string();
+        };
+        // `-c` kept its default, and the adapter was trained on another base, which it names.
+        let other_base = self.family != Checkpoint::English || self.model_dir.is_some();
+        if other_base && checkpoint.eq_ignore_ascii_case("english") {
+            return self.active_config_dir().display().to_string();
+        }
+        format!("{checkpoint}+{}", adapter.display())
+    }
+
     /// [`Self::locate`], with what [`set_checkpoint_given`] and [`set_allow_base_mismatch`] set.
     fn locate_with(
         checkpoint_arg: &str,
@@ -621,7 +705,8 @@ impl ModelSpec {
             let rhs_path = Path::new(rhs.trim());
             if rhs_path.exists() || rhs.contains('/') || rhs.contains('\\') || rhs.starts_with('.')
             {
-                return Self::locate_with(lhs.trim(), Some(rhs_path), given, allow);
+                // Its base is written out, also when it is the default of `-c`.
+                return Self::locate_with(lhs.trim(), Some(rhs_path), true, allow);
             }
         }
 
@@ -705,7 +790,7 @@ impl ModelSpec {
         if !whole {
             validate_adapter_directory(&adir)?;
         }
-        let manifest = TrainingManifest::load_opt(&adir);
+        let manifest = TrainingManifest::load_if_present(&adir)?;
         // `-c` kept its default, so the base is the one the adapter names.
         let by_default = !given && trimmed.eq_ignore_ascii_case("english");
         // Trained on an hf: base: that download is the base, unless -c names one.
@@ -854,7 +939,7 @@ fn recorded_base(dir: &Path, manifest: Option<&TrainingManifest>) -> Option<(Str
         "" => repo_of(slug)?,
         repo => repo.to_string(),
     };
-    // `-c` does not take every slug a manifest records, such as `deberta-v3-zs`.
+    // `-c` does not take every slug a manifest records: a newer version can have more.
     let name = repo_of(slug).map_or(&repo, |_| slug);
     Some((name.clone(), repo))
 }
@@ -1006,7 +1091,7 @@ pub fn is_base_encoder(dir: &Path) -> bool {
 
 /// Detect the native `Checkpoint` loader family for an arbitrary local model directory.
 pub fn detect_checkpoint_family(dir: &Path) -> Result<Checkpoint> {
-    if let Some(manifest) = TrainingManifest::load_opt(dir) {
+    if let Some(manifest) = TrainingManifest::load_if_present(dir)? {
         if let Ok(c) = Checkpoint::from_str(&manifest.base_model.checkpoint_slug) {
             return Ok(c);
         }
@@ -1638,11 +1723,20 @@ fn parse_safetensors_dtype(dtype_str: &str) -> DType {
     }
 }
 
+/// Delete what `path` names, if anything, so that the next write makes a new file. Writing into a
+/// link would change the file of another directory, such as the Hugging Face cache.
+pub(super) fn unlink(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("Failed to replace {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn copy_if_exists(src: &Path, dst: &Path) -> Result<()> {
     if src.is_file() {
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        unlink(dst)?;
         std::fs::copy(src, dst)
             .with_context(|| format!("Failed to copy {} to {}", src.display(), dst.display()))?;
     }
@@ -1653,14 +1747,13 @@ fn copy_subdir_files_if_exists(src_dir: &Path, dst_dir: &Path) -> Result<()> {
     if !src_dir.is_dir() {
         return Ok(());
     }
+    if dst_dir.is_symlink() {
+        unlink(dst_dir)?;
+    }
     std::fs::create_dir_all(dst_dir)?;
     for entry in std::fs::read_dir(src_dir)? {
         let entry = entry?;
-        let p = entry.path();
-        if p.is_file() {
-            let dst = dst_dir.join(entry.file_name());
-            std::fs::copy(&p, &dst)?;
-        }
+        copy_if_exists(&entry.path(), &dst_dir.join(entry.file_name()))?;
     }
     Ok(())
 }
@@ -1687,11 +1780,13 @@ pub fn merge_adapter_to_dir(
     let base_st_path = base_dir.join("model.safetensors");
     if !base_st_path.exists() {
         bail!(
-            "Base checkpoint weights not found at {}. Run `lemmata download` first.",
+            "Base checkpoint weights not found at {}. Run `lemmata models download <model>` first.",
             base_st_path.display()
         );
     }
     validate_adapter_directory(adapter_dir)?;
+    let manifest = TrainingManifest::load_if_present(adapter_dir)?;
+    super::home::refuse_hf_cache(output_dir)?;
     std::fs::create_dir_all(output_dir)
         .with_context(|| format!("Failed to create output directory {}", output_dir.display()))?;
     // Copying a base's file onto itself empties it, and an adapter left beside the merged
@@ -1762,11 +1857,7 @@ pub fn merge_adapter_to_dir(
     })?;
     // Nothing of the model that --force overwrites may describe the new weights.
     for filename in ARTIFACT_FILES.iter().chain(&["training_manifest.json"]) {
-        let old = output_dir.join(filename);
-        if old.exists() {
-            std::fs::remove_file(&old)
-                .with_context(|| format!("Failed to replace {}", old.display()))?;
-        }
+        unlink(&output_dir.join(filename))?;
     }
     std::fs::rename(&tmp_st, &out_st)?;
 
@@ -1811,7 +1902,7 @@ pub fn merge_adapter_to_dir(
     let merged_bytes = std::fs::metadata(&out_st)?.len();
     let merged_header_sha256 = safetensors_header_sha256(&out_st)?;
 
-    if TrainingManifest::load_opt(adapter_dir).is_some() {
+    if manifest.is_some() {
         // Edit the file's own JSON: the struct does not hold every field train.py writes.
         let raw = std::fs::read(adapter_dir.join("training_manifest.json"))?;
         let mut manifest: serde_json::Value = serde_json::from_slice(&raw)?;
@@ -1913,7 +2004,7 @@ mod tests {
         ] {
             let err = err.unwrap_err().to_string();
             assert!(
-                err.contains("Run `lemmata download -c hf:acme/never-downloaded`"),
+                err.contains("Run `lemmata models download hf:acme/never-downloaded`"),
                 "{err}"
             );
         }
@@ -2032,7 +2123,7 @@ mod tests {
         ] {
             let err = spec.unwrap_err().to_string();
             assert!(
-                err.contains("lemmata download -c hf:acme/never-downloaded"),
+                err.contains("lemmata models download hf:acme/never-downloaded"),
                 "{err}"
             );
         }
@@ -2053,11 +2144,22 @@ mod tests {
         assert!(err.contains("--allow-base-mismatch"), "{err}");
         assert_eq!(locate(true, true).unwrap().family, Checkpoint::English);
 
+        // So is the base in `english+<adapter>`, which `compare` and `ensemble` take.
+        let inline = format!("english+{}", lora.display());
+        let err = ModelSpec::parse_list(&inline).unwrap_err().to_string();
+        assert!(err.contains("pass -c laya-typed"), "{err}");
+        // What the ledger records for the default `-c` loads the model that was used.
+        let spec = locate(false, false).unwrap();
+        let recorded = spec.as_arg("english", Some(&lora));
+        assert_eq!(ModelSpec::resolve(&recorded, None).unwrap(), spec);
+        let own = locate(true, true).unwrap();
+        assert_eq!(own.as_arg("english", Some(&lora)), inline);
+
         // The hint names a base that `-c` takes, which the recorded slug is not here.
         let repo = Checkpoint::DebertaV3ZeroShot.repo_id();
         let manifest = json!({"manifest_version": TRAINING_MANIFEST_VERSION, "run_id": "ft_x",
             "status": "completed",
-            "base_model": {"checkpoint_slug": "deberta-v3-zs", "repo_id": repo}});
+            "base_model": {"checkpoint_slug": "deberta-v9", "repo_id": repo}});
         std::fs::write(lora.join("training_manifest.json"), manifest.to_string()).unwrap();
         let err = locate(true, false).unwrap_err().to_string();
         assert!(err.contains(&format!("pass -c {repo}")), "{err}");

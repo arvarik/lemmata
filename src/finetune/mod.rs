@@ -24,6 +24,7 @@ use crate::engine::metrics::{
 };
 use crate::engine::{TrainedInputsFilter, compute_schema_hash};
 use crate::model::adapter::{allow_base_mismatch, refuse_stale_artifact};
+use crate::model::home::pinned_source;
 use crate::model::{
     Checkpoint, ChunkStrategy, HfRepo, MergeReport, ModelSpec, Question, QuestionType,
     TRAINING_MANIFEST_VERSION, TrainingManifest, is_base_encoder, merge_adapter_to_dir,
@@ -739,7 +740,6 @@ pub struct TrainingSetup {
     /// How lemmata names the base, and what train.py downloads.
     slug: String,
     repo_id: String,
-    local_subdir: String,
     base_dir: PathBuf,
     /// Trains direct-classifier heads.
     direct: bool,
@@ -759,14 +759,10 @@ pub fn check_training_setup(opts: &PrepareOptions) -> Result<TrainingSetup> {
     if opts.model.adapter_dir.is_some() || (opts.model.model_dir.is_some() && opts.hf.is_none()) {
         bail!("finetune trains a checkpoint slug or a downloaded hf:<org>/<repo>");
     }
-    // What train.py downloads (`repo_id`, `local_subdir`), and how lemmata names the base.
-    let (slug, repo_id, local_subdir) = match &opts.hf {
-        Some(hf) => (hf.to_string(), hf.repo_id(), hf.local_subdir()),
-        None => (
-            ckpt.short_name().to_string(),
-            ckpt.repo_id().to_string(),
-            ckpt.local_subdir().to_string(),
-        ),
+    // How lemmata names the base, and what train.py downloads.
+    let (slug, repo_id) = match &opts.hf {
+        Some(hf) => (hf.to_string(), hf.repo_id()),
+        None => (ckpt.short_name().to_string(), ckpt.repo_id().to_string()),
     };
     if opts.hf.is_some() && ckpt == Checkpoint::NeoBert {
         bail!(
@@ -878,7 +874,6 @@ pub fn check_training_setup(opts: &PrepareOptions) -> Result<TrainingSetup> {
     Ok(TrainingSetup {
         slug,
         repo_id,
-        local_subdir,
         base_dir,
         direct,
         defaults,
@@ -910,7 +905,6 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
     let TrainingSetup {
         slug,
         repo_id,
-        local_subdir,
         base_dir,
         direct,
         defaults,
@@ -920,18 +914,15 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         class_weights,
         mut warnings,
     } = check_training_setup(opts)?;
-    // The commit `lemmata download -c hf:` fetched, so a GPU host trains on the same files.
-    let hf_revision = opts
-        .hf
-        .as_ref()
-        .and_then(|_| {
-            std::fs::read_to_string(
-                base_dir.join(".cache/huggingface/download/config.json.metadata"),
-            )
-            .ok()
-        })
-        .and_then(|meta| meta.lines().next().map(str::to_string))
-        .filter(|c| c.len() == 40 && c.chars().all(|ch| ch.is_ascii_hexdigit()));
+    // The commit that these files came from, and their folder in the repo, so that a GPU host
+    // downloads the same ones.
+    let (hf_revision, local_subdir) = pinned_source(&base_dir, &repo_id).unzip();
+    if hf_revision.is_none() {
+        warnings.push(format!(
+            "No download record in {} names the commit of {repo_id}, so a GPU host trains on its newest one. Pin it with `lemmata models download {slug}`.",
+            base_dir.display()
+        ));
+    }
 
     let (train_src, val_src, cal_src, test_src, split_id) = if let Some(sdir) = &opts.split_dir {
         if !sdir.exists() {
@@ -1319,7 +1310,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
             "checkpoint_slug": slug,
             "repo_id": repo_id,
             "hf_revision": hf_revision,
-            "local_subdir": local_subdir,
+            "local_subdir": local_subdir.unwrap_or_default(),
             "paradigm": defaults.paradigm,
             "model_type": ckpt.model_type(),
             "local_base_header_sha256": local_base_header_sha256,
@@ -2176,7 +2167,7 @@ pub enum RunOutcome {
 }
 
 /// Prepare the bundle, train it with `uv run train.py`, and verify the artifact. The base
-/// weights in `models/` are reused when present, so train.py does not download them again.
+/// weights are reused when they are downloaded already, so train.py does not fetch them again.
 pub fn run(opts: &RunOptions) -> Result<RunOutcome> {
     let s3 = opts.s3_backup.as_deref().map(|s| s.trim_end_matches('/'));
     if let Some(s3) = s3 {
@@ -2388,8 +2379,7 @@ mod signals {
     pub fn restore() {}
 }
 
-/// Where `lemmata download` keeps a run's base model: `models/hf/<org>--<repo>` for an `hf:`
-/// base, else the built-in checkpoint's directory.
+/// Where `lemmata models download` keeps a run's base model.
 fn downloaded_base_dir(slug: &str, repo_id: &str) -> Option<PathBuf> {
     if let Ok(Some(hf)) = HfRepo::parse(slug) {
         return Some(hf.local_dir());
@@ -2408,7 +2398,7 @@ mod tests {
     fn verify_finds_an_hf_base_where_lemmata_download_put_it() {
         assert_eq!(
             downloaded_base_dir("hf:acme/enc-base", "acme/enc-base"),
-            Some(PathBuf::from("models/hf/acme--enc-base"))
+            Some(crate::model::home::checkpoint_dir("hf/acme--enc-base"))
         );
         assert_eq!(
             downloaded_base_dir("eurobert", "EuroBERT/EuroBERT-210m"),

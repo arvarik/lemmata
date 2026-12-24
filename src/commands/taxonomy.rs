@@ -8,9 +8,9 @@ use lemmata::engine::{ClassifierConfig, DecisionCache, HierarchicalRouter, LayaC
 use lemmata::model::{HierarchicalSchema, ModelSpec};
 use lemmata::resolve_data_source;
 
-use super::{parse_checkpoint, resolve_model_spec};
+use super::{keep_data_dir, keep_inputs, parse_checkpoint, resolve_model_spec, write_output};
 
-pub fn run_taxonomy_classification(
+fn run_taxonomy_classification(
     schema_path: &std::path::Path,
     source: Box<dyn DataSource>,
     spec: &ModelSpec,
@@ -20,13 +20,9 @@ pub fn run_taxonomy_classification(
     escalate_only: bool,
     format: OutputFormat,
     output: Option<&std::path::Path>,
-    limit: Option<usize>,
 ) -> Result<()> {
     let schema = HierarchicalSchema::load_from_file(schema_path)?;
-    let mut items = source.read_items()?;
-    if let Some(limit) = limit {
-        items.truncate(limit);
-    }
+    let items = source.read_items()?;
     if items.is_empty() {
         eprintln!("⚠️  No data items found to classify.");
         return Ok(());
@@ -67,7 +63,7 @@ pub fn run_taxonomy_classification(
     };
 
     if let Some(out_path) = output {
-        std::fs::write(out_path, rendered)?;
+        write_output(out_path, rendered)?;
         println!(
             "💾 Successfully wrote {} hierarchical decision(s) to {}",
             results.len(),
@@ -82,6 +78,12 @@ pub fn run_taxonomy_classification(
 pub fn handle_taxonomy(args: lemmata::cli::TaxonomyArgs) -> Result<()> {
     match args.command {
         TaxonomyCommands::Run(run_args) => {
+            let outputs = [("--output", run_args.output.as_deref())];
+            let inputs = [
+                ("--file", run_args.file.as_deref()),
+                ("--schema", Some(&*run_args.schema)),
+            ];
+            keep_inputs(&outputs, &inputs)?;
             let spec = resolve_model_spec(&run_args.checkpoint, run_args.adapter.as_deref())?;
             let source = resolve_data_source(
                 &run_args.data_dir,
@@ -89,6 +91,7 @@ pub fn handle_taxonomy(args: lemmata::cli::TaxonomyArgs) -> Result<()> {
                 false,
                 run_args.text.as_deref(),
             )?;
+            keep_data_dir(&outputs, &*source)?;
             run_taxonomy_classification(
                 &run_args.schema,
                 source,
@@ -99,7 +102,6 @@ pub fn handle_taxonomy(args: lemmata::cli::TaxonomyArgs) -> Result<()> {
                 run_args.escalate_only,
                 run_args.format,
                 run_args.output.as_deref(),
-                None,
             )
         }
         TaxonomyCommands::Show(tree_args) => {

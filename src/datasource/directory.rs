@@ -84,35 +84,20 @@ impl DirectorySource {
             bail!("Path is not a directory: {}", dir.display());
         }
 
-        let mut files = Vec::new();
-        self.collect_files(dir, &mut files);
-
         let mut all_items = Vec::new();
         let mut file_count = 0;
 
-        for path in files {
-            let matches_ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|ext| {
-                    self.extensions
-                        .iter()
-                        .any(|allowed| allowed.eq_ignore_ascii_case(ext))
-                })
-                .unwrap_or(false);
-
-            if matches_ext {
-                match FileSource::parse_file_for(&path, questions) {
-                    Ok(mut items) => {
-                        file_count += 1;
-                        if self.prepared {
-                            items = prepare_file_items(&path, items)?;
-                        }
-                        all_items.extend(items);
+        for path in self.files() {
+            match FileSource::parse_file_for(&path, questions) {
+                Ok(mut items) => {
+                    file_count += 1;
+                    if self.prepared {
+                        items = prepare_file_items(&path, items)?;
                     }
-                    Err(err) => {
-                        eprintln!("⚠️  Skipping file {}: {}", path.display(), err);
-                    }
+                    all_items.extend(items);
+                }
+                Err(err) => {
+                    eprintln!("⚠️  Skipping file {}: {}", path.display(), err);
                 }
             }
         }
@@ -140,5 +125,15 @@ impl DataSource for DirectorySource {
 
     fn read_items_for(&self, questions: &BTreeMap<String, Question>) -> Result<Vec<DataItem>> {
         self.read(Some(questions))
+    }
+
+    fn files(&self) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        self.collect_files(&self.dir_path, &mut files);
+        files.retain(|path| {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            self.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext))
+        });
+        files
     }
 }

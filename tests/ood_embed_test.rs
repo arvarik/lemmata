@@ -248,7 +248,9 @@ fn teacher_select_flags_the_rows_that_ood_score_flags() {
     with_backends(|backend| {
         let dir = Dir::new("ood_select");
         let known = dir.tickets("splits/train.jsonl", 0..40);
-        ok(&fit(backend, &dir, &known, &["--question", "dept"]));
+        // A threshold so low that the energy alone can flag a ticket.
+        let settings = ["--question", "dept", "--fpr", "0.2"];
+        ok(&fit(backend, &dir, &known, &settings));
         let pool = dir.pool("pool.jsonl", 100..112);
         let expected = flagged(backend, &dir, &pool);
         assert!(expected.len() >= 4, "{backend}: {expected:?}");
@@ -294,10 +296,11 @@ fn teacher_select_flags_the_rows_that_ood_score_flags() {
         };
         check(&dir.path("schema.json"));
 
-        // The energy is that of the profile's question, whatever the schema asks under its name.
+        // The energy is that of the profile's question, whatever the schema asks under its name. No
+        // ticket is about fruit, so by the energy of this question the mock would flag them all.
         let other = dir.path("other.json");
         let mut schema: Value = serde_json::from_str(SCHEMA).unwrap();
-        schema["dept"]["criteria"] = json!({"billing": null, "sales": null});
+        schema["dept"]["criteria"] = json!({"apples": null, "pears": null});
         std::fs::write(&other, schema.to_string()).unwrap();
         check(&other);
     });

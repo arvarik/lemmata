@@ -98,6 +98,31 @@ pub(crate) fn number(value: Option<f64>) -> String {
     value.map_or("N/A".to_string(), |v| format!("{v:.4}"))
 }
 
+/// Every metric under its JSON name, with its interval.
+fn values(m: &Metrics) -> [(&'static str, Option<f64>, Option<Interval>); 19] {
+    [
+        ("sample_count", Some(m.sample_count as f64), None),
+        ("accuracy", m.accuracy, m.accuracy_ci95),
+        ("accuracy_wilson95", m.accuracy, m.accuracy_wilson95),
+        ("macro_f1", m.macro_f1, m.macro_f1_ci95),
+        ("weighted_f1", m.weighted_f1, m.weighted_f1_ci95),
+        ("micro_f1", m.micro_f1, None),
+        ("exact_match", m.exact_match, None),
+        ("soft_accuracy", m.soft_accuracy, None),
+        ("score_mae", m.score_mae, None),
+        ("nll", m.nll, m.nll_ci95),
+        ("brier_score", m.brier_score, None),
+        ("ece", m.ece, None),
+        ("ace", m.ace, None),
+        ("mce", m.mce, None),
+        ("avg_confidence", m.avg_confidence, None),
+        ("aurc", m.aurc, None),
+        ("excess_aurc", m.excess_aurc, None),
+        ("roc_auc", m.roc_auc, None),
+        ("pr_auc", m.pr_auc, None),
+    ]
+}
+
 fn estimate(value: Option<f64>, interval: Option<Interval>) -> String {
     match interval {
         Some([low, high]) => format!("{} [{low:.4}, {high:.4}]", number(value)),
@@ -119,6 +144,68 @@ impl EvalReport {
     /// The report with every number and curve.
     pub fn to_json(&self) -> Result<String> {
         Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    /// One line per metric of all answers, of each question, slice, and label. A metric that does
+    /// not apply has an empty value.
+    pub fn to_csv(&self) -> Result<String> {
+        let mut csv = csv::Writer::from_writer(Vec::new());
+        csv.write_record([
+            "scope",
+            "name",
+            "label",
+            "metric",
+            "value",
+            "ci95_low",
+            "ci95_high",
+        ])?;
+        let mut line = |scope, name: &str, label: &str, metric, value: Option<f64>, ci| {
+            let text = |v: Option<f64>| v.map(|v| v.to_string()).unwrap_or_default();
+            let ci: Option<Interval> = ci;
+            csv.write_record([
+                scope,
+                name,
+                label,
+                metric,
+                &text(value),
+                &text(ci.map(|c| c[0])),
+                &text(ci.map(|c| c[1])),
+            ])
+        };
+        let overall = ("overall", "all", &self.overall);
+        let questions = self.questions.iter();
+        let questions = questions.map(|(qid, q)| ("question", qid.as_str(), &q.metrics));
+        let slices = self.slices.iter();
+        let slices = slices.map(|s| ("slice", s.slice.as_str(), &s.metrics));
+        for (scope, name, metrics) in [overall].into_iter().chain(questions).chain(slices) {
+            for (metric, value, ci) in values(metrics) {
+                line(scope, name, "", metric, value, ci)?;
+            }
+        }
+        for (qid, question) in &self.questions {
+            for l in &question.labels {
+                for (metric, value) in [
+                    ("support", Some(l.support as f64)),
+                    ("predicted", Some(l.predicted as f64)),
+                    ("correct", Some(l.correct as f64)),
+                    ("precision", l.precision),
+                    ("recall", l.recall),
+                    ("f1", l.f1),
+                ] {
+                    line("label", qid, &l.label, metric, value, None)?;
+                }
+            }
+        }
+        for (metric, value) in [
+            ("act_escalate_rate", self.act_escalate_rate),
+            ("avg_latency_ms", self.avg_latency_ms),
+            ("p50_ms", self.latency.as_ref().map(|l| l.p50_ms)),
+            ("p95_ms", self.latency.as_ref().map(|l| l.p95_ms)),
+            ("p99_ms", self.latency.as_ref().map(|l| l.p99_ms)),
+        ] {
+            line("overall", "all", "", metric, value, None)?;
+        }
+        Ok(String::from_utf8(csv.into_inner()?)?)
     }
 
     /// The gold labels that the schema does not have, in one sentence. The metrics leave out their

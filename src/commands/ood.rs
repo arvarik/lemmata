@@ -6,11 +6,13 @@ use comfy_table::Table;
 use lemmata::engine::{LayaClassifier, OodDetector};
 use lemmata::{load_questions_from_file, resolve_data_source};
 
-use super::{ensure_parent_dir, resolve_model_spec};
+use super::{ensure_parent_dir, keep_inputs, resolve_model_spec, write_output};
 
 pub fn handle_ood(args: lemmata::cli::OodArgs) -> Result<()> {
     match args.action {
         lemmata::cli::OodCommands::Fit(a) => {
+            let inputs = [("--file", Some(&*a.file)), ("--schema", Some(&*a.schema))];
+            keep_inputs(&[("--output", Some(&*a.output))], &inputs)?;
             let spec = resolve_model_spec(&a.checkpoint, a.adapter.as_deref())?;
             let questions = load_questions_from_file(&a.schema)?;
             let qid = match a.question {
@@ -44,6 +46,8 @@ pub fn handle_ood(args: lemmata::cli::OodArgs) -> Result<()> {
             );
         }
         lemmata::cli::OodCommands::Score(a) => {
+            let inputs = [("--file", Some(&*a.file)), ("--profile", Some(&*a.profile))];
+            keep_inputs(&[("--output", a.output.as_deref())], &inputs)?;
             let spec = resolve_model_spec(&a.checkpoint, a.adapter.as_deref())?;
             let detector = OodDetector::load(&a.profile, &spec)?;
             let p = detector.profile();
@@ -60,7 +64,7 @@ pub fn handle_ood(args: lemmata::cli::OodArgs) -> Result<()> {
                     .iter()
                     .map(|e| serde_json::to_string(e).map(|l| l + "\n"))
                     .collect::<Result<_, _>>()?;
-                std::fs::write(path, lines)?;
+                write_output(path, lines)?;
             }
             if a.format == "json" {
                 let out = serde_json::json!({"items": evals, "ood_count": ood_count});

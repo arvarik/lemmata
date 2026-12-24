@@ -110,10 +110,14 @@ pub fn parse_error(command: &str) -> Option<String> {
     let words = shell_words(command.trim_matches('`'));
     let err = match cli.clone().try_get_matches_from(words) {
         Ok(matches) => {
-            let sub = cli.find_subcommand(matches.subcommand_name()?)?;
-            return sub
-                .is_hide_set()
-                .then(|| format!("{command}\n    this command is hidden"));
+            let (mut cmd, mut args) = (&cli, &matches);
+            while let Some((name, below)) = args.subcommand() {
+                (cmd, args) = (cmd.find_subcommand(name)?, below);
+                if cmd.is_hide_set() {
+                    return Some(format!("{command}\n    this command is hidden"));
+                }
+            }
+            return None;
         }
         Err(err) => err,
     };

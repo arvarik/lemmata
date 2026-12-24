@@ -1,6 +1,6 @@
 //! `lemmata finetune`.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use lemmata::cli::{FinetuneArgs, FinetuneCommands};
 use lemmata::datasource::trajectory::item_transform;
@@ -8,7 +8,7 @@ use lemmata::engine::SystemStatsReport;
 use lemmata::engine::ledger::{LedgerRecord, Rates, record_run};
 use lemmata::model::ModelSpec;
 
-use super::{scored_on, spec_arg};
+use super::scored_on;
 
 /// `finetune run`: train on this host, then verify, and print what to run next.
 fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>) -> Result<()> {
@@ -26,9 +26,9 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
                 match &val {
                     Some(val) => {
                         // Training picked its best step on val, so its rows are in the
-                        // trained-inputs filter that `report` refuses by default.
+                        // trained-inputs filter that `eval` refuses by default.
                         println!(
-                            "\n==> Report on {} (training chose its best step on these rows, so the numbers flatter the model; `lemmata experiment` on the test split is the real check)",
+                            "\n==> Report on {} (training chose its best step on these rows, so the numbers flatter the model; `lemmata compare --paired` on the test split is the real check)",
                             val.display()
                         );
                         // The report scores the text the model trained on.
@@ -42,13 +42,17 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
                             report.env("LEMMATA_TRAJECTORY_FORMAT", f.get_name());
                         }
                         report.env("LEMMATA_MAX_TOOL_CHARS", t.max_tool_chars.to_string());
+                        if let Some(dir) = lemmata::model::home::models_dir() {
+                            report.env("LEMMATA_MODELS_DIR", dir);
+                        }
                         if let Some(cmd) = &t.preprocessor {
                             report.env("LEMMATA_PREPROCESSOR", cmd);
                         }
                         // Its numbers also go into the run ledger.
                         let json = prep.out.join("val_report.json");
                         let status = report
-                            .args(["report", "-c", ckpt, "--allow-leakage", "--adapter"])
+                            .args(["eval", "--iterations", "3", "--warmup", "2"])
+                            .args(["-c", ckpt, "--allow-leakage", "--adapter"])
                             .arg(&artifacts)
                             .arg("--file")
                             .arg(val)
@@ -57,20 +61,20 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
                             .arg("--output")
                             .arg(&json)
                             .status();
-                        let failure = match status {
-                            Ok(s) if s.success() => None,
-                            Ok(s) => Some(s.to_string()),
+                        let scored = match status {
+                            Ok(s) if s.success() => timed_report(&json),
+                            Ok(s) => Err(anyhow!("{s}")),
                             // An upgrade during training replaced the program.
-                            Err(e) => Some(e.to_string()),
+                            Err(e) => Err(e.into()),
                         };
-                        if failure.is_none() {
-                            val_report = std::fs::read_to_string(&json)
-                                .ok()
-                                .and_then(|t| serde_json::from_str::<SystemStatsReport>(&t).ok());
+                        match scored {
+                            Ok(r) => val_report = Some(r),
+                            // Told after the run is recorded: its GPU time is spent.
+                            Err(e) => {
+                                let val = val.display();
+                                unreported = Some(format!("`lemmata eval` on {val} failed: {e:#}"));
+                            }
                         }
-                        // Told after the run is recorded: its GPU time is spent.
-                        unreported = failure
-                            .map(|e| format!("`lemmata report` on {} failed: {e}", val.display()));
                     }
                     None => eprintln!("⚠️  --auto-eval needs --split-dir or --val"),
                 }
@@ -79,7 +83,7 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
                 gpu_hourly_usd: run.ledger.gpu_hourly_usd,
                 ..Rates::default()
             };
-            let spec_str = spec_arg(ckpt, Some(&artifacts));
+            let spec_str = format!("{ckpt}+{art}");
             let rec = LedgerRecord::from_finetune(&report.run_id, &spec_str, &artifacts, &rates)
                 .and_then(|mut rec| {
                     if let Some(r) = &val_report {
@@ -109,7 +113,7 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
                 && ModelSpec::resolve(ckpt, None).is_ok()
             {
                 println!(
-                    "  lemmata experiment --base {ckpt} --candidate {art} --split-dir {} --schema {schema}",
+                    "  lemmata compare --paired --base {ckpt} --candidate {art} --split-dir {} --schema {schema}",
                     dir.display()
                 );
             }
@@ -119,6 +123,19 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
             exit_interrupted(&checkpoints, run.s3_backup.is_some())
         }
     }
+}
+
+/// The JSON file of `eval --iterations 3 --warmup 2`, as the report that the run ledger reads.
+fn timed_report(path: &std::path::Path) -> Result<SystemStatsReport> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("Cannot read {}", path.display()))?;
+    let eval: serde_json::Value = serde_json::from_str(&text)?;
+    Ok(serde_json::from_value(serde_json::json!({
+        "checkpoint": eval["model"], "dataset_items": eval["items"], "head_budget": 0,
+        "benchmark_iterations": 3, "warmup_runs": 2, "speed": eval["speed"],
+        "performance": eval["performance"], "uncertainty": eval["uncertainty"],
+        "questions": {}, "evaluation": eval,
+    }))?)
 }
 
 /// Training stopped at a checkpoint: print this command with `--resume`, and exit 75.

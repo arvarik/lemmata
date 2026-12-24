@@ -642,7 +642,7 @@ pub fn init(o: &InitOptions) -> Result<String> {
     }
     if baselines.is_empty() && finetunes.is_empty() {
         bail!(
-            "No encoders installed to climb with. Download one (`lemmata download eurobert`) or name one with --candidate"
+            "No encoders installed to climb with. Download one (`lemmata models download eurobert`) or name one with --candidate"
         );
     }
     let mut summary = format!(

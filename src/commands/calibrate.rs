@@ -7,9 +7,19 @@ use lemmata::engine::{CalibrationLoss, CalibrationTuner, parse_cost_weights};
 use lemmata::model::Checkpoint;
 use lemmata::resolve_data_source;
 
-use super::{load_schema_or_default, resolve_model_spec, write_json_file};
+use super::{
+    keep_data_dir, keep_inputs, load_schema_or_default, resolve_model_spec, write_json_file,
+};
 
 pub fn handle_calibrate(args: CalibrateArgs) -> Result<()> {
+    let outputs = [("--export-config", args.export_config.as_deref())];
+    let inputs = [
+        ("--val-data", args.val_data.as_deref()),
+        ("--schema", args.schema.as_deref()),
+    ];
+    keep_inputs(&outputs, &inputs)?;
+    let source = resolve_data_source(&args.data_dir, args.val_data.as_deref(), false, None)?;
+    keep_data_dir(&outputs, &*source)?;
     let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
     let checkpoint = spec.family;
     let loss = args
@@ -17,8 +27,7 @@ pub fn handle_calibrate(args: CalibrateArgs) -> Result<()> {
         .parse::<CalibrationLoss>()
         .map_err(|e| anyhow::anyhow!(e))?;
     let questions = load_schema_or_default(args.schema.as_deref())?;
-    let items = resolve_data_source(&args.data_dir, args.val_data.as_deref(), false, None)?
-        .read_items_for(&questions)?;
+    let items = source.read_items_for(&questions)?;
 
     if items.is_empty() {
         bail!("No validation items found to calibrate. Check --val-data path or data directory.");
@@ -64,10 +73,7 @@ pub fn handle_calibrate(args: CalibrateArgs) -> Result<()> {
     }
 
     if args.persist_to_model {
-        let saved = lemmata::engine::save_checkpoint_calibration_at(
-            &spec.active_config_dir(),
-            &calibrated_config,
-        )?;
+        let saved = lemmata::engine::save_model_calibration(&spec, &calibrated_config)?;
         eprintln!(
             "💾 Auto-persisted checkpoint calibration profile to: {}",
             saved.display()

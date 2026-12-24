@@ -9,7 +9,7 @@ use lemmata::cli::{
 use lemmata::engine::{SchemaKnapsackOptimizer, SchemaSynthesizer};
 use lemmata::load_questions_from_file;
 
-use super::{parse_checkpoint, write_json_file};
+use super::{keep_inputs, parse_checkpoint, write_json_file, write_output};
 
 pub fn handle_schema(args: SchemaArgs) -> Result<()> {
     match args.action {
@@ -68,6 +68,8 @@ fn handle_schema_validate(val_args: SchemaValidateArgs) -> Result<()> {
 }
 
 fn handle_schema_infer(args: SchemaInferArgs) -> Result<()> {
+    let output = ("--output", args.output.as_deref());
+    keep_inputs(&[output], &[("--data", Some(&*args.data))])?;
     let checkpoint = parse_checkpoint(&args.checkpoint)?;
     let mut synth = SchemaSynthesizer::new(checkpoint);
     if let Some(tc) = args.text_col {
@@ -134,7 +136,7 @@ fn handle_schema_infer(args: SchemaInferArgs) -> Result<()> {
 
     let json_schema = serde_json::to_string_pretty(&rep.schema)?;
     if let Some(out_path) = args.output {
-        std::fs::write(&out_path, &json_schema)?;
+        write_output(&out_path, &json_schema)?;
         println!("💾 Inferred schema written to: {}\n", out_path.display());
     } else {
         println!("Generated Schema JSON:\n{}\n", json_schema);

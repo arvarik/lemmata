@@ -160,6 +160,15 @@ pub(crate) fn replace_file(
         .with_context(|| format!("Failed to write {}", path.display()))
 }
 
+/// Write a file that the user names as an output. A missing or a normal file is replaced in one step.
+/// Anything else is written to: `/dev/stdout`, a pipe, or the file behind a link, which stays a link.
+pub fn write_output(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
+    if std::fs::symlink_metadata(path).map_or(true, |m| m.is_file()) {
+        return replace_file(path, |out| Ok(out.write_all(bytes.as_ref())?));
+    }
+    std::fs::write(path, bytes).with_context(|| format!("Failed to write {}", path.display()))
+}
+
 /// The decisions saved in `path`, none without the file. A cache only saves time, so one that does
 /// not parse warns instead of failing the run, and the next save replaces it.
 fn read_entries(path: &Path) -> Result<HashMap<String, DecisionResult>> {
@@ -195,10 +204,11 @@ const CACHE_FORMAT: u32 = 2;
 
 /// A SHA-256 over everything that changes a decision: the lemmata version and cache format, the
 /// backend, the device, the model settings (saved calibration included), the probe, the base
-/// Safetensors header fingerprint, any active PEFT adapter config + weights SHA-256, and any
-/// `--trajectory-format` / `--preprocessor` (the latter can change evidence units alone).
+/// weights ([`crate::model::home::weights_stamp`]), any active PEFT adapter config + weights
+/// SHA-256, and any `--trajectory-format` / `--preprocessor` (the latter can change evidence units
+/// alone).
 pub fn fingerprint(classifier: &LayaClassifier) -> Result<String> {
-    use crate::model::{native, safetensors_header_sha256, sha256_file};
+    use crate::model::{home, native, sha256_file};
     let cfg = classifier.config();
     let mut h = Sha256::new();
     h.update(format!(
@@ -237,15 +247,8 @@ pub fn fingerprint(classifier: &LayaClassifier) -> Result<String> {
             Some(path) if ckpt == cfg.checkpoint => path.clone(),
             _ => ckpt.local_dir().join("model.safetensors"),
         };
-        if let Ok(hdr_sha) = safetensors_header_sha256(&file) {
-            h.update(format!("{}|hdr={hdr_sha}", file.display()));
-        } else if let Ok(meta) = std::fs::metadata(&file) {
-            h.update(format!(
-                "{}|{}|{:?}",
-                file.display(),
-                meta.len(),
-                meta.modified().ok()
-            ));
+        if let Some(stamp) = file.parent().and_then(home::weights_stamp) {
+            h.update(format!("{}|{stamp}", file.display()));
         }
         if let Some(parent) = file.parent() {
             hash_run_files(&mut h, parent);

@@ -25,13 +25,59 @@ pub mod teacher;
 
 use anyhow::{Context, Result, bail};
 use std::io::Write;
+use std::path::Path;
 use std::str::FromStr;
 
-use lemmata::datasource::DataItem;
+use lemmata::datasource::{DataItem, DataSource};
+use lemmata::engine::cache::write_output;
 use lemmata::engine::ledger::LedgerRecord;
 use lemmata::engine::{ClassifierConfig, ConsensusEngine};
 use lemmata::model::{Checkpoint, ModelSpec};
 use lemmata::{create_inline_question, load_questions_from_file};
+
+/// The one line that a command of 0.1 with a new name prints before it runs.
+pub fn deprecated(old: &str, new: &str) {
+    eprintln!("deprecated: use {new}. v0.3 removes 'lemmata {old}'");
+}
+
+/// What replaces a command or a flag of 0.1 that `error` says does not exist. v0.3 removes this.
+pub fn removal_notice(error: &clap::Error) -> Option<&'static str> {
+    use clap::error::ContextKind;
+    let text = |kind| error.get(kind).map(ToString::to_string).unwrap_or_default();
+    // "Usage: lemmata classify [OPTIONS] [TEXT]"
+    let usage = text(ContextKind::Usage);
+    let command = usage.split_whitespace().nth(2).unwrap_or_default();
+    let unknown = text(ContextKind::InvalidSubcommand) + &text(ContextKind::InvalidArg);
+    Some(match (command, unknown.as_str()) {
+        // A text to classify can hold these words too.
+        (_, "learn" | "educate" | "tutorial" | "course")
+            if error.get(ContextKind::InvalidSubcommand).is_some() =>
+        {
+            "removed in v0.2: use 'lemmata guide' for workflow recipes, and 'lemmata guide --samples DIR' for sample data"
+        }
+        ("classify", "--url" | "-u") => {
+            "removed in v0.2: extract the text of the page with another tool, such as trafilatura, and pass it with '--text \"$(...)\"'. '--stdin' reads one item per line"
+        }
+        ("classify", "--taxonomy" | "--beam" | "--path-threshold") => {
+            "removed in v0.2: use 'lemmata taxonomy run --schema ...'"
+        }
+        (_, "--shortlist-k") => {
+            "removed in v0.2: Laya scores a long option list in rounds by itself. For a tree of labels, use 'lemmata taxonomy run'"
+        }
+        // `models` was a second name of `info`.
+        ("models", "-c" | "-m" | "--checkpoint" | "--model") => {
+            "removed in v0.2: use 'lemmata models list' for every model, or 'lemmata models inspect <model>' for one that is installed"
+        }
+        ("models", "--inventory") => "removed in v0.2: use 'lemmata models list'",
+        ("models", "--inspect-dir" | "--local-dir") => {
+            "removed in v0.2: use 'lemmata models inspect DIR'"
+        }
+        ("calibrate", "--adaptive" | "--adaptive-gamma") => {
+            "removed in v0.2: 'lemmata calibrate' fits a temperature per question type and option count. Add '--fit-label-bias' to also fit the bias of each label"
+        }
+        _ => return None,
+    })
+}
 
 fn log_status(quiet: bool, msg: impl std::fmt::Display) {
     if quiet {
@@ -96,7 +142,6 @@ fn model_name(config: &ClassifierConfig) -> String {
         .unwrap_or_else(|| config.checkpoint.repo_id().to_string())
 }
 
-/// `-c` and `--adapter` as one spec string, the form the ledger records.
 /// The leakage guard over what a command scores with: each model's training inputs, and an
 /// ensemble's weight fit.
 fn guard_leakage(
@@ -125,13 +170,6 @@ fn guard_leakage(
     Ok(())
 }
 
-fn spec_arg(checkpoint: &str, adapter: Option<&std::path::Path>) -> String {
-    match adapter {
-        Some(dir) => format!("{checkpoint}+{}", dir.display()),
-        None => checkpoint.to_string(),
-    }
-}
-
 /// `rec`, scored on `path`'s split.
 fn scored_on(mut rec: LedgerRecord, path: &std::path::Path) -> Result<LedgerRecord> {
     (rec.split_eval, rec.split_sha256) = lemmata::engine::ledger::split_of(path)?;
@@ -147,10 +185,47 @@ fn ensure_parent_dir(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// A flag that names a file, and its path.
+type FileFlag<'a> = (&'a str, Option<&'a Path>);
+
+/// Fail when the file of an output flag is one that the command reads, or that another output
+/// writes, also by another path or through a link.
+fn keep_inputs(outputs: &[FileFlag], inputs: &[FileFlag]) -> Result<()> {
+    // A file that does not exist yet has no real path. A device, such as /dev/null, has no content
+    // to lose.
+    let real = |path: Option<&Path>| {
+        let path = path.filter(|p| p.is_file() || !p.exists())?;
+        path.canonicalize()
+            .or_else(|_| std::path::absolute(path))
+            .ok()
+    };
+    for (i, (output, path)) in outputs.iter().enumerate() {
+        let Some(file) = real(*path) else { continue };
+        let same = |flag: &&FileFlag| real(flag.1).as_ref() == Some(&file);
+        let name = file.display();
+        // An input that does not exist can be the name of a model. Else the command reports it.
+        if file.exists()
+            && let Some((input, _)) = inputs.iter().find(same)
+        {
+            bail!("{output} would replace {name}, which {input} reads. Choose another path.");
+        }
+        if let Some((other, _)) = outputs[..i].iter().find(same) {
+            bail!("{output} would replace {name}, which {other} writes. Choose another path.");
+        }
+    }
+    Ok(())
+}
+
+/// [`keep_inputs`] for the files that `source` finds in `--data-dir`.
+fn keep_data_dir(outputs: &[FileFlag], source: &dyn DataSource) -> Result<()> {
+    let found = source.files();
+    let found: Vec<FileFlag> = found.iter().map(|f| ("--data-dir", Some(&**f))).collect();
+    keep_inputs(outputs, &found)
+}
+
 fn write_json_file<T: serde::Serialize>(path: &std::path::Path, value: &T) -> Result<()> {
     ensure_parent_dir(path)?;
-    serde_json::to_writer_pretty(std::fs::File::create(path)?, value)?;
-    Ok(())
+    write_output(path, serde_json::to_vec_pretty(value)?)
 }
 
 fn open_output_writer(output: Option<&std::path::Path>) -> Result<Box<dyn Write>> {

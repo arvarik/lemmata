@@ -1,5 +1,5 @@
 use clap::Parser;
-use lemmata::cli::{Cli, Commands};
+use lemmata::cli::{Cli, Commands, CompareCommand};
 use std::process::Command;
 
 mod common;
@@ -299,8 +299,8 @@ fn test_command_aliases_model_flags_and_positional_ergonomics() {
     ])
     .expect("`lemmata eval --model` must parse");
     match cli_eval.command {
-        Commands::Test(args) => assert_eq!(args.checkpoint, "eurobert"),
-        _ => panic!("Expected Commands::Test"),
+        Commands::Eval(args) => assert_eq!(args.checkpoint, "eurobert"),
+        _ => panic!("Expected Commands::Eval"),
     }
 
     let cli_pull = Cli::try_parse_from(["lemmata", "pull", "--all", "--verify-only"])
@@ -313,11 +313,19 @@ fn test_command_aliases_model_flags_and_positional_ergonomics() {
         _ => panic!("Expected Commands::Download"),
     }
 
-    let cli_models = Cli::try_parse_from(["lemmata", "models", "--model", "neobert"])
-        .expect("`lemmata models --model` must parse");
-    match cli_models.command {
+    let cli_info = Cli::try_parse_from(["lemmata", "info", "--model", "neobert"])
+        .expect("`lemmata info --model` must parse");
+    match cli_info.command {
         Commands::Info(args) => assert_eq!(args.checkpoint, "neobert"),
         _ => panic!("Expected Commands::Info"),
+    }
+
+    // `models` was a second name of `info`. Now it is a group of commands.
+    let cli_models =
+        Cli::try_parse_from(["lemmata", "models"]).expect("`lemmata models` must parse");
+    match cli_models.command {
+        Commands::Models(args) => assert!(args.command.is_none()),
+        _ => panic!("Expected Commands::Models"),
     }
 
     let cli_tune = Cli::try_parse_from([
@@ -368,7 +376,7 @@ fn test_command_aliases_model_flags_and_positional_ergonomics() {
     ])
     .expect("`lemmata compare` with adapter flags must parse");
     match cli_cmp.command {
-        Commands::Compare(args) => {
+        Commands::Compare(CompareCommand::Arena(args)) => {
             assert_eq!(args.checkpoints, "english,deberta-v3");
             assert_eq!(args.chunk_strategy, "head-tail");
             assert_eq!(
@@ -477,7 +485,7 @@ fn test_missing_weights_are_an_error_or_a_labelled_simulation() {
     };
     let (code, err) = run("native");
     assert_eq!(code, Some(1), "{err}");
-    assert!(err.contains("`lemmata download --checkpoint "), "{err}");
+    assert!(err.contains("`lemmata models download "), "{err}");
     assert!(err.contains("`--backend mock`"), "{err}");
     let (code, err) = run("auto");
     assert_eq!(code, Some(0), "{err}");
@@ -505,8 +513,8 @@ fn test_learn_names_its_replacement() {
     ] {
         let out = run(args);
         let err = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(1), "{args}: {err}");
-        for part in ["removed", "`lemmata guide`", "--samples"] {
+        assert_eq!(out.status.code(), Some(2), "{args}: {err}");
+        for part in ["error: removed", "'lemmata guide'", "--samples"] {
             assert!(err.contains(part), "{args}: {err}");
         }
     }
@@ -540,7 +548,6 @@ fn test_documented_commands_parse() {
 #[test]
 fn test_gpu_doctor_json() {
     let out = Command::new(env!("CARGO_BIN_EXE_lemmata"))
-        // A token skips the Hugging Face login check, which would need the network.
         .env("HF_TOKEN", "unused")
         .args(["gpu", "doctor", "--json"])
         .output()

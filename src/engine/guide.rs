@@ -36,7 +36,7 @@ pub fn build_workflow_recipes() -> Vec<WorkflowRecipe> {
                     "lemmata classify --model auto-best --chunk-strategy head-tail --file data/customer_support.jsonl --schema schema/questions.json",
                 ),
             ],
-            pro_tip: r#"NLI models (deberta-v3, modernbert-zeroshot) also take your own wording: --hypothesis-template "The user needs help with {label}: {description}". It can raise or lower accuracy, so compare both with `lemmata test`."#,
+            pro_tip: r#"NLI models (deberta-v3, modernbert-zeroshot) also take your own wording: --hypothesis-template "The user needs help with {label}: {description}". It can raise or lower accuracy, so compare both with `lemmata eval`."#,
         },
         WorkflowRecipe {
             slug: "arena",
@@ -45,7 +45,7 @@ pub fn build_workflow_recipes() -> Vec<WorkflowRecipe> {
             steps: vec![
                 (
                     "Check local checkpoint inventory and head paradigms",
-                    "lemmata info --inventory",
+                    "lemmata models list",
                 ),
                 (
                     "Run the full System 1 Arena with disaggregated slice matrix",
@@ -53,7 +53,7 @@ pub fn build_workflow_recipes() -> Vec<WorkflowRecipe> {
                 ),
                 (
                     "Evaluate a single model disaggregated by token length",
-                    "lemmata test --model deberta-v3 --chunk-strategy head-tail --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --slice-by length",
+                    "lemmata eval --model deberta-v3 --chunk-strategy head-tail --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --slice-by length",
                 ),
             ],
             pro_tip: "Never rely on aggregate accuracy alone! Always pass --slice-by auto to see the Checkpoint x Slice matrix before choosing a production model.",
@@ -69,18 +69,18 @@ pub fn build_workflow_recipes() -> Vec<WorkflowRecipe> {
                 ),
                 (
                     "Test other data with those temperatures",
-                    "lemmata test --model deberta-v3 --config runs/calibration.json --file data/customer_support.jsonl --schema schema/questions.json",
+                    "lemmata eval --model deberta-v3 --config runs/calibration.json --file data/customer_support.jsonl --schema schema/questions.json",
                 ),
                 (
                     "Generate Split Conformal prediction sets at 95% coverage (alpha=0.05)",
                     "lemmata conformal --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --alpha 0.05",
                 ),
                 (
-                    "Check calibration (ECE and Brier score) in a full evaluation report",
-                    "lemmata report --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json",
+                    "Write a web page with charts of the calibration (ECE and Brier score)",
+                    "lemmata eval --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --output runs/report.html",
                 ),
             ],
-            pro_tip: "`lemmata calibrate --persist-to-model` writes `lemmata_calibration.json` to the model folder. Every later `classify`, `test`, and `compare` run of that model then uses the temperatures without --config.",
+            pro_tip: "`lemmata calibrate --persist-to-model` writes `lemmata_calibration.json` to the model folder. Every later `classify`, `eval`, and `compare` run of that model then uses the temperatures without --config.",
         },
         WorkflowRecipe {
             slug: "scaling",
@@ -93,7 +93,7 @@ pub fn build_workflow_recipes() -> Vec<WorkflowRecipe> {
                 ),
                 (
                     "Read long documents in overlapping windows, and check the accuracy on the `long` slice",
-                    "lemmata test --model deberta-v3 --chunk-strategy sliding-window --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --slice-by auto",
+                    "lemmata eval --model deberta-v3 --chunk-strategy sliding-window --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --slice-by auto",
                 ),
                 (
                     "Classify against a coarse-to-fine label taxonomy",
@@ -154,7 +154,7 @@ pub fn print_workflow_guide(topic: Option<&str>) {
         "The recipes read sample files from data/ and schema/. Run `lemmata guide --samples .` to write them here."
     );
     println!(
-        "They need model weights, such as `lemmata download --checkpoint english`. Without weights, add `--backend mock` for simulated answers."
+        "They need model weights, such as `lemmata models download english`. Without weights, add `--backend mock` for simulated answers."
     );
     if matched.is_empty() {
         let slugs: Vec<_> = recipes.iter().map(|r| r.slug).collect();

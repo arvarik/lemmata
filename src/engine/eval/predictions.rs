@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::judge::{Judged, QuestionJudge};
 use crate::datasource::DataItem;
-use crate::engine::cache::{compute_schema_hash, fingerprint, replace_file};
+use crate::engine::cache::{compute_schema_hash, fingerprint, write_output};
 use crate::engine::classifier::LayaClassifier;
 use crate::engine::dataset::compute_item_set_digest;
 use crate::engine::metrics::resolve_ground_truth_for_question;
@@ -388,15 +388,13 @@ pub fn write_predictions(path: &Path, predictions: &Predictions) -> Result<()> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    replace_file(path, |out| {
-        serde_json::to_writer(&mut *out, &predictions.header)?;
-        out.write_all(b"\n")?;
-        for row in &predictions.rows {
-            serde_json::to_writer(&mut *out, row)?;
-            out.write_all(b"\n")?;
-        }
-        Ok(())
-    })
+    let mut lines = serde_json::to_vec(&predictions.header)?;
+    lines.push(b'\n');
+    for row in &predictions.rows {
+        serde_json::to_writer(&mut lines, row)?;
+        lines.push(b'\n');
+    }
+    write_output(path, lines)
 }
 
 /// Read a file that [`write_predictions`] wrote.
