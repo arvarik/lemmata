@@ -21,13 +21,13 @@ The first part of 0.2: one evaluation engine for the commands that score answers
   - ECE leaves out score questions, whose level probabilities have no single right answer. A schema with only score questions has no ECE. **An old `--max-ece` gate on such a schema fails now, and says that ECE does not apply.** Remove the gate there. `test --baseline` compares only the accuracy of a baseline from 0.1.6, and asks you to save it again.
   - A gold label that the schema does not have is left out of the metrics, and a warning names it. It counted as a wrong answer. **With a gate or a `--baseline`, such a label fails `test`.**
   - `compare` follows the same rules, so its ECE and Brier columns change too.
+  - The ledger lines of 0.1.6 keep the old numbers. Start a new ledger before you compare NLL, macro-F1, or ECE between runs.
 - **`compare` judges the difference between two models more strictly.**
   - `significant_diff` and the `*` in the table follow McNemar's exact p-value, with a Holm correction over the models that are compared with the first one. The chi-square approximation called 6 answers against 0 significant, however many models there were. The JSON has the new fields `mcnemar_p` and `mcnemar_p_holm`, and keeps `mcnemar_chi2`. The table shows the corrected p-value in place of the chi-square.
   - The test counts an answer as right by the same rule as the accuracy.
   - Cohen's kappa is the mean of one kappa per question. It pooled the answers to all questions, whose labels have nothing to do with each other.
   - The latency leaves out the time to load the weights, which `cold_load_ms` in the JSON gives. On a few items, the latency was mostly that time.
   - `--slice-by` leaves out a slice without a labelled item, and shows `N/A` in place of an accuracy of 0 % when nothing is labelled.
-  - The ledger lines of 0.1.6 keep the old numbers. Start a new ledger before you compare NLL, macro-F1, or ECE between runs.
 - **`ood fit` and `ood score` read the embeddings of the frozen encoder.** They measured the distance on hashed words, and `--fpr 0.05` flagged 11 to 12 % of new support tickets that belong. One threshold for both signals now keeps the rate. A profile from an older version is refused, with the command that fits a new one.
 - **An ensemble answers yes at a probability of exactly 0.5**, as every other command does, and a tie goes to the first option of the schema. Its latency is the sum of its members' times in every path, because they run one after the other.
 
