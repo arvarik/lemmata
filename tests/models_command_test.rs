@@ -275,8 +275,12 @@ impl User {
         self.root.join(name)
     }
 
-    /// The output of `lemmata models`, or its error message.
-    fn models(&self, args: &[&str]) -> Result<String, String> {
+    /// The exit code of `lemmata models`, its output, and its messages.
+    fn run(&self, args: &[&str]) -> (Option<i32>, String, String) {
+        self.lemmata(&[&["models"], args].concat())
+    }
+
+    fn lemmata(&self, args: &[&str]) -> (Option<i32>, String, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_lemmata"))
             .env_remove("HF_HUB_CACHE")
             .env_remove("XDG_CACHE_HOME")
@@ -286,15 +290,22 @@ impl User {
             .env("HF_ENDPOINT", &self.hub)
             .env("LEMMATA_MODELS_DIR", self.path("models"))
             .current_dir(&self.root)
-            .arg("models")
             .args(args)
             .output()
             .unwrap();
         let [stdout, stderr] = [out.stdout, out.stderr].map(|b| String::from_utf8(b).unwrap());
-        assert!(!format!("{stdout}{stderr}").contains(TOKEN), "{args:?}");
-        match out.status.success() {
-            true => Ok(stdout),
-            false => Err(stderr),
+        let printed = format!("{stdout}{stderr}");
+        assert!(!printed.contains(TOKEN), "{args:?}");
+        // A terminal acts on a control character, and a config.json can hold one.
+        assert!(!printed.contains('\u{1b}'), "{args:?}: {printed:?}");
+        (out.status.code(), stdout, stderr)
+    }
+
+    /// The output of `lemmata models`, or its error message.
+    fn models(&self, args: &[&str]) -> Result<String, String> {
+        match self.run(args) {
+            (Some(0), stdout, _) => Ok(stdout),
+            (_, _, stderr) => Err(stderr),
         }
     }
 
@@ -884,21 +895,35 @@ fn inspect_shows_what_a_model_is_and_which_commands_take_it() {
     assert_eq!(works(&model), [true, false, true, true]);
 
     // lemmata does not know this one, so it shows what is in the files, and no guesses.
-    let config = json!({"model_type": "chat", "text_config": {"max_position_embeddings": 9000}});
+    let config = json!({"model_type": "chat\u{1b}", "architectures": ["\u{1b}Chat"],
+        "text_config": {"max_position_embeddings": 9000}});
     let chat = user.path("models/hf/org--chat");
     write(&chat.join("config.json"), config.to_string());
     write(&chat.join("a.safetensors"), "a shard");
-    let model = user.json(&["inspect", "hf:org/chat"]);
+    let (code, model, _) = user.run(&["inspect", "hf:org/chat", "--json"]);
+    let model: Value = serde_json::from_str(&model).unwrap();
+    assert_eq!(code, Some(1));
+    assert_eq!(model["missing_files"], json!([WEIGHTS, "tokenizer.json"]));
     assert_eq!(model["family"], "chat");
     for key in ["head", "parameters", "max_length", "max_length_limit"] {
         assert_eq!(model[key], Value::Null, "{key}");
     }
     assert_eq!(works(&model), [false; 4]);
+    for args in [["models", "inspect"], ["inspect", "-c"], ["info", "-c"]] {
+        user.lemmata(&[&args[..], &["models/hf/org--chat"]].concat());
+    }
+    // It knows this one, but it reads weights from one file only.
+    let shards = user.path("models/hf/org--shards");
+    write_all(&shards, &nli());
+    std::fs::rename(shards.join(WEIGHTS), shards.join("a.safetensors")).unwrap();
+    assert_eq!(user.run(&["inspect", "hf:org/shards"]).0, Some(1));
     let list = user.json(&["list"]);
     let models = list["models"].as_array().unwrap();
-    let model = models.iter().find(|m| m["model"] == "hf:org/chat");
-    for key in ["parameters", "context_window", "runs_in"] {
-        assert_eq!(model.unwrap()[key], Value::Null, "{key}");
+    for name in ["hf:org/chat", "hf:org/shards"] {
+        let model = models.iter().find(|m| m["model"] == name).unwrap();
+        for key in ["parameters", "context_window", "runs_in"] {
+            assert_eq!(model[key], Value::Null, "{name}: {key}");
+        }
     }
 
     let missing = user.models(&["inspect", "eurobert"]).unwrap_err();
@@ -907,6 +932,66 @@ fn inspect_shows_what_a_model_is_and_which_commands_take_it() {
         "{missing}"
     );
     assert!(hub.take().is_empty());
+}
+
+/// `download --verify-only` names `models inspect` as its new name, so a CI step relies on the exit
+/// code.
+#[test]
+fn inspect_fails_when_a_file_is_missing() {
+    let hub = Server::start(|_| status(500));
+    let user = User::new("incomplete", &hub);
+    let base = user
+        .path("models")
+        .join(Checkpoint::ModernBertNli.home_subdir());
+    write_all(&base, &nli());
+    write_all(&user.path("models/hf/org--model"), &nli());
+    write_all(&user.path("dir"), &nli());
+    fine_tune(&user.path("ft"));
+    let inspect = |model: &str| -> (Option<i32>, Value, String) {
+        let (code, out, _) = user.run(&["inspect", model, "--json"]);
+        let (text_code, stdout, stderr) = user.run(&["inspect", model]);
+        assert_eq!(code, text_code, "{model}");
+        (code, serde_json::from_str(&out).unwrap(), stdout + &stderr)
+    };
+    for model in ["modernbert-nli", "hf:org/model", "dir", "ft"] {
+        let (code, json, text) = inspect(model);
+        assert_eq!((code, &json["missing_files"]), (Some(0), &json!([])));
+        assert!(text.contains("✅ classify"), "{text}");
+    }
+
+    for name in ["tokenizer.json", WEIGHTS, "config.json"] {
+        for (model, dir) in [
+            ("modernbert-nli", &base),
+            ("hf:org/model", &user.path("models/hf/org--model")),
+            ("dir", &user.path("dir")),
+        ] {
+            let aside = user.path("aside");
+            std::fs::rename(dir.join(name), &aside).unwrap();
+            let (code, json, text) = inspect(model);
+            assert_eq!(code, Some(1), "{model} without {name}: {text}");
+            assert_eq!(json["missing_files"], json!([name]));
+            for group in json["commands"].as_array().unwrap() {
+                assert_eq!(group["works"], false, "{model} without {name}: {group}");
+            }
+            assert!(text.contains(&format!("   - {name}\n")), "{text}");
+            assert!(!text.contains("✅"), "{text}");
+            // The adapter is whole. Only the commands that read its base do not work.
+            if model == "modernbert-nli" {
+                let (code, json, text) = inspect("ft");
+                assert_eq!((code, &json["missing_files"]), (Some(0), &json!([name])));
+                assert!(text.contains("❌ classify"), "{text}");
+                assert!(text.contains("❌ finetune merge"), "{text}");
+                assert!(text.contains("✅ models push"), "{text}");
+            }
+            std::fs::rename(&aside, dir.join(name)).unwrap();
+        }
+    }
+    std::fs::remove_file(user.path("ft/adapter_model.safetensors")).unwrap();
+    let error = user.models(&["inspect", "ft"]).unwrap_err();
+    assert!(
+        error.contains("Missing adapter_model.safetensors"),
+        "{error}"
+    );
 }
 
 #[test]

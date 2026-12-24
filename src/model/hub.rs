@@ -1785,7 +1785,7 @@ fn is_hex(text: &str, len: usize) -> bool {
 }
 
 /// Text from the network that is safe to print: a terminal acts on control characters.
-fn printable(text: &str) -> String {
+pub fn printable(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
 

@@ -1,6 +1,6 @@
 //! `lemmata models`, and the older `lemmata download`, `lemmata info`, and `lemmata inspect`.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use comfy_table::{Cell, Color, Table};
 use indicatif::HumanBytes;
 use serde_json::{Value, json};
@@ -16,7 +16,7 @@ use lemmata::engine::dataset::sha256_hex;
 use lemmata::model::adapter::AdapterConfig;
 use lemmata::model::direct::is_direct_classifier;
 use lemmata::model::downloader::{download, refuse_other_model, refuse_shards};
-use lemmata::model::hub::{self, Content, Hub, Plan, PlanFile, SourceRecord, Upload};
+use lemmata::model::hub::{self, Content, Hub, Plan, PlanFile, SourceRecord, Upload, printable};
 use lemmata::model::{
     Checkpoint, Downloader, HeadParadigm, HfCli, HfRepo, ModelSpec, Question, TrainingManifest,
     detect_checkpoint_family, home, inspect_model_directory, inspect_safetensors, is_base_encoder,
@@ -553,7 +553,10 @@ fn list_models(json: bool) -> Result<()> {
             true => format!("hf:{}", m.model_id),
             false => m.local_path.display().to_string(),
         };
-        let runs_in = detect_checkpoint_family(&m.local_path).ok().map(|_| NATIVE);
+        // What `inspect` says: a sharded model from --raw has a known family, and no loader.
+        let is_whole = missing_files(&m.local_path)?.is_empty();
+        let runs_in =
+            (is_whole && detect_checkpoint_family(&m.local_path).is_ok()).then_some(NATIVE);
         // Without them, these numbers are guesses.
         let has_weights = m.local_path.join("model.safetensors").exists();
         let parameters = format!("{:.0}M", m.total_parameters as f64 / 1e6);
@@ -896,7 +899,7 @@ fn model_info(args: &ModelsInfoArgs, json: bool) -> Result<()> {
 
 fn print_fields(fields: &[(&str, String)]) {
     for (name, value) in fields {
-        println!("{:<13} {value}", format!("{name}:"));
+        println!("{:<13} {}", format!("{name}:"), printable(value));
     }
 }
 
@@ -929,7 +932,7 @@ fn inspect_model(model: &str, json: bool) -> Result<()> {
                 "{model} is not in {}. Get it with `lemmata models download {model}`",
                 base.display()
             ),
-            (Err(e), _) => bail!("{e:#}"),
+            (Err(e), _) => bail!("{}", printable(&format!("{e:#}"))),
             _ => bail!("{} holds no model", base.display()),
         }
     }
@@ -968,12 +971,23 @@ fn inspect_model(model: &str, json: bool) -> Result<()> {
     let trained = manifest.as_ref().and_then(|m| m.base_model.max_len);
     let window = limit.map(|limit| trained.unwrap_or(default).min(limit));
 
-    let supports = support(model, &spec, head, &base, &own, manifest.as_ref());
+    let missing = missing_files(&base)?;
+    let supports = support(model, &spec, head, &base, &own, manifest.as_ref(), &missing);
+    // An adapter is whole without its base, which is another folder. `locate` checked its files.
+    let result = match &spec {
+        _ if adapter.is_some() || missing.is_empty() => Ok(()),
+        Err(e) => Err(anyhow!("{}", printable(&format!("{e:#}")))),
+        Ok(_) => Err(anyhow!(
+            "{model} is incomplete: lemmata needs {}",
+            missing.join(", ")
+        )),
+    };
     let source = SourceRecord::load(&base);
     let peft = AdapterConfig::load(&own).ok();
     let out = json!({
         "model": model,
         "path": base,
+        "missing_files": missing,
         "source": source.as_ref().map(|s| json!({"repo_id": s.repo_id, "subfolder": s.subfolder, "revision": s.revision})),
         "family": family,
         "architectures": architectures,
@@ -993,7 +1007,8 @@ fn inspect_model(model: &str, json: bool) -> Result<()> {
         })).collect::<Vec<_>>(),
     });
     if json {
-        return print_json(&out);
+        print_json(&out)?;
+        return result;
     }
     let text = |value: &Value| value.as_str().unwrap_or("-").to_string();
     let mut fields = vec![
@@ -1039,20 +1054,36 @@ fn inspect_model(model: &str, json: bool) -> Result<()> {
         fields.push(("Max length", text));
     }
     print_fields(&fields);
+    if result.is_err() {
+        eprintln!("❌ Missing required files in {}:", base.display());
+        for name in &missing {
+            eprintln!("   - {name}");
+        }
+        return result;
+    }
     println!("Commands:");
     for (commands, works, note) in supports {
         let note = if note.is_empty() {
             note
         } else {
-            format!("\n     {note}")
+            format!("\n     {}", printable(&note))
         };
         println!("  {} {commands}{note}", if works { "✅" } else { "❌" });
     }
     Ok(())
 }
 
+/// The files that lemmata needs in the model folder `dir` and that are not there: the check of
+/// `lemmata download --verify-only`.
+fn missing_files(dir: &Path) -> Result<Vec<String>> {
+    let verifier = Downloader {
+        cli: HfCli::named("hf"),
+    };
+    Ok(verifier.verify(dir)?.missing)
+}
+
 /// Which commands work with a model, and why not, or how. The first check is the one that the
-/// commands themselves make.
+/// commands themselves make. `missing` names the files that `base` does not have.
 fn support(
     model: &str,
     spec: &Result<ModelSpec>,
@@ -1060,7 +1091,9 @@ fn support(
     base: &Path,
     own: &Path,
     manifest: Option<&TrainingManifest>,
+    missing: &[String],
 ) -> Vec<(&'static str, bool, String)> {
+    let incomplete = || format!("{} has no {}", base.display(), missing.join(", "));
     let is_nli = head == Some(HeadParadigm::PairwiseNliCrossEncoder);
     let config = std::fs::read_to_string(base.join("config.json")).unwrap_or_default();
     let labels = serde_json::from_str::<Value>(&config).unwrap_or_default()["id2label"].clone();
@@ -1070,10 +1103,7 @@ fn support(
     });
     let scoring = match ModelSpec::resolve(model, None) {
         Err(e) => Err(format!("{e:#}")),
-        Ok(_) if !base.join("model.safetensors").exists() => Err(format!(
-            "The base model has no model.safetensors in {}",
-            base.display()
-        )),
+        Ok(_) if !missing.is_empty() => Err(incomplete()),
         Ok(_) if is_nli && !entails => {
             Err("Its labels are not NLI labels: id2label in config.json has no `entailment`".into())
         }
@@ -1093,6 +1123,7 @@ fn support(
         Ok(_) if !by_name || own != base => {
             Err("It trains a checkpoint name or a downloaded hf:<org>/<repo>".into())
         }
+        Ok(_) if !missing.is_empty() => Err(incomplete()),
         Ok(spec) if is_hf && spec.family == Checkpoint::NeoBert => {
             Err("It needs code from the repo, and lemmata never runs that. Use `neobert`".into())
         }
@@ -1101,10 +1132,12 @@ fn support(
         Ok(_) => Ok(String::new()),
     };
     let merge = match own.join("adapter_config.json").exists() {
+        true if !missing.is_empty() => Err(incomplete()),
         true => Ok(String::new()),
         false => Err("It merges a LoRA or DoRA adapter into its base".to_string()),
     };
     let push = match manifest {
+        Some(_) if own == base && !missing.is_empty() => Err(incomplete()),
         Some(_) => Ok(String::new()),
         None => Err("It publishes a fine-tuned model".to_string()),
     };

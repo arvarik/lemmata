@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use super::checkpoint::Checkpoint;
 use super::head_dispatch::HeadParadigm;
 use super::home;
+use super::hub::printable;
 use super::safetensors::inspect_safetensors;
 
 /// Dynamically inspected Hugging Face / Laya checkpoint specification.
@@ -96,9 +97,8 @@ pub fn inspect_model_directory(dir: &Path) -> Result<DynamicModelSpec> {
     let get_usize =
         |key: &str| -> Option<usize> { get_val(key).and_then(|v| v.as_u64()).map(|n| n as usize) };
 
-    let get_str = |key: &str| -> Option<String> {
-        get_val(key).and_then(|v| v.as_str()).map(|s| s.to_string())
-    };
+    let get_str =
+        |key: &str| -> Option<String> { get_val(key).and_then(|v| v.as_str()).map(printable) };
 
     let model_type = get_str("model_type").unwrap_or_else(|| {
         if !rl_cfg.is_null() {
@@ -112,7 +112,7 @@ pub fn inspect_model_directory(dir: &Path) -> Result<DynamicModelSpec> {
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|x| x.as_str().map(String::from))
+                .filter_map(|x| x.as_str().map(printable))
                 .collect()
         })
         .unwrap_or_default();
