@@ -611,13 +611,13 @@ impl Hub {
         }
     }
 
-    /// Stage a file from a Hugging Face cache next to `path`. Returns its path and SHA-256.
+    /// Stage a copy of a file from a Hugging Face cache next to `path`. Returns its path and
+    /// SHA-256.
     ///
-    /// A hard link costs no space or time, but it shares its bytes with the cache, so a later write
-    /// in place would corrupt every project that uses that cache. Only base weights are linked:
-    /// lemmata replaces those by renaming a new file over them. The rest is copied, because
-    /// `calibrate` and `finetune merge` write JSON and tokenizer files in place, and train.py
-    /// writes adapter and head weights so.
+    /// Never a hard link: it shares its bytes with the cache, so one write in place would corrupt
+    /// every project that uses that cache. lemmata does write in place: `calibrate` and `finetune
+    /// merge` write JSON and tokenizer files so, and train.py writes adapters, heads, and merged
+    /// weights.
     fn reuse_cached(
         &self,
         plan: &Plan,
@@ -639,8 +639,6 @@ impl Hub {
             .caches
             .iter()
             .flat_map(|cache| [&snapshot, &blob].map(|file| cache.join(&repo).join(file)))
-            // A snapshot is a symlink to its blob, and a hard link to a symlink is no copy of it.
-            .filter_map(|link| link.canonicalize().ok())
             .find(|p| {
                 p.metadata()
                     .is_ok_and(|m| m.is_file() && m.len() == file.size)
@@ -652,15 +650,13 @@ impl Hub {
         // Not `.part`: a resumed download appends to that one.
         let copy = with_suffix(path, ".cached");
         remove_if_there(&copy)?;
-        let base_weights = file.name.ends_with(".safetensors")
-            && !file.name.ends_with(ADAPTER_WEIGHTS)
-            && !file.name.ends_with(HEAD_WEIGHTS);
+        // Not `std::fs::copy`: `hf` keeps its cache read-only, and that would copy the permissions.
         let copied = || -> std::io::Result<()> {
-            std::fs::copy(&cached, &copy)?;
-            File::open(&copy)?.sync_all()
+            let mut out = File::create(&copy)?;
+            std::io::copy(&mut File::open(&cached)?, &mut out)?;
+            out.sync_all()
         };
-        let linked = base_weights && std::fs::hard_link(&cached, &copy).is_ok();
-        if (linked || copied().is_ok()) && sha256_file(&copy)? == *sha256 {
+        if copied().is_ok() && sha256_file(&copy)? == *sha256 {
             progress.say(&format!("{}: reused from {}", file.name, cached.display()));
             return Ok(Some((copy, sha256.clone())));
         }

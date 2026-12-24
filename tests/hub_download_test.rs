@@ -985,7 +985,7 @@ fn the_token_and_the_endpoint_come_from_the_environment() {
 #[cfg(unix)]
 #[test]
 fn the_hugging_face_cache_is_reused_and_never_changed() {
-    use std::os::unix::fs::{MetadataExt, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     let cached = plain_repo();
     let mut on_hub = cached.clone();
     on_hub.insert("adapter_config.json".into(), b"{}".to_vec());
@@ -1010,6 +1010,11 @@ fn the_hugging_face_cache_is_reused_and_never_changed() {
     }
     // Not in the snapshot, but another commit brought the same bytes.
     std::fs::write(blob_of(&blob(30)), blob(30)).unwrap();
+    // `hf` makes its blobs read-only.
+    for blob in std::fs::read_dir(repo_dir.join("blobs")).unwrap() {
+        let read_only = std::fs::Permissions::from_mode(0o444);
+        std::fs::set_permissions(blob.unwrap().path(), read_only).unwrap();
+    }
     let state = || {
         let mut all: Vec<_> = tree(&home).into_iter().collect();
         for (name, body) in &mut all {
@@ -1032,34 +1037,19 @@ fn the_hugging_face_cache_is_reused_and_never_changed() {
     let mut on_disk = tree(&dir);
     on_disk.remove(SourceRecord::FILE);
     assert_eq!(on_disk, on_hub);
-    let inode = |path: &Path| path.metadata().unwrap().ino();
-    let weights = dir.join(WEIGHTS);
-    assert_eq!(
-        inode(&weights),
-        inode(&blob_of(&blob(1))),
-        "base weights are linked"
-    );
-    for name in ["tokenizer.json", "adapter_model.safetensors"] {
-        let own = dir.join(name);
-        assert_ne!(
-            inode(&own),
-            inode(&blob_of(&on_hub[name])),
-            "{name} is a copy"
-        );
-        // What `calibrate`, `finetune merge`, and train.py do to such files.
-        std::fs::write(own, "written in place").unwrap();
+    // `calibrate`, `finetune merge`, and train.py write in place. That must work, and a hard link
+    // would carry it into the cache.
+    for name in on_hub.keys() {
+        std::fs::write(dir.join(name), "written in place").unwrap();
     }
     assert_eq!(state(), before);
 
-    // Damaged weights are replaced by a new file, so the linked cache keeps its bytes.
-    let next_to_it = dir.join("other");
-    std::fs::write(&next_to_it, blob(77)).unwrap();
-    std::fs::rename(&next_to_it, &weights).unwrap();
     hub.download(&plan, &dir).unwrap();
-    assert_eq!(std::fs::read(&weights).unwrap(), blob(1));
+    assert_eq!(std::fs::read(dir.join(WEIGHTS)).unwrap(), blob(1));
     assert_eq!(state(), before);
 
     // A damaged blob is not used, and not repaired either.
+    std::fs::remove_file(blob_of(&blob(1))).unwrap();
     std::fs::write(blob_of(&blob(1)), blob(66)).unwrap();
     let damaged = state();
     let second = temp_dir("bad_cache");
