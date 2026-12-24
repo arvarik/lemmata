@@ -96,8 +96,6 @@ jobs:
       - name: Run every self-test of train.py and teacher.py
         run: sh .github/python-self-tests.sh
 
-  # Builds and packages the static musl binary exactly as release.yml does, then installs it through
-  # install.sh from a local mirror, so a broken installer or a dynamic binary fails before a tag.
   cuda-build:
     name: CUDA 12 build (x86_64 Linux)
     runs-on: ubuntu-latest
@@ -108,6 +106,32 @@ jobs:
       - name: Build with CUDA and check what the binary links
         run: sh .github/cuda12-build.sh
 
+  # The crates with C code must also build for the ARM release.
+  arm-build:
+    name: ARM build (static musl)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: arm-build
+
+      - name: Build
+        run: cross build --locked --target aarch64-unknown-linux-musl
+
+  # Builds and packages the static musl binary exactly as release.yml does, then installs it through
+  # install.sh from a local mirror, so a broken installer or a dynamic binary fails before a tag.
   release-smoke:
     name: Release smoke (static musl + install.sh)
     runs-on: ubuntu-latest
