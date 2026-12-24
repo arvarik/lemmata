@@ -232,7 +232,7 @@ fn nll_and_brier_leave_the_cost_weights_out() {
         Some(0.75)
     );
     let report = paired(&raw(0, 0), &cfg, &questions, [&rows, &rows], None);
-    close(&report["primary"]["nll"]["base"], 0.6931);
+    close(&report["primary"]["nll"]["base"], std::f64::consts::LN_2);
     close(&report["primary"]["brier"]["base"], 0.25);
     close(&report["primary"]["accuracy"]["base"], 0.0);
 }
