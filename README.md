@@ -277,7 +277,7 @@ lemmata schema validate schema/questions.json --checkpoint english
 ```
 
 ### 7. Evaluate & Test Accuracy (`lemmata test`)
-Compute statistical metrics against labeled ground truth data (supports CI/CD test gates with `--min-accuracy`):
+Compute statistical metrics against labeled ground truth data. For a CI gate, use `--min-accuracy`, `--min-macro-f1`, `--max-nll`, `--max-ece`, or a saved `--baseline`. `--predictions-out` writes every answer, and `--html-out` a web page with charts:
 
 ```bash
 lemmata test --file data/customer_support.jsonl --schema schema/questions.json --min-accuracy 0.60
@@ -504,7 +504,7 @@ lemmata ood score --profile runs/ood.json -f data/customer_support.jsonl
 ```
 
 ### 20. Evaluation Report (`lemmata report`)
-A full evaluation of one checkpoint on one labelled file: accuracy, ECE, Brier score, latency percentiles, and throughput. For each choice question it adds per-label precision, recall, and F1, macro-F1 and weighted F1, the most confused label pairs, and the risk-coverage curve with its area (AURC, lower is better). `lemmata test` stays the quick accuracy check, and `lemmata bench` the speed check.
+A report on one checkpoint and one labelled file, for a person to read: the numbers of `lemmata test`, plus latency percentiles, throughput, the most confused label pairs, and the risk-coverage curve with its area (AURC, lower is better). It writes a table, Markdown, CSV, JSON, or a web page (`--output report.html`). `lemmata test` gives the same numbers as a gate for CI, and `lemmata bench` measures the speed.
 
 ```bash
 # Full report, a one-line summary, or Markdown for a PR or model card
