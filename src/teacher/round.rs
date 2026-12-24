@@ -313,6 +313,7 @@ impl Flywheel<'_> {
                     round: k,
                     output: dir.join("labeled.jsonl"),
                     audit_cache_dir: a.out.join("audit"),
+                    retry_errors: false,
                 })?;
                 record_run(
                     &a.ledger,
