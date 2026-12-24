@@ -652,6 +652,7 @@ def self_test():
     assert got["confidence"] == {"dept": 0.9}, got
     # The answer among prose, other objects, and thoughts. A thought is never the answer.
     said, unsaid = ('{"labels": {"dept": "%s", "level": 1, "escalate": "yes"}}' % d for d in ("technical", "billing"))
+    right = {"dept": "technical", "level": "1", "escalate": "true"}
     for reply in (
         f"By {{the rules}} it is {said}. I hope {{this}} helps.",
         f"{unsaid} No, wait: {said}",
@@ -661,7 +662,7 @@ def self_test():
         f"{unsaid}</think>{said}",  # the prompt template wrote the opening tag
         said[:-1] + ', "rationale": "<think> is a tag, } is a brace"}',
     ):
-        assert parse(reply, questions)["labels"] == {"dept": "technical", "level": "1", "escalate": "true"}, reply
+        assert parse(reply, questions)["labels"] == right, reply
     for word, key in (("Yes", "true"), ("no", "false"), (1, "true"), ("0", "false"), (False, "false")):
         assert parse(json.dumps({"labels": {"q": word}}), {"q": {"type": "noul"}})["labels"] == {"q": key}, word
     for bad in (
@@ -774,7 +775,8 @@ def self_test():
         lines = []
         for line in map(json.loads, printed.splitlines()):
             kind = next((k for k in ("ground_truth", "error", "terminal_error") if k in line), None)
-            lines.append((line["id"], kind, round(line["cost_usd"] / 0.0015)))
+            assert line.get("ground_truth", right) == right, line
+            lines.append((line["id"], kind, round(line["cost_usd"] / 0.0015, 6)))
         return len(asked), waits, lines, exit_message
 
     items = [json.dumps({"id": f"t{i}", "state": "refund", "schema": questions}) for i in range(1, 10)]
