@@ -31,9 +31,11 @@ pub struct Gates {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Baseline {
     pub accuracy: Option<f64>,
+    pub soft_accuracy: Option<f64>,
     pub macro_f1: Option<f64>,
     pub ece: Option<f64>,
     pub nll: Option<f64>,
+    pub brier_score: Option<f64>,
     pub items_sha256: Option<String>,
 }
 
@@ -51,9 +53,13 @@ impl Baseline {
                 "The baseline {name} has no accuracy to compare with. Write one with --save-baseline on labelled data."
             );
         }
-        // The older format has no digest, and wrote 0 for an ECE that did not apply.
-        if baseline.items_sha256.is_none() && baseline.ece == Some(0.0) {
-            baseline.ece = None;
+        // The older format has no digest. Its ECE counted score answers, its Brier score left them out
+        // and was twice as high for yes/no, and its soft accuracy divided a score's error by 5.
+        if baseline.items_sha256.is_none() {
+            eprintln!(
+                "⚠️  The baseline {name} is from 0.1.6 or older, whose ECE counts score answers. Its ECE, Brier score, and soft accuracy are not compared. Save the baseline again."
+            );
+            (baseline.ece, baseline.brier_score, baseline.soft_accuracy) = (None, None, None);
         }
         Ok(baseline)
     }
@@ -63,18 +69,22 @@ impl From<&EvalReport> for Baseline {
     fn from(report: &EvalReport) -> Self {
         Self {
             accuracy: report.overall.accuracy,
+            soft_accuracy: report.overall.soft_accuracy,
             macro_f1: report.overall.macro_f1,
             ece: report.overall.ece,
             nll: report.overall.nll,
+            brier_score: report.overall.brier_score,
             items_sha256: Some(report.items_sha256.clone()),
         }
     }
 }
 
 /// Check `report` against `gates`. This compares the values as the table prints them, with 4
-/// decimals, so the table always shows why a gate fails.
+/// decimals, so the table always shows why a gate fails. With any gate, a report without a judged
+/// answer fails, and so does one with a gold label that the schema does not have.
 pub fn check_gates(report: &EvalReport, gates: &Gates) -> GateReport {
     let shown = |value: Option<f64>| value.map(|v| (v * 1e4).round() / 1e4);
+    let now = &report.overall;
     let mut rows = Vec::new();
     let mut check = |metric: &str, baseline, current, min: Option<f64>, max: Option<f64>| {
         let (baseline, current): (Option<f64>, Option<f64>) = (shown(baseline), shown(current));
@@ -89,6 +99,9 @@ pub fn check_gates(report: &EvalReport, gates: &Gates) -> GateReport {
         };
         let failure = match (baseline, current) {
             _ if passes => None,
+            (_, None) if now.sample_count == 0 => Some(format!(
+                "{metric} was not measured, because no answer has a gold label to judge it by."
+            )),
             (_, None) => Some(format!(
                 "{metric} was not measured, because it does not apply to these answers. Remove its gate, or evaluate data that has it."
             )),
@@ -111,7 +124,6 @@ pub fn check_gates(report: &EvalReport, gates: &Gates) -> GateReport {
         });
     };
 
-    let now = &report.overall;
     for (metric, current, min, max) in [
         ("accuracy", now.accuracy, gates.min_accuracy, None),
         ("macro_f1", now.macro_f1, gates.min_macro_f1, None),
@@ -125,12 +137,32 @@ pub fn check_gates(report: &EvalReport, gates: &Gates) -> GateReport {
     if let Some(before) = &gates.baseline {
         let drop = gates.max_regression.max(0.0);
         let min = |value| shown(value).map(|v| v - drop);
-        let max_ece = shown(before.ece).map(|v| v + drop.max(MIN_ECE_REGRESSION));
-        let (accuracy, macro_f1) = (before.accuracy, before.macro_f1);
-        check("accuracy", accuracy, now.accuracy, min(accuracy), None);
-        check("macro_f1", macro_f1, now.macro_f1, min(macro_f1), None);
+        // Every judged answer has an accuracy, so a report without one compares nothing, and fails.
+        // Another metric of the baseline can be one that the new answers do not have.
+        let (accuracy, f1) = (before.accuracy, before.macro_f1);
+        let min_accuracy = min(accuracy).or(Some(0.0));
+        let min_f1 = now.macro_f1.and(min(f1));
+        let max_ece = shown(now.ece.and(before.ece)).map(|v| v + drop.max(MIN_ECE_REGRESSION));
+        check("accuracy", accuracy, now.accuracy, min_accuracy, None);
+        check("macro_f1", f1, now.macro_f1, min_f1, None);
         check("ece", before.ece, now.ece, None, max_ece);
         check("nll", before.nll, now.nll, None, None);
+    }
+    // The metrics leave these labels out, so the other gates see only a part of the data.
+    if let Some(first) = report.invalid_labels.first()
+        && !rows.is_empty()
+    {
+        let count = report.invalid_label_count;
+        rows.push(GateRow {
+            metric: "unreadable_labels".to_string(),
+            baseline: None,
+            current: Some(count as f64),
+            min: None,
+            max: Some(0.0),
+            failure: Some(format!(
+                "{count} gold labels are not in the schema, so the gates cannot judge their answers. Correct the labels or the schema. The first is {first}."
+            )),
+        });
     }
     let digest = gates
         .baseline

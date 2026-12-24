@@ -1,9 +1,11 @@
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::datasource::DataItem;
+use crate::engine::cache::replace_file;
 use crate::engine::calibrate::{CalibratedAgentConfig, CalibrationReport, CalibrationTuner};
 use crate::engine::classifier::ClassifierConfig;
 use crate::model::{Checkpoint, Question};
@@ -71,10 +73,7 @@ fn record_calibration_sha256(dir: &Path, profile: &Path) -> Result<()> {
     };
     // Every other byte stays: the fingerprint that probes record covers them.
     let text = text.replace(recorded, &crate::engine::file_sha256_hex(profile)?);
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text)
-        .and_then(|()| std::fs::rename(&tmp, &path))
-        .with_context(|| format!("Failed to write {}", path.display()))?;
+    replace_file(&path, |out| Ok(out.write_all(text.as_bytes())?))?;
     eprintln!(
         "⚠️  Replaced the profile that training fitted, and its SHA-256 in {}",
         path.display()

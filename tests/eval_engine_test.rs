@@ -814,6 +814,20 @@ fn a_predictions_file_gives_the_same_report_on_real_weights() {
 }
 
 #[test]
+fn a_predictions_file_shares_no_temporary_file() {
+    let dir = temp_dir("temporary");
+    let predictions = evaluate(&levels(3), &[(json!(1), score(&[0.1, 0.8, 0.1]))]).predictions;
+    // Another run writes `answers.multilingual` now. The folder stands for its unfinished file, which
+    // had this name for every `answers.*`.
+    std::fs::create_dir(dir.join("answers.jsonl.tmp")).unwrap();
+    let path = dir.join("answers.english");
+    write_predictions(&path, &predictions).unwrap();
+    assert_eq!(read_predictions(&path).unwrap().rows.len(), 1);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn predictions_are_compared_only_on_the_same_data_and_schema() {
     let a = choice(&[("a", 0.7), ("b", 0.3)]);
     let b = choice(&[("a", 0.2), ("b", 0.8)]);
@@ -994,14 +1008,30 @@ fn gates_and_their_table_agree() {
         },
     );
     assert!(gate.failures().is_empty() && !gate.other_data);
-    let old = json!({"accuracy": 0.8, "soft_accuracy": 0.7, "brier_score": 0.2, "ece": 0.0,
+    let old = json!({"accuracy": 0.8, "soft_accuracy": 0.7, "brier_score": 0.2, "ece": 0.2,
         "act_escalate_rate": 0.0, "sample_count": 10, "avg_confidence": 0.9, "avg_latency_ms": 1.0});
     std::fs::write(&path, old.to_string()).unwrap();
     let old = Baseline::read(&path).unwrap();
+    // Its other metrics were defined in another way.
     assert_eq!(
-        (old.accuracy, old.ece, old.macro_f1),
-        (Some(0.8), None, None)
+        (old.accuracy, old.ece, old.brier_score, old.soft_accuracy),
+        (Some(0.8), None, None, None)
     );
+    // A schema of scores has no ECE. A baseline that has one says nothing about it.
+    let scores = evaluate(&levels(3), &[(json!(1), score(&[0.1, 0.8, 0.1]))]).report;
+    let other = baseline(0.8, 0.1);
+    for (max_ece, failed) in [(None, 0), (Some(0.5), 1)] {
+        let baseline = Some(other.clone());
+        let gates = Gates {
+            baseline,
+            max_ece,
+            ..Gates::default()
+        };
+        let gate = check_gates(&scores, &gates);
+        assert_eq!(gate.failures().len(), failed, "{}", gate.to_table());
+        let reason = "ece was not measured, because it does not apply";
+        assert!(gate.failures().iter().all(|f| f.starts_with(reason)));
+    }
     std::fs::write(&path, "{}").unwrap();
     assert!(Baseline::read(&path).is_err());
     let _ = std::fs::remove_dir_all(&dir);
@@ -1044,12 +1074,16 @@ const BENCHMARK: [&str; 4] = [
     "schema/system1_benchmark_questions.json",
 ];
 
-/// Runs `lemmata` on the mock with the benchmark and `args`: whether it succeeded, the JSON of its
-/// output, and its error text.
+/// [`run`] on the benchmark.
 fn lemmata(command: &str, args: &[&str]) -> (bool, Value, String) {
+    run(&[&[command], &BENCHMARK[..], args].concat())
+}
+
+/// Runs `lemmata` on the mock with `args`: whether it succeeded, the JSON of its output, and its
+/// error text.
+fn run(args: &[&str]) -> (bool, Value, String) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_lemmata"))
-        .args(["--backend", "mock", command])
-        .args(BENCHMARK)
+        .args(["--backend", "mock"])
         .args(args)
         .output()
         .unwrap();
@@ -1073,10 +1107,13 @@ fn test_and_report_save_the_answers_and_fail_on_a_gate() {
     assert_eq!(rebuilt, test);
     assert!(test["macro_f1"].is_f64() && test.get("gates").is_none());
 
-    // `report` judges the same answers by the same rules.
-    let args = ["--format", "json", "--iterations", "1", "--predictions-out"];
-    let (ok, report, errors) = lemmata("report", &[&args[..], &[&reported]].concat());
+    // `report` judges the same answers by the same rules. Every answer escalates from 0.
+    let args = ["--format", "json", "--iterations", "1"];
+    let more = ["--escalate-threshold", "0", "--predictions-out", &reported];
+    let (ok, report, errors) = lemmata("report", &[&args[..], &more].concat());
     assert!(ok, "{errors}");
+    assert_eq!(report["uncertainty"]["act_escalate_rate"], 1.0);
+    assert!(test["act_escalate_rate"].as_f64() < Some(1.0));
     for metric in ["accuracy", "nll", "ece", "aurc", "macro_f1"] {
         assert_eq!(report["evaluation"][metric], test[metric], "{metric}");
     }
@@ -1091,6 +1128,126 @@ fn test_and_report_save_the_answers_and_fail_on_a_gate() {
     for metric in ["macro_f1 is 0.", "nll is 0."] {
         assert!(errors.contains(metric), "{errors}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_gate_fails_on_data_that_it_cannot_judge() {
+    let dir = temp_dir("gated");
+    let file = |name: &str, text: &str| {
+        std::fs::write(dir.join(name), text).unwrap();
+        dir.join(name).display().to_string()
+    };
+    let baseline = file("baseline.json", r#"{"accuracy": 0.1}"#);
+    let on = |data: &str, args: &[&str]| {
+        let data = ["--schema", BENCHMARK[3], "--file", data];
+        run(&[args, &data[..]].concat())
+    };
+
+    // No item: no gate passes, and an older predictions file is not taken for this run's.
+    let (empty, answers) = (file("empty.jsonl", ""), file("answers.jsonl", ""));
+    for args in [
+        ["test", "--min-accuracy", "0"],
+        ["test", "--baseline", &baseline],
+        ["report", "--predictions-out", &answers],
+    ] {
+        let (ok, _, errors) = on(&empty, &args);
+        assert!(!ok && errors.contains("no items"), "{args:?}: {errors}");
+    }
+
+    // Labels that the schema does not have: the metrics leave them out, but a gate fails.
+    let benchmark = std::fs::read_to_string(BENCHMARK[1]).unwrap();
+    let (first, others) = benchmark.split_once('\n').unwrap();
+    let others = others.replace("\"department\":\"", "\"department\":\"no ");
+    let broken = file("broken.jsonl", &format!("{first}\n{others}"));
+    let (ok, report, errors) = on(&broken, &["test", "--json"]);
+    assert!(ok, "{errors}");
+    let count = format!("{} gold labels", report["invalid_label_count"]);
+    for gate in [["--min-accuracy", "0"], ["--baseline", &baseline]] {
+        let (ok, json, errors) = on(&broken, &[&["test", "--json"], &gate[..]].concat());
+        assert!(!ok, "{gate:?}");
+        for text in [count.as_str(), "item 'en_02', question 'department'"] {
+            assert!(errors.contains(text), "{text}: {errors}");
+        }
+        assert_eq!(json["accuracy"], report["accuracy"]);
+        if gate[0] == "--baseline" {
+            assert_eq!(json["baseline_diff"]["regressed"], true);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_output_does_not_replace_an_input() {
+    let dir = temp_dir("inputs");
+    let path = |name: &str| dir.join(name).display().to_string();
+    let (data, schema, baseline) = (path("data.jsonl"), path("schema.json"), path("base.json"));
+    std::fs::copy(BENCHMARK[1], &data).unwrap();
+    std::fs::copy(BENCHMARK[3], &schema).unwrap();
+    std::fs::write(&baseline, r#"{"accuracy": 0.1}"#).unwrap();
+    let link = path("link.jsonl");
+    std::os::unix::fs::symlink(&data, &link).unwrap();
+    let read = || [&data, &schema, &baseline].map(|p| std::fs::read_to_string(p).unwrap());
+    let before = read();
+
+    let report = ["report", "--file", &data, "--schema", &schema];
+    let test = ["test", "--file", &data, "--schema", &schema];
+    let test = [&test[..], &["--baseline", &baseline]].concat();
+    for (command, output, target) in [
+        (&test[..], "--predictions-out", &data),
+        (&test, "--predictions-out", &baseline),
+        (&test, "--html-out", &schema),
+        (&test, "--save-baseline", &path("./data.jsonl")),
+        (&report, "--output", &link),
+        (&report, "--predictions-out", &data),
+    ] {
+        let (ok, _, errors) = run(&[command, &[output, target]].concat());
+        let refused = format!("{output} would replace ");
+        assert!(!ok && errors.contains(&refused), "{refused}: {errors}");
+    }
+    assert_eq!(read(), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_run_that_fails_its_gates_does_not_become_the_baseline() {
+    let dir = temp_dir("kept_baseline");
+    let path = dir.join("baseline.json");
+    let name = path.display().to_string();
+    let args = ["--json", "--baseline", &name, "--save-baseline", &name];
+    let best = r#"{"accuracy": 1.0, "ece": 0.01}"#;
+    std::fs::write(&path, best).unwrap();
+    let (ok, _, errors) = lemmata("test", &args);
+    assert!(
+        !ok && errors.contains("accuracy went from 1.0000"),
+        "{errors}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), best);
+
+    // A run that passes does. The ECE of an old baseline is another metric, and is not compared.
+    std::fs::write(&path, r#"{"accuracy": 0.5, "ece": 0.01}"#).unwrap();
+    let (ok, report, errors) = lemmata("test", &args);
+    assert!(ok && errors.contains("Save the baseline again"), "{errors}");
+    let diff = &report["baseline_diff"];
+    let gain = report["accuracy"].as_f64().unwrap() - 0.5;
+    assert!((diff["accuracy_delta"].as_f64().unwrap() - gain).abs() < 1e-4);
+    assert!(diff["current_ece"].is_f64() && diff["baseline_ece"].is_null());
+    let (ok, report, errors) = lemmata("test", &args);
+    assert!(
+        ok && !errors.contains("Save the baseline again"),
+        "{errors}"
+    );
+    let diff = report["baseline_diff"].as_object().unwrap();
+    for metric in ["accuracy", "soft_accuracy", "ece", "brier"] {
+        assert_eq!(diff[&format!("{metric}_delta")], 0.0, "{metric}");
+    }
+    for metric in ["accuracy", "ece", "brier"] {
+        let [before, now] = ["baseline", "current"].map(|run| &diff[&format!("{run}_{metric}")]);
+        assert!(before.is_f64() && before == now, "{metric}");
+    }
+    let saved = Baseline::read(&path).unwrap().accuracy;
+    assert_eq!(saved, report["accuracy"].as_f64());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

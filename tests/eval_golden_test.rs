@@ -32,6 +32,7 @@
 //! | Label set is right | the selected set equals the true set | `teacher_audit`: two or more true labels are always wrong, because the teacher may give only one. One true label as text: `probe_refresh` compares only the first selected label |
 //! | A label that the question cannot read: no option, no level of a Score, neither yes nor no | left out of every metric, counted, and reported in one warning | No option: the answer is wrong for `probe_refresh`. Above the last level: `calibrate` takes the last level |
 //! | A rate without a decision to score | `None`: `null` in JSON, `N/A` in a table | `compare`: ECE 0.0, and an accuracy of 0.0 in the slice table |
+//! | A gate or a baseline | fails without a judged answer, on its own metric when that is `None`, and on data with a label that a question cannot read. A baseline's metric that is `None` now does not count | |
 //! | ECE and ACE | one-label Choice and Noul decisions, by the probability of the answer without cost weights | |
 //! | NLL | every type, without cost weights, and with 5e-5 as the lowest p. A Score takes the level nearest to its label. A label set takes the mean over its labels | `calibrate`: 1e-12 as the lowest p, and it weights the rows |
 //! | Brier, one label and Score | sum over the options of `(p - y)^2`, 0 to 2 | |

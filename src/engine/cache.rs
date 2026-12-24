@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::datasource::DataItem;
@@ -108,7 +108,6 @@ impl DecisionCache {
 
     /// Add this run's decisions to the ones on disk. Runs that share a model save to one file, so
     /// each takes the lock, reads what the others saved since it opened the cache, and writes both.
-    /// A temporary file and a rename keep the old file intact if the write fails.
     pub fn save(&self) -> Result<()> {
         let Some(path) = self.path.as_ref().filter(|_| self.dirty) else {
             return Ok(());
@@ -121,17 +120,7 @@ impl DecisionCache {
         lock.lock()?;
         let saved = read_entries(path)?;
         let all: HashMap<&String, &DecisionResult> = saved.iter().chain(&self.entries).collect();
-        let nonce = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos());
-        let tmp = path.with_extension(format!("json.{}-{nonce}.tmp", std::process::id()));
-        let write = || -> Result<()> {
-            let mut f = File::create_new(&tmp)?;
-            f.write_all(&serde_json::to_vec(&all)?)?;
-            f.sync_all()?;
-            Ok(std::fs::rename(&tmp, path)?)
-        };
-        write().inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
+        replace_file(path, |out| Ok(serde_json::to_writer(out, &all)?))
     }
 
     pub fn stats(&self) -> &CacheStats {
@@ -145,6 +134,30 @@ impl DecisionCache {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
+
+/// Replace the file `path` by what `write` writes. A temporary file and a rename keep the old file
+/// intact if the write fails. The temporary name holds the whole name of `path` and the process, so
+/// neither another file nor another run shares it.
+pub(crate) fn replace_file(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
+) -> Result<()> {
+    let nonce = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos());
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}-{nonce}.tmp", std::process::id()));
+    let replace = || -> Result<()> {
+        let mut out = BufWriter::new(File::create_new(&tmp)?);
+        write(&mut out)?;
+        out.flush()?;
+        out.get_ref().sync_all()?;
+        Ok(std::fs::rename(&tmp, path)?)
+    };
+    replace()
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+        .with_context(|| format!("Failed to write {}", path.display()))
 }
 
 /// The decisions saved in `path`, none without the file. A cache only saves time, so one that does

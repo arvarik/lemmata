@@ -5,6 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 use lemmata::cli::{ReportArgs, ReportFormat, TestArgs};
+use lemmata::engine::eval::Metrics;
 use lemmata::engine::{
     Baseline, EvalEngine, EvalOptions, EvalReport, Evaluation, Gates, LayaClassifier, Predictions,
     SliceBy, StatsEngine, check_gates, write_predictions,
@@ -16,8 +17,46 @@ use super::{
     load_questions_or_inline, log_status, model_name, scoring_model, write_json_file,
 };
 
+/// Fail when the file of an output flag is one that the command reads, also by another path or
+/// through a link. A list holds a flag and its path.
+fn keep_inputs(outputs: &[(&str, Option<&Path>)], inputs: &[(&str, Option<&Path>)]) -> Result<()> {
+    let real = |path: Option<&Path>| path?.canonicalize().ok();
+    for (output, path) in outputs {
+        // A file that does not exist yet is no input.
+        let Some(file) = real(*path) else { continue };
+        if let Some((input, _)) = inputs
+            .iter()
+            .find(|(_, p)| real(*p).as_ref() == Some(&file))
+        {
+            bail!(
+                "{output} would replace {}, which {input} reads. Choose another path.",
+                file.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn handle_test(args: TestArgs) -> Result<()> {
-    // These fail before the model runs. `--save-baseline` can replace the file of `--baseline`.
+    // All of this fails before the model runs.
+    let inputs = [
+        ("--file", args.file.as_deref()),
+        ("--schema", args.schema.as_deref()),
+        ("--config", args.config.as_deref()),
+        ("--probe", args.probe.as_deref()),
+        ("--ensemble", args.ensemble.as_deref()),
+    ];
+    let outputs = [
+        ("--predictions-out", args.predictions_out.as_deref()),
+        ("--html-out", args.html_out.as_deref()),
+    ];
+    keep_inputs(&outputs, &inputs)?;
+    keep_inputs(
+        &[("--save-baseline", args.save_baseline.as_deref())],
+        &inputs,
+    )?;
+    // `--save-baseline` can replace the file of `--baseline`, but the other outputs cannot.
+    keep_inputs(&outputs, &[("--baseline", args.baseline.as_deref())])?;
     let slice_by = args.slice_by.as_deref().map(str::parse::<SliceBy>);
     let slice_by = slice_by.transpose().map_err(anyhow::Error::msg)?;
     let baseline = args.baseline.as_deref().map(Baseline::read).transpose()?;
@@ -37,9 +76,9 @@ pub fn handle_test(args: TestArgs) -> Result<()> {
     )?
     .read_items_for(&questions)?;
 
+    // A run without data must not pass its gates.
     if items.is_empty() {
-        eprintln!("⚠️  No labeled items found in data source.");
-        return Ok(());
+        bail!("The data source has no items to evaluate.");
     }
 
     guard_leakage(
@@ -112,23 +151,13 @@ pub fn handle_test(args: TestArgs) -> Result<()> {
     if let Some(path) = &args.html_out {
         save_html(path, &evaluation, args.json)?;
     }
-    if let Some(save_path) = &args.save_baseline {
-        write_json_file(save_path, report)?;
-        log_status(
-            args.json,
-            format!("💾 Saved baseline metrics to: {}", save_path.display()),
-        );
-    }
     if args.json {
         let mut json = serde_json::to_value(report)?;
         if !verdict.rows.is_empty() {
             json["gates"] = serde_json::to_value(&verdict)?;
         }
-        if args.baseline.is_some() {
-            let rows = verdict.rows.iter().filter(|row| row.baseline.is_some());
-            let reasons: Vec<&str> = rows.filter_map(|row| row.failure.as_deref()).collect();
-            json["baseline_diff"] =
-                serde_json::json!({"regressed": !reasons.is_empty(), "reasons": reasons});
+        if let Some(before) = &gates.baseline {
+            json["baseline_diff"] = baseline_diff(before, &report.overall, &failures);
         }
         println!("{}", serde_json::to_string_pretty(&json)?);
     } else {
@@ -138,12 +167,48 @@ pub fn handle_test(args: TestArgs) -> Result<()> {
         }
     }
     if !failures.is_empty() {
+        let unsaved = match args.save_baseline {
+            Some(_) => ", so --save-baseline wrote nothing",
+            None => "",
+        };
         bail!(
-            "The evaluation failed its gates:\n   - {}",
+            "The evaluation failed its gates{unsaved}:\n   - {}",
             failures.join("\n   - ")
         );
     }
+    // Only now: a run that fails must not become what the next run is compared with.
+    if let Some(save_path) = &args.save_baseline {
+        write_json_file(save_path, report)?;
+        log_status(
+            args.json,
+            format!("💾 Saved baseline metrics to: {}", save_path.display()),
+        );
+    }
     Ok(())
+}
+
+/// `baseline_diff` in the JSON of `test --baseline`, with 4 decimals. A value that does not apply is
+/// `null`.
+fn baseline_diff(before: &Baseline, now: &Metrics, failures: &[&str]) -> serde_json::Value {
+    let short = |v: Option<f64>| v.map(|v| (v * 1e4).round() / 1e4);
+    let delta = |before, now| match (short(before), short(now)) {
+        (Some(before), Some(now)) => short(Some(now - before)),
+        _ => None,
+    };
+    serde_json::json!({
+        "baseline_accuracy": short(before.accuracy),
+        "current_accuracy": short(now.accuracy),
+        "accuracy_delta": delta(before.accuracy, now.accuracy),
+        "soft_accuracy_delta": delta(before.soft_accuracy, now.soft_accuracy),
+        "baseline_ece": short(before.ece),
+        "current_ece": short(now.ece),
+        "ece_delta": delta(before.ece, now.ece),
+        "baseline_brier": short(before.brier_score),
+        "current_brier": short(now.brier_score),
+        "brier_delta": delta(before.brier_score, now.brier_score),
+        "regressed": !failures.is_empty(),
+        "reasons": failures,
+    })
 }
 
 fn save_predictions(path: Option<&Path>, predictions: &Predictions, quiet: bool) -> Result<()> {
@@ -180,6 +245,19 @@ fn warn_labels(report: &EvalReport) {
 }
 
 pub fn handle_report(args: ReportArgs) -> Result<()> {
+    keep_inputs(
+        &[
+            ("--output", args.output.as_deref()),
+            ("--predictions-out", args.predictions_out.as_deref()),
+        ],
+        &[
+            ("--file", args.file.as_deref()),
+            ("--schema", Some(&args.schema)),
+            ("--config", args.config.as_deref()),
+            ("--probe", args.probe.as_deref()),
+            ("--ensemble", args.ensemble.as_deref()),
+        ],
+    )?;
     let (members, mut cfg) = scoring_model(
         &args.checkpoint,
         args.adapter.as_deref(),
@@ -196,8 +274,7 @@ pub fn handle_report(args: ReportArgs) -> Result<()> {
     )?
     .read_items_for(&questions)?;
     if items.is_empty() {
-        eprintln!("⚠️  No data items found for the report.");
-        return Ok(());
+        bail!("The data source has no items for the report.");
     }
 
     guard_leakage(

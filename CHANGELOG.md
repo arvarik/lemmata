@@ -18,7 +18,8 @@ The first part of 0.2: one evaluation engine for the commands that score answers
   - AURC gives equal confidences their average rank, so the order of the rows no longer changes it.
   - Macro-F1 is the mean over the questions of every type. NLL covers every type.
   - The Brier score of a yes/no question is 0 to 1, as documented. It was twice that.
-  - ECE leaves out score questions, whose level probabilities have no single right answer. A schema with only score questions has no ECE.
+  - ECE leaves out score questions, whose level probabilities have no single right answer. A schema with only score questions has no ECE. **An old `--max-ece` gate on such a schema fails now, and says that ECE does not apply.** Remove the gate there. `test --baseline` compares only the accuracy of a baseline from 0.1.6, and asks you to save it again.
+  - A gold label that the schema does not have is left out of the metrics, and a warning names it. It counted as a wrong answer. **With a gate or a `--baseline`, such a label fails `test`.**
   - `compare` follows the same rules, so its ECE and Brier columns change too.
   - The ledger lines of 0.1.6 keep the old numbers. Start a new ledger before you compare NLL, macro-F1, or ECE between runs.
 - **`ood fit` and `ood score` read the embeddings of the frozen encoder.** They measured the distance on hashed words, and `--fpr 0.05` flagged 11 to 12 % of new support tickets that belong. One threshold for both signals now keeps the rate. A profile from an older version is refused, with the command that fits a new one.
@@ -26,6 +27,9 @@ The first part of 0.2: one evaluation engine for the commands that score answers
 
 ### Fixed
 - **The minimum Rust version is 1.94.** `Cargo.toml` said 1.89, but `candle-core` 0.11.1 does not compile on x86-64 before 1.94.
+- **Every gate passed on an empty file.** `test` and `report` printed a warning and ended without an error when the data source had no items. They fail now.
+- **`test --baseline X --save-baseline X` saved a run that had failed its gates**, and the next run was compared with that one. A baseline is now saved only when every gate passes.
+- **`test --save-baseline` and `report --output` replaced an input file** when both paths were the same. They refuse the path of a file that the command reads.
 - **A truncated `trained_inputs.sha256.bin` passed the leakage check.** A file cut to 0, 8, or 16 bytes read as a filter that knows no trained row, so `finetune verify` printed PASS on test rows that the model had trained on. It is an error now.
 
 ### Removed

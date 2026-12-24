@@ -186,11 +186,8 @@ impl EvalReport {
     /// The gold labels that the schema does not have, in one sentence. The metrics leave out their
     /// answers. `None` when the schema has them all.
     pub fn label_warning(&self) -> Option<String> {
-        let label = |l: &InvalidLabel| {
-            let (item, question) = (&l.item_id, &l.question_id);
-            format!("item '{item}', question '{question}': {}", l.reason)
-        };
-        let listed: Vec<String> = self.invalid_labels.iter().map(label).collect();
+        let labels = self.invalid_labels.iter();
+        let listed: Vec<String> = labels.map(InvalidLabel::to_string).collect();
         let more = match self.invalid_label_count > listed.len() {
             true => "The first are: ",
             false => "",

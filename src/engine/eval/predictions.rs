@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::judge::{Judged, QuestionJudge};
 use crate::datasource::DataItem;
-use crate::engine::cache::{compute_schema_hash, fingerprint};
+use crate::engine::cache::{compute_schema_hash, fingerprint, replace_file};
 use crate::engine::classifier::LayaClassifier;
 use crate::engine::dataset::compute_item_set_digest;
 use crate::engine::metrics::resolve_ground_truth_for_question;
@@ -127,6 +127,13 @@ pub struct InvalidLabel {
     pub item_id: String,
     pub question_id: String,
     pub reason: String,
+}
+
+impl std::fmt::Display for InvalidLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (item, question) = (&self.item_id, &self.question_id);
+        write!(f, "item '{item}', question '{question}': {}", self.reason)
+    }
 }
 
 /// The group that a bootstrap resamples item `row` with: its `leakage_group_id`, else the item
@@ -381,21 +388,15 @@ pub fn write_predictions(path: &Path, predictions: &Predictions) -> Result<()> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    // Written beside `path` and renamed, so `path` never holds half a file.
-    let tmp = path.with_extension("jsonl.tmp");
-    let write = || -> Result<()> {
-        let mut out = BufWriter::new(File::create(&tmp)?);
-        serde_json::to_writer(&mut out, &predictions.header)?;
+    replace_file(path, |out| {
+        serde_json::to_writer(&mut *out, &predictions.header)?;
         out.write_all(b"\n")?;
         for row in &predictions.rows {
-            serde_json::to_writer(&mut out, row)?;
+            serde_json::to_writer(&mut *out, row)?;
             out.write_all(b"\n")?;
         }
-        out.flush()?;
-        std::fs::rename(&tmp, path)?;
         Ok(())
-    };
-    write().with_context(|| format!("Failed to write predictions to {}", path.display()))
+    })
 }
 
 /// Read a file that [`write_predictions`] wrote.
