@@ -30,6 +30,7 @@ Standard library only, and no network.
 """
 
 import argparse
+import fcntl
 import io
 import json
 import math
@@ -393,6 +394,18 @@ def main():
     if args.follow and not args.pid:
         parser.error("--follow needs --pid, or the bridge cannot know when the trainer ends")
 
+    # train.py takes this lock too. A second start would move the environment and the checkpoints of a
+    # running training away. The lock ends with this process, however that dies.
+    folder = os.path.dirname(os.path.abspath(args.events))
+    try:
+        fcntl.flock(os.open(folder, os.O_RDONLY), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"external_log_bridge.py: another training still writes to {folder}. "
+              "Wait until it ends, or stop it.", file=sys.stderr)
+        return 1
+    except OSError:  # a file system without locks
+        pass
+
     output = Output()
     with open(args.events, "w", encoding="utf-8") as events:
         emit = output.event if args.emit_events else None
@@ -566,6 +579,9 @@ def self_test():
         for role, signum, want in (("parent", signal.SIGTERM, 143), ("worker", signal.SIGINT, 130)):
             p = start("--", sys.executable, trainer, role)
             worker = int(p.stdout.readline())
+            second = start("--", sys.executable, "-c", "")
+            second.communicate(timeout=60)
+            assert second.returncode == 1, "a second training started in the same folder"
             p.send_signal(signum)
             p.communicate(timeout=60)
             assert p.returncode == want, (role, p.returncode)

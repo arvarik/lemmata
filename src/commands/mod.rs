@@ -342,7 +342,9 @@ fn apply_calibrated_config(
     cfg_path: &std::path::Path,
     override_base_temp: bool,
 ) -> Result<()> {
-    let val: serde_json::Value = serde_json::from_reader(std::fs::File::open(cfg_path)?)?;
+    let cannot_read = || format!("Cannot read {}", cfg_path.display());
+    let file = std::fs::File::open(cfg_path).with_context(cannot_read)?;
+    let val: serde_json::Value = serde_json::from_reader(file).with_context(cannot_read)?;
     let model = config.recorded_model();
     if let Some(fitted) = val["checkpoint"].as_str().filter(|fitted| *fitted != model) {
         eprintln!(

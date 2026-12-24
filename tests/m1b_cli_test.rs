@@ -101,6 +101,24 @@ fn run(dir: &Path, line: &str) -> (i32, String, String) {
     (code, text(out.stdout), text(out.stderr))
 }
 
+/// `--device auto` takes the CPU when no GPU opens. A build that could use one says so, because the
+/// CPU is much slower.
+#[test]
+fn a_gpu_that_does_not_open_is_named() {
+    let out = Command::new(env!("CARGO_BIN_EXE_lemmata"))
+        .args(["info", "--json", "--device", "auto"]) // it needs no model
+        .current_dir(workspace("device"))
+        .env("LEMMATA_BACKEND", "native")
+        .env("LEMMATA_MODELS_DIR", "models")
+        .env("LEMMATA_CUDA_ORDINAL", "99")
+        .output()
+        .unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{err}");
+    let could = candle_core::utils::cuda_is_available();
+    assert_eq!(err.contains("runs on the CPU"), could, "{err}");
+}
+
 /// `text` without what changes from run to run: speeds, times, digests, and the width of a table
 /// that holds one of them. Other numbers keep 6 decimals, because platforms differ below that.
 fn steady(text: &str) -> String {

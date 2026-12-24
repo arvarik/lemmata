@@ -122,7 +122,13 @@ pub fn device() -> Result<Device> {
         DeviceChoice::Cpu => Device::Cpu,
         DeviceChoice::Metal => metal()?,
         DeviceChoice::Cuda => cuda_device()?,
-        DeviceChoice::Auto => metal().or_else(|_| cuda_device()).unwrap_or(Device::Cpu),
+        DeviceChoice::Auto => metal().or_else(|_| cuda_device()).unwrap_or_else(|e| {
+            // A CUDA build whose GPU does not open, for example because it is full.
+            if candle_core::utils::cuda_is_available() {
+                eprintln!("⚠️  lemmata runs on the CPU, which is much slower: {e:#}");
+            }
+            Device::Cpu
+        }),
     };
     Ok(DEVICE.get_or_init(|| device).clone())
 }

@@ -991,6 +991,15 @@ def golden_section_search(
     return 0.5 * (lo + hi)
 
 
+def calibrated_nll(samples: list[tuple[list[float], int]]) -> float:
+    """The NLL of the samples at the temperature that fits them best."""
+
+    def nll(temp: float) -> float:
+        return compute_bucket_metrics(samples, temp)[1]
+
+    return nll(golden_section_search(nll, MIN_TEMPERATURE, MAX_TEMPERATURE))
+
+
 def fit_temperature_buckets(
     bucket_samples: dict[str, list[tuple[list[float], int]]],
     checkpoint_repo: str,
@@ -3025,10 +3034,15 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
         examples: list[dict[str, Any]],
     ) -> tuple[dict[str, float], dict[str, list[tuple[list[float], int]]]]:
         """Validation metrics and calibration samples. `nll`, which early stopping reads, is the
-        unweighted training loss of the task."""
+        unweighted training loss of the task. New heads get too confident while they still learn, and
+        the calibration after training corrects that. So a direct classifier has the NLL at the best
+        temperature here, and its rank and span heads, which have no temperature, their loss."""
         model.eval()
         losses, scored = fit_memory(lambda: score_examples(examples))
         metrics, buckets = validation_metrics(scored, parts)
+        if paradigm == "direct_classifier":
+            nlls = {bucket: calibrated_nll(samples) for bucket, samples in buckets.items()}
+            losses = [nlls.get(ex.get("bucket"), loss) for loss, (_, ex) in zip(losses, scored)]
         return {"nll": round(sum(losses) / max(len(losses), 1), 6), **metrics}, buckets
 
     def length_grouped_batches(
@@ -3068,6 +3082,9 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
 
     eval_every = max(args.eval_steps or max(steps_per_epoch // 2, 1), 1)
     patience = max(args.patience, 1)
+    # New heads first learn how often each label occurs, and the val loss then stands still until the
+    # encoder follows. Early stopping must not end a run on that plateau.
+    count_bad_from = total_steps // 3 if paradigm == "direct_classifier" else 0
     # What a checkpoint must share with the run that resumes it. The bundle does not know this
     # script's flags. Gradient checkpointing only trades time for memory, so it may change.
     flags = {k: settings[k] for k in ("chunking", "class_weights", "focal_gamma", "distill")}
@@ -3308,7 +3325,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
                 progress.best_step = step
                 progress.bad_evals = 0
                 best_state_cpu = snapshot_trainable_cpu()
-            else:
+            elif step >= count_bad_from:
                 progress.bad_evals += 1
             emit(
                 "eval",
@@ -3994,10 +4011,16 @@ def self_test_resume() -> int:
         assert read_manifest(saved)["environment"]["wall_time_secs"] > 1000.0
         assert not (saved / "checkpoints" / "last").exists(), "a complete run keeps no checkpoint"
 
-        # A direct classifier's heads start random, so they are never the baseline to beat.
-        write_tiny_bundle(root / "direct_bundle", "direct_classifier")
-        assert train_tiny(base, root / "direct_bundle", root / "direct", *flags) == 0
-        assert read_manifest(root / "direct")["results"]["best_step"] > 0
+        # A direct classifier's heads start random, so they are never the baseline to beat. Bad evals
+        # end its run no sooner than after a third of the 24 steps, and `val_nll` leaves out the
+        # confidence that the calibration corrects.
+        write_tiny_bundle(root / "direct_bundle", "direct_classifier", epochs=12)
+        eager = ("--eval-steps", "1", "--patience", "1")
+        assert train_tiny(base, root / "direct_bundle", root / "direct", *eager) == 0
+        direct = outcome(root / "direct")
+        evals = [json.loads(r) for r in direct["history"]]
+        assert direct["results"]["best_step"] > 0 and evals[-1]["step"] == 24 // 3, direct
+        assert evals[-1]["val_nll"] < evals[-1]["val_true_nll"] / 2, evals
     print("Resume self-test OK: resumed runs equal the whole run, and other checkpoints are refused")
     return 0
 
