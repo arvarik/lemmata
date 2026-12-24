@@ -376,9 +376,15 @@ pub fn handle_models(args: ModelsArgs) -> Result<()> {
         ModelsCommand::Download(a) => download_models(&a, json),
         ModelsCommand::Import(a) => import_model(&a, json),
         ModelsCommand::Info(a) => model_info(&a, json),
-        ModelsCommand::Inspect(a) => inspect_model(&a.model, json),
+        ModelsCommand::Inspect(a) => inspect_model(named(&a.model, &a.checkpoint), json),
         ModelsCommand::Push(a) => push_model(&a, json),
     }
+}
+
+/// The model of a command that takes it as an argument or after `-c`.
+fn named<'a>(model: &'a Option<String>, checkpoint: &'a Option<String>) -> &'a str {
+    let model = model.as_ref().or(checkpoint.as_ref());
+    model.map_or("", |m| m.as_str())
 }
 
 /// The built-in checkpoints: what `-c` calls each one, its weights in bytes, and its license.
@@ -643,7 +649,7 @@ fn search_models(args: &ModelsSearchArgs, json: bool) -> Result<()> {
 }
 
 fn download_models(args: &ModelsDownloadArgs, json: bool) -> Result<()> {
-    let named = args.model.as_deref().unwrap_or_default();
+    let named = named(&args.model, &args.checkpoint);
     let models = match Checkpoint::from_str(named) {
         _ if args.all => BUILT_IN.map(|(name, ..)| name).to_vec(),
         Ok(Checkpoint::AutoRoute) => vec!["english", "multilingual"],
@@ -817,7 +823,7 @@ fn import_model(args: &ModelsImportArgs, json: bool) -> Result<()> {
 }
 
 fn model_info(args: &ModelsInfoArgs, json: bool) -> Result<()> {
-    let (repo, mut dir, _) = hub_model(&args.model)?;
+    let (repo, mut dir, _) = hub_model(named(&args.model, &args.checkpoint))?;
     if !args.subfolder.is_empty() {
         dir.push(&args.subfolder);
     }

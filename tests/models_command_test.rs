@@ -855,6 +855,7 @@ fn inspect_shows_what_a_model_is_and_which_commands_take_it() {
     };
 
     let model = user.json(&["inspect", "modernbert-nli"]);
+    assert_eq!(model, user.json(&["inspect", "-c", "modernbert-nli"]));
     assert_eq!(model["family"], "modernbert");
     assert_eq!(model["head"], "pairwise_nli_cross_encoder");
     assert_eq!(model["parameters"], 16);
@@ -933,7 +934,7 @@ fn list_shows_the_recommended_models_without_the_network() {
 fn info_says_whether_lemmata_runs_a_model_and_fetches_no_weights() {
     let hub = hub_of(nli());
     let user = User::new("info", &hub);
-    let info = user.json(&["info", "org/model"]);
+    let info = user.json(&["info", "-c", "org/model"]);
     assert_eq!(info["commit"], COMMIT);
     assert_eq!(info["license"], "mit");
     assert_eq!(info["runs_in_lemmata"], true);
@@ -1007,7 +1008,7 @@ fn download_plans_first_and_keeps_two_models_apart() {
     assert!(!home.exists());
     assert!(!hub.take().iter().any(|r| r.what.ends_with(WEIGHTS)));
 
-    let done = user.json(&["download", "hf:org/model"]);
+    let done = user.json(&["download", "-c", "hf:org/model"]);
     assert_eq!(done["models"][0]["revision"], COMMIT);
     assert_eq!(tree(&home)[WEIGHTS], nli()[WEIGHTS]);
     let text = user.models(&["download", "org/model"]).unwrap();

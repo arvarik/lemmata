@@ -58,11 +58,21 @@ pub struct ModelsSearchArgs {
 #[derive(Args, Debug)]
 pub struct ModelsDownloadArgs {
     /// Checkpoint name (such as `multilingual`) or `hf:<org>/<repo>`
-    #[arg(value_name = "MODEL", required_unless_present = "all")]
+    #[arg(value_name = "MODEL", required_unless_present_any = ["all", "checkpoint"])]
     pub model: Option<String>,
 
+    /// The same as MODEL
+    #[arg(
+        short,
+        long,
+        value_name = "MODEL",
+        conflicts_with = "model",
+        hide = true
+    )]
+    pub checkpoint: Option<String>,
+
     /// Download the 8 built-in checkpoints
-    #[arg(long, conflicts_with_all = ["model", "revision", "subfolder", "target_dir"])]
+    #[arg(long, conflicts_with_all = ["model", "checkpoint", "revision", "subfolder", "target_dir"])]
     pub all: bool,
 
     /// Branch, tag, or commit
@@ -110,8 +120,18 @@ pub struct ModelsImportArgs {
 #[derive(Args, Debug)]
 pub struct ModelsInfoArgs {
     /// Checkpoint name or `hf:<org>/<repo>`
-    #[arg(value_name = "MODEL")]
-    pub model: String,
+    #[arg(value_name = "MODEL", required_unless_present = "checkpoint")]
+    pub model: Option<String>,
+
+    /// The same as MODEL
+    #[arg(
+        short,
+        long,
+        value_name = "MODEL",
+        conflicts_with = "model",
+        hide = true
+    )]
+    pub checkpoint: Option<String>,
 
     /// Branch, tag, or commit
     #[arg(long, default_value = "main")]
@@ -125,8 +145,18 @@ pub struct ModelsInfoArgs {
 #[derive(Args, Debug)]
 pub struct ModelsInspectArgs {
     /// Checkpoint name, `hf:<org>/<repo>`, or the folder of a model or a fine-tune
-    #[arg(value_name = "MODEL")]
-    pub model: String,
+    #[arg(value_name = "MODEL", required_unless_present = "checkpoint")]
+    pub model: Option<String>,
+
+    /// The same as MODEL
+    #[arg(
+        short,
+        long,
+        value_name = "MODEL",
+        conflicts_with = "model",
+        hide = true
+    )]
+    pub checkpoint: Option<String>,
 }
 
 #[derive(Args, Debug)]
