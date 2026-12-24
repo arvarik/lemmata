@@ -157,7 +157,12 @@ fn steady(text: &str) -> String {
 }
 
 /// The old names, and the command that replaces each one.
-const RENAMED: [(&str, &str); 2] = [("test ", "eval"), ("report ", "eval")];
+const RENAMED: [(&str, &str); 4] = [
+    ("test ", "eval"),
+    ("report ", "eval"),
+    ("experiment ", "compare --paired"),
+    ("ab ", "compare --paired"),
+];
 
 /// The fixture is from the commit before v0.2 changed the first command. `LEMMATA_BLESS=1` records
 /// it again, for a later change that a script is meant to see.
@@ -195,6 +200,54 @@ fn a_command_of_0_1_6_prints_and_returns_the_same() {
     }
     assert_eq!(rest, "", "recorded, but not in the list");
     assert!(unnamed.is_empty(), "{}", unnamed.join("\n"));
+}
+
+/// `compare --paired` is `experiment`: the same flags give the same report and the same files.
+#[test]
+fn compare_paired_is_what_experiment_was() {
+    let dir = workspace("paired");
+    let flags = "-b english -k multilingual deberta-v3 --test-file rows.jsonl --cal-data train.jsonl \
+        -s q.json --calibration-mode both --bootstrap-samples 50 --permutations 50 --confidence 0.9 \
+        --alpha 0.1 --target-accuracy 0.8 --system2-cost 0.02 --seed 7 --slice-by script --warmup 0 \
+        -i 1 --min-eval-units 1 --allow-leakage --hypothesis-template {label}";
+    for (flags, file) in [
+        (
+            format!("{flags} --format json -o out.json"),
+            Some("out.json"),
+        ),
+        (
+            format!("{flags} --format md --output out.md"),
+            Some("out.md"),
+        ),
+        (format!("{flags} --json --multi-label"), None),
+        (
+            "--split-dir splits --candidate english --fail-on-regression".into(),
+            None,
+        ),
+        ("--file rows.jsonl".into(), None),
+    ] {
+        let result = |command: &str| {
+            let (code, stdout, _) = run(&dir, &format!("{command} {flags}"));
+            let file = file.map(|f| std::fs::read_to_string(dir.join(f)).unwrap());
+            (code, steady(&stdout), file.map(|text| steady(&text)))
+        };
+        assert_eq!(result("compare --paired"), result("experiment"), "{flags}");
+    }
+    // The arena's own flags stay, and the two kinds of flags do not mix.
+    let (code, arena, _) = run(&dir, "compare -c english -f rows.jsonl -s q.json --json");
+    assert!(code == 0 && arena.contains("reference_model"), "{arena}");
+    for mixed in [
+        "compare --paired -k multilingual -c english -f rows.jsonl",
+        "compare -k multilingual -f rows.jsonl",
+        "compare --alpha 0.1 -f rows.jsonl",
+    ] {
+        let (code, _, stderr) = run(&dir, mixed);
+        assert!(
+            code == 2 && stderr.contains("--paired"),
+            "{mixed}: {stderr}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// `eval` has the text and the gates of `test`, and the formats, the file, and the timed passes of

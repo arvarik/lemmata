@@ -225,12 +225,12 @@ pub enum Commands {
     )]
     Ood(OodArgs),
 
-    /// Head-to-head System 1 model arena comparing accuracy, agreement, Cohen's kappa, McNemar's chi2, and speedup
+    /// Compare models side by side, or with --paired test candidates against a base
     #[command(
-        visible_alias = "arena",
-        after_help = "Examples:\n  lemmata compare --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json\n  lemmata compare -c english,english+runs/ft_v1/artifacts --file splits/test.jsonl --schema schema/questions.json"
+        alias = "arena",
+        after_help = "Examples:\n  lemmata compare --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json\n  lemmata compare -c english,english+runs/ft_v1/artifacts --file splits/test.jsonl --schema schema/questions.json\n  lemmata compare --paired --base english --candidate runs/ft_v1/artifacts --split-dir splits --schema schema/questions.json\n  lemmata compare --paired --candidate runs/ft_v1/artifacts --file splits/test.jsonl --cal-file splits/cal.jsonl --schema schema/questions.json --format md"
     )]
-    Compare(CompareArgs),
+    Compare(CompareCommand),
 
     /// Canonicalize datasets, create leakage-safe splits, and run 5-stage preflight verification
     #[command(
@@ -252,11 +252,8 @@ pub enum Commands {
     )]
     Gpu(GpuArgs),
 
-    /// Paired base-vs-candidate statistical experimentation with McNemar mid-p, BCa bootstrap CIs, and zero-leakage guards
-    #[command(
-        visible_alias = "ab",
-        after_help = "Examples:\n  lemmata experiment --base english --candidate runs/ft_v1/artifacts --split-dir splits --schema schema/questions.json\n  lemmata experiment --candidate runs/ft_v1/artifacts --file splits/test.jsonl --cal-file splits/cal.jsonl --schema schema/questions.json --format md"
-    )]
+    /// The name of `compare --paired` in 0.1. v0.3 removes it
+    #[command(hide = true, alias = "ab")]
     Experiment(ExperimentArgs),
 
     /// Pick the unlabeled items System 1 is least sure of, and label them with a teacher LLM
@@ -491,6 +488,57 @@ pub struct ClassifyArgs {
     pub probe: Option<PathBuf>,
 }
 
+/// `lemmata compare` ranks several models, or with --paired tests candidates against one base.
+#[derive(Debug)]
+pub enum CompareCommand {
+    Arena(CompareArgs),
+    Paired(ExperimentArgs),
+}
+
+impl clap::FromArgMatches for CompareCommand {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        if matches.get_flag("paired") {
+            ExperimentArgs::from_arg_matches(matches).map(Self::Paired)
+        } else {
+            CompareArgs::from_arg_matches(matches).map(Self::Arena)
+        }
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
+}
+
+impl Args for CompareCommand {
+    /// The flags of both. Those that only `ExperimentArgs` has need --paired.
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        let paired = clap::Arg::new("paired")
+            .long("paired")
+            .action(clap::ArgAction::SetTrue)
+            .help("Test each --candidate against --base on the same items: accuracy change with its interval, McNemar test, calibration, latency, and a verdict");
+        let mut cmd = CompareArgs::augment_args(cmd).arg(paired);
+        let experiment = ExperimentArgs::augment_args(clap::Command::new("paired"));
+        for arg in experiment.get_arguments() {
+            if cmd.get_arguments().any(|a| a.get_id() == arg.get_id()) {
+                continue;
+            }
+            let needed = arg.is_required_set();
+            let arg = arg.clone().required(false).requires("paired");
+            let arg = arg.help_heading("With --paired");
+            cmd = cmd.arg(match needed {
+                true => arg.required_if_eq("paired", "true"),
+                false => arg,
+            });
+        }
+        cmd
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        Self::augment_args(cmd)
+    }
+}
+
 #[derive(Args, Debug)]
 pub struct CompareArgs {
     /// Comma-separated list of System 1 checkpoints to compare (default: all)
@@ -500,16 +548,17 @@ pub struct CompareArgs {
         short_alias = 'm',
         visible_alias = "models",
         visible_alias = "model",
-        default_value = "all"
+        default_value = "all",
+        conflicts_with = "paired"
     )]
     pub checkpoints: String,
 
     /// Directory to ingest data from (default: data)
-    #[arg(long, default_value = "data")]
+    #[arg(long, default_value = "data", conflicts_with = "paired")]
     pub data_dir: PathBuf,
 
     /// Specific file to evaluate
-    #[arg(short, long)]
+    #[arg(short, long, visible_aliases = ["test-data", "test-file"])]
     pub file: Option<PathBuf>,
 
     /// Path to questions schema JSON file
@@ -517,7 +566,7 @@ pub struct CompareArgs {
     pub schema: Option<PathBuf>,
 
     /// Number of top model disagreement examples to highlight
-    #[arg(long, default_value_t = 5)]
+    #[arg(long, default_value_t = 5, conflicts_with = "paired")]
     pub top_disagreements: usize,
 
     /// Disaggregate accuracy by diagnostic slice (auto, prefix, script, length, or `field:<name>`)
@@ -533,7 +582,7 @@ pub struct CompareArgs {
     #[arg(long, default_value = "auto")]
     pub chunk_strategy: String,
 
-    /// Output arena report as JSON
+    /// Print the report as JSON
     #[arg(long)]
     pub json: bool,
 }
@@ -2313,7 +2362,7 @@ pub struct FinetuneSyncArgs {
 }
 
 // ============================================================================
-// Paired Model Experimentation (`lemmata experiment` / `lemmata ab`)
+// Paired Model Experimentation (`lemmata compare --paired`)
 // ============================================================================
 
 #[derive(Args, Debug)]

@@ -6,7 +6,7 @@ use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches};
 use std::io::Write;
 
-use lemmata::cli::{Cli, Commands, CompletionsArgs};
+use lemmata::cli::{Cli, Commands, CompareCommand, CompletionsArgs};
 use lemmata::datasource::trajectory::unhashed_script;
 
 use commands::{
@@ -91,7 +91,8 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Download(args) => handle_download(args),
         Commands::Classify(args) => handle_classify(args),
-        Commands::Compare(args) => handle_compare(args),
+        Commands::Compare(CompareCommand::Arena(args)) => handle_compare(args),
+        Commands::Compare(CompareCommand::Paired(args)) => handle_experiment(args),
         Commands::Eval(args) => handle_eval(args, false),
         Commands::Test(args) => {
             commands::deprecated("test", "'lemmata eval'");
@@ -122,7 +123,10 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Dataset(args) => handle_dataset(args),
         Commands::Finetune(args) => handle_finetune(args, cli.max_len),
         Commands::Gpu(args) => handle_gpu(args),
-        Commands::Experiment(args) => handle_experiment(args),
+        Commands::Experiment(args) => {
+            commands::deprecated("experiment", "'lemmata compare --paired'");
+            handle_experiment(args)
+        }
         Commands::Teacher(args) => handle_teacher(args, cli.max_len),
         Commands::Climb(args) => handle_climb(args),
         Commands::Learn(args) => handle_learn(args),

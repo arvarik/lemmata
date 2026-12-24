@@ -626,12 +626,12 @@ lemmata finetune run --train runs/teacher/r1_train.jsonl --val splits/val.jsonl 
   --forbid-test splits/test.jsonl --schema schema/questions.json -c english --teacher-weight 0.7 --out runs/ft_r1
 ```
 
-### 23. Paired Base-vs-Candidate Experimentation (`lemmata experiment`)
+### 23. Paired Base-vs-Candidate Experimentation (`lemmata compare --paired`)
 Evaluates a base checkpoint head-to-head against one or more fine-tuned candidates on a locked `test` split, enforcing 5-layer provenance and `trained_inputs.sha256.bin` zero-leakage checks before scoring. When a disjoint `cal` split is provided (`--cal-file` or `--split-dir`), `experiment` compares both raw and fairly post-hoc-calibrated regimes (`PROMOTE`, `PROMOTE_WITH_CALIBRATION`, `INCONCLUSIVE`, `REGRESSED`) with Lancaster mid-p McNemar tests, Holm-Bonferroni per-question multiplicity adjustment, group-aware paired BCa bootstrap 95% CIs, Phipson-Smyth sign-flip permutation p-values, log-softmax NLL, top-label ECE & equal-mass ACE, Excess-AURC, conformal singleton rates, deferral coverage deltas, and ABBA interleaved latency timing:
 
 ```bash
 # Paired statistical evaluation (auto-resolves test.jsonl, cal.jsonl, and dataset_manifest.json from --split-dir)
-lemmata experiment \
+lemmata compare --paired \
   --base english \
   --candidate runs/ft_v1/artifacts \
   --split-dir splits \
@@ -662,7 +662,7 @@ lemmata classify --file runs.jsonl --schema schema/outcome.json --trajectory-for
 
 # Point the command at the script itself so its bytes are hashed
 lemmata finetune prepare --split-dir splits --schema schema/outcome.json --trajectory-format turns --preprocessor ./redact.py
-lemmata experiment --base english --candidate runs/ft_latest/artifacts --split-dir splits --schema schema/outcome.json \
+lemmata compare --paired --base english --candidate runs/ft_latest/artifacts --split-dir splits --schema schema/outcome.json \
   --trajectory-format turns --preprocessor ./redact.py
 ```
 

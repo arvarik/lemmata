@@ -1,5 +1,5 @@
 use clap::Parser;
-use lemmata::cli::{Cli, Commands};
+use lemmata::cli::{Cli, Commands, CompareCommand};
 use std::process::Command;
 
 mod common;
@@ -376,7 +376,7 @@ fn test_command_aliases_model_flags_and_positional_ergonomics() {
     ])
     .expect("`lemmata compare` with adapter flags must parse");
     match cli_cmp.command {
-        Commands::Compare(args) => {
+        Commands::Compare(CompareCommand::Arena(args)) => {
             assert_eq!(args.checkpoints, "english,deberta-v3");
             assert_eq!(args.chunk_strategy, "head-tail");
             assert_eq!(
