@@ -212,7 +212,8 @@ pub fn ensure_split_rewrite(split_dir: &Path) -> Result<()> {
     }
 }
 
-fn describe(record: Option<&PreprocessorRecord>) -> String {
+/// `record` as the flags that ask for it.
+pub(crate) fn describe(record: Option<&PreprocessorRecord>) -> String {
     let Some(r) = record else {
         return "neither --trajectory-format nor --preprocessor".to_string();
     };
