@@ -190,7 +190,7 @@ pub enum Commands {
 
     /// Decide which items to defer to a larger model or a person (a System 1 / System 2 cascade)
     #[command(
-        after_help = "Examples:\n  lemmata defer fit --val-data data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --target-accuracy 0.80 --export-policy policy.json\n  lemmata defer run --file data/customer_support.jsonl --schema schema/questions.json --policy policy.json"
+        after_help = "Examples:\n  lemmata defer fit -c typed-decisions --val-data data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --target-accuracy 0.30 --export-policy policy.json\n  lemmata defer run -c typed-decisions --file data/customer_support.jsonl --schema schema/questions.json --policy policy.json"
     )]
     Defer(DeferArgs),
 
@@ -209,7 +209,7 @@ pub enum Commands {
     /// Automatically tune and calibrate temperature parameters per question bucket
     #[command(
         visible_alias = "tune",
-        after_help = "Examples:\n  lemmata calibrate -c deberta-v3 --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --persist-to-model"
+        after_help = "Examples:\n  lemmata calibrate -c deberta-v3 --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --min-bucket-samples 20 --persist-to-model"
     )]
     Calibrate(CalibrateArgs),
 

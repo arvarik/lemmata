@@ -36,7 +36,7 @@ lemmata runs every checkpoint's real weights natively with [candle](https://gith
 | `--backend` (or `LEMMATA_BACKEND`) | Behavior |
 |---|---|
 | `auto` | Each checkpoint runs natively when lemmata supports it and its weights are installed. Every other checkpoint uses the mock, with one warning on stderr per checkpoint |
-| `native` (default) | Native inference only. Fails for a checkpoint without weights or native support, and names the `lemmata download` command to run |
+| `native` (default) | Native inference only. Fails for a checkpoint without weights or native support, and names the command that downloads it |
 | `mock` | Keyword-rule simulator for tests and demos. It runs no model |
 
 Every mock result has a `mock:` model id, so simulated decisions cannot pass for model output.
@@ -48,7 +48,7 @@ Every mock result has a `mock:` model id, so simulated decisions cannot pass for
 | `metal` | The Metal GPU. Fails when none is present |
 | `cuda` | An NVIDIA GPU (`LEMMATA_CUDA_ORDINAL` picks one, default 0). Fails without the CUDA 12 build or a GPU |
 
-`lemmata info` prints the device in use. On a GPU, batch commands classify items in order, because calls from many threads only queue on one GPU. On the CPU they run in parallel. `--gpu-batch N` (or `LEMMATA_GPU_BATCH`) scores N items in one batched forward call on a GPU instead; each item's `latency_ms` is then its share of its batch. Batched scores match single-item scores (the largest probability difference on 96 items was 1e-4 on Metal), but on Apple Metal batches of 16 ran 18–22% slower than single items, so the default is 1. Measure before raising it. Latency for one item with 3 questions, and the peak memory of the process (`lemmata --device cpu bench -m <ckpt> --iterations 5 --warmup 2`, and the same with `--device metal`, on `data/customer_support.jsonl`, Apple M5 Pro, peak memory from `/usr/bin/time -l`):
+`lemmata bench` prints the device in use. On a GPU, batch commands classify items in order, because calls from many threads only queue on one GPU. On the CPU they run in parallel. `--gpu-batch N` (or `LEMMATA_GPU_BATCH`) scores N items in one batched forward call on a GPU instead; each item's `latency_ms` is then its share of its batch. Batched scores match single-item scores (the largest probability difference on 96 items was 1e-4 on Metal), but on Apple Metal batches of 16 ran 18–22% slower than single items, so the default is 1. Measure before raising it. Latency for one item with 3 questions, and the peak memory of the process (`lemmata --device cpu bench -m <ckpt> --iterations 5 --warmup 2`, and the same with `--device metal`, on `data/customer_support.jsonl`, Apple M5 Pro, peak memory from `/usr/bin/time -l`):
 
 | Checkpoint | CPU p50 / p95 | CPU peak memory | Metal p50 / p95 | Metal peak memory |
 |---|---|---|---|---|
@@ -191,21 +191,37 @@ lemmata completions powershell | Out-String | Invoke-Expression
 
 ## 🛠️ CLI Commands & Usage
 
-### 1. Download Model Weights (`lemmata download`)
-Downloads over HTTPS with a built-in client, so it needs no Python and no `hf` CLI. It continues an interrupted download, checks the SHA-256 of the weights, and records the commit in `lemmata_source.json`. For gated models it reads your token from `HF_TOKEN` or from the file that `hf auth login` writes:
+| To | Use |
+|---|---|
+| Find, download, and publish models | `lemmata models` |
+| Classify text, and see why | `lemmata classify`, `lemmata taxonomy`, `lemmata explain` |
+| Measure a model on labelled data | `lemmata eval`, `lemmata compare`, `lemmata bench` |
+| Fit a model to your data | `lemmata calibrate`, `lemmata probe`, `lemmata ensemble`, `lemmata finetune`, `lemmata climb` |
+| Decide which answers to trust | `lemmata conformal`, `lemmata defer`, `lemmata ood` |
+| Prepare data, labels, and schemas | `lemmata dataset`, `lemmata teacher`, `lemmata schema` |
+
+`lemmata guide` prints step-by-step recipes, and `lemmata guide --samples .` writes the sample files that they read. `--help` after a command lists its flags. The commands of 0.1 with a new name (`download`, `info`, `inspect`, `test`, `report`, `experiment`, and `teacher refresh`) work until v0.3, and each one names its replacement on stderr.
+
+### Models (`lemmata models`)
+`lemmata models` lists the recommended models, and which ones are installed. `download` uses a built-in client, so it needs no Python and no `hf` CLI. It continues an interrupted download, checks the SHA-256 of the weights, and records the commit in `lemmata_source.json`. For gated models it reads your token from `HF_TOKEN` or from the file that `hf auth login` writes:
 
 ```bash
-# List the files and their sizes, and download nothing
-lemmata download --checkpoint english --dry-run
+lemmata models
+lemmata models search toxicity
+# What the Hub says about a model, and whether lemmata runs it
+lemmata models info hf:answerdotai/ModernBERT-base
 
-# Download the multilingual checkpoint to local directory
-lemmata download --checkpoint multilingual --target-dir models/laya-multilingual
-
-# Verify integrity of downloaded checkpoint files
-lemmata download --verify-only --target-dir models/laya
-
+# A built-in checkpoint. --dry-run lists the files and their sizes, and downloads nothing
+lemmata models download english --dry-run
+lemmata models download multilingual
 # Any ModernBERT, DeBERTa-v2/v3, EuroBERT, NeoBERT, or Laya-compatible encoder on the Hub
-lemmata download -c hf:answerdotai/ModernBERT-base
+lemmata models download hf:answerdotai/ModernBERT-base
+
+# The family, head, size, and length limit of a local model, and the commands it works with
+lemmata models inspect multilingual
+
+# Publish a fine-tuned model. Without --yes, this only shows what it would send
+lemmata models push runs/ft_v1/artifacts --repo my-org/my-model
 ```
 
 lemmata looks for a checkpoint in these places and uses the first one that has it:
@@ -216,51 +232,36 @@ lemmata looks for a checkpoint in these places and uses the first one that has i
 
 `-c <path>` uses the model in that directory. lemmata never writes into `~/.cache/huggingface/hub`.
 
-### 2. Ingest & Classify Data (`lemmata classify`)
-Classify inputs from the gitignored `data/` folder, a specific file, standard input stream, or inline text:
+### Classify (`lemmata classify`)
+Reads a file, a folder (`data/` without `--file`), standard input, or one text. A schema holds the questions, and `--labels` asks one choice question without a schema:
 
 ```bash
-# Ingest entire data/ folder (JSON, JSONL, CSV) with schema
-lemmata classify --data-dir data --schema schema/questions.json
-
-# Stream inputs from standard input (pipes & UNIX philosophy)
-echo '{"text": "Production database crashed with OOM"}' | \
-  lemmata classify --stdin --labels "billing,technical,sales,other"
-
-# Classify inline text with table output
-lemmata classify \
-  --text "Hi, we were billed twice for invoice #4411. Please refund immediately." \
-  --labels "billing,technical,sales,other" \
-  --format table
-
-# Classify and export to CSV or JSONL
+lemmata classify "Hi, we were billed twice for invoice #4411" --labels "billing,technical,sales,other"
 lemmata classify --file data/customer_support.jsonl --schema schema/questions.json --format csv --output results.csv
-lemmata classify --file data/customer_support.jsonl --schema schema/questions.json --format jsonl
+lemmata classify --data-dir data --extensions jsonl,csv --schema schema/questions.json
 
-# Filter for human supervisor review only (escalation signal from normalized entropy, not Laya's act head)
-lemmata classify --data-dir data --schema schema/questions.json --escalate-only --escalate-threshold 0.60
+# Standard input has one item per line: a JSON record, or plain text
+echo '{"text": "Production database crashed with OOM"}' | \
+  lemmata classify --stdin --labels "billing,technical,sales,other" --format jsonl
 
-# Reuse decisions for repeated inputs within one run (exact-match cache)
-lemmata classify --file data/customer_support.jsonl --schema schema/questions.json --cache --cache-stats
+# Only the items to send to a person (the signal is the normalized entropy, not Laya's act head)
+lemmata classify --file data/customer_support.jsonl --schema schema/questions.json --escalate-only --escalate-threshold 0.60
 
-# Specify custom temperature calibration buckets and file extensions
-lemmata classify --data-dir data --schema schema/questions.json --config models/laya/rl_agent_config.json --extensions jsonl,csv
+# Every label whose own probability is high enough, instead of the best one
+lemmata classify --text "Server crash, and please refund the invoice" --schema schema/questions.json \
+  --multi-label --multi-label-threshold 0.40
 ```
 
-### 3. Conformal Prediction Sets (`lemmata conformal`)
-Compute prediction sets with mathematically guaranteed $(1 - \alpha)$ coverage (e.g. 95% coverage) for risk-controlled automation:
+`--cache` on `classify` or `taxonomy run` saves each decision on disk (`~/.cache/lemmata`, or `$LEMMATA_CACHE_DIR`), and later runs reuse it. A decision is reused only for the exact same input text, the same questions, and the same model fingerprint. The fingerprint covers the lemmata version, the backend and device, the model settings (saved calibration included), the probe, the weights file, and any `--trajectory-format` or `--preprocessor`, so a change to any of them starts a fresh cache. Text is not normalized, because the models are case-sensitive.
 
 ```bash
-# Evaluate conformal sets with 90% or 95% coverage guarantee
-lemmata conformal --file data/customer_support.jsonl --schema schema/questions.json --alpha 0.05
+lemmata classify --file data/customer_support.jsonl --schema schema/questions.json --cache --cache-stats
+lemmata cache stats
+lemmata cache clear
 ```
-Automatically triages into:
-* **`AUTO-EXECUTE`**: Singleton sets ($|\mathcal{C}(X)| = 1$) safe to execute autonomously.
-* **`ESCALATE TO REVIEW`**: Ambiguous candidate sets ($|\mathcal{C}(X)| > 1$) requiring supervisor intervention.
-* **`REJECT / OOD`**: Empty sets ($|\mathcal{C}(X)| = 0$) signaling out-of-distribution input.
 
-### 4. Contrastive Saliency Attribution (`lemmata explain`)
-Identify exactly which words or tokens drove the model toward the chosen option instead of a competing option via leave-one-out margin ablation:
+### Explain an Answer (`lemmata explain`)
+Removes each word in turn, and shows which ones moved the model toward the chosen option and away from another one:
 
 ```bash
 lemmata explain \
@@ -270,185 +271,80 @@ lemmata explain \
   --contrast technical
 ```
 
-### 5. Inspect Safetensors Weights & Integrity (`lemmata inspect`)
-Zero-copy inspection of local Safetensors archives (<1 ms). Displays parameter counts, tensor dimensions, precision formats, and verifies the Laya decision head:
+### Evaluate a Model (`lemmata eval`)
+Measures a model on labelled data: accuracy, macro-F1, NLL, calibration (ECE and Brier score), the risk-coverage curve, and the numbers of each label. It prints a table, or with `--format` Markdown, CSV, JSON, or one line for a log:
 
 ```bash
-lemmata inspect -c english
+lemmata eval --file data/customer_support.jsonl --schema schema/questions.json
+# A web page with charts. --output also writes .md, .csv, and .json
+lemmata eval --file data/customer_support.jsonl --schema schema/questions.json --output report.html
+# Per slice of the data, and with the latency of 3 timed passes
+lemmata eval --file data/customer_support.jsonl --schema schema/questions.json --slice-by length --iterations 3
 ```
 
-### 6. Schema Token Budget Linter (`lemmata schema validate`)
-Verify question definitions and ensure candidate options fit within ModernBERT (192) or mmBERT (256) head token budgets:
+A gate makes the command fail in CI: `--min-accuracy`, `--min-macro-f1`, `--max-nll`, `--max-ece`, or a saved baseline. `--predictions-out` writes every answer with its label and probabilities:
 
 ```bash
-lemmata schema validate schema/questions.json --checkpoint english
+lemmata eval --file data/customer_support.jsonl --schema schema/questions.json --min-accuracy 0.60 --save-baseline runs/baseline.json
+lemmata eval --file data/customer_support.jsonl --schema schema/questions.json --baseline runs/baseline.json --max-regression 0.02
 ```
 
-### 7. Evaluate a Model (`lemmata eval`)
-Measure a model on labelled data: accuracy, macro-F1, NLL, calibration (ECE), and the risk-coverage curve. For a CI gate, use `--min-accuracy`, `--min-macro-f1`, `--max-nll`, `--max-ece`, or a saved `--baseline`. `--predictions-out` writes every answer, and `--html-out` a web page with charts:
+### Compare Models (`lemmata compare`)
+Ranks several models on the same items. A model is a checkpoint, `hf:<org>/<repo>`, a folder, or `base+adapter`:
 
 ```bash
-lemmata eval --file data/customer_support.jsonl --schema schema/questions.json --min-accuracy 0.60
+lemmata compare -c english,english+runs/ft_v1/artifacts --file splits/test.jsonl --schema schema/questions.json
 ```
 
-### 8. Benchmark Performance (`lemmata bench`)
-Measure real-world throughput and latency percentiles (with `--json` output for CI benchmarking):
+`--paired` decides whether a candidate should replace the base. It scores both on the same locked `test` split, after it checks that no model was trained on a test row. The verdict is `PROMOTE`, `PROMOTE_WITH_CALIBRATION`, `INCONCLUSIVE`, or `REGRESSED`:
 
 ```bash
-lemmata bench --data-dir data --schema schema/questions.json --iterations 50 --warmup 5
-```
-
-### 9. Inspect Model Family Specs (`lemmata info`)
-```bash
-lemmata info --checkpoint english
-```
-
-### 10. Ensembles (`lemmata ensemble`)
-Runs several models on the same inputs and averages their probabilities with weights (a linear pool). A member is anything `-c` takes: a checkpoint, `hf:<org>/<repo>`, a local directory, or `base+adapter`. Each model's saved calibration applies first, and lemmata warns about a member without one. The disagreement score is the mutual information between the members (in nats), so a high score flags an item where the models disagree. Without `--checkpoints`, the ensemble uses the installed ones of `english`, `deberta-v3`, and `modernbert-zeroshot`: one per model family, because similar members disagree less.
-
-```bash
-# Pool the default members and flag the items where they disagree
-lemmata ensemble --file data/customer_support.jsonl --schema schema/questions.json
-
-# Fit the member weights on labelled data (lowest log loss of the true label), then use them
-lemmata ensemble \
-  --file data/customer_support.jsonl \
+# --split-dir gives the test and cal files, and the manifest for the leakage check
+lemmata compare --paired \
+  --base english \
+  --candidate runs/ft_v1/artifacts \
+  --split-dir splits \
   --schema schema/questions.json \
-  --checkpoints english,deberta-v3,modernbert-zeroshot \
-  --fit-weights data/system1_golden_benchmark.jsonl
+  --fail-on-regression \
+  --output runs/ft_v1/compare.md
 ```
 
-`--export-ensemble FILE` saves the members, their weights, and the fit to a file, and `--ensemble FILE` then scores with the pooled ensemble wherever one model scores: `classify`, `test`, `report`, `defer fit`, and `defer run`. `experiment --candidate FILE` compares it against a base, checking each member for training on a test row. Scoring an ensemble on the file its weights were fit on is refused like scoring a model on its training rows (`--allow-leakage` to override). Each member's id includes a fingerprint of its weights and adapter, so lemmata refuses a file whose member has changed since it was written.
+The report has the accuracy change with a paired bootstrap interval, a McNemar test, and the changes in macro-F1, NLL, calibration, conformal sets, deferral, and latency. With a `cal` split, it compares the models as they are, and after each one is calibrated.
+
+The verdict is `PROMOTE` only when the answers get significantly better: accuracy, macro-F1, multi-label F1, or score error, tested over whole items (or leakage groups, when the split has them), with a Holm correction over these metrics and NLL. It needs at least 20 labelled units (`--min-eval-units`). When only NLL improves, the verdict is `INCONCLUSIVE`, unless you pass `--allow-calibration-only-promote`.
+
+### Measure Speed (`lemmata bench`)
+Times one item at a time for the latency of a request, or with `--mode batched` all items for the throughput. It also shows the peak memory:
 
 ```bash
-# Fit and save the weights; then score with --ensemble runs/ens.json
-lemmata ensemble -c english,deberta-v3 -s schema/questions.json \
-  --fit-weights data/system1_golden_benchmark.jsonl --export-ensemble runs/ens.json
+lemmata bench --file data/customer_support.jsonl --schema schema/questions.json --iterations 50 --warmup 5
+lemmata --gpu-batch 16 bench --mode batched --file data/customer_support.jsonl --schema schema/questions.json --json
 ```
 
-### 11. Automated Schema Induction & Criteria Synthesis (`lemmata schema infer`)
-Automatically derives typed Laya question schemas (`choice`, `score`, `noul`) and synthesizes discriminative criteria from raw CSV or JSON files, using knapsack optimization to guarantee candidate descriptions strictly respect ModernBERT (192) or mmBERT (256) head token budgets:
+### Calibrate (`lemmata calibrate`)
+Fits one temperature per question type and option count (`choice:2`, `choice:3-5`, `choice:6-10`, `choice:11+`, `score:3-5`, `noul:2`) on labelled data that you will not test on. `--loss` picks NLL, ECE, or the Brier score. Fitted temperatures stay in [0.5, 5.0]. A bucket with fewer than 30 labelled answers (`--min-bucket-samples`) keeps its temperature:
 
 ```bash
-# Synthesize valid questions and token-budgeted criteria directly from raw dataset
-lemmata schema infer \
-  --data data/feedback_dataset.csv \
-  --text-col text \
-  --output schema/inferred_schema.json
-```
-
-### 12. Multi-Label Tag Classification (`lemmata classify --multi-label`)
-Bypasses mutual-exclusion softmax for independent sigmoid scoring per option marker, returning all matching categories exceeding a calibrated threshold:
-
-```bash
-# Classify multiple non-exclusive tags simultaneously
-lemmata classify \
-  --text "Urgent server crash and invoice billing payment refund inquiry" \
-  --schema schema/questions.json \
-  --multi-label \
-  --multi-label-threshold 0.40
-```
-
-### 13. Decision Cache (`lemmata cache`)
-`--cache` on `classify` or `taxonomy run` saves each decision on disk (`~/.cache/lemmata`, or `$LEMMATA_CACHE_DIR`) and reuses it in later runs. A decision is reused only for the exact same input text, the same questions, and the same model fingerprint. The fingerprint covers the lemmata version, the backend and device, the model settings (saved calibration included), the probe, the weights file, and any `--trajectory-format` or `--preprocessor` (section 24), so a change to any of them starts a fresh cache. Text is not normalized, because the models are case-sensitive.
-
-```bash
-# Second and later runs reuse the saved decisions
-lemmata classify --file data/customer_support.jsonl --schema schema/questions.json --cache --cache-stats
-
-# Show the cache files, or delete them
-lemmata cache stats
-lemmata cache clear
-```
-
-### 14. Deferral to System 2 (`lemmata defer`)
-Decides which items System 1 keeps and which it defers to System 2 (a larger model or a person). lemmata does not call System 2 itself: `defer run` marks each item as kept or deferred, and your pipeline sends the deferred items on. An item's risk is 1 minus its least certain top probability.
-
-`defer fit` tests 20 fixed risk thresholds on labelled data. For each one, it computes a one-sided Clopper-Pearson lower bound on the accuracy of the kept items, with a Bonferroni correction across the thresholds. It chooses the loosest threshold whose bound reaches the target. With the default 95% confidence, the kept items reach the target accuracy on new data from the same source with at least that probability ([Learn then Test](https://arxiv.org/abs/2110.01052)). Small files cannot show a high target: 95% accuracy needs at least 117 kept items, all correct, and `fit` says so.
-
-```bash
-# 1. Fit the threshold on labelled data that you will not test on
-lemmata defer fit \
-  --val-data data/system1_golden_benchmark.jsonl \
-  --schema schema/system1_benchmark_questions.json \
-  --target-accuracy 0.80 \
-  --export-policy policy.json
-
-# 2. Mark each item as kept or deferred
-lemmata defer run --file data/customer_support.jsonl --schema schema/questions.json --policy policy.json
-```
-
-### 15. Signed Decision Receipts & Hash Chain (`lemmata attest`)
-Each receipt holds a SHA-256 digest of its payload and an HMAC-SHA256 signature of that digest. Each receipt also stores the digest of the previous one ($H_i = \text{SHA256}(\text{Payload}_i)$, with $H_{i-1}$ inside the payload), so a changed, removed, or reordered receipt breaks the chain. HMAC is a shared-key scheme: anyone who can verify can also sign.
-
-Read the key from the `LEMMATA_ATTEST_KEY` environment variable. A key typed on the command line stays in your shell history:
-
-```bash
-export LEMMATA_ATTEST_KEY="$(openssl rand -hex 32)"
-
-# Append one signed receipt per decision (a later run continues the same chain)
-lemmata classify \
-  --file data/customer_support.jsonl \
-  --schema schema/questions.json \
-  --receipts logs/receipts.jsonl
-
-# Verify digests, signatures, and chain links across the receipt log
-lemmata attest verify --receipt-log logs/receipts.jsonl
-```
-
-### 16. Dynamic Schema Criteria Knapsack Optimizer (`lemmata schema optimize`)
-Uses 0/1 dynamic programming knapsack optimization over criteria clauses to compact verbose option descriptions into ModernBERT (192) or mmBERT (256) head token limits:
-
-```bash
-lemmata schema optimize \
-  --schema schema/questions.json \
-  --budget 192 \
-  --output schema/questions_optimized.json \
-  --diff
-```
-
-### 17. Label Taxonomies (`lemmata taxonomy`)
-Classifies against a label taxonomy: a coarse question first, then a finer question inside the chosen branch, down to 10 levels. At each level the router follows the top `--beam` options (default 2) and scores each path as the product of its probabilities, so a near miss at the coarse level can still reach the right leaf. The best path wins, and the item escalates when that path's probability is below `--path-threshold` (default 0.5).
-
-```bash
-# 1. Print the taxonomy as a tree with its token budgets
-lemmata taxonomy show --schema schema/banking_hierarchy.json
-
-# 2. Validate token budgets across all coarse and fine nodes
-lemmata taxonomy validate --schema schema/banking_hierarchy.json
-
-# 3. Classify inputs through the taxonomy
-lemmata taxonomy run \
-  --file data/banking_tickets.jsonl \
-  --schema schema/banking_hierarchy.json \
-  --beam 2 \
-  --path-threshold 0.50 \
-  --format table
-
-# 4. Benchmark latency, escalation rate, and throughput
-lemmata taxonomy bench --schema schema/banking_hierarchy.json --file data/banking_tickets.jsonl
-```
-
-### 18. Automated Temperature Calibration & ECE Tuner (`lemmata calibrate`)
-Tunes per-bucket temperature parameters (`choice:2`, `choice:3-5`, `choice:6-10`, `choice:11+`, `score:3-5`, `noul:2`) from labeled validation sets using Golden-Section optimization to minimize ECE, NLL, or Brier score. Fitted temperatures stay in [0.5, 5.0]. A bucket with fewer than 30 labeled samples (`--min-bucket-samples`) keeps its prior temperature:
-
-```bash
-# 1. Calibrate temperatures using Negative Log-Likelihood loss and export to config
+# The sample has 24 answers per question type
 lemmata calibrate \
-  --val-data data/customer_support.jsonl \
-  --schema schema/questions.json \
-  --loss nll \
+  --file data/system1_golden_benchmark.jsonl \
+  --schema schema/system1_benchmark_questions.json \
+  --min-bucket-samples 20 \
   --export-config config/laya_calibrated.json
+lemmata classify --file data/customer_support.jsonl --schema schema/questions.json --config config/laya_calibrated.json
 
-# 2. Also correct the model's preference for some labels (needs labelled data you will not test on)
+# Also correct the model's preference for some labels
 lemmata calibrate \
   -c eurobert \
-  --val-data data/train_sample.jsonl \
+  --file data/train_sample.jsonl \
   --schema schema/questions.json \
   --fit-label-bias \
   --export-config config/eurobert_bias.json
-lemmata eval -c eurobert --file data/test.jsonl --schema schema/questions.json --config config/eurobert_bias.json
 ```
+
+`--persist-to-model` saves the calibration for the model, and every later command then uses it without `--config`.
+
+`--fit-label-bias` fits one bias per choice label that maximizes the likelihood of the labelled answers (vector scaling with a bias term, Guo et al. 2017), and exports it as `cost_weights`. Zero-shot models favor some label words regardless of the text, and the bias removes that prior. Temperatures do not change which option wins, but the bias does.
 
 Zero-shot accuracy, then accuracy with `--fit-label-bias` fitted on 500 separate training items (600 for multilingual sentiment) and tested on the same sets as the accuracy table above:
 
@@ -465,10 +361,8 @@ Zero-shot accuracy, then accuracy with `--fit-label-bias` fitted on 500 separate
 
 The bias helps most where a model prefers some label words (NeoBERT on AG News: +14 points) and with many labels (Banking77: +1 to +6). It hurt EuroBERT on multilingual sentiment (-4.5). It is refused for `route`, which picks a different model per input. On multilingual sentiment a single bias lowered route from 57.8% to 54.0%.
 
-`--fit-label-bias` fits one bias per choice label that maximizes the likelihood of the labelled answers (vector scaling with a bias term, Guo et al. 2017), and exports it as `cost_weights`. Zero-shot models favor some label words regardless of the text, and the bias removes that prior. Temperatures do not change which option wins, but the bias does.
-
-### 19. Supervised Linear Probes (`lemmata probe fit`)
-With labelled data, a probe learns one choice question directly. It fits a softmax regression on the checkpoint's mean-pooled final hidden states (standardized per dimension), and picks the L2 strength on a held-out fifth of the training data. `--probe` then replaces zero-shot scoring for that question in `classify` and `test`. Probes need real weights. They lift the base encoders the most (NeoBERT on Banking77: 42.8% zero-shot, 71.8% with a probe fitted on 500 items):
+### Probes (`lemmata probe`)
+With labelled data, a probe learns a question directly, on the frozen encoder. It fits a softmax regression on the checkpoint's mean-pooled final hidden states (standardized per dimension), and picks the L2 strength on a held-out fifth of the training data. `--probe` then replaces zero-shot scoring for that question. Probes need real weights. They lift the base encoders the most (NeoBERT on Banking77: 42.8% zero-shot, 71.8% with a probe fitted on 500 items):
 
 Accuracy (%) as zero-shot / `--fit-label-bias` / probe, each fitted on the same 500 training items (600 for multilingual sentiment) and tested on the sets of the accuracy table above. Bold marks the best of the three:
 
@@ -494,34 +388,104 @@ lemmata eval -c eurobert --file data/test.jsonl --schema schema/topics.json --pr
 lemmata classify -c eurobert --text "Stocks fell after the earnings report" --schema schema/topics.json --probe probes/eurobert-topics.json
 ```
 
-#### Every question type, teacher rows, refresh, and OOD (`lemmata probe refresh`, `lemmata ood`)
-`probe fit` fits a probe for every question a probe can learn and saves them as one bundle; `--question` (repeatable) picks some. A noul question gets a binary logistic probe, chosen by held-out log-loss (the Brier score is reported too). A score question gets an ordinal softmax probe trained with the loss of the fine-tuning script (a Gaussian soft target, KL plus ranked probability score), chosen by held-out accuracy, then loss. Multi-label choice questions cannot be probed. `--probe` in `classify`, `test`, `report`, and `defer fit`/`defer run` takes a bundle or an older single-probe file, and applies each probe, with its own temperature, to its question.
+`probe fit` fits a probe for every question a probe can learn and saves them as one bundle; `--question` (repeatable) picks some. A noul question gets a binary logistic probe, chosen by held-out log-loss (the Brier score is reported too). A score question gets an ordinal softmax probe trained with the loss of the fine-tuning script (a Gaussian soft target, KL plus ranked probability score), chosen by held-out accuracy, then loss. Multi-label choice questions cannot be probed. `--probe` in `classify`, `eval`, `bench`, `defer fit`, and `defer run` takes a bundle or an older single-probe file, and applies each probe, with its own temperature, to its question.
 
 Teacher-labelled rows (`metadata.label_source` starting with `teacher:`) weigh `--teacher-weight` (default 0.7) times their `metadata.teacher_confidence` for the question, and gold rows weigh 1. The weights enter the loss and the held-out choice of L2. `--embedding-cache FILE` keeps the embeddings between fits, keyed by the model's weight fingerprint, the chunk strategy, the maximum length, and each item's text, so a refit embeds only new items. Another model's cache is ignored with a warning.
 
 `probe refresh` refits the bundle on `train.jsonl` plus the `--teacher-data` rows, fits each probe's temperature on `cal.jsonl` when it holds 30 or more labels for the question (and, with `--target-accuracy`, a deferral policy as `defer fit` does), and compares it on `val.jsonl` with the bundle already in `--out`, or with the model alone. It promotes the candidate (`probe_bundle.json`, and `defer_policy.json`) only if val accuracy drops by at most `--max-val-acc-drop` and val NLL rises by at most `--max-val-nll-rise` (both 0 by default). Otherwise the promoted files stay as they were. `refresh_report.json` records the comparison either way. Cal and val must hold human labels only, and a teacher row in either is refused.
 
-`ood fit` fits an out-of-distribution profile on in-distribution items, from two signals: the free energy of one question's logits, and the Mahalanobis distance between the item's embedding from the frozen encoder and the nearest class centroid (the labels of that question name the classes, and an unlabelled item joins the class that the model picks). An item's score is the larger of the two z-scores. One threshold comes from 20 cross-fitting folds, so that new in-distribution items are flagged at the rate `--fpr` (default 0.05). That is an average: one profile from 100 items can flag 2% to 9%. It needs at least 19 items for 0.05, and 99 for 0.01. A low rate of false alarms does not mean that all foreign text is found: text on a near topic can pass, so score some of your own foreign examples before you rely on it. The profile records the model, and `ood score` refuses another model's profile, because both signals depend on the model.
-
 ```bash
 lemmata probe fit -c english --data data/train.jsonl --schema schema/questions.json --embedding-cache runs/embeddings.safetensors --output runs/probes.json
 lemmata classify -c english --probe runs/probes.json --file data/customer_support.jsonl --schema schema/questions.json
 lemmata probe refresh --split-dir splits/ --schema schema/questions.json --teacher-data teacher/round1.jsonl --embedding-cache runs/embeddings.safetensors --target-accuracy 0.9 --out runs/tier1
+```
+
+### Ensembles (`lemmata ensemble`)
+Runs several models on the same inputs and averages their probabilities with weights (a linear pool). A member is anything `-c` takes: a checkpoint, `hf:<org>/<repo>`, a local directory, or `base+adapter`. Each model's saved calibration applies first, and lemmata warns about a member without one. The disagreement score is the mutual information between the members (in nats), so a high score flags an item where the models disagree. Without `--checkpoints`, the ensemble uses the installed ones of `english`, `deberta-v3`, and `modernbert-zeroshot`: one per model family, because similar members disagree less.
+
+```bash
+# Pool the default members and flag the items where they disagree
+lemmata ensemble --file data/customer_support.jsonl --schema schema/questions.json
+
+# Fit the member weights on labelled data (lowest log loss of the true label), and save the ensemble
+lemmata ensemble -c english,deberta-v3 -s schema/questions.json \
+  --fit-weights data/system1_golden_benchmark.jsonl --export-ensemble runs/ens.json
+lemmata classify --ensemble runs/ens.json --file data/customer_support.jsonl --schema schema/questions.json
+```
+
+`--ensemble FILE` scores with a saved ensemble wherever one model scores: `classify`, `eval`, `bench`, `defer fit`, and `defer run`. `compare --paired --candidate FILE` compares it against a base, checking each member for training on a test row. Scoring an ensemble on the file its weights were fit on is refused like scoring a model on its training rows (`--allow-leakage` to override). Each member's id includes a fingerprint of its weights and adapter, so lemmata refuses a file whose member has changed since it was written.
+
+### Prediction Sets (`lemmata conformal`)
+Gives each item the set of labels that holds the right one with probability $1 - \alpha$ on new data from the same source. A set with one label can run without review (`AUTO-EXECUTE`). A set with several needs a person (`ESCALATE TO REVIEW`), and an empty one fits no label (`REJECT / OOD`):
+
+```bash
+lemmata conformal --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --alpha 0.05
+```
+
+### Deferral to System 2 (`lemmata defer`)
+Decides which items System 1 keeps and which it defers to System 2 (a larger model or a person). lemmata does not call System 2 itself: `defer run` marks each item as kept or deferred, and your pipeline sends the deferred items on. An item's risk is 1 minus its least certain top probability.
+
+`defer fit` tests 20 fixed risk thresholds on labelled data. For each one, it computes a one-sided Clopper-Pearson lower bound on the accuracy of the kept items, with a Bonferroni correction across the thresholds. It chooses the loosest threshold whose bound reaches the target. With the default 95% confidence, the kept items reach the target accuracy on new data from the same source with at least that probability ([Learn then Test](https://arxiv.org/abs/2110.01052)). Small files cannot show a high target: 95% accuracy needs at least 117 kept items, all correct, and `fit` says so.
+
+```bash
+# 1. Fit the threshold on labelled data that you will not test on. The 24 sample items can only show a low target
+lemmata defer fit \
+  -c typed-decisions \
+  --val-data data/system1_golden_benchmark.jsonl \
+  --schema schema/system1_benchmark_questions.json \
+  --target-accuracy 0.30 \
+  --export-policy runs/policy.json
+
+# 2. Mark each item as kept or deferred
+lemmata defer run -c typed-decisions --file data/customer_support.jsonl --schema schema/questions.json --policy runs/policy.json
+```
+
+### Items that Do Not Belong (`lemmata ood`)
+`ood fit` fits an out-of-distribution profile on in-distribution items, from two signals: the free energy of one question's logits, and the Mahalanobis distance between the item's embedding from the frozen encoder and the nearest class centroid (the labels of that question name the classes, and an unlabelled item joins the class that the model picks). An item's score is the larger of the two z-scores. One threshold comes from 20 cross-fitting folds, so that new in-distribution items are flagged at the rate `--fpr` (default 0.05). That is an average: one profile from 100 items can flag 2% to 9%. It needs at least 19 items for 0.05, and 99 for 0.01. A low rate of false alarms does not mean that all foreign text is found: text on a near topic can pass, so score some of your own foreign examples before you rely on it. The profile records the model, and `ood score` refuses another model's profile, because both signals depend on the model.
+
+```bash
 lemmata ood fit -f data/system1_golden_benchmark.jsonl -s schema/system1_benchmark_questions.json --question department -o runs/ood.json
 lemmata ood score --profile runs/ood.json -f data/customer_support.jsonl
 ```
 
-### 20. Evaluation Report (`lemmata eval --output`)
-`lemmata eval` prints a table, or with `--format` Markdown, CSV, JSON, or one line for a log. `--output` also writes the evaluation to a file: `.md`, `.csv`, `.json`, or `.html` for a web page with charts. `--iterations` times that many passes, and adds latency percentiles and throughput. `lemmata bench` measures only the speed.
+### Label Taxonomies (`lemmata taxonomy`)
+Classifies against a label taxonomy: a coarse question first, then a finer question inside the chosen branch, down to 10 levels. At each level the router follows the top `--beam` options (default 2) and scores each path as the product of its probabilities, so a near miss at the coarse level can still reach the right leaf. The best path wins, and the item escalates when that path's probability is below `--path-threshold` (default 0.5).
 
 ```bash
-# A table, one line for a log, or a web page with charts
-lemmata eval --file data/customer_support.jsonl --schema schema/questions.json
-lemmata eval --file data/customer_support.jsonl --schema schema/questions.json --format compact
-lemmata eval --file data/customer_support.jsonl --schema schema/questions.json --output report.html
+# Print the taxonomy as a tree with its token budgets, and check them
+lemmata taxonomy show --schema schema/banking_hierarchy.json
+lemmata taxonomy validate --schema schema/banking_hierarchy.json
+
+# Classify, and measure the latency
+lemmata taxonomy run --schema schema/banking_hierarchy.json --file data/banking_tickets.jsonl --beam 2 --path-threshold 0.50
+lemmata taxonomy bench --schema schema/banking_hierarchy.json --file data/banking_tickets.jsonl
 ```
 
-### 21. Dataset Lifecycle & Leakage-Safe Splitting (`lemmata dataset`)
+### Schemas (`lemmata schema`)
+`infer` writes a schema from a CSV or JSONL file: the questions, and a description of each option. `validate` checks that the options fit the head token budget of a checkpoint (192 tokens for `english`, 256 for `multilingual`). `optimize` drops the least useful clauses of long descriptions until they fit a budget:
+
+```bash
+lemmata schema infer --data data/feedback_dataset.csv --text-col text --output schema/inferred_schema.json
+lemmata schema validate schema/questions.json --checkpoint english
+lemmata schema optimize --schema schema/questions.json --budget 192 --output schema/questions_optimized.json --diff
+```
+
+### Signed Decision Receipts (`lemmata attest`)
+Each receipt holds a SHA-256 digest of its payload and an HMAC-SHA256 signature of that digest. Each receipt also stores the digest of the previous one ($H_i = \text{SHA256}(\text{Payload}_i)$, with $H_{i-1}$ inside the payload), so a changed, removed, or reordered receipt breaks the chain. HMAC is a shared-key scheme: anyone who can verify can also sign.
+
+Read the key from the `LEMMATA_ATTEST_KEY` environment variable. A key typed on the command line stays in your shell history:
+
+```bash
+export LEMMATA_ATTEST_KEY="$(openssl rand -hex 32)"
+
+# Append one signed receipt per decision (a later run continues the same chain)
+lemmata classify --file data/customer_support.jsonl --schema schema/questions.json --receipts logs/receipts.jsonl
+
+# Verify digests, signatures, and chain links across the receipt log
+lemmata attest verify --receipt-log logs/receipts.jsonl
+```
+
+### Dataset Lifecycle & Leakage-Safe Splitting (`lemmata dataset`)
 Canonicalizes raw tabular or Hugging Face datasets into `DataItem` JSONL (`import`), partitions them into deterministic `train` / `val` / `cal` / `test` splits with template-masked and 128-permutation MinHash LSH near-duplicate clustering (`split`), and runs a 5-stage preflight check covering label bijection, empirical Bayes noise ceilings, calibration/conformal sample floors, and tokenizer truncation collisions (`verify`):
 
 ```bash
@@ -547,10 +511,10 @@ lemmata dataset verify --split-dir splits --schema schema/questions.json -c engl
 
 Every command reads these columns as labels, and never shows them to the model: `ground_truth`, `target`, `label`, and `gt_<question>`, `label_<question>`, or `target_<question>` for a question in the schema. Any other column is input, such as `target_audience` when no question is called `audience`. A column with the bare name of a question is a label for `dataset import` and `dataset split`, and input for every other command. A warning names such columns when they stay in the input.
 
-### 22. External-GPU Fine-Tuning & Native PEFT Adapters (`lemmata finetune`)
+### External-GPU Fine-Tuning & Native PEFT Adapters (`lemmata finetune`)
 Generates a self-bootstrapping PEP 723 `uv run` bundle (`train.py` + `bundle_manifest.json` + `train`/`val`/`cal` splits, strictly excluding `test.jsonl`) for external CUDA GPUs (`L4`, `A10G`, `L40S`, `A100`, `H100`), supporting all three native architectures (Laya joint decision head, ModernBERT/DeBERTa-v3 NLI cross-encoders, and EuroBERT/NeoBERT MLM verbalizers) with **rsLoRA**, **DoRA**, or full fine-tuning, NEFTune, AWS Spot `SIGTERM`/IMDSv2 checkpoint resume, and post-training temperature calibration.
 
-Pulled PEFT adapters (`adapter_config.json` + `adapter_model.safetensors`, typically 5–20 MB) fold directly into `candle` weights in `F32` at load time via `--adapter <DIR>` across `classify`, `test`, `report`, `calibrate`, `conformal`, `defer`, `explain`, and `bench` with zero runtime latency overhead, or merge permanently via `lemmata finetune merge`:
+Pulled PEFT adapters (`adapter_config.json` + `adapter_model.safetensors`, typically 5–20 MB) fold directly into `candle` weights in `F32` at load time via `--adapter <DIR>` across `classify`, `eval`, `calibrate`, `conformal`, `defer`, `explain`, and `bench` with zero runtime latency overhead, or merge permanently via `lemmata finetune merge`:
 
 ```bash
 # 1. Prepare a lightweight GPU bundle locally (test.jsonl is never copied into bundle/)
@@ -592,7 +556,7 @@ lemmata finetune run --split-dir splits --schema schema/questions.json -c englis
 
 #### Any encoder, and long inputs
 
-`-c hf:<org>/<repo>` works wherever `-c` does once `lemmata download -c hf:<org>/<repo>` has fetched it. A base encoder without a task head (such as `answerdotai/ModernBERT-base`) gets one linear head per question on its pooled output (`--direct-head` asks for that on any non-Laya model). lemmata refuses to classify with a bare base encoder and prints the command that fine-tunes it. `train.py` never runs Python code from an `hf:` repository, and trains on the commit `lemmata download` fetched. It also keeps transformers from fetching precompiled kernels from the Hub (`USE_HUB_KERNELS=YES` allows them), and refuses an `hf:` base whose `config.json` asks for one, for `flash_attention_*`, or for a quantization method.
+`-c hf:<org>/<repo>` works wherever `-c` does once `lemmata models download hf:<org>/<repo>` has fetched it. A base encoder without a task head (such as `answerdotai/ModernBERT-base`) gets one linear head per question on its pooled output (`--direct-head` asks for that on any non-Laya model). lemmata refuses to classify with a bare base encoder and prints the command that fine-tunes it. `train.py` never runs Python code from an `hf:` repository, and trains on the commit that `lemmata models download` fetched. It also keeps transformers from fetching precompiled kernels from the Hub (`USE_HUB_KERNELS=YES` allows them), and refuses an `hf:` base whose `config.json` asks for one, for `flash_attention_*`, or for a quantization method.
 
 `--max-len` (up to 8192 and the model's own limit) sets the tokens per window. For a longer text, `--chunk-strategy` picks what the model reads:
 - `truncate-prefix` reads the start.
@@ -604,7 +568,7 @@ lemmata finetune run --split-dir splits --schema schema/questions.json -c englis
 With more than one window, each JSON answer carries `evidence`: per window, its pooling weight, how far it pushes toward the answer, the trajectory turns it covers, and a short excerpt.
 
 ```bash
-lemmata download -c hf:answerdotai/ModernBERT-base
+lemmata models download hf:answerdotai/ModernBERT-base
 lemmata finetune run -c hf:answerdotai/ModernBERT-base --split-dir splits --schema schema/outcome.json \
   --trajectory-format turns --max-len 4096 --chunk-strategy head-tail --class-weights auto --out runs/long
 lemmata classify -c runs/long/artifacts --trajectory-format turns --file runs.jsonl --schema schema/outcome.json --format json
@@ -626,26 +590,7 @@ lemmata finetune run --train runs/teacher/r1_train.jsonl --val splits/val.jsonl 
   --forbid-test splits/test.jsonl --schema schema/questions.json -c english --teacher-weight 0.7 --out runs/ft_r1
 ```
 
-### 23. Paired Base-vs-Candidate Experimentation (`lemmata compare --paired`)
-Evaluates a base checkpoint head-to-head against one or more fine-tuned candidates on a locked `test` split, enforcing 5-layer provenance and `trained_inputs.sha256.bin` zero-leakage checks before scoring. When a disjoint `cal` split is provided (`--cal-file` or `--split-dir`), `experiment` compares both raw and fairly post-hoc-calibrated regimes (`PROMOTE`, `PROMOTE_WITH_CALIBRATION`, `INCONCLUSIVE`, `REGRESSED`) with Lancaster mid-p McNemar tests, Holm-Bonferroni per-question multiplicity adjustment, group-aware paired BCa bootstrap 95% CIs, Phipson-Smyth sign-flip permutation p-values, log-softmax NLL, top-label ECE & equal-mass ACE, Excess-AURC, conformal singleton rates, deferral coverage deltas, and ABBA interleaved latency timing:
-
-```bash
-# Paired statistical evaluation (auto-resolves test.jsonl, cal.jsonl, and dataset_manifest.json from --split-dir)
-lemmata compare --paired \
-  --base english \
-  --candidate runs/ft_v1/artifacts \
-  --split-dir splits \
-  --schema schema/questions.json \
-  --fail-on-regression \
-  --output runs/ft_v1/experiment_report.md
-
-# Multi-checkpoint arena also accepts inline `base+adapter` and custom local checkpoint directories
-lemmata compare -c english,english+runs/ft_v1/artifacts --file splits/test.jsonl --schema schema/questions.json
-```
-
-The verdict is `PROMOTE` only when the answers get significantly better: accuracy, macro-F1, multi-label F1, or score error, tested over whole items (or leakage groups, when the split has them), with a Holm correction over these metrics and NLL. It needs at least 20 labelled units (`--min-eval-units`). When only NLL improves, the verdict is `INCONCLUSIVE`, unless you pass `--allow-calibration-only-promote`.
-
-### 24. Agent Trajectories & Preprocessors (`--trajectory-format`, `--preprocessor`)
+### Agent Trajectories & Preprocessors (`--trajectory-format`, `--preprocessor`)
 `--trajectory-format turns|compact|errors-focused` renders agent-trace states as numbered turns such as `[T03 TOOL:bash ERR] ...`. An agent-trace state holds a `messages`, `turns`, `steps`, or `trajectory` array: OpenAI `tool_calls` and `role: "tool"` messages, Anthropic `tool_use` / `tool_result` blocks, or plain `{role, content, error}` steps.
 - `turns` keeps the text as it is.
 - `compact` collapses whitespace and writes tool calls as `name(args)`.
@@ -655,7 +600,7 @@ The verdict is `PROMOTE` only when the answers get significantly better: accurac
 
 `--preprocessor "<cmd>"` runs after the serializer: `sh -c <cmd>` gets the items as DataItem JSONL on stdin and writes them back to stdout. It must keep the same ids in the same order and may change only `state` and `evidence_units`. Its SHA-256 covers the command, plus the script's bytes when the first word is a file, so write `./redact.py` and not `python3 redact.py`. That hash and the format are recorded in `dataset_manifest.json`, `bundle_manifest.json`, and the decision-cache fingerprint.
 
-Both are global flags (`LEMMATA_TRAJECTORY_FORMAT`, `LEMMATA_MAX_TOOL_CHARS`, `LEMMATA_PREPROCESSOR`) and apply wherever lemmata loads items. Pass the same ones to `finetune prepare` and to every later command that reads raw items: the bundle holds the transformed text, and the leakage checks compare it with the test split's transformed text. A split written with `--preprocessor` already holds its output: pass the same flags as for the split, and its rows are read as they are. Other flags are refused. The teacher commands are the exception (`teacher select`, `label`, `refresh`, `round`, and `probe refresh`): they need the flags their split was written with, and a `--preprocessor` needs a split written with it. They read the split files, and the files they write themselves, as written, and rewrite only the raw pool, so a pool row and its copy in a split read the same. A preprocessor must be deterministic for that comparison to hold.
+Both are global flags (`LEMMATA_TRAJECTORY_FORMAT`, `LEMMATA_MAX_TOOL_CHARS`, `LEMMATA_PREPROCESSOR`) and apply wherever lemmata loads items. Pass the same ones to `finetune prepare` and to every later command that reads raw items: the bundle holds the transformed text, and the leakage checks compare it with the test split's transformed text. A split written with `--preprocessor` already holds its output: pass the same flags as for the split, and its rows are read as they are. Other flags are refused. The teacher commands are the exception (`teacher select`, `label`, `round`, and `probe refresh`): they need the flags their split was written with, and a `--preprocessor` needs a split written with it. They read the split files, and the files they write themselves, as written, and rewrite only the raw pool, so a pool row and its copy in a split read the same. A preprocessor must be deterministic for that comparison to hold.
 
 ```bash
 lemmata classify --file runs.jsonl --schema schema/outcome.json --trajectory-format errors-focused --max-tool-chars 1000
@@ -666,8 +611,8 @@ lemmata compare --paired --base english --candidate runs/ft_latest/artifacts --s
   --trajectory-format turns --preprocessor ./redact.py
 ```
 
-### 25. Hill-Climbing and the Run Ledger (`lemmata climb`)
-Each successful `finetune run`, `probe fit`, `probe refresh` (or `teacher refresh`), `ensemble --fit-weights`, `defer fit`, `teacher label`, each round of `teacher round`, and `climb` candidate appends one JSON line to `runs/ledger.jsonl` (`--ledger <path>` for another file, `--no-ledger` for none). A record holds the run id, kind, model spec, settings, the split it was scored on and that file's SHA-256, val metrics (accuracy, macro-F1, NLL, ECE, AURC, p50/p95 latency), the cascade cost, and for a fine-tune the GPU, wall time, and training cost. Appends take a file lock, so parallel runs never interleave lines.
+### Hill-Climbing and the Run Ledger (`lemmata climb`)
+Each successful `finetune run`, `probe fit`, `probe refresh`, `ensemble --fit-weights`, `defer fit`, `teacher label`, each round of `teacher round`, and `climb` candidate appends one JSON line to `runs/ledger.jsonl` (`--ledger <path>` for another file, `--no-ledger` for none). A record holds the run id, kind, model spec, settings, the split it was scored on and that file's SHA-256, val metrics (accuracy, macro-F1, NLL, ECE, AURC, p50/p95 latency), the cascade cost, and for a fine-tune the GPU, wall time, and training cost. Appends take a file lock, so parallel runs never interleave lines.
 
 Costs use `--gpu-hourly-usd` (env `LEMMATA_GPU_HOURLY_USD`, default $0.805, an AWS g6.xlarge on demand):
 - System 1 per 1k items: `avg_latency_secs * gpu_hourly / 3600 * 1000` (20 ms an item on the L4: $0.0045).
@@ -696,7 +641,7 @@ lemmata climb diff <run_a> <run_b>                # paired flips, McNemar, and b
 lemmata climb finalize --test splits/test.jsonl   # the champion on test, once, recorded as climb_final
 ```
 
-### 26. Teacher LLM Labelling (`lemmata teacher`)
+### Teacher LLM Labelling (`lemmata teacher`)
 `teacher select` queues the unlabeled items System 1 is least sure of. An item is flagged when its deferral risk `1 − min_q max_c p_c` passes the `--policy` threshold (0.45 without one), its `--conformal` prediction set holds more than one label or none, the `--ensemble` models disagree (mutual information above 0.15 nats), or the `--ood` profile calls it out of distribution (a profile fitted with another model than `-c` is refused, as in `ood score`). Items with more flags come first, then higher risk, then pool order. A near-duplicate (MinHash Jaccard at or above `--near-dup-threshold`, 0.85) of a higher-ranked item is dropped, and `--max-queries` caps the queue. Each queue line carries `system1_priors` and `escalation_reasons`.
 
 `teacher label` speaks one JSONL protocol: queue lines `{"id", "state", "schema", "system1_priors", "escalation_reasons"}` go to the teacher's stdin, and answer lines `{"id", "ground_truth": {question: option}, "teacher_probs"?: {question: {option: p}}, "teacher_confidence"?: {question: c}, "rationale"?, "cost_usd", "input_tokens"?, "output_tokens"?, "latency_ms"?}` come back on its stdout. An answer line can also be `{"id", "error"}` (no valid answer this time) or `{"id", "terminal_error"}` (no try can answer the item), each with its cost. A line with a null id only reports a cost.
@@ -728,9 +673,7 @@ lemmata teacher label --queue runs/teacher/r1_queue.jsonl --schema schema/questi
 
 `--ensemble` also takes an ensemble file from `ensemble --export-ensemble`, with its own members, weights, and disagreement threshold. `teacher label` records a `teacher_label` run in the ledger (items sent, accepted, rejected, cost, tokens, audit accuracy).
 
-#### The flywheel (`lemmata teacher round`, `lemmata teacher refresh`)
-`teacher refresh` is `probe refresh` (Tier 1): the same arguments and files, and a `teacher_refresh` ledger record with the candidate's and the current bundle's val metrics and whether it was promoted.
-
+#### The flywheel (`lemmata teacher round`)
 `teacher round` runs whole rounds. Round k writes `<--out>/round_k/`:
 1. `queue.jsonl`: `teacher select` with the current system, its probes, and its deferral policy, over the pool minus the rows queued in earlier rounds (`--max-queries-per-round`).
 2. `labeled.jsonl`: `teacher label`. `--audit-val-sample N` audits the teacher on N gold val rows before round 1 labels anything (`--min-teacher-val-acc`); later rounds read the cached audit. `--max-teacher-usd` caps the teacher's cost over all rounds.
@@ -740,7 +683,7 @@ lemmata teacher label --queue runs/teacher/r1_queue.jsonl --schema schema/questi
 6. A candidate replaces the current system only if val accuracy does not drop and val NLL does not rise (the `probe refresh` gate with its defaults). With `--target-accuracy`, the deferral policy is refit on cal for the system the round ends with (`defer_policy.json`).
 7. A `teacher_round` ledger record, after the round's `teacher_label` and `teacher_refresh` records: rows, val accuracy, certified System 1 coverage, deferral rate, teacher and training cost, and $/1k correct.
 
-The rounds stop early when the budget is spent or no pool row is left. A round that fails while labelling (a teacher error, Ctrl-C) keeps its queue and the answers that arrived, so its rerun asks only for the rest, within what is left of `--max-teacher-usd`. `round.json` is written after each step, so a rerun skips the complete rounds and picks a round up after its last finished step: an interrupted Tier 2 fine-tune exits 75, and the same command resumes it from its checkpoint without paying the teacher again. A complete round that never ran a tier that `--tier` now asks for runs it on the rows it has, also without the teacher. A different pool, split, schema, or starting model needs another `--out`. `test.jsonl` only keeps its rows out of the queue: no round trains or scores on it, and Tier 2 hands it to `finetune` only as the overlap guard. For a split written with `--trajectory-format` or `--preprocessor`, pass the same flags (§24). A teacher row that repeats a val, cal, or test item, after a re-split for example, is dropped by `refresh` and refused by `finetune prepare`.
+The rounds stop early when the budget is spent or no pool row is left. A round that fails while labelling (a teacher error, Ctrl-C) keeps its queue and the answers that arrived, so its rerun asks only for the rest, within what is left of `--max-teacher-usd`. `round.json` is written after each step, so a rerun skips the complete rounds and picks a round up after its last finished step: an interrupted Tier 2 fine-tune exits 75, and the same command resumes it from its checkpoint without paying the teacher again. A complete round that never ran a tier that `--tier` now asks for runs it on the rows it has, also without the teacher. A different pool, split, schema, or starting model needs another `--out`. `test.jsonl` only keeps its rows out of the queue: no round trains or scores on it, and Tier 2 hands it to `finetune` only as the overlap guard. For a split written with `--trajectory-format` or `--preprocessor`, pass the same flags. A teacher row that repeats a val, cal, or test item, after a re-split for example, is dropped by `probe refresh` and refused by `finetune prepare`.
 
 ```bash
 lemmata teacher round --unlabeled pool.jsonl --split-dir splits --schema schema/questions.json -c english \

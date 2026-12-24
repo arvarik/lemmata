@@ -45,7 +45,7 @@ pub fn build_workflow_recipes() -> Vec<WorkflowRecipe> {
             steps: vec![
                 (
                     "Check local checkpoint inventory and head paradigms",
-                    "lemmata info --inventory",
+                    "lemmata models list",
                 ),
                 (
                     "Run the full System 1 Arena with disaggregated slice matrix",
@@ -154,7 +154,7 @@ pub fn print_workflow_guide(topic: Option<&str>) {
         "The recipes read sample files from data/ and schema/. Run `lemmata guide --samples .` to write them here."
     );
     println!(
-        "They need model weights, such as `lemmata download --checkpoint english`. Without weights, add `--backend mock` for simulated answers."
+        "They need model weights, such as `lemmata models download english`. Without weights, add `--backend mock` for simulated answers."
     );
     if matched.is_empty() {
         let slugs: Vec<_> = recipes.iter().map(|r| r.slug).collect();
