@@ -74,13 +74,18 @@ jobs:
           target/debug/lemmata --version
           target/debug/lemmata completions bash > /dev/null
 
+      # In this job and not in one of its own: a macOS runner can take 15 minutes to get.
+      - name: Install uv
+        if: runner.os == 'macOS'
+        uses: astral-sh/setup-uv@v10.4.2
+
+      - name: Run every self-test of train.py and teacher.py
+        if: runner.os == 'macOS'
+        run: sh .github/python-self-tests.sh
+
   python:
-    name: Python self-tests (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    name: Python self-tests (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -89,22 +94,7 @@ jobs:
         uses: astral-sh/setup-uv@v10.4.2
 
       - name: Run every self-test of train.py and teacher.py
-        run: |
-          set -eu
-          train=src/finetune/templates/train.py
-          # The CPU build of torch: the runner has no GPU, and the CUDA wheels are gigabytes.
-          python3 - "$train" <<'PY'
-          import pathlib, sys
-          p = pathlib.Path(sys.argv[1])
-          p.write_text(p.read_text().replace('{ index = "pytorch-cuda", marker', '{ index = "pytorch-cpu", marker'))
-          PY
-          flags=$(grep -oE -- '--self-test-[a-z-]+' "$train" | sort -u)
-          test -n "$flags"
-          for flag in $flags; do
-            echo "== train.py $flag"
-            uv run "$train" "$flag"
-          done
-          uv run src/teacher/templates/teacher.py --self-test
+        run: sh .github/python-self-tests.sh
 
   # Builds and packages the static musl binary exactly as release.yml does, then installs it through
   # install.sh from a local mirror, so a broken installer or a dynamic binary fails before a tag.
