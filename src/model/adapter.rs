@@ -1044,8 +1044,7 @@ pub fn detect_checkpoint_family(dir: &Path) -> Result<Checkpoint> {
         return Ok(c);
     }
     let mt = spec.model_type.to_lowercase();
-    if mt == "laya" || spec.detected_paradigm == super::head_dispatch::HeadParadigm::JointSinglePass
-    {
+    if mt == "laya" {
         if spec.vocab_size >= 200_000 {
             Ok(Checkpoint::Multilingual)
         } else {
@@ -1774,7 +1773,6 @@ pub fn merge_adapter_to_dir(
     // Copy config & tokenizer metadata from base_dir (covering both HF flat and Laya nested layouts).
     for filename in [
         "config.json",
-        "gliclass_config.json",
         "tokenizer.json",
         "tokenizer_config.json",
         "special_tokens_map.json",

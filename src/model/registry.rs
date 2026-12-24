@@ -70,8 +70,8 @@ fn canonical_model_id(dir: &Path) -> Option<&'static str> {
 }
 
 /// Inspect a local checkpoint directory (`config.json`, `encoder/config.json`,
-/// `rl_agent_config.json`, `gliclass_config.json`, and `model.safetensors`) and auto-detect
-/// its classification head paradigm and architecture hyperparameters.
+/// `rl_agent_config.json`, and `model.safetensors`) and auto-detect its classification head
+/// paradigm and architecture hyperparameters.
 pub fn inspect_model_directory(dir: &Path) -> Result<DynamicModelSpec> {
     if !dir.exists() {
         bail!("Model directory does not exist: {}", dir.display());
@@ -80,7 +80,6 @@ pub fn inspect_model_directory(dir: &Path) -> Result<DynamicModelSpec> {
     let root_cfg_path = dir.join("config.json");
     let enc_cfg_path = dir.join("encoder/config.json");
     let rl_cfg_path = dir.join("rl_agent_config.json");
-    let gliclass_cfg_path = dir.join("gliclass_config.json");
     // A direct classifier's artifacts: its encoder's type and width are in the head config.
     let head_cfg = read_json_opt(&dir.join(super::direct::HEAD_CONFIG)).unwrap_or(Value::Null);
 
@@ -88,16 +87,10 @@ pub fn inspect_model_directory(dir: &Path) -> Result<DynamicModelSpec> {
     // Laya's root config.json is a stub; its encoder's fields live in encoder/config.json.
     let enc_cfg = read_json_opt(&enc_cfg_path).unwrap_or(Value::Null);
     let rl_cfg = read_json_opt(&rl_cfg_path).unwrap_or(Value::Null);
-    let gliclass_cfg = read_json_opt(&gliclass_cfg_path).unwrap_or(Value::Null);
 
-    if cfg.is_null()
-        && enc_cfg.is_null()
-        && rl_cfg.is_null()
-        && gliclass_cfg.is_null()
-        && head_cfg.is_null()
-    {
+    if cfg.is_null() && enc_cfg.is_null() && rl_cfg.is_null() && head_cfg.is_null() {
         bail!(
-            "No valid config.json, encoder/config.json, rl_agent_config.json, gliclass_config.json, or lemmata_head_config.json in {}",
+            "No valid config.json, encoder/config.json, rl_agent_config.json, or lemmata_head_config.json in {}",
             dir.display()
         );
     }
@@ -106,8 +99,6 @@ pub fn inspect_model_directory(dir: &Path) -> Result<DynamicModelSpec> {
         cfg.get(key)
             .or_else(|| enc_cfg.get(key))
             .or_else(|| cfg.get("encoder_config").and_then(|v| v.get(key)))
-            .or_else(|| gliclass_cfg.get(key))
-            .or_else(|| gliclass_cfg.get("encoder_config").and_then(|v| v.get(key)))
             .or_else(|| rl_cfg.get(key))
             .or_else(|| head_cfg.get(key))
     };
@@ -120,9 +111,7 @@ pub fn inspect_model_directory(dir: &Path) -> Result<DynamicModelSpec> {
     };
 
     let model_type = get_str("model_type").unwrap_or_else(|| {
-        if !gliclass_cfg.is_null() {
-            "gliclass".to_string()
-        } else if !rl_cfg.is_null() {
+        if !rl_cfg.is_null() {
             "laya".to_string()
         } else {
             "unknown".to_string()
@@ -138,12 +127,8 @@ pub fn inspect_model_directory(dir: &Path) -> Result<DynamicModelSpec> {
         })
         .unwrap_or_default();
 
-    if architectures.is_empty() {
-        if !gliclass_cfg.is_null() {
-            architectures.push("GLiClassModel".to_string());
-        } else if !rl_cfg.is_null() {
-            architectures.push("LayaDecisionModel".to_string());
-        }
+    if architectures.is_empty() && !rl_cfg.is_null() {
+        architectures.push("LayaDecisionModel".to_string());
     }
 
     let hidden_size = get_usize("hidden_size").unwrap_or(768);
@@ -168,27 +153,12 @@ pub fn inspect_model_directory(dir: &Path) -> Result<DynamicModelSpec> {
             None
         };
 
-    let has_mask_scorer = st_report.as_ref().is_some_and(|s| {
-        s.has_decision_scorer
-            || s.has_act_head
-            || s.is_laya_compatible
-            || s.tensor_shapes.keys().any(|k| {
-                k.contains("mask_scorer") || k.contains("gliclass") || k.contains("class_head")
-            })
-    });
-
-    let mt_lower = model_type.to_lowercase();
-    let arch_has_joint = architectures.iter().any(|a| {
-        let al = a.to_lowercase();
-        al.contains("gliclass") || al.contains("laya")
-    });
-
-    let is_joint_single_pass = has_mask_scorer
+    let is_joint_single_pass = st_report.as_ref().is_some_and(|s| s.is_laya_compatible)
         || rl_cfg_path.exists()
-        || gliclass_cfg_path.exists()
-        || mt_lower.contains("gliclass")
-        || mt_lower.contains("laya")
-        || arch_has_joint;
+        || model_type.to_lowercase().contains("laya")
+        || architectures
+            .iter()
+            .any(|a| a.to_lowercase().contains("laya"));
 
     let is_raw_mlm_only = !architectures.is_empty()
         && architectures
