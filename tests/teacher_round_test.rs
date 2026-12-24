@@ -42,10 +42,19 @@ fn ready() -> bool {
 }
 
 fn lemmata(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_lemmata"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lemmata"));
+    // On the CPU, unless LEMMATA_TEST_DEVICE names another device.
+    match std::env::var("LEMMATA_TEST_DEVICE") {
+        Ok(device) => command.env("LEMMATA_DEVICE", device),
+        Err(_) => command
+            .env("LEMMATA_DEVICE", "cpu")
+            .env("CUDA_VISIBLE_DEVICES", ""),
+    };
+    // Programs in `<dir>/bin` win, as a stub `uv` does.
+    let path = std::env::var("PATH").unwrap();
+    command
         .current_dir(dir)
-        .env("LEMMATA_DEVICE", "cpu")
-        .env("CUDA_VISIBLE_DEVICES", "")
+        .env("PATH", format!("{}:{path}", dir.join("bin").display()))
         .env("LEMMATA_CACHE_DIR", dir.join("cache"))
         .env("UV_OFFLINE", "1")
         .env_remove("LEMMATA_BACKEND")
@@ -547,6 +556,38 @@ fn a_mock_teacher_flywheel_promotes_resumes_and_rejects_a_poisoned_round() {
             .collect()
     };
     assert_eq!(table(&again), table(&out));
+
+    // Neither round ran Tier 2, so --tier 2 goes on with round 1's rows: it trains (this `uv` is a
+    // training that fails), and asks the teacher nothing.
+    let uv = dir.join("bin/uv");
+    std::fs::create_dir_all(uv.parent().unwrap()).unwrap();
+    let log = dir.join("uv_calls.txt");
+    std::fs::write(
+        &uv,
+        format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", log.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&uv, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let tier2 = round(&dir, "2", &["--tier", "2", "--smoke-test", "--cpu"]);
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&tier2.stdout),
+        String::from_utf8_lossy(&tier2.stderr),
+    );
+    assert!(!tier2.status.success(), "{stdout}");
+    let trained = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        trained.contains("train.py"),
+        "{trained}\n{stdout}\n{stderr}"
+    );
+    assert!(fly.join("round_1/tier2").exists() && !fly.join("round_2/tier2").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("teacher_calls.txt")).unwrap(),
+        calls
+    );
+    // The failure leaves both rounds as they were: --tier 1 still skips them.
+    ok(&round(&dir, "2", &[]));
+    assert_eq!(kinds(&dir).len(), 6);
 }
 
 #[test]
@@ -557,9 +598,29 @@ fn tier_2_distills_the_teacher_rows_and_never_trains_on_test() {
     }
     let dir = fixture("tier2");
     let fly = dir.join("flywheel");
-    ok(&round(&dir, "1", &["--tier", "2", "--smoke-test", "--cpu"]));
+    // Tier 1 alone completes the round. --tier 2 then trains on its rows, without the teacher, and
+    // a second --tier 2 has nothing left to do.
+    ok(&round(&dir, "1", &[]));
+    let calls = std::fs::read_to_string(dir.join("teacher_calls.txt")).unwrap();
+    for _ in 0..2 {
+        ok(&round(&dir, "1", &["--tier", "2", "--smoke-test", "--cpu"]));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("teacher_calls.txt")).unwrap(),
+            calls
+        );
+        assert_eq!(
+            kinds(&dir),
+            [
+                "teacher_label",
+                "teacher_refresh",
+                "teacher_round",
+                "teacher_round"
+            ]
+        );
+    }
     let r1 = read_json(&fly.join("round_1/round.json"));
     assert_eq!(r1["complete"], true, "{r1}");
+    assert!(r1["tier1"]["promoted"].is_boolean(), "{r1}");
     assert!(r1["tier2"]["promoted"].is_boolean(), "{r1}");
     assert!(
         r1["training"]["estimated_train_cost_usd"].as_f64().unwrap() > 0.0,
@@ -593,7 +654,7 @@ fn tier_2_distills_the_teacher_rows_and_never_trains_on_test() {
         .filter(|r| r["kind"] == "teacher_round")
         .collect();
     assert!(
-        rounds[0]["training"]["wall_secs"].as_f64().unwrap() > 0.0,
+        rounds[1]["training"]["wall_secs"].as_f64().unwrap() > 0.0,
         "{rounds:?}"
     );
 }
