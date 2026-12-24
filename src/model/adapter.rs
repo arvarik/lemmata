@@ -10,7 +10,8 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once};
 
 use anyhow::{Context, Result, anyhow, bail};
 use candle_core::safetensors::MmapedSafetensors;
@@ -21,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::checkpoint::Checkpoint;
-use super::direct::{HEAD_CONFIG, HEAD_WEIGHTS, is_direct_classifier};
+use super::direct::{HEAD_CONFIG, HEAD_WEIGHTS, encoder_prefix, is_direct_classifier};
 use super::downloader::HfRepo;
 use super::head_dispatch::head_paradigm_for;
 use super::registry::inspect_model_directory;
@@ -29,6 +30,25 @@ use super::safetensors::{inspect_safetensors, safetensors_header_sha256};
 
 /// Canonical schema version for `training_manifest.json`.
 pub const TRAINING_MANIFEST_VERSION: &str = "lemmata-ft-2026.1";
+
+static ALLOW_BASE_MISMATCH: AtomicBool = AtomicBool::new(false);
+static CHECKPOINT_GIVEN: AtomicBool = AtomicBool::new(false);
+
+/// `--allow-base-mismatch`: warn, rather than fail, when an adapter goes onto a base other than
+/// the one it was trained on. A base with another architecture still fails.
+pub fn set_allow_base_mismatch(allow: bool) {
+    ALLOW_BASE_MISMATCH.store(allow, Ordering::Relaxed);
+}
+
+pub fn allow_base_mismatch() -> bool {
+    ALLOW_BASE_MISMATCH.load(Ordering::Relaxed)
+}
+
+/// Say whether the user typed `-c`. Its default, `english`, gives way to the base that an adapter
+/// names; a typed `english` must be that base.
+pub fn set_checkpoint_given(given: bool) {
+    CHECKPOINT_GIVEN.store(given, Ordering::Relaxed);
+}
 
 fn default_lora_r() -> usize {
     8
@@ -160,6 +180,16 @@ pub struct BaseModelProvenance {
     pub max_len: Option<usize>,
     #[serde(default)]
     pub head_max_len: Option<usize>,
+}
+
+impl BaseModelProvenance {
+    /// The header digest of the base's `model.safetensors`: the file train.py read, else the one
+    /// that `finetune prepare` saw.
+    pub fn header_sha256(&self) -> Option<&str> {
+        self.remote_base_header_sha256
+            .as_deref()
+            .or(self.local_base_header_sha256.as_deref())
+    }
 }
 
 /// Schema provenance recorded inside `training_manifest.json`.
@@ -378,16 +408,21 @@ impl ModelSpec {
 
     /// Stable human-readable and receipt-safe model identifier.
     ///
-    /// For custom local checkpoints and PEFT adapters, appends `@<12-hex-sha256>` from
+    /// For custom local checkpoints and PEFT adapters, appends `@` and the first 12 characters of
     /// [`Self::portable_fingerprint`] so `DecisionResult.model` and signed `DecisionReceipt`s
     /// bind cryptographically to the exact base header and adapter weights.
     pub fn display_model_id(&self) -> String {
         if !self.is_custom_or_adapted() {
             return self.family.repo_id().to_string();
         }
-        let short_sha = self
-            .portable_fingerprint()
-            .ok()
+        self.display_id_with(self.portable_fingerprint().ok().as_deref())
+    }
+
+    fn display_id_with(&self, fingerprint: Option<&str>) -> String {
+        if !self.is_custom_or_adapted() {
+            return self.family.repo_id().to_string();
+        }
+        let short_sha = fingerprint
             .map(|fp| format!("@{}", &fp[..12.min(fp.len())]))
             .unwrap_or_default();
         let active_dir = self.active_config_dir();
@@ -429,8 +464,47 @@ impl ModelSpec {
         }
     }
 
-    /// Machine-independent SHA-256 fingerprint over base safetensors header and adapter weights.
+    /// Machine-independent SHA-256 fingerprint over the base's safetensors header, the adapter
+    /// weights, a direct classifier's heads, and `training_manifest.json`. `v2:` names what it
+    /// covers. To check one that a file recorded, call [`Self::is_recorded_as`].
     pub fn portable_fingerprint(&self) -> Result<String> {
+        self.fingerprint_v2(&self.fingerprint_v1()?)
+    }
+
+    /// Whether `recorded`, a fingerprint or a model id that a file kept, is this model's. Files
+    /// from lemmata 0.1.5 and older hold fingerprints that leave the training manifest out. Those
+    /// still count, with one notice per process.
+    pub fn is_recorded_as(&self, recorded: &str) -> Result<bool> {
+        let v1 = self.fingerprint_v1()?;
+        let v2 = self.fingerprint_v2(&v1)?;
+        let is = |fp: &str| recorded == fp || recorded == self.display_id_with(Some(fp));
+        if is(&v2) || !is(&v1) {
+            return Ok(is(&v2));
+        }
+        static NOTICE: Once = Once::new();
+        NOTICE.call_once(|| {
+            eprintln!(
+                "ℹ️  A file names {} by the fingerprint of lemmata 0.1.5 or older, which does not cover training_manifest.json. It still matches. Fit that file again to record the current fingerprint.",
+                self.display_id_with(Some(&v2))
+            );
+        });
+        Ok(true)
+    }
+
+    fn fingerprint_v2(&self, v1: &str) -> Result<String> {
+        let mut h = Sha256::new();
+        h.update(v1.as_bytes());
+        let manifest = self.active_config_dir().join("training_manifest.json");
+        if manifest.exists() {
+            h.update(b"|training_manifest.json:");
+            h.update(sha256_file(&manifest)?.as_bytes());
+        }
+        let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        Ok(format!("v2:{hex}"))
+    }
+
+    /// The fingerprint of lemmata 0.1.5 and older. Its formula must not change.
+    fn fingerprint_v1(&self) -> Result<String> {
         let mut h = Sha256::new();
         h.update(self.family.repo_id().as_bytes());
         let base_st = self.base_weights_dir().join("model.safetensors");
@@ -487,6 +561,17 @@ impl ModelSpec {
     /// [`Self::resolve`] without the task-head check, for commands that inspect or fine-tune a
     /// model rather than classify with it.
     pub fn locate(checkpoint_arg: &str, adapter_arg: Option<&Path>) -> Result<Self> {
+        let given = CHECKPOINT_GIVEN.load(Ordering::Relaxed);
+        Self::locate_with(checkpoint_arg, adapter_arg, given, allow_base_mismatch())
+    }
+
+    /// [`Self::locate`], with what [`set_checkpoint_given`] and [`set_allow_base_mismatch`] set.
+    fn locate_with(
+        checkpoint_arg: &str,
+        adapter_arg: Option<&Path>,
+        given: bool,
+        allow: bool,
+    ) -> Result<Self> {
         let trimmed = checkpoint_arg.trim();
 
         // Support inline `base+adapter_dir` specification (e.g. in `compare` or `experiment`).
@@ -498,7 +583,7 @@ impl ModelSpec {
             let rhs_path = Path::new(rhs.trim());
             if rhs_path.exists() || rhs.contains('/') || rhs.contains('\\') || rhs.starts_with('.')
             {
-                return Self::locate(lhs.trim(), Some(rhs_path));
+                return Self::locate_with(lhs.trim(), Some(rhs_path), given, allow);
             }
         }
 
@@ -563,66 +648,108 @@ impl ModelSpec {
             (None, None) => None,
         };
 
-        if let Some(ref adir) = effective_adapter {
-            validate_adapter_directory(adir)?;
-            // Trained on an hf: base: that download is the base, unless -c names one.
-            if let Some(hf) = TrainingManifest::load_opt(adir)
-                .and_then(|m| HfRepo::parse(&m.base_model.checkpoint_slug).ok().flatten())
-                && model_dir.is_none()
-            {
-                if parsed_ckpt.is_some() && !trimmed.eq_ignore_ascii_case("english") {
-                    bail!(
-                        "Adapter in '{}' was trained on {hf}; pass -c {hf}",
-                        adir.display()
-                    );
-                }
-                return Self::locate(&hf.to_string(), Some(adir));
+        for dir in [&model_dir, &effective_adapter].into_iter().flatten() {
+            if let Some(manifest) = TrainingManifest::load_opt(dir) {
+                refuse_stale_artifact(dir, &manifest)?;
             }
-            let inferred = infer_base_checkpoint_from_adapter(adir);
-            let family = match (parsed_ckpt, inferred) {
-                (None, Some(inf)) => inf,
-                (None, None) => Checkpoint::English,
-                (Some(ckpt), Some(inf)) => {
-                    // When CLI `--checkpoint` kept its default `"english"` and `--adapter` points
-                    // at a non-English checkpoint, honor the adapter's recorded base checkpoint.
-                    if model_dir.is_none()
-                        && trimmed.eq_ignore_ascii_case("english")
-                        && inf != Checkpoint::English
-                    {
-                        inf
-                    } else if head_paradigm_for(ckpt) != head_paradigm_for(inf)
-                        || ckpt.backbone() != inf.backbone()
-                    {
-                        bail!(
-                            "Adapter in '{}' was trained on {} ({}), which is incompatible with -c {} ({})",
-                            adir.display(),
-                            inf.repo_id(),
-                            inf.backbone(),
-                            ckpt.repo_id(),
-                            ckpt.backbone()
-                        );
-                    } else {
-                        ckpt
-                    }
-                }
-                (Some(ckpt), None) => ckpt,
-            };
-            if family == Checkpoint::AutoRoute {
-                bail!("Cannot attach a PEFT --adapter to dynamic meta-router checkpoint 'route'");
-            }
-            Ok(Self {
-                family,
-                model_dir,
-                adapter_dir: Some(adir.clone()),
-            })
-        } else {
-            let family = parsed_ckpt.unwrap_or(Checkpoint::English);
-            Ok(Self {
-                family,
+        }
+        let Some(adir) = effective_adapter else {
+            return Ok(Self {
+                family: parsed_ckpt.unwrap_or(Checkpoint::English),
                 model_dir,
                 adapter_dir: None,
-            })
+            });
+        };
+        if parsed_ckpt == Some(Checkpoint::AutoRoute) {
+            bail!("Cannot attach a PEFT --adapter to dynamic meta-router checkpoint 'route'");
         }
+        let whole = is_whole_model(&adir);
+        if !whole {
+            validate_adapter_directory(&adir)?;
+        }
+        let manifest = TrainingManifest::load_opt(&adir);
+        // `-c` kept its default, so the base is the one the adapter names.
+        let by_default = !given && trimmed.eq_ignore_ascii_case("english");
+        // Trained on an hf: base: that download is the base, unless -c names one.
+        if !whole
+            && model_dir.is_none()
+            && (parsed_ckpt.is_none() || by_default)
+            && let Some(m) = &manifest
+            && let Ok(Some(hf)) = HfRepo::parse(&m.base_model.checkpoint_slug)
+        {
+            return Self::locate_with(&hf.to_string(), Some(&adir), given, allow);
+        }
+
+        // Checkpoints share backbones, so an adapter loads on the wrong one and answers garbage.
+        // Compare the names first: they need no download. A directory in -c has no name.
+        let named = match HfRepo::parse(trimmed)? {
+            Some(hf) => Some(hf.repo_id()),
+            None if model_dir.is_none() && !by_default => {
+                parsed_ckpt.map(|c| c.repo_id().to_string())
+            }
+            None => None,
+        };
+        if let (Some(named), Some((slug, repo))) = (named, recorded_base(&adir, manifest.as_ref()))
+            && !named.eq_ignore_ascii_case(&repo)
+        {
+            let what = format!(
+                "'{}' was trained on {repo}, not on {named}: pass -c {slug}",
+                adir.display()
+            );
+            base_mismatch(&what, allow)?;
+        }
+        if whole {
+            return Ok(Self {
+                family: detect_checkpoint_family(&adir)?,
+                model_dir: Some(adir),
+                adapter_dir: None,
+            });
+        }
+
+        let family = match (parsed_ckpt, infer_base_checkpoint_from_adapter(&adir)) {
+            (Some(_), Some(inf)) if by_default => inf,
+            (Some(ckpt), Some(inf))
+                if head_paradigm_for(ckpt) != head_paradigm_for(inf)
+                    || ckpt.backbone() != inf.backbone() =>
+            {
+                bail!(
+                    "Adapter in '{}' was trained on {} ({}), which is incompatible with -c {} ({})",
+                    adir.display(),
+                    inf.repo_id(),
+                    inf.backbone(),
+                    ckpt.repo_id(),
+                    ckpt.backbone()
+                )
+            }
+            (Some(ckpt), _) => ckpt,
+            (None, inf) => inf.unwrap_or(Checkpoint::English),
+        };
+        let spec = Self {
+            family,
+            model_dir,
+            adapter_dir: Some(adir.clone()),
+        };
+        // Then the weights: a directory, or another revision under the same name. A direct
+        // classifier's full fine-tune brings its own.
+        let base = spec.base_weights_dir().join("model.safetensors");
+        if let Some(trained_on) = manifest.as_ref().and_then(|m| m.base_model.header_sha256())
+            && adir.join("adapter_config.json").exists()
+            && base.exists()
+        {
+            let present = safetensors_header_sha256(&base)?;
+            if present != trained_on {
+                let short = |sha: &str| sha.chars().take(12).collect::<String>();
+                let what = format!(
+                    "'{}' was trained on a base with safetensors header {}, and {} has {}: pass the base it was trained on with -c",
+                    adir.display(),
+                    short(trained_on),
+                    base.display(),
+                    short(&present)
+                );
+                base_mismatch(&what, allow)?;
+            }
+        }
+        Ok(spec)
     }
 
     /// Parse comma-separated model specs (e.g. `"english,english+runs/ft1/artifacts,models/custom"`).
@@ -648,8 +775,11 @@ fn normalize_adapter_dir(path: &Path) -> Result<PathBuf> {
             .map(Path::to_path_buf)
             .ok_or_else(|| anyhow!("Invalid adapter file path: {}", path.display()))
     } else {
-        let is_artifacts =
-            |d: &Path| d.join("adapter_config.json").exists() || d.join(HEAD_CONFIG).exists();
+        let is_artifacts = |d: &Path| {
+            d.join("adapter_config.json").exists()
+                || d.join(HEAD_CONFIG).exists()
+                || is_whole_model(d)
+        };
         let nested = path.join("artifacts");
         if !is_artifacts(path) && is_artifacts(&nested) {
             Ok(nested)
@@ -657,6 +787,85 @@ fn normalize_adapter_dir(path: &Path) -> Result<PathBuf> {
             Ok(path.to_path_buf())
         }
     }
+}
+
+/// Fine-tuning artifacts that hold a whole model, not an adapter: a `--method full` run's, or what
+/// `finetune merge` wrote. A direct classifier's stay an `adapter_dir`, whose loader knows both.
+fn is_whole_model(dir: &Path) -> bool {
+    dir.join("training_manifest.json").exists()
+        && dir.join("model.safetensors").exists()
+        && !dir.join("adapter_config.json").exists()
+        && !is_direct_classifier(dir)
+}
+
+/// The base that the artifacts in `dir` were trained on: what `-c` calls it, and its Hub repo.
+fn recorded_base(dir: &Path, manifest: Option<&TrainingManifest>) -> Option<(String, String)> {
+    let repo_of = |name: &str| match HfRepo::parse(name) {
+        Ok(Some(hf)) => Some(hf.repo_id()),
+        _ => Checkpoint::from_str(name)
+            .ok()
+            .map(|c| c.repo_id().to_string()),
+    };
+    let Some(m) = manifest else {
+        // Another trainer's adapter. PEFT records any path here, so only a known name counts.
+        let name = AdapterConfig::load(dir).ok()?.base_model_name_or_path?;
+        return repo_of(&name).map(|repo| (name, repo));
+    };
+    let slug = &m.base_model.checkpoint_slug;
+    let repo = match m.base_model.repo_id.as_str() {
+        "" => repo_of(slug)?,
+        repo => repo.to_string(),
+    };
+    // `-c` does not take every slug a manifest records, such as `deberta-v3-zs`.
+    let name = repo_of(slug).map_or(&repo, |_| slug);
+    Some((name.clone(), repo))
+}
+
+fn base_mismatch(what: &str, allow: bool) -> Result<()> {
+    if !allow {
+        bail!("{what}, or --allow-base-mismatch to load it anyway");
+    }
+    eprintln!("⚠️  {what}. Loading it anyway (--allow-base-mismatch).");
+    Ok(())
+}
+
+/// Refuse artifacts whose weights are not the ones their manifest describes. Runs that share a
+/// directory can leave an older run's weights beside a newer manifest, and lemmata would serve
+/// them under the newer run's id.
+pub fn refuse_stale_artifact(dir: &Path, manifest: &TrainingManifest) -> Result<()> {
+    let adapter = dir.join("adapter_model.safetensors");
+    let merged = dir.join("model.safetensors");
+    let run = &manifest.run_id;
+    let mode = manifest.method.mode.to_ascii_lowercase();
+    let paradigm = manifest.base_model.paradigm.as_str();
+    let (stale, why, fix) =
+        if manifest.status == "interrupted_resumable" && (adapter.exists() || merged.exists()) {
+            // train.py writes this status when it stops before it exports anything.
+            let left = if adapter.exists() { adapter } else { merged };
+            let why = format!("run {run} stopped before it wrote any");
+            (left, why, "Finish that run with --resume")
+        } else if mode == "full" && adapter.exists() {
+            let why = format!("run {run} trained the whole model, in model.safetensors");
+            let fix = "Delete adapter_model.safetensors and adapter_config.json";
+            (adapter, why, fix)
+        } else if matches!(mode.as_str(), "lora" | "dora")
+            && merged.exists()
+            && manifest.artifacts.merged_safetensors_header_sha256
+                != Some(safetensors_header_sha256(&merged)?)
+        {
+            let why = format!("run {run} trained a {mode} adapter and records no such file");
+            (merged, why, "Delete it")
+        } else if is_direct_classifier(dir) && !matches!(paradigm, "" | "direct_classifier") {
+            let why = format!("run {run} trained the base's own {paradigm} head");
+            let fix = "Delete it and lemmata_head_config.json";
+            (dir.join(HEAD_WEIGHTS), why, fix)
+        } else {
+            return Ok(());
+        };
+    bail!(
+        "{} holds the weights of an older run: {why}. {fix}, or train again into an empty directory.",
+        stale.display()
+    )
 }
 
 /// Validate that an adapter directory contains `adapter_config.json` and `adapter_model.safetensors`.
@@ -1419,8 +1628,19 @@ fn copy_subdir_files_if_exists(src_dir: &Path, dst_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What fine-tuning artifacts hold beside the weights and the manifest.
+const ARTIFACT_FILES: [&str; 6] = [
+    "config.json",
+    "rl_agent_config.json",
+    "lemmata_calibration.json",
+    "trained_inputs.sha256.bin",
+    HEAD_CONFIG,
+    HEAD_WEIGHTS,
+];
+
 /// Merge a PEFT adapter (`adapter_dir`) into the standalone base checkpoint (`base_dir`) and
-/// write a complete standalone checkpoint directory to `output_dir`.
+/// write a complete standalone checkpoint directory to `output_dir`. A direct classifier's
+/// directory also gets its heads.
 pub fn merge_adapter_to_dir(
     base_dir: &Path,
     adapter_dir: &Path,
@@ -1435,10 +1655,29 @@ pub fn merge_adapter_to_dir(
         );
     }
     validate_adapter_directory(adapter_dir)?;
+    std::fs::create_dir_all(output_dir)
+        .with_context(|| format!("Failed to create output directory {}", output_dir.display()))?;
+    // Copying a base's file onto itself empties it, and an adapter left beside the merged
+    // weights would apply twice.
+    if output_dir.canonicalize()? == base_dir.canonicalize()?
+        || output_dir.join("adapter_config.json").exists()
+        || output_dir.join("adapter_model.safetensors").exists()
+    {
+        bail!(
+            "Cannot merge into {}: it holds the base or an adapter. Choose another output directory.",
+            output_dir.display()
+        );
+    }
 
     let base_report = inspect_safetensors(&base_st_path)?;
     let adapter_report = inspect_safetensors(&adapter_dir.join("adapter_model.safetensors"))?;
-    let peft = PeftBackend::open(&base_st_path, adapter_dir)?;
+    // A direct classifier's adapter names the bare encoder's tensors.
+    let prefix = if is_direct_classifier(adapter_dir) {
+        encoder_prefix(base_dir)?
+    } else {
+        String::new()
+    };
+    let peft = PeftBackend::open_under(&base_st_path, adapter_dir, &prefix)?;
     let dev = Device::Cpu;
 
     let mut merged: HashMap<String, Tensor> =
@@ -1450,13 +1689,18 @@ pub fn merge_adapter_to_dir(
         } else {
             parse_safetensors_dtype(dtype_str)
         };
-        let t = peft.get_unchecked(name, out_dtype, &dev)?;
+        let t = match name.strip_prefix(&prefix) {
+            Some(bare) => peft.get_unchecked(bare, out_dtype, &dev)?,
+            // A tensor outside the encoder, such as the base's MLM head.
+            None => peft.base.load(name, &dev)?.to_dtype(out_dtype)?,
+        };
         merged.insert(name.clone(), t);
     }
 
     // Include any new tensors introduced solely in `modules_to_save` (e.g. a newly added head).
     for (target_name, raw_key) in &peft.overrides {
-        if !merged.contains_key(target_name) {
+        let full_name = format!("{prefix}{target_name}");
+        if !merged.contains_key(&full_name) {
             let out_dtype = if force_f32 {
                 DType::F32
             } else {
@@ -1467,14 +1711,12 @@ pub fn merge_adapter_to_dir(
                     .unwrap_or(DType::F32)
             };
             let t = peft.get_unchecked(target_name, out_dtype, &dev)?;
-            merged.insert(target_name.clone(), t);
+            merged.insert(full_name, t);
         }
     }
 
     peft.verify_all_consumed()?;
 
-    std::fs::create_dir_all(output_dir)
-        .with_context(|| format!("Failed to create output directory {}", output_dir.display()))?;
     let out_st = output_dir.join("model.safetensors");
     let tmp_st = output_dir.join("model.safetensors.tmp");
     candle_core::safetensors::save(&merged, &tmp_st).with_context(|| {
@@ -1483,6 +1725,14 @@ pub fn merge_adapter_to_dir(
             tmp_st.display()
         )
     })?;
+    // Nothing of the model that --force overwrites may describe the new weights.
+    for filename in ARTIFACT_FILES.iter().chain(&["training_manifest.json"]) {
+        let old = output_dir.join(filename);
+        if old.exists() {
+            std::fs::remove_file(&old)
+                .with_context(|| format!("Failed to replace {}", old.display()))?;
+        }
+    }
     std::fs::rename(&tmp_st, &out_st)?;
 
     // Copy config & tokenizer metadata from base_dir (covering both HF flat and Laya nested layouts).
@@ -1519,27 +1769,26 @@ pub fn merge_adapter_to_dir(
     copy_subdir_files_if_exists(&base_dir.join("encoder"), &output_dir.join("encoder"))?;
     copy_subdir_files_if_exists(&base_dir.join("tokenizer"), &output_dir.join("tokenizer"))?;
 
-    // Overlay updated configs / calibration / provenance from adapter_dir.
-    for filename in [
-        "rl_agent_config.json",
-        "lemmata_calibration.json",
-        "config.json",
-    ] {
+    // Overlay updated configs / calibration / heads / provenance from adapter_dir.
+    for filename in ARTIFACT_FILES {
         copy_if_exists(&adapter_dir.join(filename), &output_dir.join(filename))?;
     }
 
     let merged_bytes = std::fs::metadata(&out_st)?.len();
     let merged_header_sha256 = safetensors_header_sha256(&out_st)?;
 
-    if let Some(mut manifest) = TrainingManifest::load_opt(adapter_dir) {
-        manifest.artifacts.merged_safetensors_header_sha256 = Some(merged_header_sha256.clone());
+    if TrainingManifest::load_opt(adapter_dir).is_some() {
+        // Edit the file's own JSON: the struct does not hold every field train.py writes.
+        let raw = std::fs::read(adapter_dir.join("training_manifest.json"))?;
+        let mut manifest: serde_json::Value = serde_json::from_slice(&raw)?;
+        let artifacts = &mut manifest["artifacts"];
+        artifacts["merged_safetensors_header_sha256"] = merged_header_sha256.as_str().into();
+        // The adapter is in the merged weights now, not in a file beside them.
+        artifacts["adapter_safetensors_sha256"] = serde_json::Value::Null;
+        artifacts["adapter_bytes"] = serde_json::Value::Null;
         let json = serde_json::to_string_pretty(&manifest)?;
         std::fs::write(output_dir.join("training_manifest.json"), json)?;
     }
-    copy_if_exists(
-        &adapter_dir.join("trained_inputs.sha256.bin"),
-        &output_dir.join("trained_inputs.sha256.bin"),
-    )?;
 
     Ok(MergeReport {
         base_dir: base_dir.to_path_buf(),
@@ -1753,6 +2002,51 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    // `english` is the default of `-c`, so only a typed one must be the adapter's own base.
+    #[test]
+    fn a_typed_checkpoint_must_be_the_base_of_the_adapter() {
+        // These two checkpoints share a backbone, so nothing but the name tells them apart.
+        let lora = direct_artifacts("typed_base", "laya-typed", true);
+        let locate = |given, allow| ModelSpec::locate_with("english", Some(&lora), given, allow);
+        assert_eq!(
+            locate(false, false).unwrap().family,
+            Checkpoint::TypedDecisions
+        );
+        let err = locate(true, false).unwrap_err().to_string();
+        assert!(err.contains("pass -c laya-typed"), "{err}");
+        assert!(err.contains("--allow-base-mismatch"), "{err}");
+        assert_eq!(locate(true, true).unwrap().family, Checkpoint::English);
+
+        // The hint names a base that `-c` takes, which the recorded slug is not here.
+        let repo = Checkpoint::DebertaV3ZeroShot.repo_id();
+        let manifest = json!({"manifest_version": TRAINING_MANIFEST_VERSION, "run_id": "ft_x",
+            "status": "completed",
+            "base_model": {"checkpoint_slug": "deberta-v3-zs", "repo_id": repo}});
+        std::fs::write(lora.join("training_manifest.json"), manifest.to_string()).unwrap();
+        let err = locate(true, false).unwrap_err().to_string();
+        assert!(err.contains(&format!("pass -c {repo}")), "{err}");
+    }
+
+    #[test]
+    fn an_older_run_s_heads_and_unfinished_runs_are_refused() {
+        let dir = direct_artifacts("stale_heads", "eurobert-210m", true);
+        let resolve = |status: &str, paradigm: &str| {
+            let manifest = json!({"manifest_version": TRAINING_MANIFEST_VERSION, "run_id": "ft_x",
+                "status": status, "base_model": {"checkpoint_slug": "eurobert-210m",
+                "paradigm": paradigm}});
+            std::fs::write(dir.join("training_manifest.json"), manifest.to_string()).unwrap();
+            ModelSpec::resolve(dir.to_str().unwrap(), None).map_err(|e| e.to_string())
+        };
+        resolve("completed", "direct_classifier").unwrap();
+        let err = resolve("completed", "mlm_cloze").unwrap_err();
+        assert!(
+            err.contains(HEAD_WEIGHTS) && err.contains("older run"),
+            "{err}"
+        );
+        let err = resolve("interrupted_resumable", "direct_classifier").unwrap_err();
+        assert!(err.contains("--resume"), "{err}");
     }
 
     #[test]

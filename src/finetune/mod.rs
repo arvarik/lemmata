@@ -17,6 +17,7 @@ use crate::datasource::trajectory::{PreprocessorRecord, item_transform, prepare_
 use crate::datasource::{DataItem, DataSource, FileSource};
 use crate::engine::compute_schema_hash;
 use crate::engine::metrics::resolve_ground_truth_for_question;
+use crate::model::adapter::{allow_base_mismatch, refuse_stale_artifact};
 use crate::model::{
     Checkpoint, ChunkStrategy, HfRepo, MergeReport, ModelSpec, Question, QuestionType,
     TRAINING_MANIFEST_VERSION, TrainingManifest, is_base_encoder, merge_adapter_to_dir,
@@ -554,6 +555,28 @@ fn compute_state_merkle(items: &[DataItem]) -> String {
         .collect()
 }
 
+/// A split's rows. A malformed `.jsonl` line is an error here: the reader only warns and skips it,
+/// and the bundle would train or validate on fewer rows than the file has.
+fn read_split(path: &Path) -> Result<Vec<DataItem>> {
+    let items = FileSource::new(path).read_items()?;
+    let jsonl = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+    if jsonl {
+        let lines = count_jsonl_rows(path)?;
+        if lines != items.len() {
+            bail!(
+                "{} of {lines} rows in {} are not valid JSON (see the warnings above). Fix or delete them.",
+                lines.abs_diff(items.len()),
+                path.display()
+            );
+        }
+    }
+    Ok(items)
+}
+
+/// Write rows as lemmata read them, for train.py: it knows only `DataItem`'s fields, and both
+/// sides must hash the same text.
 fn write_canonical_jsonl(items: &[DataItem], dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
@@ -565,24 +588,6 @@ fn write_canonical_jsonl(items: &[DataItem], dst: &Path) -> Result<()> {
     }
     w.flush()?;
     Ok(())
-}
-
-fn copy_or_write_jsonl(src: &Path, items: &[DataItem], dst: &Path) -> Result<()> {
-    // Transformed items differ from the source bytes: train.py must read the served text.
-    if !item_transform().is_active()
-        && src
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
-    {
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::copy(src, dst)?;
-        Ok(())
-    } else {
-        write_canonical_jsonl(items, dst)
-    }
 }
 
 /// `train.py` with its PEP 723 header pointing at the `cuda` wheels.
@@ -877,8 +882,28 @@ pub fn prepare_options(
     })
 }
 
-/// Validate dataset splits, check zero train/test overlap, and generate a portable GPU bundle.
-pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
+/// A fine-tune that [`check_training_setup`] accepted, with what [`prepare_bundle`] needs of it.
+#[derive(Debug)]
+pub struct TrainingSetup {
+    /// How lemmata names the base, and what train.py downloads.
+    slug: String,
+    repo_id: String,
+    local_subdir: String,
+    base_dir: PathBuf,
+    /// Trains direct-classifier heads.
+    direct: bool,
+    defaults: ParadigmPeftDefaults,
+    questions: BTreeMap<String, Question>,
+    max_len: usize,
+    head_budget: usize,
+    class_weights: serde_json::Value,
+    warnings: Vec<String>,
+}
+
+/// Refuse a fine-tune whose base, method, heads, schema, and settings cannot train together, or
+/// whose result lemmata could not serve. This reads the schema and the base's config, and no
+/// dataset, so a caller can check every fine-tune of a plan before the first one takes GPU time.
+pub fn check_training_setup(opts: &PrepareOptions) -> Result<TrainingSetup> {
     let ckpt = opts.model.family;
     if opts.model.adapter_dir.is_some() || (opts.model.model_dir.is_some() && opts.hf.is_none()) {
         bail!("finetune trains a checkpoint slug or a downloaded hf:<org>/<repo>");
@@ -892,23 +917,21 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
             ckpt.local_subdir().to_string(),
         ),
     };
+    if opts.hf.is_some() && ckpt == Checkpoint::NeoBert {
+        bail!(
+            "{slug} trains only with the Python code in its repository, and lemmata never runs code from an hf: base. Pass -c neobert for the built-in NeoBERT."
+        );
+    }
     let base_dir = opts.model.base_weights_dir();
-    // The commit `lemmata download -c hf:` fetched, so a GPU host trains on the same files.
-    let hf_revision = opts
-        .hf
-        .as_ref()
-        .and_then(|_| {
-            std::fs::read_to_string(
-                base_dir.join(".cache/huggingface/download/config.json.metadata"),
-            )
-            .ok()
-        })
-        .and_then(|meta| meta.lines().next().map(str::to_string))
-        .filter(|c| c.len() == 40 && c.chars().all(|ch| ch.is_ascii_hexdigit()));
     // A base encoder has no head to train, so it gets direct heads.
     let direct = opts.direct_head || is_base_encoder(&base_dir);
     let defaults = peft_defaults_for(ckpt, opts.unfreeze_laya_head, direct)?;
     let laya = defaults.paradigm == "laya_joint_decision";
+    if opts.hf.is_some() && defaults.paradigm == "nli_cross_encoder" && !has_nli_labels(&base_dir) {
+        bail!(
+            "{slug} has a classifier that is not an NLI head: id2label in its config.json names no entailment label. Pass --direct-head to train a new head per question on its encoder."
+        );
+    }
     if opts.rank == 0 && opts.method != FinetuneMethod::Full {
         bail!("LoRA/DoRA rank (--rank) must be >= 1");
     }
@@ -957,8 +980,18 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         Some(n) => n,
         None => ckpt.head_budget(),
     };
-    if !(opts.focal_gamma.is_finite() && opts.focal_gamma >= 0.0) {
-        bail!("--focal-gamma must be >= 0, not {}", opts.focal_gamma);
+    for (flag, v) in [
+        ("--focal-gamma", opts.focal_gamma),
+        ("--neftune-alpha", opts.neftune_alpha),
+        ("--rdrop-alpha", opts.rdrop_alpha),
+        ("--lr", opts.lr.unwrap_or(0.0)),
+    ] {
+        if !(v.is_finite() && v >= 0.0) {
+            bail!("{flag} must be >= 0, not {v}");
+        }
+    }
+    if opts.method != FinetuneMethod::Full && !(opts.alpha.is_finite() && opts.alpha > 0.0) {
+        bail!("--alpha must be > 0, not {}", opts.alpha);
     }
     if opts.max_windows == 0 {
         bail!("--max-windows must be >= 1");
@@ -970,17 +1003,18 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         );
     }
     let class_weights = parse_class_weights(&opts.class_weights, &questions)?;
-    if !(0.0..=1.0).contains(&opts.distill_alpha) {
-        bail!("--distill-alpha must be 0 to 1, not {}", opts.distill_alpha);
+    for (flag, v) in [
+        ("--distill-alpha", opts.distill_alpha),
+        ("--teacher-weight", opts.teacher_weight),
+        ("--lora-dropout", opts.lora_dropout),
+        ("--label-smoothing", opts.label_smoothing),
+    ] {
+        if !(0.0..=1.0).contains(&v) {
+            bail!("{flag} must be 0 to 1, not {v}");
+        }
     }
     if !(opts.distill_temp.is_finite() && opts.distill_temp > 0.0) {
         bail!("--distill-temp must be > 0, not {}", opts.distill_temp);
-    }
-    if !(0.0..=1.0).contains(&opts.teacher_weight) {
-        bail!(
-            "--teacher-weight must be 0 to 1, not {}",
-            opts.teacher_weight
-        );
     }
 
     let mut warnings = Vec::new();
@@ -990,6 +1024,63 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
             Err(e) => bail!("Schema validation failed: {e}"),
         }
     }
+    Ok(TrainingSetup {
+        slug,
+        repo_id,
+        local_subdir,
+        base_dir,
+        direct,
+        defaults,
+        questions,
+        max_len,
+        head_budget,
+        class_weights,
+        warnings,
+    })
+}
+
+/// Whether the classifier in `dir` scores entailment, which training and serving both look up in
+/// its config's `id2label`.
+fn has_nli_labels(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|cfg| {
+            let labels = cfg.get("id2label")?.as_object()?;
+            let mut names = labels.values().filter_map(|l| l.as_str());
+            Some(names.any(|l| l.to_lowercase().starts_with("entail")))
+        })
+        .unwrap_or(false)
+}
+
+/// Validate dataset splits, check zero train/test overlap, and generate a portable GPU bundle.
+pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
+    let ckpt = opts.model.family;
+    let TrainingSetup {
+        slug,
+        repo_id,
+        local_subdir,
+        base_dir,
+        direct,
+        defaults,
+        questions,
+        max_len,
+        head_budget,
+        class_weights,
+        mut warnings,
+    } = check_training_setup(opts)?;
+    // The commit `lemmata download -c hf:` fetched, so a GPU host trains on the same files.
+    let hf_revision = opts
+        .hf
+        .as_ref()
+        .and_then(|_| {
+            std::fs::read_to_string(
+                base_dir.join(".cache/huggingface/download/config.json.metadata"),
+            )
+            .ok()
+        })
+        .and_then(|meta| meta.lines().next().map(str::to_string))
+        .filter(|c| c.len() == 40 && c.chars().all(|ch| ch.is_ascii_hexdigit()));
 
     let (train_src, val_src, cal_src, test_src, split_id) = if let Some(sdir) = &opts.split_dir {
         if !sdir.exists() {
@@ -1067,12 +1158,9 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         );
     }
 
-    let train_items = FileSource::new(&train_src).read_items()?;
-    let val_items = FileSource::new(&val_src).read_items()?;
-    let cal_items = match &cal_src {
-        Some(cp) => Some(FileSource::new(cp).read_items()?),
-        None => None,
-    };
+    let train_items = read_split(&train_src)?;
+    let val_items = read_split(&val_src)?;
+    let cal_items = cal_src.as_deref().map(read_split).transpose()?;
 
     if train_items.is_empty() {
         bail!("Training split {} is empty", train_src.display());
@@ -1219,7 +1307,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
     let mut splits_map = BTreeMap::new();
 
     let train_dst = data_dir.join("train.jsonl");
-    copy_or_write_jsonl(&train_src, &train_items, &train_dst)?;
+    write_canonical_jsonl(&train_items, &train_dst)?;
     splits_map.insert(
         "train".to_string(),
         BundleSplitEntry {
@@ -1231,7 +1319,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
     );
 
     let val_dst = data_dir.join("val.jsonl");
-    copy_or_write_jsonl(&val_src, &val_items, &val_dst)?;
+    write_canonical_jsonl(&val_items, &val_dst)?;
     splits_map.insert(
         "val".to_string(),
         BundleSplitEntry {
@@ -1242,9 +1330,9 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         },
     );
 
-    let cal_rows = if let (Some(cp), Some(ci)) = (&cal_src, &cal_items) {
+    let cal_rows = if let Some(ci) = &cal_items {
         let cal_dst = data_dir.join("cal.jsonl");
-        copy_or_write_jsonl(cp, ci, &cal_dst)?;
+        write_canonical_jsonl(ci, &cal_dst)?;
         splits_map.insert(
             "cal".to_string(),
             BundleSplitEntry {
@@ -1521,7 +1609,18 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
     // Layer 1: Weights & Calibration SHA-256 Tamper Check
     let mut weights_verified = false;
     let mode = manifest.method.mode.to_ascii_lowercase();
-    if mode == "lora" || mode == "dora" || adir.join("adapter_model.safetensors").exists() {
+    // `finetune merge` leaves a LoRA run's merged weights without the adapter.
+    let is_adapter = ["adapter_config.json", "adapter_model.safetensors"]
+        .iter()
+        .any(|f| adir.join(f).exists())
+        || (matches!(mode.as_str(), "lora" | "dora")
+            && manifest
+                .artifacts
+                .merged_safetensors_header_sha256
+                .is_none());
+    if let Err(e) = refuse_stale_artifact(&adir, &manifest) {
+        errors.push(format!("{e:#}"));
+    } else if is_adapter {
         let st_path = adir.join("adapter_model.safetensors");
         if !st_path.exists() {
             errors.push(format!("Missing {}", st_path.display()));
@@ -1612,12 +1711,18 @@ pub fn verify_artifact(opts: &VerifyArtifactOptions) -> Result<ArtifactVerificat
         if let Some(remote_hdr) = &manifest.base_model.remote_base_header_sha256 {
             let local_hdr = safetensors_header_sha256(&bst)?;
             if &local_hdr != remote_hdr {
-                errors.push(format!(
+                let what = format!(
                     "Base checkpoint incompatibility: adapter was trained against safetensors header {}, but local {} has header {}",
                     &remote_hdr[..remote_hdr.len().min(16)],
                     bst.display(),
                     &local_hdr[..local_hdr.len().min(16)]
-                ));
+                );
+                // A whole model does not load the base again.
+                if is_adapter && !allow_base_mismatch() {
+                    errors.push(what);
+                } else {
+                    warnings.push(what);
+                }
                 Some(false)
             } else {
                 Some(true)
@@ -1797,7 +1902,8 @@ pub fn guard_eval_against_training_leakage(
         split_dir: None,
         test_file: test_file.map(Path::to_path_buf),
         schema_path: None,
-        base_dir: Some(spec.base_weights_dir()),
+        // A whole model's own weights are not the base it was trained on.
+        base_dir: spec.adapter_dir.is_some().then(|| spec.base_weights_dir()),
     })?;
 
     let cur_schema_sha = compute_schema_hash(questions);
@@ -2137,7 +2243,13 @@ pub fn merge_finetuned_adapter_with_options(
     let adir = spec
         .adapter_dir
         .as_deref()
-        .ok_or_else(|| anyhow!("No valid PEFT adapter found at {}", adapter_dir.display()))?;
+        .filter(|d| d.join("adapter_config.json").exists())
+        .ok_or_else(|| {
+            anyhow!(
+                "'{}' holds a whole fine-tuned model, not an adapter, so there is nothing to merge: pass that directory with -c",
+                adapter_dir.display()
+            )
+        })?;
     merge_adapter_to_dir(&spec.base_weights_dir(), adir, output_dir, force_f32)
 }
 
