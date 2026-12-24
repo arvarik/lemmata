@@ -476,7 +476,7 @@ fn an_unsupported_model_is_refused_before_any_weight_request() {
             in_folders,
             "in these folders: large, small. Name one with `lemmata models download --subfolder <folder>`",
         ),
-        (roberta, "xlm[2J-roberta"),
+        (roberta, "model_type 'xlm-roberta'"),
         (pickles, "no safetensors weights"),
         (slow_tokenizer, "no tokenizer.json"),
     ] {
@@ -1230,7 +1230,7 @@ fn search_encodes_the_query_and_returns_repos_that_hf_can_name() {
     );
     assert_eq!((hits[0].downloads, hits[0].likes), (70, 3));
     assert_eq!(hits[0].pipeline_tag.as_deref(), Some("text-classification"));
-    assert_eq!(hits[0].tags, ["en[2J"]);
+    assert_eq!(hits[0].tags, ["en"]);
     assert_eq!(
         server.requests()[0].path,
         "/api/models?search=a%20b%26c&limit=2&sort=downloads&direction=-1&filter=zero-shot-classification&filter=en"

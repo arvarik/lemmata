@@ -38,7 +38,11 @@ tensor parity with `lemmata`'s Rust/Candle inference engine.
 from __future__ import annotations
 
 import argparse
+import atexit
+import contextlib
+import ctypes
 import hashlib
+import io
 import json
 import math
 import os
@@ -60,6 +64,8 @@ from types import SimpleNamespace
 # from the Hub (an hf: base whose config asks for some is refused: `refuse_hub_code`).
 # USE_HUB_KERNELS=YES turns the default ones back on.
 os.environ.setdefault("USE_HUB_KERNELS", "NO")
+# An operation that PyTorch lacks on an Apple GPU runs on the CPU instead of failing.
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 from typing import Any
 
 MANIFEST_VERSION = "lemmata-ft-2026.1"
@@ -386,11 +392,12 @@ def parse_target_for_question(
 
     if qtype == "score":
         try:
-            val = int(round(float(raw_target)))
+            level = float(raw_target)
         except (TypeError, ValueError):
             return None
-        clamped = max(0, min(val, len(options) - 1))
-        return ("score", clamped)
+        # Halves go up, as in Rust. No clamping: a 9 on a scale to 4 is a mistake, and not a 4.
+        in_scale = -0.5 < level < len(options) - 0.5
+        return ("score", math.floor(level + 0.5)) if in_scale else None
 
     if qtype == "noul":
         if isinstance(raw_target, bool):
@@ -748,6 +755,148 @@ class InterruptionMonitor:
                     token = self._fetch_imdsv2_token() or token
             except Exception:
                 pass
+
+
+# ---------------------------------------------------------------------------
+# Live Events (`src/ui/progress.rs` documents the fields and reads them)
+# ---------------------------------------------------------------------------
+
+# A `step` event comes after this many optimizer steps or seconds, whichever is first.
+STEP_EVENT_STEPS = 5
+STEP_EVENT_SECS = 2.0
+
+
+class Events:
+    """A run's events: a JSON object per line in one file, on stdout with --emit-events, and their
+    numbers in the trackers. A full disk or a closed pipe does not stop training."""
+
+    def __init__(self, echo: bool) -> None:
+        self.echo = echo
+        self.path: Path | None = None
+        self.run_id = ""
+        self.trackers: list[Any] = []
+        self.step = 0
+        # A resumed run moves this back by the seconds of its earlier attempts.
+        self.started = time.monotonic()
+
+    def open(self, path: Path, run_id: str, resumed_at: int | None = None) -> None:
+        """Start the file. A resumed run keeps what it logged up to the step of its checkpoint."""
+        kept = []
+        if resumed_at is not None and path.exists():
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                # A crash can leave half a line.
+                with contextlib.suppress(ValueError, AttributeError, TypeError):
+                    ev = json.loads(line)
+                    ended = ev.get("event") in ("done", "failed")
+                    if ev.get("run_id") == run_id and ev["step"] <= resumed_at and not ended:
+                        kept.append(line + "\n")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(kept), encoding="utf-8")
+        self.path, self.run_id = path, run_id
+
+    def emit(self, event: str, **fields: Any) -> None:
+        if self.path is None:
+            return
+        # JSON has no NaN, and a reader may drop the whole line for one.
+        fields = {
+            k: v
+            for k, v in fields.items()
+            if v is not None and not (isinstance(v, float) and not math.isfinite(v))
+        }
+        head = {
+            "event": event,
+            "run_id": self.run_id,
+            "step": self.step,
+            "elapsed_s": round(time.monotonic() - self.started, 2),
+        }
+        line = json.dumps({**head, **fields})
+        with contextlib.suppress(OSError), self.path.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+        if self.echo:
+            try:
+                print(line, flush=True)
+            except OSError:  # the program that read them is gone, and later prints would fail too
+                self.echo = False
+                os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        if event == "done":  # repeats the best eval, which would bend the curves at the last step
+            return
+        numbers = {k: v for k, v in fields.items() if isinstance(v, (int, float))}
+        for log in list(self.trackers):
+            try:
+                log(self.step, numbers)
+            except Exception as e:
+                self.trackers.remove(log)
+                print(f"[warn] A tracker failed, so it gets no more metrics: {e}", file=sys.stderr)
+
+
+def open_trackers(args: argparse.Namespace, bundle: dict[str, Any]) -> list[Any]:
+    """A `log(step, numbers)` for each tracker that was asked for. A tracker gets the numbers of the
+    events and the training settings, never a text or a label."""
+    trackers: list[Any] = []
+    missing = "{0} needs the {1} package, which this script does not install: `uv run --with {1} train.py ...`"
+    if args.tensorboard:
+        try:
+            from torch.utils.tensorboard import SummaryWriter
+        except ImportError:
+            raise SystemExit(missing.format("--tensorboard", "tensorboard")) from None
+        board = SummaryWriter(args.tensorboard)
+        atexit.register(board.close)
+        trackers.append(lambda step, numbers: [board.add_scalar(k, v, step) for k, v in numbers.items()])
+    if args.wandb:
+        try:
+            import wandb
+        except ImportError:
+            raise SystemExit(missing.format("--wandb", "wandb")) from None
+        project, _, name = args.wandb.partition("/")
+        run = wandb.init(
+            project=project,
+            name=name or bundle["run_id"],
+            group=bundle["run_id"],  # joins the attempts of a resumed run
+            config={
+                "checkpoint": bundle["base_model"]["checkpoint_slug"],
+                "method": bundle["method"],
+                **{k: v for k, v in bundle["hyperparameters"].items() if k != "class_weights"},
+            },
+            settings=wandb.Settings(console="off", disable_git=True, save_code=False),
+        )
+        run.define_metric("*", step_metric="step")
+        trackers.append(lambda step, numbers: run.log({"step": step, **numbers}))
+    return trackers
+
+
+def gpu_meter(device: Any) -> Any:
+    """A function that returns the `gpu_*` fields of a `step` event: memory in use on the whole
+    device, as `nvidia-smi` counts it, and how busy it is."""
+    import torch
+
+    def fields(used: int, total: int, busy: int | None = None) -> dict[str, Any]:
+        gb = [round(n / 1024**3, 2) for n in (used, total)]
+        return {"gpu_vram_gb": gb[0], "gpu_vram_total_gb": gb[1], "gpu_util_pct": busy}
+
+    if device.type == "mps":
+        total = torch.mps.recommended_max_memory()
+        return lambda: fields(torch.mps.driver_allocated_memory(), total)
+    if device.type != "cuda":
+        return dict
+
+    class Utilization(ctypes.Structure):  # nvmlUtilization_t
+        _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+    # NVML comes with the driver. torch.cuda.utilization needs one more package to call it.
+    nvml: Any = None
+    handle, rates = ctypes.c_void_p(), Utilization()
+    with contextlib.suppress(OSError, AttributeError):
+        uuid = f"GPU-{torch.cuda.get_device_properties(device).uuid}".encode()
+        lib = ctypes.CDLL("libnvidia-ml.so.1")
+        if not (lib.nvmlInit_v2() or lib.nvmlDeviceGetHandleByUUID(uuid, ctypes.byref(handle))):
+            nvml = lib
+
+    def read() -> dict[str, Any]:
+        free, total = torch.cuda.mem_get_info(device)
+        known = nvml and not nvml.nvmlDeviceGetUtilizationRates(handle, ctypes.byref(rates))
+        return fields(total - free, total, rates.gpu if known else None)
+
+    return read
 
 
 # ---------------------------------------------------------------------------
@@ -1183,14 +1332,15 @@ def clear_exported_model(artifacts_dir: Path) -> None:
             path.unlink(missing_ok=True)
 
 
-def finished_run(artifacts_dir: Path) -> dict[str, Any] | None:
-    """The identity of the completed run whose export `artifacts_dir` holds. The manifest is the
+def finished_run(artifacts_dir: Path, identity: dict[str, Any]) -> dict[str, Any] | None:
+    """The manifest of this very run, if `artifacts_dir` holds its export. The manifest is the
     export's last file, so a run that stopped half-way has none."""
     try:
         manifest = json.loads((artifacts_dir / "training_manifest.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return manifest.get("trained_as") if manifest.get("status") == "completed" else None
+    done = manifest.get("status") == "completed" and manifest.get("trained_as") == identity
+    return manifest if done else None
 
 
 def tensors_to_save(state: dict[str, Any]) -> dict[str, Any]:
@@ -1199,33 +1349,40 @@ def tensors_to_save(state: dict[str, Any]) -> dict[str, Any]:
 
 
 def bundle_sha256(bundle: dict[str, Any]) -> str:
-    """SHA-256 of what a bundle trains: its manifest without the two fields that describe the host
-    that wrote it. A Spot replacement may have a newer lemmata, or no local copy of the base."""
-    base = {k: v for k, v in bundle["base_model"].items() if k != "local_base_header_sha256"}
-    manifest = {**bundle, "base_model": base, "created_by_lemmata_version": None}
+    """SHA-256 of what a bundle trains: its manifest without the fields that describe the host that
+    wrote it. A Spot replacement may have a newer lemmata, no local copy of the base, or a GPU that
+    needs other wheels or gradient checkpointing."""
+    host = ("local_base_header_sha256", "cuda_wheel", "grad_checkpointing")
+    manifest = {**bundle, "created_by_lemmata_version": None}
+    for part in ("base_model", "hyperparameters"):
+        manifest[part] = {k: v for k, v in bundle[part].items() if k not in host}
     return sha256_bytes(json.dumps(manifest, sort_keys=True).encode("utf-8"))
 
 
 def refuse_foreign_checkpoint(state: dict[str, Any], run: dict[str, Any], ckpt_dir: Path) -> None:
     """A checkpoint continues only the run that saved it: `run` holds what must be equal."""
     otherwise = f"or delete {ckpt_dir} to train from the start."
-    if "run_id" not in state:
+    if not run.keys() <= state.keys():
         raise SystemExit(
-            f"Refusing to resume {ckpt_dir}: it does not name its run, as in lemmata 0.1.5 and older, "
-            "so it may belong to another model or dataset. Finish it with the lemmata version that "
-            f"saved it, {otherwise}"
+            f"Refusing to resume {ckpt_dir}: an older lemmata, such as 0.1.6, saved it, so it does not "
+            "say all that this version compares, and it may belong to another run. Finish it with the "
+            f"lemmata version that saved it, {otherwise}"
         )
     for key, other in (
-        ("run_id", "another base model, training split, or setting, such as the --cuda of its host"),
+        ("run_id", "another base model, training split, or setting"),
         ("bundle_manifest_sha256", "another schema, base revision, or val, cal, or test split"),
-        ("base_header_sha256", "other base weights"),
+        ("flags", "other train.py flags"),
+        ("base_sha256", "other base weights"),
         ("total_steps", "another number of steps, as --smoke-test sets"),
     ):
-        if state.get(key) != run[key]:
+        there, here = state.get(key), run[key]
+        if key == "flags":  # name only those that differ
+            differ = [k for k in here if there.get(k) != here[k]]
+            there, here = ({k: flags.get(k) for k in differ} for flags in (there, here))
+        if there != here:
             raise SystemExit(
-                f"Refusing to resume {ckpt_dir}: it belongs to a run with {other} ({key} is "
-                f"{state.get(key)} there and {run[key]} here). Repeat that run's command to finish "
-                f"it, {otherwise}"
+                f"Refusing to resume {ckpt_dir}: it belongs to a run with {other} ({key} is {there} "
+                f"there and {here} here). Repeat that run's command to finish it, {otherwise}"
             )
 
 
@@ -1252,6 +1409,107 @@ def position_limit(model_dir: Path) -> int | None:
         (int(cfg[k]) for k in ("max_position_embeddings", "max_length") if isinstance(cfg.get(k), int)),
         None,
     )
+
+
+def download_base(bm: dict[str, Any], trusted: bool, snapshot_download: Any) -> Path:
+    """The base from the Hub: the files that lemmata has, at the commit that it has (`hf_revision`).
+    `local_subdir` is their folder in the repository, and empty for the top."""
+    folder = bm.get("local_subdir") or ""
+    hf_files = [
+        "config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "model.safetensors",
+        "rl_agent_config.json",
+        "encoder/config.json",
+        "tokenizer/tokenizer.json",
+        "tokenizer/tokenizer_config.json",
+    ]
+    if folder:
+        allowed, copies = [f"{folder}/{name}" for name in hf_files], []
+    else:
+        # The repository of `english` also has copies of two other bases.
+        allowed, copies = None if trusted else hf_files, ["multilingual/*", "typed-decisions/*"]
+    root = snapshot_download(
+        repo_id=bm["repo_id"],
+        revision=bm.get("hf_revision"),
+        allow_patterns=allowed,
+        ignore_patterns=["onnx/*", "*.bin", "img/*", "*.jpeg", "*.png", *copies],
+    )
+    return Path(root) / folder
+
+
+def with_model_code(base_dir: Path, bm: dict[str, Any], hf_hub_download: Any) -> Path:
+    """`base_dir`, or links to its files beside NeoBERT's two Python modules: lemmata downloads no
+    Python files, and transformers has no NeoBERT class. Only for a trusted checkpoint."""
+    if model_type_of(base_dir) != "neobert" or (base_dir / "model.py").exists():
+        return base_dir
+    # transformers names its copy of the code after this directory.
+    view = Path(tempfile.mkdtemp(prefix="lemmata-")) / "neobert"
+    atexit.register(shutil.rmtree, view.parent, ignore_errors=True)
+    view.mkdir()
+    for path in base_dir.iterdir():
+        (view / path.name).symlink_to(path)
+    for name in ("model.py", "rotary.py"):
+        code = hf_hub_download(bm["repo_id"], name, revision=bm.get("hf_revision"))
+        (view / name).symlink_to(code)
+    return view
+
+
+def self_test_download() -> int:
+    """A small Hub in a directory: each base arrives with its weights, and with nothing else.
+    NeoBERT also gets its two Python modules."""
+    from fnmatch import fnmatch
+
+    laya = ["config.json", "encoder/config.json", "model.safetensors", "tokenizer/tokenizer.json"]
+    copies = [f"{d}/{f}" for d in ("multilingual", "typed-decisions") for f in laya]
+    # slug, repo_id, local_subdir, what the repository has besides `laya`
+    bases = [
+        ("laya-en", "org/laya", "", [*copies, "img/a.png"]),
+        ("laya-typed", "org/laya-typed-decisions", "", ["onnx/model.onnx"]),
+        ("laya-multi", "org/laya", "multilingual", copies),
+        ("hf:org/encoder", "org/encoder", "", ["modeling.py", "pytorch_model.bin"]),
+        ("hf:org/many", "org/many", "typed-decisions", [*copies, "typed-decisions/modeling.py"]),
+    ]
+    for slug, repo, subdir, more in bases:
+        with tempfile.TemporaryDirectory() as tmp:
+
+            def hub(*, repo_id: str, revision: Any, allow_patterns: Any, ignore_patterns: Any) -> str:
+                assert (repo_id, revision) == (repo, "c0ffee"), (repo_id, revision)
+                for f in [*laya, *more]:
+                    kept = allow_patterns is None or any(fnmatch(f, a) for a in allow_patterns)
+                    if kept and not any(fnmatch(f, i) for i in ignore_patterns):
+                        (Path(tmp) / f).parent.mkdir(parents=True, exist_ok=True)
+                        (Path(tmp) / f).touch()
+                return tmp
+
+            bm = {"repo_id": repo, "local_subdir": subdir, "hf_revision": "c0ffee"}
+            base = download_base(bm, not slug.startswith("hf:"), hub)
+            got = sorted(str(f.relative_to(base)) for f in base.rglob("*") if f.is_file())
+            assert got == laya, (slug, got)
+    with tempfile.TemporaryDirectory() as tmp:
+        base, code = Path(tmp) / "base", Path(tmp) / "code"
+        base.mkdir()
+        code.mkdir()
+
+        def hub_file(repo_id: str, name: str, revision: Any) -> str:
+            assert (repo_id, revision) == ("org/neobert", "c0ffee"), (repo_id, revision)
+            (code / name).touch()
+            return str(code / name)
+
+        bm = {"repo_id": "org/neobert", "hf_revision": "c0ffee"}
+        (base / "model.safetensors").touch()
+        (base / "config.json").write_text('{"model_type": "eurobert"}', encoding="utf-8")
+        assert with_model_code(base, bm, hub_file) == base
+        (base / "config.json").write_text('{"model_type": "neobert"}', encoding="utf-8")
+        view = with_model_code(base, bm, hub_file)
+        got = sorted(f.name for f in view.iterdir() if f.is_file())
+        assert got == ["config.json", "model.py", "model.safetensors", "rotary.py"], got
+        (base / "model.py").touch()
+        assert with_model_code(base, bm, hub_file) == base
+    print(f"Download self-test OK: the own files of {len(bases)} kinds of base, and nothing else")
+    return 0
 
 
 def refuse_hub_code(model_dir: Path) -> None:
@@ -1351,11 +1609,100 @@ def recompute_rope_tables(model: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
+class Diverged(SystemExit):
+    """The loss or the logits are NaN or infinite, so training cannot go on."""
+
+
+def is_out_of_memory(error: BaseException) -> bool:
+    """CUDA raises `torch.OutOfMemoryError`, and MPS a plain `RuntimeError` with the same words."""
+    return isinstance(error, RuntimeError) and "out of memory" in str(error)
+
+
+def pick_device(torch: Any, wanted: str, fp16_overflows: bool) -> SimpleNamespace:
+    """The device `--device` names, or the best one here, and the precision it trains in."""
+    mps = getattr(torch.backends, "mps", None)
+    found = {
+        "cuda": torch.cuda.is_available(),
+        "mps": mps is not None and mps.is_available(),
+        "cpu": True,
+    }
+    name = next(k for k, here in found.items() if here) if wanted == "auto" else wanted
+    if not found[name]:
+        raise SystemExit(
+            f"--device {name}: PyTorch {torch.__version__} finds no such device here. "
+            "`--check-cuda` tests an NVIDIA GPU, and `--device auto` takes the best device there is."
+        )
+    hw = SimpleNamespace(
+        device=torch.device("cuda:0" if name == "cuda" else name),
+        gpu_name="cpu",
+        vram_gb=0.0,
+        driver="n/a",
+        precision="fp32",
+        amp_dtype=torch.float32,
+        use_scaler=False,
+    )
+    if name == "mps":
+        # Apple GPUs train in FP32: they need no loss scaling, and every operation has it.
+        hw.gpu_name = "apple_mps"
+        hw.vram_gb = round(torch.mps.recommended_max_memory() / 1024**3, 2)
+    if name == "cuda":
+        props = torch.cuda.get_device_properties(0)
+        hw.gpu_name, hw.driver = props.name, nvidia_driver_version()
+        hw.vram_gb = round(props.total_memory / (1024**3), 2)
+        if torch.cuda.get_device_capability(0) >= (8, 0):
+            hw.precision, hw.amp_dtype = "bf16", torch.bfloat16
+        elif not fp16_overflows:
+            hw.precision, hw.amp_dtype, hw.use_scaler = "fp16", torch.float16, True
+    return hw
+
+
+@contextlib.contextmanager
+def only_trainer(artifacts_dir: Path) -> Any:
+    """Two trainers in one directory would mix their checkpoints and events: an interrupted one can
+    still be saving when `--resume` starts. The lock ends with the process, however that dies."""
+    try:
+        import fcntl
+    except ImportError:  # Windows
+        yield
+        return
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(artifacts_dir, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise SystemExit(
+            f"Another train.py still writes to {artifacts_dir}. Wait until it ends, or stop it, or give "
+            "this run a directory of its own."
+        ) from None
+    except OSError:  # a file system without locks
+        pass
+    try:
+        yield
+    finally:
+        os.close(fd)
+
+
 def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
+    """Train the bundle. A run that stops for good says why in a `failed` event."""
+    if args.device == "cpu":
+        # Even a backward pass on the CPU opens every GPU that PyTorch sees, and a full one stops it.
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    events = Events(args.emit_events)
+    with only_trainer(Path(args.artifacts_dir)):
+        try:
+            return train(args, monitor or InterruptionMonitor(), events)
+        except (Exception, SystemExit) as e:
+            reason = str(e) if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}"
+            events.emit("failed", error=reason[:500])
+            raise
+
+
+def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
-    from huggingface_hub import snapshot_download
+    from huggingface_hub import hf_hub_download, snapshot_download
     from peft import LoraConfig, PeftModel, get_peft_model
     from safetensors.torch import load_file, save_file
     from transformers import (
@@ -1366,9 +1713,7 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
         AutoTokenizer,
     )
 
-    t0 = time.monotonic()
-    monitor = monitor or InterruptionMonitor()
-
+    events.started = time.monotonic()  # `wall_time_secs` never counted the imports
     bundle_dir = Path(args.bundle_dir).resolve()
     artifacts_dir = Path(args.artifacts_dir).resolve()
     checkpoints_dir = Path(args.checkpoints_dir).resolve()
@@ -1381,6 +1726,29 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
         (bundle_dir / "schema.json").read_text(encoding="utf-8")
     )
     settings = resolve_settings(bundle, schema, args)
+    events_path = Path(args.events_file) if args.events_file else artifacts_dir / "events.jsonl"
+    last_ckpt = checkpoints_dir / "last"
+    old_ckpt = checkpoints_dir / "last.old"
+    tmp_ckpt = checkpoints_dir / "last.tmp"
+    if old_ckpt.exists() and not last_ckpt.exists():
+        os.replace(old_ckpt, last_ckpt)  # a kill between the two renames of a save
+    resumed = args.resume and (last_ckpt / "trainer_state.pt").exists()
+
+    def start_events(resumed_at: int | None = None) -> None:
+        events.open(events_path, bundle["run_id"], resumed_at)
+        events.trackers = open_trackers(args, bundle)
+
+    # With --resume, the events so far stay until it is clear which run goes on.
+    if not args.resume:
+        if last_ckpt.exists():
+            print(
+                f"WARNING: {last_ckpt} holds an unfinished run, and this run replaces it. "
+                "To continue it, stop now and repeat its command with --resume.",
+                file=sys.stderr,
+            )
+        start_events()
+    if args.metrics_out:
+        Path(args.metrics_out).parent.mkdir(parents=True, exist_ok=True)
     chunk_strategy = settings["chunking"]["strategy"]
     max_windows = settings["chunking"]["max_windows"]
     distill = settings["distill"]
@@ -1422,9 +1790,6 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
     bm = bundle["base_model"]
     paradigm = bm["paradigm"]
     repo_id = bm["repo_id"]
-    sub_dir = bm.get("local_subdir") or ""
-    # `hf/<org>--<repo>` is lemmata's local copy of a whole Hub repo, not a folder inside it.
-    sub_dir = "" if sub_dir.startswith("hf/") else sub_dir
     # An `hf:` base is any repository on the Hub, so none of its Python code runs here: not the
     # tokenizer's, not the model's. Built-in checkpoints are known repositories.
     trust_code = not str(bm.get("checkpoint_slug", "")).startswith("hf:")
@@ -1432,32 +1797,10 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
     if args.local_base_dir:
         base_dir = Path(args.local_base_dir).resolve()
     else:
-        allow_patterns = None
-        if sub_dir:
-            allow_patterns = [f"{sub_dir}/*"]
-        elif not trust_code:
-            # What `lemmata models download hf:` fetches, at the commit it fetched (`hf_revision`).
-            allow_patterns = [
-                "config.json",
-                "tokenizer.json",
-                "tokenizer_config.json",
-                "special_tokens_map.json",
-                "model.safetensors",
-                "rl_agent_config.json",
-                "encoder/config.json",
-                "tokenizer/tokenizer.json",
-                "tokenizer/tokenizer_config.json",
-            ]
-        dl_root = Path(
-            snapshot_download(
-                repo_id=repo_id,
-                revision=bm.get("hf_revision"),
-                allow_patterns=allow_patterns,
-                ignore_patterns=["onnx/*", "*.bin", "img/*", "*.jpeg", "*.png"],
-            )
-        )
-        base_dir = dl_root / sub_dir if sub_dir and (dl_root / sub_dir).exists() else dl_root
-    if not trust_code:
+        base_dir = download_base(bm, trust_code, snapshot_download)
+    if trust_code:
+        base_dir = with_model_code(base_dir, bm, hf_hub_download)
+    else:
         refuse_hub_code(base_dir)
 
     remote_hdr_sha = safetensors_header_sha256(base_dir / "model.safetensors")
@@ -1469,44 +1812,20 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
         )
 
     # 3. Hardware & precision auto-detection (with DeBERTa-v3 FP16 guard!)
+    # DeBERTa-v3 disentangled c2p/p2c attention overflows FP16 (65504) -> force FP32 on T4!
     is_deberta = "deberta" in bm["checkpoint_slug"].lower() or "deberta" in repo_id.lower()
-    gpu_name = "cpu"
-    vram_gb = 0.0
-    driver_ver = "n/a"
+    hw = pick_device(torch, args.device, is_deberta)
+    device, precision, use_scaler = hw.device, hw.precision, hw.use_scaler
+    torch.backends.cuda.matmul.allow_tf32 = precision == "bf16"
+    torch.backends.cudnn.allow_tf32 = precision == "bf16"
+    gpu_fields = gpu_meter(device)
 
-    if torch.cuda.is_available() and not args.cpu:
-        device = torch.device("cuda:0")
-        props = torch.cuda.get_device_properties(0)
-        gpu_name = props.name
-        driver_ver = nvidia_driver_version()
-        vram_gb = round(props.total_memory / (1024**3), 2)
-        cap = torch.cuda.get_device_capability(0)
-        torch.backends.cuda.matmul.allow_tf32 = cap >= (8, 0)
-        torch.backends.cudnn.allow_tf32 = cap >= (8, 0)
-        if cap >= (8, 0):
-            precision = "bf16"
-            amp_dtype = torch.bfloat16
-            use_scaler = False
-        elif is_deberta:
-            # DeBERTa-v3 disentangled c2p/p2c attention overflows FP16 (65504) -> force FP32 on T4!
-            precision = "fp32"
-            amp_dtype = torch.float32
-            use_scaler = False
-        else:
-            precision = "fp16"
-            amp_dtype = torch.float16
-            use_scaler = True
-    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available() and not args.cpu:
-        device = torch.device("mps")
-        gpu_name = "apple_mps"
-        precision = "fp32"
-        amp_dtype = torch.float32
-        use_scaler = False
-    else:
-        device = torch.device("cpu")
-        precision = "fp32"
-        amp_dtype = torch.float32
-        use_scaler = False
+    def autocast() -> Any:
+        return torch.autocast(
+            device_type=device.type if device.type in ("cuda", "cpu") else "cpu",
+            dtype=hw.amp_dtype,
+            enabled=precision != "fp32",
+        )
 
     # 4. Construct native-parity PyTorch model for the checkpoint paradigm
     class LayaHeadContainer(nn.Module):
@@ -1730,7 +2049,7 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
     grad_checkpointing = False
     if gc_mode == "on" or (
         gc_mode == "auto"
-        and (max_seq_len > 1024 or (device.type == "cuda" and vram_gb <= 24.0))
+        and (max_seq_len > 1024 or (device.type == "cuda" and hw.vram_gb <= 24.0))
     ):
         try:
             hf_encoder.activation_checkpointing_enable(
@@ -1781,6 +2100,11 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
             target_modules=valid_targets,
             modules_to_save=valid_mts if valid_mts else None,
         )
+        # PEFT writes the base's name into the adapter's config and its model card. By default that is
+        # a folder of this host, which says nothing elsewhere, and may name the user.
+        base_model.name_or_path = repo_id
+        if hasattr(base_model, "config"):
+            base_model.config._name_or_path = repo_id
         model: nn.Module = get_peft_model(base_model, lora_cfg)
         target_modules = valid_targets
         modules_to_save = valid_mts
@@ -1901,8 +2225,9 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
         ]
         return seqs, markers, QTYPE_INDEX[qtype]
 
-    def build_examples(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def build_examples(split: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         compiled: list[dict[str, Any]] = []
+        unread: list[str] = []
         for row_idx, row in enumerate(rows):
             st_text = extract_state_text(row)
             if not st_text.strip():
@@ -1919,6 +2244,8 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
                 options = render_options(q)
                 parsed = parse_target_for_question(raw_gt, q, options, multi_label_flag)
                 if parsed is None:
+                    if raw_gt is not None:
+                        unread.append(f"{raw_gt!r} for '{qid}' in row {row.get('id', row_idx)}")
                     continue
                 target_kind, target_val = parsed
                 qtype = q["type"].lower()
@@ -2051,20 +2378,20 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
                             **teacher,
                         }
                     )
+        if unread:
+            print(
+                f"[warn] {split}: left out {len(unread)} label(s) that are no option or level of their "
+                f"question, first {unread[0]}",
+                file=sys.stderr,
+            )
         return compiled
 
-    train_examples = build_examples(split_rows["train"])
+    train_examples = build_examples("train", split_rows["train"])
     # Validation and calibration read gold labels only.
-    val_examples = build_examples(
-        [r for r in split_rows.get("val") or split_rows["train"][:32] if not is_teacher_row(r)]
-    )
-    cal_examples = build_examples(
-        [
-            r
-            for r in split_rows.get("cal") or split_rows.get("val") or split_rows["train"][:32]
-            if not is_teacher_row(r)
-        ]
-    )
+    val_rows = split_rows.get("val") or split_rows["train"][:32]
+    val_examples = build_examples("val", [r for r in val_rows if not is_teacher_row(r)])
+    cal_rows = split_rows.get("cal") or val_rows
+    cal_examples = build_examples("cal", [r for r in cal_rows if not is_teacher_row(r)])
     class_weights = settings["class_weights"]
     if class_weights == "auto":  # from the whole train split, never val/cal/test
         class_weights = auto_class_weights(train_examples)
@@ -2088,6 +2415,15 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
     # 8. Task-aligned loss computation (Choice CE, Multi-label BCE, Score Soft-KL + RPS, Noul CE+Brier)
     label_smoothing = float(hp.get("label_smoothing", 0.02))
     rdrop_alpha = float(hp.get("rdrop_alpha", 0.0))
+    config_dropout = [v for k, v in hf_encoder.config.to_dict().items() if "drop" in k]
+    dropout = [m.p for m in model.modules() if isinstance(m, nn.Dropout)] + config_dropout
+    if rdrop_alpha > 0.0 and neftune_alpha <= 0.0 and not any(dropout):
+        print(
+            "[warn] R-Drop compares two passes with different noise, and this run has no dropout and no "
+            "NEFTune noise. Training without R-Drop: the result is the same, in half the time.",
+            file=sys.stderr,
+        )
+        rdrop_alpha = 0.0
 
     def compute_example_loss(logits: torch.Tensor, ex: dict[str, Any]) -> torch.Tensor:
         qtype = ex["qtype"]
@@ -2147,6 +2483,7 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
 
     def padded(seqs: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
         """Right-padded token ids and their attention mask."""
+        interval.tokens += sum(map(len, seqs))
         max_t = max(len(s) for s in seqs)
         ids = [s + [pad_id] * (max_t - len(s)) for s in seqs]
         mask = [[1] * len(s) + [0] * (max_t - len(s)) for s in seqs]
@@ -2270,11 +2607,14 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
 
     # 9. Differential AdamW optimizer & cosine warmup scheduler
     lr_lora = float(hp.get("lr_lora", 1.5e-4 if mode != "full" else 2e-5))
-    lr_head = float(hp.get("lr_head", 1.0e-4))
+    lr_head = float(args.lr_head if args.lr_head is not None else hp.get("lr_head", 1.0e-4))
     weight_decay = float(hp.get("weight_decay", 0.01))
     no_decay = ("bias", "LayerNorm", "layer_norm", "norm")
 
-    head_markers = ("scorer", "type_emb", "classifier", "pooler", "head", "modules_to_save")
+    # `decoder` projects the MLM head's states onto the vocabulary, in NeoBERT and ModernBERT.
+    head_markers = (
+        "scorer", "type_emb", "classifier", "pooler", "head", "decoder", "modules_to_save"
+    )
     lora_decay, lora_nodecay, head_decay, head_nodecay = [], [], [], []
     for pname, param in model.named_parameters():
         if not param.requires_grad:
@@ -2319,31 +2659,55 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
-    # Evaluation helper
+    def fit_memory(run: Any) -> Any:
+        """`run()`, and again with half the examples per forward pass each time the GPU has no memory
+        left, up to three times. An optimizer step keeps its examples: it takes more passes."""
+        while True:
+            try:
+                return run()
+            except RuntimeError as e:
+                if not is_out_of_memory(e) or progress.pass_size <= max(batch_size // 8, 1):
+                    raise
+            # Not in the except clause: the exception keeps the tensors of the failed pass alive.
+            optimizer.zero_grad(set_to_none=True)
+            if torch.accelerator.is_available():
+                torch.accelerator.empty_cache()
+            progress.pass_size //= 2
+            passes = math.ceil(batch_size / progress.pass_size) * grad_accum
+            print(
+                f"[warn] Out of GPU memory at step {progress.global_step}. Each optimizer step now takes "
+                f"{passes} passes of {progress.pass_size} example(s), which add up to the same gradient.",
+                file=sys.stderr,
+            )
+            emit("oom_backoff", batch_size=progress.pass_size, grad_accum=passes)
+
     @torch.no_grad()
+    def score_examples(examples: list[dict[str, Any]]) -> tuple[list[float], list[Any]]:
+        """The task loss of every example, and its (option logits, example) pair."""
+        na_cache.clear()  # eval-mode priors; the training step after this recomputes its own
+        losses: list[float] = []
+        scored: list[tuple[list[float], dict[str, Any]]] = []
+        for start_i in range(0, len(examples), progress.pass_size):
+            batch = examples[start_i : start_i + progress.pass_size]
+            with autocast():
+                logits_list = forward_batch_logits(batch)
+            for logits, ex in zip(logits_list, batch):
+                losses.append(float(compute_example_loss(logits, ex).item()))
+                scored.append((logits.detach().float().cpu().tolist(), ex))
+                if not all(map(math.isfinite, scored[-1][0])):
+                    raise Diverged(
+                        f"The model's logits are NaN or infinite after {progress.global_step} steps."
+                    )
+        na_cache.clear()
+        return losses, scored
+
     def evaluate_examples(
         examples: list[dict[str, Any]],
     ) -> tuple[dict[str, float], dict[str, list[tuple[list[float], int]]]]:
         """Validation metrics and calibration samples. `nll`, which early stopping reads, is the
         unweighted training loss of the task."""
         model.eval()
-        na_cache.clear()  # eval-mode priors; the training step after this recomputes its own
-        losses: list[float] = []
-        scored: list[tuple[list[float], dict[str, Any]]] = []
-
-        for start_i in range(0, len(examples), batch_size):
-            batch = examples[start_i : start_i + batch_size]
-            with torch.autocast(
-                device_type=device.type if device.type in ("cuda", "cpu") else "cpu",
-                dtype=amp_dtype,
-                enabled=(precision in ("bf16", "fp16") and device.type == "cuda"),
-            ):
-                logits_list = forward_batch_logits(batch)
-            for logits, ex in zip(logits_list, batch):
-                losses.append(float(compute_example_loss(logits, ex).item()))
-                scored.append((logits.detach().float().cpu().tolist(), ex))
-
-        na_cache.clear()
+        losses, scored = fit_memory(lambda: score_examples(examples))
         metrics, buckets = validation_metrics(scored)
         return {"nll": round(sum(losses) / max(len(losses), 1), 6), **metrics}, buckets
 
@@ -2375,18 +2739,26 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
     def environment() -> dict[str, Any]:
         """The training host, and the seconds trained so far, interrupted attempts included."""
         return {
-            "gpu_name": gpu_name,
-            "vram_gb": vram_gb,
-            "driver_version": driver_ver,
+            "gpu_name": hw.gpu_name,
+            "vram_gb": hw.vram_gb,
+            "driver_version": hw.driver,
             "torch_version": torch.__version__,
-            "wall_time_secs": round(time.monotonic() - t0, 2),
+            "wall_time_secs": round(time.monotonic() - events.started, 2),
         }
 
-    # What a checkpoint must share with the run that resumes it.
+    eval_every = max(args.eval_steps or max(steps_per_epoch // 2, 1), 1)
+    patience = max(args.patience, 1)
+    # What a checkpoint must share with the run that resumes it. The bundle does not know this
+    # script's flags. Gradient checkpointing only trades time for memory, so it may change.
+    flags = {k: settings[k] for k in ("chunking", "class_weights", "focal_gamma", "distill")}
+    flags |= {"max_len": max_seq_len, "head_max_len": head_max_len, "lr_head": lr_head}
+    flags |= {"eval_every": eval_every, "patience": patience, "smoke_test": args.smoke_test}
     identity = {
         "run_id": bundle["run_id"],
         "bundle_manifest_sha256": bundle_sha256(bundle),
-        "base_header_sha256": remote_hdr_sha,
+        "flags": flags,
+        # The whole file: other weights of the same shapes have the same header.
+        "base_sha256": sha256_file(base_dir / "model.safetensors"),
         "total_steps": total_steps,
     }
     # Where training is, and what early stopping and the reports remember. A checkpoint holds all
@@ -2403,22 +2775,71 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
         window_loss=0.0,  # `train_loss` since the last eval: a sum, and its batches
         window_batches=0,
         history=[],
+        pass_size=batch_size,  # examples in one forward pass; out of memory halves it
     )
     best_state_cpu: dict[str, torch.Tensor] | None = None
+    # When the last checkpoint was saved, and the seconds it took with its command.
+    saved = SimpleNamespace(at=time.monotonic(), secs=0.0)
 
-    def save_resumable_checkpoint(ckpt_dir: Path, elapsed_wall_secs: float) -> None:
-        tmp = ckpt_dir.with_name(ckpt_dir.name + ".tmp")
-        if tmp.exists():
-            shutil.rmtree(tmp)
-        tmp.mkdir(parents=True, exist_ok=True)
+    def emit(event: str, **fields: Any) -> None:
+        events.step = progress.global_step
+        events.emit(event, **fields)
+
+    def val_fields(m: dict[str, float]) -> dict[str, float]:
+        """Validation metrics by the names that events use."""
+        names = {"nll": "val_loss", "true_nll": "val_true_nll", "accuracy": "val_acc"}
+        names |= {"macro_f1": "val_macro_f1", "ece": "val_ece"}
+        return {event_key: m[k] for k, event_key in names.items()}
+
+    def finish(manifest: dict[str, Any], **more: Any) -> int:
+        """The end of a run whose export is whole: say how it did, and drop what only serves
+        `--resume`."""
+        results = manifest["results"]
+        if args.metrics_out:
+            metrics = {"run_id": manifest["run_id"], **results, **manifest["environment"]}
+            Path(args.metrics_out).write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+        emit(
+            "done",
+            total_steps=total_steps,
+            **val_fields(results["val_best_raw"]),
+            best_step=results["best_step"],
+            **more,
+        )
+        if results["best_step"] == 0:
+            print(
+                "WARNING: No validation was better than the base model's, so the exported model IS the "
+                "base model, with a calibration of its own (best_step 0). Try more data, more epochs, or "
+                "another --lr, and check the labels of val.",
+                file=sys.stderr,
+                flush=True,
+            )
+        for left in (last_ckpt, old_ckpt, tmp_ckpt):
+            shutil.rmtree(left, ignore_errors=True)
+        return 0
+
+    def save_adapter(directory: Path) -> None:
+        # The vocabulary never changes, and PEFT would ask the Hub about it.
+        export_model.save_pretrained(
+            str(directory), safe_serialization=True, save_embedding_layers=False
+        )
+
+    def save_checkpoint() -> float:
+        """Replace `checkpoints/last` once the new one is whole and on the disk, so that a kill or a
+        crash at any moment leaves one to resume. Returns the seconds trained that it records."""
+        saved.at = time.monotonic()
+        elapsed_wall_secs = environment()["wall_time_secs"]
+        for stale in (tmp_ckpt, old_ckpt):
+            if stale.exists():
+                shutil.rmtree(stale)
+        tmp_ckpt.mkdir(parents=True)
         if mode in ("lora", "dora"):
-            export_model.save_pretrained(str(tmp), safe_serialization=True)
+            save_adapter(tmp_ckpt)
             if paradigm == "direct_classifier":
-                save_file(head_tensors(), str(tmp / "direct_head.safetensors"))
+                save_file(head_tensors(), str(tmp_ckpt / "direct_head.safetensors"))
         else:
-            save_file(tensors_to_save(model.state_dict()), str(tmp / "model.safetensors"))
+            save_file(tensors_to_save(model.state_dict()), str(tmp_ckpt / "model.safetensors"))
         if best_state_cpu is not None:
-            save_file(best_state_cpu, str(tmp / "best_state.safetensors"))
+            save_file(best_state_cpu, str(tmp_ckpt / "best_state.safetensors"))
         torch.save(
             {
                 **identity,
@@ -2430,24 +2851,47 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
                 "py_rng": random.getstate(),
                 "torch_rng": torch.get_rng_state(),
                 "cuda_rng_all": torch.cuda.get_rng_state_all() if device.type == "cuda" else [],
+                "mps_rng": torch.mps.get_rng_state() if device.type == "mps" else None,
             },
-            str(tmp / "trainer_state.pt"),
+            str(tmp_ckpt / "trainer_state.pt"),
         )
-        if ckpt_dir.exists():
-            shutil.rmtree(ckpt_dir)
-        os.replace(tmp, ckpt_dir)
+        # What a program that cannot read PyTorch files wants to know, such as `lemmata climb`.
+        about = {
+            "run_id": bundle["run_id"],
+            "step": progress.global_step,
+            "total_steps": total_steps,
+            "wall_time_secs": elapsed_wall_secs,
+        }
+        (tmp_ckpt / "checkpoint.json").write_text(json.dumps(about), encoding="utf-8")
+        for path in tmp_ckpt.iterdir():
+            with path.open("rb") as f:
+                os.fsync(f.fileno())
+        if last_ckpt.exists():
+            os.replace(last_ckpt, old_ckpt)
+        os.replace(tmp_ckpt, last_ckpt)
+        shutil.rmtree(old_ckpt, ignore_errors=True)
+        emit("checkpoint")
         if args.on_checkpoint_cmd:
-            subprocess.run(args.on_checkpoint_cmd, shell=True, check=False)
+            code = subprocess.run(args.on_checkpoint_cmd, shell=True, check=False).returncode
+            if code:
+                print(
+                    f"[warn] --on-checkpoint-cmd exited with {code} after step {progress.global_step}.",
+                    file=sys.stderr,
+                )
+        saved.secs = time.monotonic() - saved.at
+        return elapsed_wall_secs
 
     # A crash after training, such as while lemmata scored the model, resumes behind it.
-    if args.resume and finished_run(artifacts_dir) == identity:
+    if args.resume and (done := finished_run(artifacts_dir, identity)):
+        progress.global_step = done["results"]["last_step"]
+        events.started = time.monotonic() - done["environment"]["wall_time_secs"]
+        events.open(events_path, bundle["run_id"], progress.global_step)
         print(f"Run {bundle['run_id']} is trained already: {artifacts_dir}", flush=True)
-        return 0
+        if args.merge_full and not (artifacts_dir / "model.safetensors").exists():
+            print(f"For merged weights: lemmata finetune merge --adapter {artifacts_dir} --output <dir>")
+        return finish(done, already_complete=True)
 
     # Optional `--resume` from `checkpoints/last`
-    last_ckpt = checkpoints_dir / "last"
-    resumed = args.resume and (last_ckpt / "trainer_state.pt").exists()
-
     if resumed:
         # Tensors and plain values only: unpickling anything else could run code planted there.
         state_path = last_ckpt / "trainer_state.pt"
@@ -2469,17 +2913,21 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
                 model.heads.load_state_dict({k.removeprefix("heads."): v for k, v in heads.items()})
         else:
             model.load_state_dict(load_file(str(last_ckpt / "model.safetensors")))
-        progress = SimpleNamespace(**{k: st[k] for k in vars(progress)})
+        progress = SimpleNamespace(**{k: st.get(k, v) for k, v in vars(progress).items()})
         if progress.best_val_nll < math.inf:
             best_state_cpu = load_file(str(last_ckpt / "best_state.safetensors"))
         optimizer.load_state_dict(st["optimizer"])
         scheduler.load_state_dict(st["scheduler"])
-        scaler.load_state_dict(st["scaler"])
+        if st["scaler"]:  # empty after a run on a GPU that needs no loss scaling
+            scaler.load_state_dict(st["scaler"])
         random.setstate(st["py_rng"])
         torch.set_rng_state(st["torch_rng"])
         if device.type == "cuda" and st["cuda_rng_all"]:
             torch.cuda.set_rng_state(st["cuda_rng_all"][0], device)
-        t0 -= st["elapsed_wall_secs"]
+        if device.type == "mps" and st.get("mps_rng") is not None:
+            torch.mps.set_rng_state(st["mps_rng"])
+        events.started -= st["elapsed_wall_secs"]
+        start_events(progress.global_step)
         print(
             f"Resuming from {last_ckpt}: epoch {progress.epoch}, step {progress.global_step}", flush=True
         )
@@ -2489,14 +2937,19 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
             file=sys.stderr,
             flush=True,
         )
+        start_events()
 
-    eval_every = max(args.eval_steps or max(steps_per_epoch // 2, 1), 1)
-    patience = max(args.patience, 1)
     batches_per_epoch = math.ceil(len(train_examples) / batch_size)
     # Only this run's evals: a new run drops what an earlier one left, and a resumed run may be on
     # a new host.
     history_path = artifacts_dir / "metrics_history.jsonl"
     history_path.write_text("".join(json.dumps(r) + "\n" for r in progress.history), encoding="utf-8")
+
+    def new_interval() -> SimpleNamespace:
+        """What the next `step` event reports: the time, tokens, and losses since the last one."""
+        return SimpleNamespace(at=time.monotonic(), tokens=0, loss=0.0, batches=0)
+
+    interval = new_interval()
 
     # `state_dict()` tensors are detached (never `requires_grad`): select by parameter name.
     trainable_names = {n for n, p in model.named_parameters() if p.requires_grad}
@@ -2506,140 +2959,212 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
             {k: v for k, v in model.state_dict().items() if k in trainable_names or mode == "full"}
         )
 
-    if not resumed:
-        progress.val_pre_train, _ = evaluate_examples(val_examples)
-        # The base model is the one to beat. A direct classifier's heads start random, so its
-        # first eval always sets the best state instead, and untrained heads are never exported.
-        if paradigm != "direct_classifier":
-            progress.best_val_nll = progress.val_pre_train["nll"]
-            progress.best_val_metrics = progress.val_pre_train
-            best_state_cpu = snapshot_trainable_cpu()
-
     def eval_if_due() -> bool:
         """At an eval step, log the metrics and keep the best weights. True ends training."""
         nonlocal best_state_cpu
-        last_step = progress.global_step >= total_steps
-        if progress.global_step % eval_every != 0 and not last_step:
+        step = progress.global_step
+        last_step = step >= total_steps
+        if step % eval_every != 0 and not last_step:
             return False
-        val_m, _ = evaluate_examples(val_examples)
-        rec = {
-            "step": progress.global_step,
-            "epoch": round(progress.epoch + progress.batch_idx / batches_per_epoch, 4),
-            "train_loss": round(progress.window_loss / max(progress.window_batches, 1), 6),
-            "lr": round(float(scheduler.get_last_lr()[0]), 8),
-            **{f"val_{k}": v for k, v in val_m.items()},
-        }
-        progress.window_loss, progress.window_batches = 0.0, 0
-        progress.history.append(rec)
-        with history_path.open("a", encoding="utf-8") as hf:
-            hf.write(json.dumps(rec) + "\n")
-        if val_m["nll"] < progress.best_val_nll - 1e-5:
-            progress.best_val_nll = val_m["nll"]
-            progress.best_val_metrics = val_m
-            progress.best_step = progress.global_step
-            progress.bad_evals = 0
-            best_state_cpu = snapshot_trainable_cpu()
-        else:
-            progress.bad_evals += 1
+        # A checkpoint can hold the state from before its step's eval, or from after it.
+        if not (progress.history and progress.history[-1]["step"] == step):
+            val_m, _ = evaluate_examples(val_examples)
+            rec = {
+                "step": step,
+                "epoch": round(progress.epoch + progress.batch_idx / batches_per_epoch, 4),
+                "train_loss": round(progress.window_loss / max(progress.window_batches, 1), 6),
+                "lr": round(float(scheduler.get_last_lr()[0]), 8),
+                **{f"val_{k}": v for k, v in val_m.items()},
+            }
+            progress.window_loss, progress.window_batches = 0.0, 0
+            progress.history.append(rec)
+            with history_path.open("a", encoding="utf-8") as hf:
+                hf.write(json.dumps(rec) + "\n")
+            is_best = val_m["nll"] < progress.best_val_nll - 1e-5
+            if is_best:
+                progress.best_val_nll = val_m["nll"]
+                progress.best_val_metrics = val_m
+                progress.best_step = step
+                progress.bad_evals = 0
+                best_state_cpu = snapshot_trainable_cpu()
+            else:
+                progress.bad_evals += 1
+            emit(
+                "eval",
+                **val_fields(val_m),
+                is_best=is_best,
+                bad_evals=progress.bad_evals,
+                patience=patience,
+            )
         return last_step or (progress.bad_evals >= patience and not args.smoke_test)
 
-    # The checkpoint was saved before its step's eval, so that a Spot notice never waits for one.
-    stop_early = resumed and eval_if_due()
-    start_epoch, resume_batch_idx = progress.epoch, progress.batch_idx
+    def pass_loss(batch: list[dict[str, Any]]) -> torch.Tensor:
+        """The mean loss of the examples of one forward pass, with R-Drop's second pass and KL term."""
+        logits_1 = forward_batch_logits(batch)
+        loss_1 = torch.stack([training_loss(lg, ex) for lg, ex in zip(logits_1, batch)]).mean()
+        if rdrop_alpha <= 0.0:
+            return loss_1
+        logits_2 = forward_batch_logits(batch)
+        loss_2 = torch.stack([training_loss(lg, ex) for lg, ex in zip(logits_2, batch)]).mean()
+        kl_terms = []
+        for l1, l2 in zip(logits_1, logits_2):
+            p1, lp1 = F.softmax(l1.float(), -1), F.log_softmax(l1.float(), -1)
+            p2, lp2 = F.softmax(l2.float(), -1), F.log_softmax(l2.float(), -1)
+            kl_terms.append(
+                0.5 * (F.kl_div(lp1, p2, reduction="sum") + F.kl_div(lp2, p1, reduction="sum"))
+            )
+        return 0.5 * (loss_1 + loss_2) + rdrop_alpha * torch.stack(kl_terms).mean()
 
-    for epoch in range(start_epoch, epochs):
-        if stop_early:
-            break
-        batches = length_grouped_batches(train_examples, seed + epoch)
-        model.train()
-        optimizer.zero_grad(set_to_none=True)
-
-        for b_idx, batch in enumerate(batches):
-            if epoch == start_epoch and b_idx < resume_batch_idx:
-                continue
-
-            with torch.autocast(
-                device_type=device.type if device.type in ("cuda", "cpu") else "cpu",
-                dtype=amp_dtype,
-                enabled=(precision in ("bf16", "fp16") and device.type == "cuda"),
-            ):
-                logits_1 = forward_batch_logits(batch)
-                loss_1 = torch.stack(
-                    [training_loss(lg, ex) for lg, ex in zip(logits_1, batch)]
-                ).mean()
-                if rdrop_alpha > 0.0:
-                    logits_2 = forward_batch_logits(batch)
-                    loss_2 = torch.stack(
-                        [training_loss(lg, ex) for lg, ex in zip(logits_2, batch)]
-                    ).mean()
-                    kl_terms = []
-                    for l1, l2 in zip(logits_1, logits_2):
-                        p1, lp1 = F.softmax(l1.float(), -1), F.log_softmax(l1.float(), -1)
-                        p2, lp2 = F.softmax(l2.float(), -1), F.log_softmax(l2.float(), -1)
-                        kl_terms.append(
-                            0.5 * (F.kl_div(lp1, p2, reduction="sum") + F.kl_div(lp2, p1, reduction="sum"))
-                        )
-                    loss = 0.5 * (loss_1 + loss_2) + rdrop_alpha * torch.stack(kl_terms).mean()
-                else:
-                    loss = loss_1
-                # An epoch's last group can hold fewer batches than `grad_accum`.
-                in_group = min(grad_accum, len(batches) - b_idx + b_idx % grad_accum)
-                scaled_loss = loss / in_group
-
-            if use_scaler:
+    def accumulate(group: list[list[dict[str, Any]]]) -> list[float]:
+        """Sum the gradients of one optimizer step, and return the loss of each of its batches."""
+        losses = []
+        for batch in group:
+            losses.append(0.0)
+            for i in range(0, len(batch), progress.pass_size):
+                part = batch[i : i + progress.pass_size]
+                with autocast():
+                    # The parts of a batch add up to its mean, and the batches to the step's.
+                    loss = pass_loss(part) * (len(part) / len(batch))
+                    scaled_loss = loss / len(group)
                 scaler.scale(scaled_loss).backward()
-            else:
-                scaled_loss.backward()
+                losses[-1] += float(loss.detach().item())
+        return losses
 
-            progress.window_loss += float(loss.detach().item())
-            progress.window_batches += 1
+    def train_to_the_end() -> bool:
+        """Every step up to the last one or the early stop. False: interrupted, at a checkpoint."""
+        nonlocal best_state_cpu, interval
+        if not resumed:
+            progress.val_pre_train, _ = evaluate_examples(val_examples)
+            # The base model is the one to beat. A direct classifier's heads start random, so its
+            # first eval always sets the best state instead, and untrained heads are never exported.
+            has_base = paradigm != "direct_classifier"
+            if has_base:
+                progress.best_val_nll = progress.val_pre_train["nll"]
+                progress.best_val_metrics = progress.val_pre_train
+                best_state_cpu = snapshot_trainable_cpu()
+            base_fields = val_fields(progress.val_pre_train)
+            emit("eval", **base_fields, is_best=has_base, bad_evals=0, patience=patience)
+        elif eval_if_due():
+            # An interruption saves before its step's eval, so that a Spot notice never waits for one.
+            return True
 
-            if (b_idx + 1) % grad_accum != 0 and b_idx + 1 != len(batches):
-                continue
-
-            if use_scaler:
+        began, first_step = time.monotonic(), progress.global_step
+        interval = new_interval()
+        start_epoch, start_batch = progress.epoch, progress.batch_idx
+        for epoch in range(start_epoch, epochs):
+            batches = length_grouped_batches(train_examples, seed + epoch)
+            model.train()
+            # An epoch's last group can hold fewer batches than `grad_accum`.
+            for at in range(start_batch if epoch == start_epoch else 0, len(batches), grad_accum):
+                group = batches[at : at + grad_accum]
+                losses = fit_memory(lambda: accumulate(group))
+                # The FP16 scaler skips a step that overflows. Any other NaN goes into the weights.
+                if not (use_scaler or all(map(math.isfinite, losses))):
+                    raise Diverged(
+                        f"The training loss is NaN or infinite after {progress.global_step} steps."
+                    )
+                for loss in filter(math.isfinite, losses):
+                    progress.window_loss += loss
+                    progress.window_batches += 1
+                    interval.loss += loss
+                    interval.batches += 1
                 scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            if use_scaler:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 scaler.step(optimizer)
                 scaler.update()
-            else:
-                optimizer.step()
-            scheduler.step()
-            optimizer.zero_grad(set_to_none=True)
-            na_cache.clear()  # the weights changed: MLM recomputes its "N/A" scores once
-            progress.epoch, progress.batch_idx = epoch, b_idx + 1
-            progress.global_step += 1
+                scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+                na_cache.clear()  # the weights changed: MLM recomputes its "N/A" scores once
+                progress.epoch, progress.batch_idx = epoch, at + len(group)
+                progress.global_step = events.step = step = progress.global_step + 1
 
-            # Safe step-boundary Spot / SIGTERM interruption save
-            if monitor.stop_event.is_set():
-                env = environment()
-                save_resumable_checkpoint(last_ckpt, env["wall_time_secs"])
-                interrupted_manifest = {
-                    "manifest_version": MANIFEST_VERSION,
-                    "run_id": bundle["run_id"],
-                    "status": "interrupted_resumable",
-                    "interruption_reason": monitor.reason,
-                    "created_by_lemmata_version": bundle.get(
-                        "created_by_lemmata_version", "0.1.0"
-                    ),
-                    "base_model": {**bm, "remote_base_header_sha256": remote_hdr_sha},
-                    "schema": bundle["schema"],
-                    "dataset_provenance": {
-                        "split_id": bundle.get("split_id"),
-                        **split_prov,
-                    },
-                    "environment": env,
-                }
-                (artifacts_dir / "training_manifest.json").write_text(
-                    json.dumps(interrupted_manifest, indent=2), encoding="utf-8"
+                now = time.monotonic()
+                eval_due = step % eval_every == 0 or step >= total_steps
+                secs = max(now - interval.at, 1e-6)
+                if eval_due or step % STEP_EVENT_STEPS == 0 or secs >= STEP_EVENT_SECS:
+                    emit(
+                        "step",
+                        total_steps=total_steps,
+                        epoch=round(epoch + progress.batch_idx / len(batches), 4),
+                        train_loss=round(interval.loss / max(interval.batches, 1), 6),
+                        lr=float(scheduler.get_last_lr()[0]),
+                        tok_per_sec=round(interval.tokens / secs),
+                        eta_s=round((now - began) / (step - first_step) * (total_steps - step), 1),
+                        **gpu_fields(),
+                    )
+                    interval = new_interval()
+
+                # Safe step-boundary Spot / SIGTERM interruption save
+                if monitor.stop_event.is_set():
+                    interrupted(save_checkpoint())
+                    return False
+                if eval_if_due():
+                    return True
+                if eval_due:
+                    model.train()
+                idle = time.monotonic() - saved.at
+                # At an eval, a large model waits until saving takes at most a tenth of the time.
+                save_due = (eval_due and args.save_every_eval and idle >= 10.0 * saved.secs) or (
+                    0.0 < args.save_every_mins * 60.0 <= idle
                 )
-                return EXIT_SPOT_INTERRUPTED
+                if save_due:
+                    try:
+                        save_checkpoint()
+                    except Exception as e:  # such as a full disk: the last checkpoint is still there
+                        shutil.rmtree(tmp_ckpt, ignore_errors=True)
+                        print(
+                            f"[warn] No checkpoint at step {step}: {e}. Training goes on.",
+                            file=sys.stderr,
+                        )
+                if eval_due or save_due:  # the pause is not training time
+                    interval.at, interval.tokens = time.monotonic(), 0
+        return True
 
-            stop_early = eval_if_due()
-            if stop_early:
-                break
-            model.train()
+    def interrupted(wall_time_secs: float) -> None:
+        """Record why training stopped, and the seconds trained. An earlier run's model keeps its own
+        manifest: this one would disown it."""
+        if any((artifacts_dir / name).exists() for name in EXPORTED_FILES):
+            return
+        interrupted_manifest = {
+            "manifest_version": MANIFEST_VERSION,
+            "run_id": bundle["run_id"],
+            "status": "interrupted_resumable",
+            "interruption_reason": monitor.reason,
+            "created_by_lemmata_version": bundle.get("created_by_lemmata_version", "0.1.0"),
+            "base_model": {**bm, "remote_base_header_sha256": remote_hdr_sha},
+            "schema": bundle["schema"],
+            "dataset_provenance": {
+                "split_id": bundle.get("split_id"),
+                **split_prov,
+            },
+            "environment": {**environment(), "wall_time_secs": wall_time_secs},
+        }
+        (artifacts_dir / "training_manifest.json").write_text(
+            json.dumps(interrupted_manifest, indent=2), encoding="utf-8"
+        )
+
+    diverged = None
+    try:
+        if not train_to_the_end():
+            return EXIT_SPOT_INTERRUPTED
+    except Diverged as e:
+        advice = "Lower the learning rate (--lr, --lr-head), or check the data for a broken row."
+        if progress.global_step == 0:
+            advice = "No step was taken yet, so check the base weights and the data."
+        if progress.best_step == 0:
+            raise SystemExit(f"{e} Nothing better than the start was trained. {advice}") from None
+        diverged = f"{e} Training stopped, and the best weights, of step {progress.best_step}, are kept."
+        print(f"WARNING: {diverged} {advice}", file=sys.stderr, flush=True)
+    except RuntimeError as e:
+        if not is_out_of_memory(e):
+            raise
+        resume = f" `--resume` goes on from {last_ckpt}." if last_ckpt.exists() else ""
+        raise SystemExit(
+            f"Out of memory at step {progress.global_step} on {hw.gpu_name} ({hw.vram_gb} GB), with "
+            f"{progress.pass_size} example(s) of up to {max_seq_len} tokens in one pass. Try "
+            "--grad-checkpointing on, a smaller --max-len or --max-windows, --method lora, or a GPU with "
+            f"more memory, and check that no other program uses this one.{resume}\n{e}"
+        ) from None
 
     # 10. Restore best validation checkpoint & fit post-training temperature scaling on `cal`
     model.load_state_dict(best_state_cpu, strict=False)
@@ -2682,7 +3207,7 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
                 shutil.copytree(src_dir / sub_n, dst_dir / sub_n, dirs_exist_ok=True)
 
     if mode in ("lora", "dora"):
-        export_model.save_pretrained(str(artifacts_dir), safe_serialization=True)
+        save_adapter(artifacts_dir)
         ad_st = artifacts_dir / "adapter_model.safetensors"
         adapter_sha = sha256_file(ad_st)
         adapter_bytes = ad_st.stat().st_size
@@ -2767,6 +3292,8 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
             "attn_implementation": getattr(hf_encoder.config, "_attn_implementation", None)
             or "eager",
             "early_stopping_metric": "val_nll",
+            "lr_head": lr_head,
+            "examples_per_pass": progress.pass_size,
         },
         "chunking": settings["chunking"],
         "class_weights": {
@@ -2785,6 +3312,8 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
         "preprocessor": bundle.get("preprocessor"),
         "results": {
             "best_step": progress.best_step,
+            "last_step": progress.global_step,
+            "diverged": diverged,
             "val_pre_train": progress.val_pre_train,
             "val_best_raw": progress.best_val_metrics,
             "cal_post_temp": cal_summary,
@@ -2804,7 +3333,7 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
     print(
         f"Completed fine-tuning run {bundle['run_id']} in {env['wall_time_secs']:.1f}s -> {artifacts_dir}"
     )
-    return 0
+    return finish(final_manifest)
 
 
 # ---------------------------------------------------------------------------
@@ -2937,6 +3466,11 @@ def read_manifest(out: Path) -> dict[str, Any]:
     return json.loads((out / "artifacts" / "training_manifest.json").read_text(encoding="utf-8"))
 
 
+def read_events(out: Path) -> list[dict[str, Any]]:
+    lines = (out / "artifacts" / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines]
+
+
 def self_test_resume() -> int:
     """An interrupted and resumed run equals one that never stopped, and a checkpoint resumes only
     the run that saved it."""
@@ -2945,6 +3479,12 @@ def self_test_resume() -> int:
         base, bundle = root / "base", root / "bundle"
         write_tiny_base(base, "nli_cross_encoder")
         write_tiny_bundle(bundle, "nli_cross_encoder")
+        write_tiny_bundle(root / "other_run", "nli_cross_encoder", epochs=5)
+        # The same tensors with another number in one of them: the header and the size are equal.
+        shutil.copytree(base, root / "other_base")
+        weights = bytearray((base / "model.safetensors").read_bytes())
+        weights[-1] ^= 1
+        (root / "other_base" / "model.safetensors").write_bytes(weights)
         flags = ("--eval-steps", "2", "--patience", "3")
 
         def outcome(out: Path) -> dict[str, Any]:
@@ -2955,11 +3495,14 @@ def self_test_resume() -> int:
                 "adapter": sha256_file(art / "adapter_model.safetensors"),
             }
 
-        assert train_tiny(base, bundle, root / "whole", *flags) == 0
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            assert train_tiny(base, bundle, root / "whole", *flags) == 0
         whole = outcome(root / "whole")
-        # Every eval is worse than the base model, so the export is the base model, and the third
-        # bad eval ends the run at step 6 of 8.
+        # Every eval is worse than the base model, so the export is the base model, and says so. The
+        # third bad eval ends the run at step 6 of 8.
         assert whole["results"]["best_step"] == 0, whole
+        assert "the exported model IS the base model" in log.getvalue(), log.getvalue()
         assert [json.loads(r)["step"] for r in whole["history"]] == [2, 4, 6], whole
 
         # The end of an epoch with its eval due, the middle of one, and the last eval due.
@@ -2968,22 +3511,55 @@ def self_test_resume() -> int:
             assert train_tiny(base, bundle, out, *flags, stop_at=stop_at) == EXIT_SPOT_INTERRUPTED
             assert read_manifest(out)["status"] == "interrupted_resumable"
             stopped_after = read_manifest(out)["environment"]["wall_time_secs"]
+            told = read_events(out)
             if stop_at == 5:
                 shutil.copytree(out, root / "saved")
             assert train_tiny(base, bundle, out, "--resume", *flags) == 0
             assert outcome(out) == whole, f"stopped at {stop_at}: {outcome(out)} is not {whole}"
+            assert read_events(out)[: len(told)] == told, f"did not go on from step {stop_at}"
             assert read_manifest(out)["environment"]["wall_time_secs"] > stopped_after > 0
-            # Once more, as after a crash behind the training: nothing is trained again.
-            done = read_manifest(out)
+            # Once more, as after a crash behind the training: nothing is trained again, and the
+            # events say so.
+            done, told = read_manifest(out), read_events(out)
             assert train_tiny(base, bundle, out, "--resume", *flags) == 0
             assert (read_manifest(out), outcome(out)) == (done, whole)
+            again = read_events(out)
+            assert again[:-1] == told[:-1] and told[-1]["event"] == again[-1]["event"] == "done"
+            assert again[-1].pop("already_complete") and "already_complete" not in told[-1]
+            assert again[-1] | {"elapsed_s": 0} == told[-1] | {"elapsed_s": 0}, (told[-1], again[-1])
+
+        # A complete run is no reason to skip another one, and a move to another directory (the AWS
+        # provider moves runs between machines) does not make it another one.
+        for weights_dir, other, same in (
+            (base, bundle, True),
+            (root / "other_base", bundle, False),
+            (base, root / "other_run", False),
+        ):
+            moved = root / "moved" / f"{weights_dir.name}-{other.name}"
+            shutil.copytree(root / "whole", moved)
+            assert train_tiny(weights_dir, other, moved, "--resume", *flags) == 0
+            skipped = "already_complete" in read_events(moved)[-1]
+            assert skipped == same, f"{weights_dir.name}, {other.name}: skipped is {skipped}"
+
+        # A second trainer must not touch the files of the first.
+        told = read_events(root / "whole")
+        try:
+            with only_trainer(root / "whole" / "artifacts"):
+                train_tiny(base, bundle, root / "whole", *flags)
+        except SystemExit as e:
+            assert "Another train.py" in str(e), e
+        else:
+            raise AssertionError("two trainers in one directory")
+        assert (outcome(root / "whole"), read_events(root / "whole")) == (whole, told)
 
         saved = root / "saved"
         state_path = saved / "checkpoints" / "last" / "trainer_state.pt"
 
-        def refused(other: Path, *reasons: str) -> None:
+        def refused(
+            other: Path, *reasons: str, extra: tuple[str, ...] = (), weights: Path = base
+        ) -> None:
             try:
-                train_tiny(base, other, saved, "--resume", *flags)
+                train_tiny(weights, other, saved, "--resume", *flags, *extra)
             except SystemExit as e:
                 assert all(r in str(e) for r in (*reasons, "delete")), e
                 return
@@ -2992,36 +3568,50 @@ def self_test_resume() -> int:
         import torch
 
         manifest = json.loads((bundle / "bundle_manifest.json").read_text(encoding="utf-8"))
-        write_tiny_bundle(root / "other_run", "nli_cross_encoder", epochs=5)
         other_id = json.loads((root / "other_run" / "bundle_manifest.json").read_text("utf-8"))["run_id"]
         refused(root / "other_run", manifest["run_id"], other_id)
+        refused(bundle, "other base weights", weights=root / "other_base")
 
         # The run id does not cover the schema or the val and cal splits. The bundle's hash does.
         shutil.copytree(bundle, root / "other_schema")
         other = {**manifest, "schema": {"schema_sha256": "0" * 64}}
         (root / "other_schema" / "bundle_manifest.json").write_text(json.dumps(other), encoding="utf-8")
         refused(root / "other_schema", "bundle_manifest_sha256")
+        # Nor does the bundle cover the flags of this script.
+        for flag, value, here in (
+            ("--class-weights", "auto", "{'class_weights': 'auto'} here"),
+            ("--focal-gamma", "1", "{'focal_gamma': 1.0} here"),
+            ("--teacher-weight", "0.5", "'teacher_weight': 0.5}} here"),
+            ("--chunk-strategy", "head-tail", "{'chunking': {'strategy': 'head-tail'"),
+            ("--max-len", "40", "{'max_len': 40} here"),
+            ("--lr-head", "0.5", "{'lr_head': 0.5} here"),
+            ("--patience", "4", "{'patience': 4} here"),
+            ("--eval-steps", "3", "{'eval_every': 3} here"),
+        ):
+            refused(bundle, "other train.py flags", here, extra=(flag, value))
 
-        # A new host may prepare the bundle with a newer lemmata and with no local base model.
+        # Older versions saved less to compare.
+        state = torch.load(state_path, weights_only=True)
+        for new in ("flags", "base_sha256"):
+            torch.save({k: v for k, v in state.items() if k != new}, state_path)
+            refused(bundle, "an older lemmata")
+
+        # A new host may prepare the bundle with a newer lemmata, with no local base model, and with
+        # other PyTorch wheels, and it may need gradient checkpointing.
         shutil.copytree(bundle, root / "new_host")
         other = {
             **manifest,
             "created_by_lemmata_version": "newer",
             "base_model": {**manifest["base_model"], "local_base_header_sha256": "0" * 64},
+            "hyperparameters": {**manifest["hyperparameters"], "cuda_wheel": "cu129"},
         }
         (root / "new_host" / "bundle_manifest.json").write_text(json.dumps(other), encoding="utf-8")
-        state = torch.load(state_path, weights_only=True)
         torch.save({**state, "elapsed_wall_secs": 1000.0}, state_path)
-        assert train_tiny(base, root / "new_host", saved, "--resume", *flags) == 0
+        extra = ("--resume", "--grad-checkpointing", "on")
+        assert train_tiny(base, root / "new_host", saved, *flags, *extra) == 0
         assert outcome(saved) == whole
         assert read_manifest(saved)["environment"]["wall_time_secs"] > 1000.0
-
-        # A checkpoint of lemmata 0.1.5 does not name its run. The run behind it is not finished.
-        (saved / "artifacts" / "training_manifest.json").unlink()
-        old_keys = ("epoch", "batch_idx", "global_step", "best_val_nll", "optimizer", "scheduler")
-        old_keys += ("scaler", "py_rng", "torch_rng")
-        torch.save({k: state[k] for k in old_keys}, state_path)
-        refused(bundle, "0.1.5")
+        assert not (saved / "checkpoints" / "last").exists(), "a complete run keeps no checkpoint"
 
         # A direct classifier's heads start random, so they are never the baseline to beat.
         write_tiny_bundle(root / "direct_bundle", "direct_classifier")
@@ -3047,10 +3637,11 @@ def self_test_stale_cleanup() -> int:
         def model_files(out: Path) -> dict[str, str]:
             """Every exported file and its hash. PEFT's README.md, which a user may edit, stays."""
             art = out / "artifacts"
+            timed = ("README.md", "training_manifest.json", "lemmata_calibration.json", "events.jsonl")
             return {
                 str(p.relative_to(art)): sha256_file(p)
                 for p in sorted(art.rglob("*"))
-                if p.is_file() and p.name not in ("README.md", "training_manifest.json", "lemmata_calibration.json")
+                if p.is_file() and p.name not in timed
             }
 
         for i, (paradigm, mode, flags) in enumerate(runs):
@@ -3067,6 +3658,13 @@ def self_test_stale_cleanup() -> int:
                 f"after {paradigm} {mode}: stale {sorted(set(reused) - set(new))}, "
                 f"different {sorted(k for k in new if reused.get(k) != new[k])}"
             )
+            # A user may publish the export, and a path of this host can name the user.
+            for path in (root / f"new{i}" / "artifacts").rglob("*"):
+                if path.suffix in (".json", ".jsonl", ".md"):
+                    assert str(root) not in path.read_text(encoding="utf-8"), f"{path} has a local path"
+                if path.name == "adapter_config.json":
+                    named = json.loads(path.read_text(encoding="utf-8"))["base_model_name_or_path"]
+                    assert named == "self-test/tiny", named
 
         # The export replaces model files, so a directory that holds another model is refused.
         foreign = root / "foreign"
@@ -3083,21 +3681,304 @@ def self_test_stale_cleanup() -> int:
     return 0
 
 
+def self_test_batches() -> int:
+    """Every batch counts by its size, and every labelled question trains or says why not."""
+
+    def question(options: int) -> dict[str, Any]:
+        criteria = {f"w{i}": "w1 w2 w3 w4" for i in range(options)}
+        return {"type": "choice", "instructions": "Team", "criteria": criteria}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        write_tiny_base(root / "nli", "nli_cross_encoder")
+        write_tiny_base(root / "laya", "laya_joint_decision")
+
+        def run(name: str, base: str, *flags: str) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
+            log = io.StringIO()
+            with contextlib.redirect_stderr(log):
+                assert train_tiny(root / base, root / name / "bundle", root / name, *flags) == 0
+            history = (root / name / "artifacts" / "metrics_history.jsonl").read_text(encoding="utf-8")
+            return [json.loads(r) for r in history.splitlines()], read_manifest(root / name), log.getvalue()
+
+        # `train_loss` is the mean of the batches since the last eval, also across an epoch's end.
+        flags = ("--patience", "99", "--eval-steps")
+        write_tiny_bundle(root / "every" / "bundle", "nli_cross_encoder", epochs=2, grad_accum=1)
+        shutil.copytree(root / "every", root / "fourth")
+        every, fourth = run("every", "nli", *flags, "1")[0], run("fourth", "nli", *flags, "4")[0]
+        losses = [r["train_loss"] for r in every]
+        assert len(losses) == 12 and len(fourth) == 3, (every, fourth)
+        for i, r in enumerate(fourth):
+            assert abs(r["train_loss"] - sum(losses[4 * i : 4 * i + 4]) / 4) < 2e-6, (i, losses, fourth)
+        assert {"val_nll", "val_true_nll", "val_accuracy", "val_macro_f1", "val_ece"} <= set(every[0])
+
+        # An epoch of one batch: its loss counts in full, whatever number of batches a group may have.
+        heads = []
+        for n in (1, 4):
+            bundle = root / f"accum{n}" / "bundle"
+            write_tiny_bundle(bundle, "direct_classifier", batch_size=32, grad_accum=n)
+            heads.append(run(f"accum{n}", "nli", *flags, "99")[1]["artifacts"]["direct_head_sha256"])
+        assert heads[0] == heads[1], heads
+
+        # Multi-label runs report how good the answer sets are, and fit a temperature.
+        write_tiny_bundle(root / "multi" / "bundle", "nli_cross_encoder", multi_label=True)
+        history, manifest, _ = run("multi", "nli")
+        assert {"val_micro_f1", "val_exact_match"} <= set(history[-1]), history
+        assert "choice:2" in manifest["results"]["cal_post_temp"]["fitted_temperatures"], manifest
+
+        # Nine Laya options of seven tokens, and 16 for the question, overflow the model's 64.
+        write_tiny_bundle(root / "wide" / "bundle", "laya_joint_decision", schema={"team": question(9)})
+        _, manifest, log = run("wide", "laya")
+        assert manifest["base_model"]["head_max_len"] == 9 * 7 + 16, manifest["base_model"]
+        assert "'team'" in log and "22 training examples" in log, log
+
+        # Forty options do not fit in its 128 tokens at all.
+        schema = {"team": question(2), "topic": question(40)}
+        write_tiny_bundle(root / "too_wide" / "bundle", "laya_joint_decision", schema=schema)
+        try:
+            run("too_wide", "laya")
+        except SystemExit as e:
+            assert "'topic'" in str(e) and "--max-len" in str(e), e
+        else:
+            raise AssertionError("trained without the question that does not fit")
+
+        # A level that the scale does not have is left out, and not taken for its last level.
+        scale = {"type": "score", "instructions": "Anger", "criteria": ["w1", "w2", "w3"]}
+        bundle = root / "levels" / "bundle"
+        write_tiny_bundle(bundle, "nli_cross_encoder", schema={"anger": scale})
+        scale["criteria"].pop()
+        (bundle / "schema.json").write_text(json.dumps({"anger": scale}), encoding="utf-8")
+        log = run("levels", "nli")[2]
+        assert "train: left out 7 label(s)" in log and "15 training examples" in log, log
+        levels = [("-1", None), (-0.4, 0), ("0.5", 1), (1.4, 1), (1.5, None), ("nan", None), ("high", None)]
+        for raw, level in levels:
+            got = parse_target_for_question(raw, scale, render_options(scale))
+            assert got == (None if level is None else ("score", level)), (raw, got)
+    print("Batch self-test OK: loss means, gradient weights, multi-label metrics, and left-out labels")
+    return 0
+
+
+def self_test_recovery() -> int:
+    """A killed run goes on from its last checkpoint, a pass that does not fit in memory gets
+    smaller, a run that diverges keeps its best weights, and no unfinished run disowns a model."""
+    from unittest import mock
+
+    import torch
+    from torch.nn.modules import module as hooks
+
+    def kinds(out: Path, kind: str) -> list[dict[str, Any]]:
+        return [ev for ev in read_events(out) if ev["event"] == kind]
+
+    def outcome(out: Path) -> tuple[Any, ...]:
+        history = (out / "artifacts" / "metrics_history.jsonl").read_text(encoding="utf-8")
+        weights = next(out.glob("artifacts/*model.safetensors"))
+        return history, read_manifest(out)["results"], sha256_file(weights)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        base, bundle, direct = root / "base", root / "bundle", root / "direct"
+        write_tiny_base(base, "nli_cross_encoder")
+        write_tiny_bundle(bundle, "nli_cross_encoder")
+        write_tiny_bundle(direct, "direct_classifier", "full", neftune_alpha=0.0)
+        flags = ("--eval-steps", "2", "--patience", "99")
+
+        # Killed right after the checkpoint of step 4, with no chance to save anything.
+        metrics = root / "metrics.json"
+        assert train_tiny(base, bundle, root / "whole", *flags, "--metrics-out", str(metrics)) == 0
+        whole = outcome(root / "whole")
+        assert json.loads(metrics.read_text(encoding="utf-8")).items() >= whole[1].items()
+        assert not torch.cuda.is_available(), "a run on the CPU opens the GPU, and a full one stops it"
+        out, last = root / "killed", root / "killed" / "checkpoints" / "last"
+        kill = f"! grep -q '\"step\": 4,' {last}/checkpoint.json || kill -9 $PPID"
+        argv = [sys.executable, __file__, "--cpu", "--local-base-dir", base, "--bundle-dir", bundle]
+        argv += ["--artifacts-dir", out / "artifacts", "--checkpoints-dir", last.parent, *flags]
+        argv += ["--save-every-mins", "1e-9", "--on-checkpoint-cmd", kill, "--emit-events"]
+        env = {**os.environ, "OMP_NUM_THREADS": "1"}
+        killed = subprocess.run([str(a) for a in argv], env=env, stdout=subprocess.PIPE, text=True)
+        assert killed.returncode == -signal.SIGKILL, killed
+        echoed = [json.loads(line) for line in killed.stdout.splitlines() if line.startswith("{")]
+        assert echoed == read_events(out), (echoed, read_events(out))
+        assert [ev["step"] for ev in kinds(out, "checkpoint")] == [1, 2, 3, 4]
+        about = json.loads((last / "checkpoint.json").read_text(encoding="utf-8"))
+        assert about["step"] == 4 and about["wall_time_secs"] > 0, about
+        # A kill at each of the two renames in the save of step 5, and one in the middle of a line.
+        told, rename = read_events(out), os.replace
+        for target, left in (("last.old", ["last", "last.tmp"]), ("last", ["last.old", "last.tmp"])):
+
+            def killed_at_target(src: Any, dst: Any) -> None:
+                if Path(dst).name == target:
+                    raise KeyboardInterrupt
+                rename(src, dst)
+
+            with mock.patch("os.replace", killed_at_target), contextlib.suppress(KeyboardInterrupt):
+                train_tiny(base, bundle, out, "--resume", *flags, "--save-every-mins", "1e-9")
+            assert sorted(os.listdir(last.parent)) == left, (target, os.listdir(last.parent))
+        with (out / "artifacts" / "events.jsonl").open("a", encoding="utf-8") as f:
+            f.write('{"event": "step", "st')
+        assert train_tiny(base, bundle, out, "--resume", *flags) == 0
+        assert outcome(out) == whole, f"{outcome(out)} is not {whole}"
+        # A run from step 0 ends with the same model, but without the events of the killed one.
+        assert read_events(out)[: len(told)] == told, "the run did not go on from step 4"
+        steps = [ev["step"] for ev in kinds(out, "eval")]
+        assert steps == [0, 2, 4, 6, 8], steps
+        assert read_events(out)[-1]["event"] == "done", read_events(out)[-1]
+        assert os.listdir(last.parent) == [], "a complete run keeps no checkpoint"
+
+        assert kinds(root / "whole", "checkpoint")[0]["step"] == 2, "no checkpoint at the first eval"
+        ev = kinds(root / "whole", "step")[-1]
+        keys = {"run_id", "step", "total_steps", "epoch", "train_loss", "lr", "tok_per_sec", "elapsed_s", "eta_s"}
+        assert keys <= set(ev) and (ev["step"], ev["total_steps"], ev["epoch"]) == (8, 8, 4.0), ev
+        keys = {"val_loss", "val_true_nll", "val_acc", "val_macro_f1", "val_ece", "is_best", "bad_evals", "patience"}
+        assert keys <= set(kinds(root / "whole", "eval")[-1])
+
+        # A second run in the directory is interrupted: the first run's model stays usable.
+        first = read_manifest(root / "whole")
+        assert train_tiny(base, direct, root / "whole", *flags, stop_at=3) == EXIT_SPOT_INTERRUPTED
+        assert read_manifest(root / "whole") == first
+
+        def with_hook(register: Any, hook: Any, out: Path, *more: str) -> None:
+            handle = register(hook)
+            try:
+                assert train_tiny(base, direct, out, *flags, *more) == 0
+            finally:
+                handle.remove()
+
+        # Without noise, smaller passes give the same training, up to rounding.
+        seen: list[int] = []
+
+        def no_memory_past(rows: int) -> Any:
+            def hook(module: Any, inputs: Any) -> None:
+                if isinstance(module, torch.nn.Embedding):
+                    seen.append(inputs[0].size(0))
+                    # The first passes fit, so a step fails after a part of its gradients.
+                    if len(seen) > 4 and seen[-1] > rows:
+                        raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 1 GiB.")
+
+            return hook
+
+        before = hooks.register_module_forward_pre_hook
+        assert train_tiny(base, direct, root / "roomy", *flags) == 0
+        with_hook(before, no_memory_past(1), root / "tight")
+        backoffs = [(ev["batch_size"], ev["grad_accum"]) for ev in kinds(root / "tight", "oom_backoff")]
+        assert backoffs == [(2, 8), (1, 16)], backoffs
+        roomy, tight = (
+            [json.loads(r) for r in outcome(root / out)[0].splitlines()] for out in ("roomy", "tight")
+        )
+        for a, b in zip(roomy, tight, strict=True):
+            assert all(math.isclose(a[k], b[k], abs_tol=2e-3) for k in a), (a, b)
+        try:
+            with_hook(before, no_memory_past(0), root / "too_large")
+        except SystemExit as e:
+            assert "--max-len" in str(e) and "Out of memory" in str(e), e
+        else:
+            raise AssertionError("trained without memory")
+        failed = read_events(root / "too_large")[-1]
+        assert failed["event"] == "failed" and "Out of memory" in failed["error"], failed
+
+        # The weights turn into NaN after the first eval, or before it.
+        def nan_at(training_pass: int) -> Any:
+            seen.clear()
+
+            def hook(module: Any, _inputs: Any) -> None:
+                if isinstance(module, torch.nn.Embedding) and module.training:
+                    seen.append(1)
+                    if len(seen) == training_pass:
+                        with torch.no_grad():
+                            module.weight.fill_(math.nan)
+
+            return hook
+
+        with_hook(before, nan_at(12), root / "diverged")  # 4 passes, then 2, make an epoch's 2 steps
+        results = read_manifest(root / "diverged")["results"]
+        assert results["best_step"] == 2 and "NaN" in results["diverged"], results
+        try:
+            with_hook(before, nan_at(1), root / "hopeless")
+        except SystemExit as e:
+            assert "NaN" in str(e), e
+        else:
+            raise AssertionError("exported a model that never trained")
+        assert not (root / "hopeless" / "artifacts" / "model.safetensors").exists()
+    print("Recovery self-test OK: killed runs, small memory, NaN losses, and an earlier run's model")
+    return 0
+
+
+def self_test_device() -> int:
+    """`--device` takes what is there, in a precision that it can train in. On a Mac with a GPU that
+    works, a whole tiny run too."""
+
+    def fake(cuda: tuple[int, int] | None = None, mps: bool = False) -> Any:
+        gib = 1024**3
+        return SimpleNamespace(
+            __version__="fake", device=str, float32="f32", float16="f16", bfloat16="bf16",
+            backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: mps)),
+            mps=SimpleNamespace(recommended_max_memory=lambda: 12 * gib),
+            cuda=SimpleNamespace(
+                is_available=lambda: cuda is not None,
+                get_device_capability=lambda _: cuda,
+                get_device_properties=lambda _: SimpleNamespace(name="GPU", total_memory=16 * gib),
+            ),
+        )
+
+    l4, t4, mac = fake(cuda=(8, 9)), fake(cuda=(7, 5)), fake(mps=True)
+    for torch_like, wanted, fp16_overflows, expected in (
+        (l4, "auto", False, ("cuda:0", "bf16", False, 16.0)),
+        (t4, "auto", False, ("cuda:0", "fp16", True, 16.0)),
+        (t4, "auto", True, ("cuda:0", "fp32", False, 16.0)),
+        (t4, "cpu", False, ("cpu", "fp32", False, 0.0)),
+        (mac, "auto", False, ("mps", "fp32", False, 12.0)),
+        (mac, "mps", True, ("mps", "fp32", False, 12.0)),
+        (fake(), "auto", False, ("cpu", "fp32", False, 0.0)),
+    ):
+        hw = pick_device(torch_like, wanted, fp16_overflows)
+        assert (hw.device, hw.precision, hw.use_scaler, hw.vram_gb) == expected, (wanted, hw)
+    for torch_like, wanted in ((mac, "cuda"), (l4, "mps")):
+        try:
+            pick_device(torch_like, wanted, False)
+        except SystemExit as e:
+            assert f"--device {wanted}" in str(e), e
+        else:
+            raise AssertionError(f"trained on a {wanted} device that is not there")
+
+    import torch
+
+    trained = "no Apple GPU here, so no run on one"
+    if torch.backends.mps.is_available():
+        try:
+            torch.ones(8, device="mps").sum().item()
+        except RuntimeError as e:  # a virtual Mac can list a GPU that has no memory
+            trained = f"no run on the Apple GPU ({e})"
+        else:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                write_tiny_base(root / "base", "nli_cross_encoder")
+                write_tiny_bundle(root / "bundle", "nli_cross_encoder", epochs=2)
+                flags = ("--device", "mps", "--eval-steps", "2", "--patience", "99")
+                args = (root / "base", root / "bundle", root / "out")
+                assert train_tiny(*args, *flags, stop_at=3) == EXIT_SPOT_INTERRUPTED
+                assert train_tiny(*args, "--resume", *flags) == 0
+                assert read_manifest(root / "out")["environment"]["gpu_name"] == "apple_mps"
+            trained = "a run on the Apple GPU, stopped and resumed"
+    print(f"Device self-test OK: the choice of device and precision, and {trained}")
+    return 0
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
-    script_dir = Path(__file__).resolve().parent
-    default_artifacts = script_dir.parent / "artifacts"
-    default_ckpts = script_dir.parent / "checkpoints"
     p = argparse.ArgumentParser(
         description="Self-bootstrapping Lemmata System 1 GPU fine-tuning runner"
     )
-    p.add_argument("--bundle-dir", default=str(script_dir), help="Path to bundle directory")
     p.add_argument(
-        "--artifacts-dir", default=str(default_artifacts), help="Output directory for artifacts"
+        "--bundle-dir",
+        default=str(Path(__file__).resolve().parent),
+        help="Path to bundle directory (default: the directory of this script)",
+    )
+    p.add_argument(
+        "--artifacts-dir",
+        default=None,
+        help="Output directory for artifacts (default: artifacts next to the bundle)",
     )
     p.add_argument(
         "--checkpoints-dir",
-        default=str(default_ckpts),
-        help="Directory for resumable Spot/SIGTERM checkpoints",
+        default=None,
+        help="Directory for resumable Spot/SIGTERM checkpoints (default: checkpoints next to the bundle)",
     )
     p.add_argument("--local-base-dir", default=None, help="Optional local base checkpoint path")
     p.add_argument("--resume", action="store_true", help="Resume from checkpoints/last")
@@ -3111,7 +3992,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Validate bundle digests, schema options, and leakage filter using Python stdlib only",
     )
-    p.add_argument("--cpu", action="store_true", help="Force CPU execution")
+    p.add_argument(
+        "--device",
+        choices=("auto", "cuda", "mps", "cpu"),
+        default="auto",
+        help="Where to train: the first NVIDIA GPU, an Apple GPU (in FP32), or the CPU (default: the "
+        "first of them that is here)",
+    )
+    p.add_argument(
+        "--cpu", action="store_const", const="cpu", dest="device", help="The same as --device cpu"
+    )
     p.add_argument(
         "--max-len",
         type=int,
@@ -3183,9 +4073,55 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--eval-steps", type=int, default=0, help="Validation interval in steps")
     p.add_argument("--patience", type=int, default=3, help="Early stopping patience on val_nll")
     p.add_argument(
+        "--lr-head",
+        type=float,
+        default=None,
+        help="Learning rate of the decision heads (default: the bundle's)",
+    )
+    p.add_argument(
+        "--save-every-mins",
+        type=float,
+        default=10.0,
+        metavar="N",
+        help="Save checkpoints/last at least this often, for --resume after a crash (default: 10; 0 turns "
+        "the timer off)",
+    )
+    p.add_argument(
+        "--save-every-eval",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Save checkpoints/last after each validation too, unless saving would take more than a "
+        "tenth of the time (default: on)",
+    )
+    p.add_argument(
         "--on-checkpoint-cmd",
         default=None,
-        help="Optional shell command run after saving a resumable checkpoint",
+        help="Optional shell command run after saving a resumable checkpoint; training waits for it",
+    )
+    p.add_argument(
+        "--events-file",
+        default=None,
+        metavar="PATH",
+        help="Where live progress goes, one JSON object per line (default: events.jsonl in --artifacts-dir)",
+    )
+    p.add_argument(
+        "--emit-events", action="store_true", help="Also print each line of --events-file on stdout"
+    )
+    p.add_argument(
+        "--metrics-out", default=None, metavar="PATH", help="Also write the final metrics as JSON to this file"
+    )
+    p.add_argument(
+        "--tensorboard",
+        default=None,
+        metavar="LOGDIR",
+        help="Also log the metrics for TensorBoard (needs `uv run --with tensorboard train.py`)",
+    )
+    p.add_argument(
+        "--wandb",
+        default=None,
+        metavar="PROJECT[/RUN]",
+        help="Also send the metrics and the training settings to Weights & Biases, with WANDB_API_KEY "
+        "(needs `uv run --with wandb train.py`)",
     )
     p.add_argument(
         "--self-test-chunking",
@@ -3196,6 +4132,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Check the chunking rules against tests/fixtures/chunking_parity.json (or FIXTURE), then exit",
     )
     p.add_argument(
+        "--self-test-download",
+        action="store_true",
+        help="Check on a pretend Hub that every base arrives with its weights, then exit",
+    )
+    p.add_argument(
         "--self-test-distill",
         action="store_true",
         help="Check the teacher-row weights and the distillation loss, then exit",
@@ -3204,6 +4145,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--self-test-resume",
         action="store_true",
         help="Check on tiny CPU runs that --resume continues only its own run, as if it never stopped, then exit",
+    )
+    p.add_argument(
+        "--self-test-batches",
+        action="store_true",
+        help="Check on tiny CPU runs how batches, gradients, and labels count, then exit",
+    )
+    p.add_argument(
+        "--self-test-recovery",
+        action="store_true",
+        help="Check on tiny CPU runs what happens after a kill, without memory, and with NaN losses, then exit",
+    )
+    p.add_argument(
+        "--self-test-device",
+        action="store_true",
+        help="Check the choice of device and precision, and train on an Apple GPU if there is one, then exit",
     )
     p.add_argument(
         "--self-test-stale-cleanup",
@@ -3246,6 +4202,12 @@ def check_cuda() -> int:
 def main() -> int:
     parser = build_arg_parser()
     args = parser.parse_args()
+    # `lemmata finetune run` starts one shared copy of this script, so its own directory says nothing.
+    run_dir = Path(args.bundle_dir).resolve().parent
+    if args.artifacts_dir is None:
+        args.artifacts_dir = str(run_dir / "artifacts")
+    if args.checkpoints_dir is None:
+        args.checkpoints_dir = str(run_dir / "checkpoints")
     self_tests: list[Any] = []
     if args.self_test_chunking is not None:
         self_tests.append(lambda: self_test_chunking(args.self_test_chunking))
@@ -3255,6 +4217,14 @@ def main() -> int:
         self_tests.append(self_test_resume)
     if args.self_test_stale_cleanup:
         self_tests.append(self_test_stale_cleanup)
+    if args.self_test_batches:
+        self_tests.append(self_test_batches)
+    if args.self_test_recovery:
+        self_tests.append(self_test_recovery)
+    if args.self_test_device:
+        self_tests.append(self_test_device)
+    if args.self_test_download:
+        self_tests.append(self_test_download)
     if self_tests:
         return max([check() for check in self_tests])
     if args.check_cuda:

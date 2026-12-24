@@ -689,4 +689,17 @@ fn a_config_cannot_write_to_the_terminal() {
     assert!(error.contains("Unsupported model_type"), "{error}");
     let written: Vec<char> = error.chars().filter(|c| c.is_control()).collect();
     assert!(written.iter().all(|&c| c == '\n'), "{error:?}");
+
+    // `eval` prints the id of a fine-tune, which holds two names of its manifest. One that has
+    // control characters is not read.
+    let manifest = r#"{"manifest_version": "3", "run_id": "\u001b[2Jx", "status": "completed",
+        "base_model": {"repo_id": "\u001b[2Jacme/enc"}}"#;
+    write(&dir.join("training_manifest.json"), manifest);
+    let spec = ModelSpec {
+        family: Checkpoint::English,
+        model_dir: Some(dir),
+        adapter_dir: None,
+    };
+    let id = spec.display_model_id();
+    assert!(id.starts_with("local:m@v2:"), "{id:?}");
 }

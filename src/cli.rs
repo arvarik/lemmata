@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use crate::benchmark::BenchMode;
 
 mod models;
+mod provider;
 pub use models::*;
+pub use provider::*;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -26,7 +28,8 @@ pub struct Cli {
     )]
     pub backend: Backend,
 
-    /// Device for native models. `auto` uses a GPU when one is present: Metal, then CUDA
+    /// Device for native models. `auto` uses a GPU when one is present: Metal, then CUDA. Typed for a
+    /// command that trains, such as `finetune run`, it is also the device to train on
     #[arg(
         long,
         global = true,
@@ -253,6 +256,12 @@ pub enum Commands {
         after_help = "Examples:\n  lemmata gpu doctor\n  lemmata gpu setup --dry-run\n  lemmata gpu setup --nvme-dir /opt/dlami/nvme"
     )]
     Gpu(GpuArgs),
+
+    /// Train on rented GPUs: set up a cloud account, and watch or stop the machines that lemmata starts there
+    #[command(
+        after_help = "Examples:\n  lemmata provider aws init --dry-run\n  lemmata provider aws init --bucket my-lemmata-runs\n  lemmata finetune run --provider aws --split-dir splits --schema schema/questions.json -c multilingual --out runs/ft_aws --budget-usd 5 --max-hours 1\n  lemmata provider aws ls\n  lemmata provider aws kill --all"
+    )]
+    Provider(ProviderArgs),
 
     /// The name of `compare --paired` in 0.1. v0.3 removes it
     #[command(hide = true, alias = "ab")]
@@ -2072,7 +2081,7 @@ pub struct FinetuneRunArgs {
     #[arg(long)]
     pub smoke_test: bool,
 
-    /// Train on the CPU even when a GPU is present
+    /// Train on the CPU even when a GPU is present: the same as `--device cpu`
     #[arg(long)]
     pub cpu: bool,
 
@@ -2088,9 +2097,14 @@ pub struct FinetuneRunArgs {
     #[arg(long)]
     pub patience: Option<usize>,
 
-    /// Shell command train.py runs after saving each resumable checkpoint
+    /// Shell command train.py runs after saving each resumable checkpoint (default: none). Training
+    /// waits for it
     #[arg(long)]
     pub on_checkpoint_cmd: Option<String>,
+
+    /// How to show the progress of the training on stderr
+    #[arg(long, value_enum, default_value_t)]
+    pub progress: crate::ui::progress::ProgressMode,
 
     /// After verification, evaluate the fine-tuned model on `val.jsonl`
     #[arg(long)]
@@ -2099,6 +2113,9 @@ pub struct FinetuneRunArgs {
     /// Copy checkpoints and artifacts to this S3 prefix with the AWS CLI (`s3://bucket/run`)
     #[arg(long)]
     pub s3_backup: Option<String>,
+
+    #[command(flatten)]
+    pub remote: FinetuneRemoteArgs,
 
     #[command(flatten)]
     pub ledger: LedgerArgs,
@@ -2216,6 +2233,11 @@ pub struct FinetunePrepareArgs {
     #[arg(long)]
     pub lr: Option<f64>,
 
+    /// Learning rate of the decision heads (default: 1e-4, times what `--lr` multiplies the
+    /// encoder's default by)
+    #[arg(long)]
+    pub lr_head: Option<f64>,
+
     /// Per-device micro-batch size
     #[arg(long, default_value_t = 8)]
     pub batch_size: usize,
@@ -2253,6 +2275,20 @@ pub struct FinetunePrepareArgs {
     #[arg(long)]
     pub tar: bool,
 
+    /// Train with this shell command in place of `train.py`, Axolotl, or NVIDIA NeMo AutoModel. It
+    /// reads `$LEMMATA_BUNDLE_DIR` and `$LEMMATA_BASE_DIR`, and saves a PEFT adapter or a
+    /// `model.safetensors` in `$LEMMATA_OUTPUT_DIR`
+    #[arg(long, value_name = "COMMAND")]
+    pub trainer_cmd: Option<String>,
+
+    /// Train a T-Decision-1 base on 4-bit weights (QLoRA), which needs less GPU memory
+    #[arg(long)]
+    pub qlora: bool,
+
+    /// Let `--trainer-cmd` run the Python code in the base's own repository
+    #[arg(long, requires = "trainer_cmd")]
+    pub trust_remote_code: bool,
+
     /// Output run directory where `bundle/` is created
     #[arg(
         short,
@@ -2263,9 +2299,41 @@ pub struct FinetunePrepareArgs {
     )]
     pub out: PathBuf,
 
+    #[command(flatten)]
+    pub trainer: TrainerArgs,
+
     /// Emit bundle summary as JSON
     #[arg(long)]
     pub json: bool,
+}
+
+/// Flags of train.py that change how a run is saved and watched, and not the model. `finetune
+/// prepare` writes them into the bundle's command, and `finetune run` passes them on.
+#[derive(Args, Debug, Clone)]
+pub struct TrainerArgs {
+    /// Save a checkpoint at least every N minutes, so that `--resume` can go on after a crash
+    /// (default: 10; 0 turns the timer off)
+    #[arg(long, value_name = "N")]
+    pub save_every_mins: Option<f64>,
+
+    /// Also save a checkpoint after a validation, unless saving would take over a tenth of the time
+    /// (default: true)
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+    pub save_every_eval: Option<bool>,
+
+    /// Also write the final metrics as JSON to this file (default: none). Not with a cloud provider
+    #[arg(long, value_name = "PATH")]
+    pub metrics_out: Option<PathBuf>,
+
+    /// Also log the metrics for TensorBoard in this directory (default: none). Not with a cloud
+    /// provider
+    #[arg(long, value_name = "LOGDIR")]
+    pub tensorboard: Option<PathBuf>,
+
+    /// Also send the metrics and the training settings, but no texts and no labels, to Weights &
+    /// Biases, with `WANDB_API_KEY` (default: none). Not with a cloud provider
+    #[arg(long, value_name = "PROJECT[/RUN]")]
+    pub wandb: Option<String>,
 }
 
 #[derive(Args, Debug)]

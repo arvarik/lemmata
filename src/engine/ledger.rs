@@ -315,11 +315,12 @@ impl LedgerRecord {
         self.cascade = overall.accuracy.and_then(|accuracy| {
             LedgerCascade::keep_all(report.speed.latency_avg_ms / 1000.0, accuracy, r)
         });
+        self.config["eval_source"] = "candle_val".into();
         self
     }
 
-    /// A fine-tune's record without metrics: what it trained and what that cost, from its
-    /// `training_manifest.json`.
+    /// A fine-tune's record: what it trained, what that cost, and how it did on val, from its
+    /// `training_manifest.json`. `config.eval_source` says who measured the metrics.
     pub fn from_finetune(
         run_id: &str,
         model_spec: &str,
@@ -342,6 +343,7 @@ impl LedgerRecord {
             "class_weights": hp["class_weights"],
             "epochs": hp["epochs"],
             "lr": hp["lr_lora"],
+            "lr_head": hp["lr_head"],
             "seed": hp["seed"],
             "preprocessor": m["preprocessor"],
             "bundle_run_id": m["run_id"],
@@ -354,6 +356,17 @@ impl LedgerRecord {
             wall_secs,
             estimated_train_cost_usd: training_cost_usd(wall_secs, r),
         });
+        // train.py's own validation of the weights it exported, before their calibration.
+        // `with_report` replaces it.
+        let val = &m["results"]["val_best_raw"];
+        rec.metrics = LedgerMetrics {
+            accuracy: val["accuracy"].as_f64(),
+            macro_f1: val["macro_f1"].as_f64(),
+            nll: val["true_nll"].as_f64(),
+            ece: val["ece"].as_f64(),
+            ..LedgerMetrics::default()
+        };
+        rec.config["eval_source"] = "train_py_val".into();
         rec.artifact_dir = Some(artifacts.to_path_buf());
         Ok(rec)
     }
@@ -731,6 +744,9 @@ mod tests {
             "hyperparameters": {"class_weights": "auto", "epochs": 4, "lr_lora": 2e-4, "seed": 42},
             "chunking": {"strategy": "head-tail", "max_windows": 4},
             "environment": {"gpu_name": "NVIDIA L4", "wall_time_secs": 142.5},
+            "results": {"val_best_raw": {
+                "nll": 0.5, "true_nll": 0.4, "accuracy": 0.8, "macro_f1": 0.7, "ece": 0.1
+            }},
         });
         std::fs::write(dir.join("training_manifest.json"), manifest.to_string()).unwrap();
         let rec =
@@ -754,11 +770,12 @@ mod tests {
         assert_eq!(c["class_weights"], "auto");
         assert_eq!(c["bundle_run_id"], "ft_eurobert_0a1b2c3d");
         assert_eq!(rec.artifact_dir.as_deref(), Some(dir.as_path()));
+        let val = &rec.metrics;
         assert_eq!(
-            rec.metrics,
-            LedgerMetrics::default(),
-            "no evaluation, no metrics"
+            [val.accuracy, val.macro_f1, val.nll, val.ece, val.p50_ms],
+            [Some(0.8), Some(0.7), Some(0.4), Some(0.1), None]
         );
+        assert_eq!(c["eval_source"], "train_py_val");
     }
 
     #[test]

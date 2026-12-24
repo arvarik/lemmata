@@ -7,6 +7,14 @@ All notable changes to lemmata are listed here. The format follows [Keep a Chang
 The first part of 0.2: one evaluation engine for the commands that score answers, and the removal of features that did not work on real data.
 
 ### Added
+- **`finetune run --provider aws`** trains on a GPU instance in your own AWS account, through the `aws` CLI, and verifies the result here. The instance powers itself off after `--max-hours`, `--budget-usd` refuses a launch that could cost more, and a Spot interruption continues from the last checkpoint on a new instance.
+- **`lemmata provider aws init|status|ls|logs|attach|kill|gc`** sets up the account and shows, follows, or stops what runs there. `init --no-role` works where you may not create an IAM role.
+- **`finetune run` shows its progress live** on stderr: bars on a terminal, and JSON lines anywhere else (`--progress auto|jsonl|none`). The output of `train.py` goes to stderr too, so stdout holds only the result.
+- **A training report.** `finetune run` writes `training_report.html` (one file that opens offline) and `training_report.md` beside the artifacts: the loss and validation curves, the metrics before and after training, the hashes of the data, and the settings.
+- **A training goes on after a crash or a `kill -9`.** `train.py` saved a checkpoint only when it was asked to stop. Now it also saves one after a validation and at least every 10 minutes (`--save-every-mins`, `--save-every-eval`). A run that was killed and resumed gives the same weights as one that never stopped.
+- **A batch that does not fit into the memory of the GPU no longer ends the training.** `train.py` halves it and accumulates the gradients.
+- **`finetune run --device mps`** trains on the GPU of an Apple Silicon Mac, and is the default there. Also new for `finetune prepare` and `finetune run`: `--lr-head`, `--metrics-out`, `--tensorboard`, and `--wandb`.
+- **`finetune` for decision models of 4B to 27B parameters.** Axolotl trains T-Decision-1 (`--qlora` for 4-bit weights), NVIDIA NeMo AutoModel trains Nemotron 3.5 Decision, and `--trainer-cmd` trains any other `hf:` base. lemmata prepares the data and the config, writes `events.jsonl`, and verifies the result. It cannot run these models yet.
 - **`eval --min-macro-f1` and `--max-nll`**, two more CI gates. A gate on a metric that does not apply fails.
 - **`eval --predictions-out`** writes every answer with its label and probabilities as JSON lines.
 - **`ensemble --fit-weights`** fits on yes/no, score, and multi-label questions too, not only on single-label choice. The lowest probability that counts is now 5e-5, so one confident mistake no longer decides the weights. That gives other weights on a schema with only choice questions too.
@@ -62,10 +70,23 @@ The old names work until v0.3, with the same flags and exit codes. Each one prin
 ### Changed: where models and temperatures are
 - **New downloads go to `~/.cache/lemmata/models`** (`$XDG_CACHE_HOME/lemmata/models`), so that every working directory finds them. A checkpoint that is already in `./models/` is still used, and is updated there.
 - **`lemmata download` gets only the checkpoint that you name.** `english` is 0.8 GB, not 2.2 GB. Its repository also has copies of `multilingual` and `typed-decisions`, so download these by name.
+- **An update of a model keeps the files that you changed.** A changed file moves to `<name>.before-update`, and a line names it. Your `lemmata_calibration.json` stays when the weights did not change.
 - **`calibrate --persist-to-model` on a read-only model** writes to `~/.config/lemmata/calibrations`. lemmata applies that file only to the same weights.
 - `gpu doctor` says whether it found a Hugging Face token. It does not ask the Hub about it.
 
+### Changed: fine-tuning
+- **A fine-tune starts sooner.** Every new `--out` made its own Python environment, and Python compiled PyTorch again in each. Runs with the same `train.py` now share one.
+- **The CUDA wheels and gradient checkpointing are no longer part of the run id**, so a run can go on with `--resume` on another GPU host. Every run id is therefore new, and **a checkpoint of 0.1.6 or older cannot be resumed**: finish such a run with the old version.
+- `--resume` also refuses other base weights with the same shapes, and other values of the flags that change the model when `train.py` is started by hand.
+- **The run ledger has the val metrics of every fine-tune**, also without `--auto-eval`. `eval_source` says who measured them: `train_py_val` or `candle_val`.
+- `--lr` also moves the learning rate of the heads, which keeps its ratio to the encoder's. Give `--lr-head 1e-4` for the old rate.
+- A fine-tune in which no validation was better than the base model's says so at its end.
+
 ### Fixed
+- **A score label outside the levels of its question trained as the nearest level.** It is left out, and a warning counts such labels.
+- **Two `train.py` in one directory mixed their checkpoints.** The second one now stops with a message.
+- **The files of an adapter named the folder of the base model on the training machine.** They name its Hub repository now.
+- **A training on the CPU stopped when another program had filled the GPU.** PyTorch opened the GPU for it too. It does not now.
 - **The minimum Rust version is 1.94.** `Cargo.toml` said 1.89, but `candle-core` 0.11.1 does not compile on x86-64 before 1.94.
 - **Every gate passed on an empty file.** `test` and `report` printed a warning and ended without an error when the data source had no items. They fail now.
 - **`test --baseline X --save-baseline X` saved a run that had failed its gates**, and the next run was compared with that one. A baseline is now saved only when every gate passes.

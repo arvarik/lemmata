@@ -30,18 +30,19 @@ use commands::{
     models::{handle_download, handle_info, handle_inspect, handle_models},
     ood::handle_ood,
     probe::{handle_probe_fit, handle_probe_refresh},
+    provider::handle_provider,
     schema::handle_schema,
     taxonomy::handle_taxonomy,
     teacher::handle_teacher,
 };
 
-/// Whether `-c` was typed for this command. Its default gives way to the base an adapter names.
-fn checkpoint_given(mut args: &clap::ArgMatches) -> bool {
+/// Whether `flag` was typed for this command: its value is no default, and not the environment's.
+fn typed(mut args: &clap::ArgMatches, flag: &str) -> bool {
     while let Some((_, command)) = args.subcommand() {
         args = command;
     }
-    args.try_contains_id("checkpoint").is_ok()
-        && args.value_source("checkpoint") == Some(clap::parser::ValueSource::CommandLine)
+    args.try_contains_id(flag).is_ok()
+        && args.value_source(flag) == Some(clap::parser::ValueSource::CommandLine)
 }
 
 fn main() -> Result<()> {
@@ -60,10 +61,14 @@ fn main() -> Result<()> {
         std::process::exit(2)
     });
     let cli = Cli::from_arg_matches(&args).unwrap_or_else(|e| e.exit());
-    lemmata::model::adapter::set_checkpoint_given(checkpoint_given(&args));
+    // The default of `-c` gives way to the base an adapter names.
+    lemmata::model::adapter::set_checkpoint_given(typed(&args, "checkpoint"));
     lemmata::model::adapter::set_allow_base_mismatch(cli.allow_base_mismatch);
     lemmata::model::native::set_backend(cli.backend);
     lemmata::model::native::set_device(cli.device);
+    if typed(&args, "device") {
+        lemmata::finetune::set_train_device(cli.device);
+    }
     lemmata::model::home::set_models_dir(cli.models_dir.clone());
     lemmata::model::native::set_batch_size(cli.gpu_batch as usize);
     lemmata::model::native::set_max_len(cli.max_len.map(|n| n as usize));
@@ -96,10 +101,11 @@ fn main() -> Result<()> {
         {
             return Ok(());
         }
-        // The message can quote a downloaded file, and a terminal acts on control characters.
-        let unsafe_char = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
-        let shown = format!("Error: {e:?}").replace(unsafe_char, "");
-        let _ = writeln!(std::io::stderr(), "{shown}");
+        // An error can quote a file or an answer of another machine, and a terminal obeys what it
+        // is sent. A closed stderr changes nothing.
+        for line in format!("Error: {e:?}").lines() {
+            let _ = writeln!(std::io::stderr(), "{}", lemmata::ui::clean(line));
+        }
         std::process::exit(1);
     }
     Ok(())
@@ -165,6 +171,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Dataset(args) => handle_dataset(args),
         Commands::Finetune(args) => handle_finetune(args, cli.max_len),
         Commands::Gpu(args) => handle_gpu(args),
+        Commands::Provider(args) => handle_provider(args),
         Commands::Experiment(args) => {
             commands::deprecated("experiment", "'lemmata compare --paired'");
             handle_experiment(args)

@@ -16,12 +16,13 @@ use lemmata::engine::dataset::sha256_hex;
 use lemmata::model::adapter::AdapterConfig;
 use lemmata::model::direct::is_direct_classifier;
 use lemmata::model::downloader::{download, refuse_other_model, refuse_shards};
-use lemmata::model::hub::{self, Content, Hub, Plan, PlanFile, SourceRecord, Upload, printable};
+use lemmata::model::hub::{self, Content, Hub, Plan, PlanFile, SourceRecord, Upload};
 use lemmata::model::{
     Checkpoint, Downloader, HeadParadigm, HfCli, HfRepo, ModelSpec, Question, TrainingManifest,
     detect_checkpoint_family, home, inspect_model_directory, inspect_safetensors, is_base_encoder,
     scan_registered_models,
 };
+use lemmata::ui::clean;
 
 use super::{log_status, parse_checkpoint};
 
@@ -908,7 +909,7 @@ fn model_info(args: &ModelsInfoArgs, json: bool) -> Result<()> {
 
 fn print_fields(fields: &[(&str, String)]) {
     for (name, value) in fields {
-        println!("{:<13} {}", format!("{name}:"), printable(value));
+        println!("{:<13} {}", format!("{name}:"), clean(value));
     }
 }
 
@@ -941,7 +942,7 @@ fn inspect_model(model: &str, json: bool) -> Result<()> {
                 "{model} is not in {}. Get it with `lemmata models download {model}`",
                 base.display()
             ),
-            (Err(e), _) => bail!("{}", printable(&format!("{e:#}"))),
+            (Err(e), _) => bail!("{}", clean(&format!("{e:#}"))),
             _ => bail!("{} holds no model", base.display()),
         }
     }
@@ -985,7 +986,7 @@ fn inspect_model(model: &str, json: bool) -> Result<()> {
     // An adapter is whole without its base, which is another folder. `locate` checked its files.
     let result = match &spec {
         _ if adapter.is_some() || missing.is_empty() => Ok(()),
-        Err(e) => Err(anyhow!("{}", printable(&format!("{e:#}")))),
+        Err(e) => Err(anyhow!("{}", clean(&format!("{e:#}")))),
         Ok(_) => Err(anyhow!(
             "{model} is incomplete: lemmata needs {}",
             missing.join(", ")
@@ -1075,7 +1076,7 @@ fn inspect_model(model: &str, json: bool) -> Result<()> {
         let note = if note.is_empty() {
             note
         } else {
-            format!("\n     {}", printable(&note))
+            format!("\n     {}", clean(&note))
         };
         println!("  {} {commands}{note}", if works { "✅" } else { "❌" });
     }

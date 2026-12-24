@@ -48,7 +48,8 @@ pub enum DeviceChoice {
     Auto,
     /// The CPU
     Cpu,
-    /// The Metal GPU. Fails when none is present
+    /// The Metal GPU, also named `mps`. Fails when none is present
+    #[value(alias = "mps")]
     Metal,
     /// An NVIDIA GPU (`LEMMATA_CUDA_ORDINAL` picks one, default 0). Needs the CUDA build
     Cuda,

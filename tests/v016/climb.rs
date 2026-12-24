@@ -142,7 +142,7 @@ fn fake_uv(dir: &Path, attempts: &[&str]) {
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::write(bin.join("attempts"), attempts.join("\n") + "\n").unwrap();
     let script = r#"#!/bin/sh
-here=$(dirname "$0"); bundle=$(dirname "$2"); out=$(dirname "$bundle"); art="$out/artifacts"
+here=$(dirname "$0"); bundle=$4; out=$(dirname "$bundle"); art="$out/artifacts"
 echo "$@" >> "$here/calls"
 set -- $(head -1 "$here/attempts"); sed -i.bak 1d "$here/attempts"
 [ "$1" = failed ] && exit 1

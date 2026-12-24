@@ -56,75 +56,9 @@ fn a_reused_directory_keeps_no_earlier_runs_files() {
 
 #[test]
 fn training_weighs_every_batch_and_drops_no_question() {
-    let code = r#"
-import contextlib, io, json, runpy, sys
-from pathlib import Path
-from types import SimpleNamespace
-
-t = SimpleNamespace(**runpy.run_path(sys.argv[1]))
-root = Path(sys.argv[2])
-t.write_tiny_base(root / "nli", "nli_cross_encoder")
-t.write_tiny_base(root / "laya", "laya_joint_decision")
-
-def train(name, base, paradigm, *flags, **bundle):
-    t.write_tiny_bundle(root / name / "bundle", paradigm, **bundle)
-    log = io.StringIO()
-    with contextlib.redirect_stderr(log):
-        assert t.train_tiny(root / base, root / name / "bundle", root / name, *flags) == 0
-    history = (root / name / "artifacts" / "metrics_history.jsonl").read_text().splitlines()
-    return [json.loads(r) for r in history], t.read_manifest(root / name), log.getvalue()
-
-# `train_loss` is the mean of the batches since the last eval, also across an epoch's end.
-flags = ("--patience", "99", "--eval-steps")
-every, _, _ = train("every", "nli", "nli_cross_encoder", *flags, "1", epochs=2, grad_accum=1)
-fourth, _, _ = train("fourth", "nli", "nli_cross_encoder", *flags, "4", epochs=2, grad_accum=1)
-losses = [r["train_loss"] for r in every]
-assert len(losses) == 12 and len(fourth) == 3
-for i, r in enumerate(fourth):
-    assert abs(r["train_loss"] - sum(losses[4 * i : 4 * i + 4]) / 4) < 2e-6, (i, losses, fourth)
-assert {"val_nll", "val_true_nll", "val_accuracy", "val_macro_f1", "val_ece"} <= set(every[0])
-
-# An epoch of one batch: its loss counts in full, whatever number of batches a group may have.
-heads = [
-    train(f"accum{n}", "nli", "direct_classifier", "--eval-steps", "99", batch_size=32, grad_accum=n)[1]
-    ["artifacts"]["direct_head_sha256"]
-    for n in (1, 4)
-]
-assert heads[0] == heads[1], heads
-
-# Multi-label runs report how good the answer sets are, and fit a temperature.
-history, manifest, _ = train("multi", "nli", "nli_cross_encoder", multi_label=True)
-assert {"val_micro_f1", "val_exact_match"} <= set(history[-1]), history
-assert "choice:2" in manifest["results"]["cal_post_temp"]["fitted_temperatures"], manifest
-
-# Nine Laya options of seven tokens, and 16 for the question, overflow the model's 64.
-def question(options):
-    return {"type": "choice", "instructions": "Team",
-            "criteria": {f"w{i}": "w1 w2 w3 w4" for i in range(options)}}
-_, manifest, log = train("wide", "laya", "laya_joint_decision", schema={"team": question(9)})
-assert manifest["base_model"]["head_max_len"] == 9 * 7 + 16, manifest["base_model"]
-assert "'team'" in log and "22 training examples" in log, log
-
-# Forty options do not fit in its 128 tokens at all.
-schema = {"team": question(2), "topic": question(40)}
-try:
-    train("too_wide", "laya", "laya_joint_decision", schema=schema)
-except SystemExit as e:
-    assert "'topic'" in str(e) and "--max-len" in str(e), e
-else:
-    raise AssertionError("trained without the question that does not fit")
-"#;
-    let Some(find) = uv(&["python", "find", "--script", TRAIN_PY]) else {
-        return;
-    };
-    let root = super::tmp("train_loop");
-    let mut python = Command::new(stdout_of(find));
-    python
-        .args(["-B", "-c", code, TRAIN_PY])
-        .arg(&root)
-        .env("HF_HUB_OFFLINE", "1");
-    stdout_of(python);
-    std::fs::remove_dir_all(root).unwrap();
+    if let Some(stdout) = self_test("--self-test-batches") {
+        assert!(stdout.contains("Batch self-test OK"), "{stdout}");
+    }
 }
 
 #[test]

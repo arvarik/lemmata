@@ -35,6 +35,7 @@ use crate::engine::eval::{InvalidLabel, Judged, JudgedAnswer, Predictions, Quest
 use crate::engine::metrics::label_warning;
 use crate::engine::probe::probe_labels;
 use crate::engine::slicing::SliceBy;
+use crate::model::adapter::trained_inputs_filter;
 use crate::model::{DecisionAnswer, DecisionResult, ModelSpec, Question, QuestionType};
 
 /// Calibration comparison protocol for `PairedExperimentRunner`.
@@ -657,13 +658,12 @@ pub fn verify_experiment_provenance_with_base_dir(
             }
 
             // Layer 3: Binary prefix filter (`trained_inputs.sha256.bin`)
-            let filter_rel = tm
+            let filter_name = tm
                 .dataset_provenance
                 .as_ref()
                 .and_then(|d| d.locked_test_guard.as_ref())
-                .and_then(|g| g.trained_inputs_filter_file.as_deref())
-                .unwrap_or("trained_inputs.sha256.bin");
-            let filter_path = art_dir.join(filter_rel);
+                .and_then(|g| g.trained_inputs_filter_file.as_deref());
+            let filter_path = trained_inputs_filter(art_dir, filter_name)?;
             if filter_path.exists() {
                 let filter = TrainedInputsFilter::load_from_file(&filter_path)?;
                 let ov = filter.check_overlap(test_items);

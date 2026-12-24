@@ -8,6 +8,7 @@ use super::checkpoint::Checkpoint;
 use super::direct::HEAD_WEIGHTS;
 use super::home;
 use super::hub::{Hub, Plan, SourceRecord};
+use crate::finetune::external::{BaseFacts, Trainer, choose_trainer};
 
 /// A Hugging Face model repo named on the command line as `hf:<org>/<repo>`. A model home keeps
 /// its download in `hf/<org>--<repo>`.
@@ -101,6 +102,15 @@ impl HfRepo {
                 "{self} is ready in {at}. It is an adapter: use it with `--adapter {at}`."
             ));
         }
+        if let Ok(base) = BaseFacts::read(dir)
+            && let Ok(trainer) = choose_trainer(&base, None)
+            && trainer != Trainer::TrainPy
+        {
+            return Ok(format!(
+                "{self} is ready in {at} for `lemmata finetune run -c {self}`, which trains it with {}. The GPU host downloads its weights. lemmata cannot run this model yet.",
+                trainer.name()
+            ));
+        }
         self.verify_download(dir)?;
         let family = super::adapter::detect_checkpoint_family(dir)?;
         // A directory outside the model home has no other name than its path.
@@ -151,10 +161,19 @@ pub fn download(
     // `Hub::download` knows the caches that exist, and this one knows them by their layout.
     home::refuse_hf_cache(dir)?;
     let hub = Hub::from_env()?;
-    let plan = hub.plan(repo, revision, subfolder, raw)?;
-    if !raw {
-        refuse_shards(&plan)?;
-    }
+    let plan = hub.plan(repo, revision, subfolder, raw).and_then(|plan| {
+        if !raw {
+            refuse_shards(&plan)?;
+        }
+        Ok(plan)
+    });
+    let plan = match plan {
+        Err(e) if !raw && subfolder.is_empty() => {
+            let training = training_plan(&hub, repo, revision);
+            training.ok().flatten().ok_or(e)?
+        }
+        plan => plan?,
+    };
     refuse_other_model(dir, &plan)?;
     if dry_run {
         return Ok(plan);
@@ -170,6 +189,24 @@ pub fn download(
     hub.download(&plan, dir)?;
     warn_of_new_weights(dir, &before);
     Ok(plan)
+}
+
+/// What `finetune` reads of a base that another trainer than `train.py` trains: all but the
+/// weights, which the GPU host downloads itself. `None` for every other model.
+fn training_plan(hub: &Hub, repo: &HfRepo, revision: &str) -> Result<Option<Plan>> {
+    let mut plan = hub.plan(repo, revision, "", true)?;
+    let read = |name: &str| {
+        if !plan.files.iter().any(|f| f.name == name) {
+            bail!("{repo} has no {name}");
+        }
+        Ok(serde_json::from_slice(&hub.read_json(&plan, name)?)?)
+    };
+    let base = BaseFacts::from_files(read, || None)?;
+    if choose_trainer(&base, None)? == Trainer::TrainPy {
+        return Ok(None);
+    }
+    plan.files.retain(|f| !f.name.ends_with(".safetensors"));
+    Ok(Some(plan))
 }
 
 /// When each weights file in `dir` was written. A download keeps the ones that did not change.
@@ -226,7 +263,7 @@ pub fn refuse_other_model(dir: &Path, plan: &Plan) -> Result<()> {
 /// What lemmata's native loaders read from a Hugging Face repo. The CLI fetches the ones the
 /// repo has; the index file only tells sharded weights apart from missing ones. A Laya checkpoint
 /// keeps its encoder config and tokenizer in `encoder/` and `tokenizer/`.
-const HF_FILES: [&str; 10] = [
+const HF_FILES: [&str; 12] = [
     "config.json",
     "tokenizer.json",
     "tokenizer_config.json",
@@ -237,6 +274,9 @@ const HF_FILES: [&str; 10] = [
     "encoder/config.json",
     "tokenizer/tokenizer.json",
     "tokenizer/tokenizer_config.json",
+    // T-Decision-1's prompt template and answer codes, for `finetune`.
+    "chat_template.jinja",
+    "new256-profile.json",
 ];
 
 /// How lemmata runs the Hugging Face CLI: `hf`, else `huggingface-cli`, else
