@@ -1,0 +1,163 @@
+//! `lemmata dataset`.
+
+use anyhow::{Result, bail};
+
+use lemmata::cli::{DatasetArgs, DatasetCommands};
+use lemmata::datasource::trajectory::item_transform;
+use lemmata::engine::{
+    DatasetImporter, DatasetSplitter, DatasetVerifier, DatasetVerifyConfig, DedupAction,
+    ImportConfig, ImportSource, SplitConfig, SplitRatios, parse_key_val_pairs,
+    parse_value_map_specs,
+};
+use lemmata::load_questions_from_file;
+
+use super::{chunk_strategy_arg, parse_checkpoint};
+
+fn parse_csv_list(opt: &Option<String>) -> Vec<String> {
+    opt.as_deref()
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
+    match args.action {
+        DatasetCommands::Import(imp) => {
+            let source = if let Some(file) = &imp.file {
+                ImportSource::File(file.clone())
+            } else if let Some(dir) = &imp.dir {
+                let exts = imp.extensions.as_ref().map(|s| {
+                    s.split(',')
+                        .map(|x| x.trim().trim_start_matches('.').to_string())
+                        .filter(|x| !x.is_empty())
+                        .collect()
+                });
+                ImportSource::Directory {
+                    path: dir.clone(),
+                    recursive: !imp.no_recursive,
+                    extensions: exts,
+                }
+            } else if let Some(repo_id) = &imp.hf {
+                ImportSource::HuggingFace {
+                    repo_id: repo_id.clone(),
+                    subset: imp.subset.clone(),
+                    split: imp.split.clone(),
+                    revision: imp.revision.clone(),
+                    cache_dir: imp.cache_dir.clone(),
+                    dry_run: imp.dry_run,
+                }
+            } else {
+                bail!(
+                    "Specify an import source: `--file <PATH>`, `--dir <DIR>`, or `--hf <REPO_ID>`"
+                );
+            };
+
+            let schema = match &imp.schema {
+                Some(p) => Some(load_questions_from_file(p)?),
+                None => None,
+            };
+            let cfg = ImportConfig {
+                schema,
+                id_col: imp.id_col,
+                text_col: imp.text_col,
+                state_cols: parse_csv_list(&imp.state_cols),
+                meta_cols: parse_csv_list(&imp.meta_cols),
+                label_map: parse_key_val_pairs(&imp.label_map)?,
+                value_map: parse_value_map_specs(&imp.value_map)?,
+                int_labels_from_schema: imp.int_labels_from_schema,
+                score_offset: imp.score_offset,
+                multi_label_sep: imp.multi_label_sep,
+                normalize_nfc: imp.normalize_nfc,
+                clean_email: imp.clean_email,
+                drop_empty: imp.drop_empty,
+                strict: imp.strict,
+            };
+
+            let (_, report) = DatasetImporter::import(&cfg, &source, imp.output.as_deref())?;
+            if imp.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", DatasetImporter::format_table(&report));
+            }
+            if let (Some(out), Some(_)) = (&imp.output, &item_transform().preprocessor) {
+                eprintln!(
+                    "⚠️  {} now holds the output of --preprocessor, and nothing records that: a later command with the flag rewrites its rows again. Import without the flag and pass it to `dataset split`, which records it",
+                    out.display()
+                );
+            }
+            Ok(())
+        }
+        DatasetCommands::Split(sp) => {
+            let questions = load_questions_from_file(&sp.schema)?;
+            let ratios = if sp.no_cal && sp.ratios.trim() == "0.70,0.10,0.10,0.10" {
+                SplitRatios::three_way_no_cal()
+            } else {
+                let mut r = SplitRatios::from_csv_str(&sp.ratios)?;
+                if sp.no_cal && r.cal > 0.0 {
+                    r.train += r.cal;
+                    r.cal = 0.0;
+                    r = r.validated()?;
+                }
+                r
+            };
+            let dedup_action = sp.dedup_action.parse::<DedupAction>()?;
+            let cfg = SplitConfig {
+                ratios,
+                seed: sp.seed,
+                group_col: sp.group_col,
+                dedup_sim: sp.dedup_sim,
+                dedup_action,
+            };
+            let manifest = DatasetSplitter::split_to_dir(&cfg, &sp.file, &questions, &sp.out_dir)?;
+            if sp.json {
+                println!("{}", serde_json::to_string_pretty(&manifest)?);
+            } else {
+                print!("{}", DatasetSplitter::format_table(&manifest));
+            }
+            Ok(())
+        }
+        DatasetCommands::Verify(ver) => {
+            let questions = load_questions_from_file(&ver.schema)?;
+            let checkpoint = parse_checkpoint(&ver.checkpoint)?;
+            let chunk_strategy = chunk_strategy_arg(&ver.chunk_strategy)?.unwrap_or_default();
+            let cfg = DatasetVerifyConfig {
+                checkpoint,
+                chunk_strategy,
+                multi_label: ver.multi_label,
+                alpha: ver.alpha,
+                target_accuracy: ver.target_accuracy,
+                defer_confidence: ver.confidence,
+                dedup_sim: ver.dedup_sim,
+                allow_partial_gt: ver.allow_partial_gt,
+                require_tokenizer: ver.require_tokenizer,
+                strict: ver.strict,
+            };
+            let report = if let Some(sdir) = &ver.split_dir {
+                DatasetVerifier::verify_dir(&cfg, sdir, &questions)?
+            } else if let Some(fpath) = &ver.file {
+                DatasetVerifier::verify_file(&cfg, fpath, &questions)?
+            } else {
+                bail!("Specify either `--split-dir <DIR>` or `--file <PATH>` for `dataset verify`");
+            };
+
+            if ver.json {
+                println!("{}", DatasetVerifier::format_json(&report)?);
+            } else {
+                print!("{}", DatasetVerifier::format_table(&report));
+            }
+            if !report.ready {
+                bail!(
+                    "Dataset preflight verification failed ({} failure(s), {} warning(s))",
+                    report.fail_count,
+                    report.warn_count
+                );
+            }
+            Ok(())
+        }
+    }
+}
