@@ -8,7 +8,7 @@ use lemmata::engine::ledger::{LedgerRecord, record_run};
 use lemmata::model::ModelSpec;
 use lemmata::{load_questions_from_file, resolve_data_source};
 
-use super::{chunk_strategy_arg, resolve_model_spec, spec_arg, write_json_file};
+use super::{chunk_strategy_arg, resolve_model_spec, write_json_file};
 
 /// `--chunk-strategy` for a probe: auto is what the classifier would use for this model.
 fn probe_strategy(spec: &ModelSpec, arg: &str) -> Result<lemmata::model::ChunkStrategy> {
@@ -62,7 +62,7 @@ pub fn handle_probe_fit(args: lemmata::cli::ProbeFitArgs) -> Result<()> {
     );
     // Scored on the held-out fifth of --data: a validation split, unless --data is the test split.
     let (split, sha) = lemmata::engine::ledger::split_of(&args.data)?;
-    let spec_str = spec_arg(&args.checkpoint, args.adapter.as_deref());
+    let spec_str = spec.as_arg(&args.checkpoint, args.adapter.as_deref());
     let probes: serde_json::Map<String, serde_json::Value> = bundle
         .probes
         .iter()
@@ -110,7 +110,7 @@ pub fn handle_probe_fit(args: lemmata::cli::ProbeFitArgs) -> Result<()> {
 
 pub fn handle_probe_refresh(args: lemmata::cli::ProbeRefreshArgs) -> Result<()> {
     let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
-    let spec_str = spec_arg(&args.checkpoint, args.adapter.as_deref());
+    let spec_str = spec.as_arg(&args.checkpoint, args.adapter.as_deref());
     let opts = lemmata::engine::RefreshOptions {
         questions: load_questions_from_file(&args.schema)?,
         split_dir: args.split_dir,

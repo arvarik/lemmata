@@ -8,7 +8,7 @@ use lemmata::engine::SystemStatsReport;
 use lemmata::engine::ledger::{LedgerRecord, Rates, record_run};
 use lemmata::model::ModelSpec;
 
-use super::{scored_on, spec_arg};
+use super::scored_on;
 
 /// `finetune run`: train on this host, then verify, and print what to run next.
 fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>) -> Result<()> {
@@ -82,7 +82,7 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
                 gpu_hourly_usd: run.ledger.gpu_hourly_usd,
                 ..Rates::default()
             };
-            let spec_str = spec_arg(ckpt, Some(&artifacts));
+            let spec_str = format!("{ckpt}+{art}");
             let rec = LedgerRecord::from_finetune(&report.run_id, &spec_str, &artifacts, &rates)
                 .and_then(|mut rec| {
                     if let Some(r) = &val_report {

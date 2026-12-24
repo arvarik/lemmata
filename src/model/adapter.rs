@@ -613,6 +613,21 @@ impl ModelSpec {
         Self::locate_with(checkpoint_arg, adapter_arg, given, allow_base_mismatch())
     }
 
+    /// The `-c` and `--adapter` that gave this model as one argument, which the ledger records and
+    /// `-c` takes.
+    pub fn as_arg(&self, checkpoint: &str, adapter: Option<&Path>) -> String {
+        let checkpoint = checkpoint.trim();
+        let Some(adapter) = adapter else {
+            return checkpoint.to_string();
+        };
+        // `-c` kept its default, and the adapter was trained on another base, which it names.
+        let other_base = self.family != Checkpoint::English || self.model_dir.is_some();
+        if other_base && checkpoint.eq_ignore_ascii_case("english") {
+            return self.active_config_dir().display().to_string();
+        }
+        format!("{checkpoint}+{}", adapter.display())
+    }
+
     /// [`Self::locate`], with what [`set_checkpoint_given`] and [`set_allow_base_mismatch`] set.
     fn locate_with(
         checkpoint_arg: &str,
@@ -631,7 +646,8 @@ impl ModelSpec {
             let rhs_path = Path::new(rhs.trim());
             if rhs_path.exists() || rhs.contains('/') || rhs.contains('\\') || rhs.starts_with('.')
             {
-                return Self::locate_with(lhs.trim(), Some(rhs_path), given, allow);
+                // Its base is written out, also when it is the default of `-c`.
+                return Self::locate_with(lhs.trim(), Some(rhs_path), true, allow);
             }
         }
 
@@ -2068,6 +2084,17 @@ mod tests {
         assert!(err.contains("pass -c laya-typed"), "{err}");
         assert!(err.contains("--allow-base-mismatch"), "{err}");
         assert_eq!(locate(true, true).unwrap().family, Checkpoint::English);
+
+        // So is the base in `english+<adapter>`, which `compare` and `ensemble` take.
+        let inline = format!("english+{}", lora.display());
+        let err = ModelSpec::parse_list(&inline).unwrap_err().to_string();
+        assert!(err.contains("pass -c laya-typed"), "{err}");
+        // What the ledger records for the default `-c` loads the model that was used.
+        let spec = locate(false, false).unwrap();
+        let recorded = spec.as_arg("english", Some(&lora));
+        assert_eq!(ModelSpec::resolve(&recorded, None).unwrap(), spec);
+        let own = locate(true, true).unwrap();
+        assert_eq!(own.as_arg("english", Some(&lora)), inline);
 
         // The hint names a base that `-c` takes, which the recorded slug is not here.
         let repo = Checkpoint::DebertaV3ZeroShot.repo_id();

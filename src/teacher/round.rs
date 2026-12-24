@@ -142,10 +142,8 @@ pub fn run(a: &TeacherRoundArgs, max_len: Option<u32>) -> Result<ControlFlow<Pat
     let (val, cal) = (held_out("val")?, held_out("cal")?);
     let train = split("train");
     let gold = read_dataset_items(&train, &questions)?;
-    let start = match &a.adapter {
-        Some(dir) => format!("{}+{}", a.checkpoint.trim(), dir.display()),
-        None => a.checkpoint.trim().to_string(),
-    };
+    let adapter = a.adapter.as_deref();
+    let start = ModelSpec::locate(&a.checkpoint, adapter)?.as_arg(&a.checkpoint, adapter);
     let mut shas = Vec::new();
     for path in [
         &a.unlabeled,
@@ -441,7 +439,7 @@ impl Flywheel<'_> {
                     return Ok(ControlFlow::Break(checkpoints));
                 }
             };
-            let model = format!("{}+{}", a.checkpoint.trim(), artifacts.display());
+            let model = format!("{}+{}", ft.prepare.checkpoint, artifacts.display());
             let clf = classifier(&ModelSpec::resolve(&model, None)?, None, None);
             let (candidate, _) = val_metrics(&clf, &self.val, &self.questions)?;
             let (promoted, reason) = val_gate(&r.val, &candidate, 0.0, 0.0, "system");

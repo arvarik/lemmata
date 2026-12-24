@@ -12,11 +12,11 @@ use lemmata::{load_questions_from_file, resolve_data_source};
 
 use super::{
     load_probe, load_questions_or_inline, log_status, model_name, scored_on, scoring_model,
-    spec_arg, write_json_file,
+    write_json_file,
 };
 
 fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
-    let (_, config) = scoring_model(
+    let (specs, config) = scoring_model(
         &args.checkpoint,
         args.adapter.as_deref(),
         args.ensemble.as_deref(),
@@ -112,7 +112,7 @@ fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
     };
     let spec_str = match &args.ensemble {
         Some(file) => file.display().to_string(),
-        None => spec_arg(&args.checkpoint, args.adapter.as_deref()),
+        None => specs[0].as_arg(&args.checkpoint, args.adapter.as_deref()),
     };
     if let Some(rec) = LedgerRecord::from_defer(&fit, &spec_str, &rates) {
         record_run(&args.ledger, &scored_on(rec, &args.val_data)?);

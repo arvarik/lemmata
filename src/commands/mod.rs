@@ -96,7 +96,6 @@ fn model_name(config: &ClassifierConfig) -> String {
         .unwrap_or_else(|| config.checkpoint.repo_id().to_string())
 }
 
-/// `-c` and `--adapter` as one spec string, the form the ledger records.
 /// The leakage guard over what a command scores with: each model's training inputs, and an
 /// ensemble's weight fit.
 fn guard_leakage(
@@ -123,13 +122,6 @@ fn guard_leakage(
         eprintln!("⚠️  LEAKAGE OVERRIDDEN: {why}");
     }
     Ok(())
-}
-
-fn spec_arg(checkpoint: &str, adapter: Option<&std::path::Path>) -> String {
-    match adapter {
-        Some(dir) => format!("{checkpoint}+{}", dir.display()),
-        None => checkpoint.to_string(),
-    }
 }
 
 /// `rec`, scored on `path`'s split.
