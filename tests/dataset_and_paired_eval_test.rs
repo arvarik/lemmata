@@ -189,6 +189,16 @@ fn normalization_digests_and_trained_filter_round_trip() {
     assert_eq!(ov.normalized_overlap_ids, vec!["t1"]);
     assert_eq!(ov.total_overlapping_items(), 2);
 
+    // A file cut short is damaged. It never reads as a filter that knows no trained row.
+    let whole = std::fs::read(&filter_path).unwrap();
+    for cut in [0, 8, 16, 24, whole.len() - 8] {
+        assert!(
+            TrainedInputsFilter::from_bytes(&whole[..cut]).is_err(),
+            "{cut} of {} bytes",
+            whole.len()
+        );
+    }
+
     // Flat raw little-endian u64 array compatibility (matches Python `struct.pack("<Q", ...)`)
     let raw_u64 = sha256_u64_prefix(b"custom python state");
     let flat_filter = TrainedInputsFilter::from_bytes(&raw_u64.to_le_bytes()).unwrap();

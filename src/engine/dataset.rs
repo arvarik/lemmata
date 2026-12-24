@@ -428,9 +428,15 @@ impl TrainedInputsFilter {
             });
         }
 
-        if !bytes.len().is_multiple_of(8) {
+        // The old format has no header. A file cut to 0, 8, or 16 bytes is not one: it would read as
+        // a filter that knows no trained row, and the leakage check would pass.
+        if bytes.is_empty()
+            || bytes.starts_with(TRAINED_FILTER_MAGIC)
+            || bytes.starts_with(b"LMFTFLT1")
+            || !bytes.len().is_multiple_of(8)
+        {
             bail!(
-                "Malformed trained_inputs.sha256.bin: byte length {} is not a multiple of 8",
+                "Malformed trained_inputs.sha256.bin: {} bytes is not a whole file",
                 bytes.len()
             );
         }
