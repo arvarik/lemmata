@@ -480,15 +480,16 @@ fn train_py_smoke_trains_on_gold_hard_and_soft_teacher_rows() {
             "--schema",
             schema.to_str().unwrap(),
             "--smoke-test",
-            "--cpu",
-            "--cuda",
-            "cpu",
             "--distill-alpha",
             "0.4",
             "--out",
             run.to_str().unwrap(),
         ];
         args.extend(model);
+        // On the CPU, unless LEMMATA_TEST_DEVICE is cuda.
+        if std::env::var("LEMMATA_TEST_DEVICE").as_deref() != Ok("cuda") {
+            args.extend(["--cpu", "--cuda", "cpu"]);
+        }
         ok(&lemmata(&args, &cache));
         let manifest: Value = serde_json::from_str(
             &std::fs::read_to_string(run.join("artifacts/training_manifest.json")).unwrap(),

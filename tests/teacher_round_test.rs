@@ -41,6 +41,14 @@ fn ready() -> bool {
     ok
 }
 
+/// A round that trains for real: on the CPU, unless LEMMATA_TEST_DEVICE is cuda.
+fn tier_2_args() -> Vec<&'static str> {
+    let cuda = std::env::var("LEMMATA_TEST_DEVICE").is_ok_and(|d| d == "cuda");
+    let mut args = vec!["--tier", "2", "--smoke-test"];
+    args.extend((!cuda).then_some("--cpu"));
+    args
+}
+
 fn lemmata(dir: &Path, args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lemmata"));
     // On the CPU, unless LEMMATA_TEST_DEVICE names another device.
@@ -603,7 +611,7 @@ fn tier_2_distills_the_teacher_rows_and_never_trains_on_test() {
     ok(&round(&dir, "1", &[]));
     let calls = std::fs::read_to_string(dir.join("teacher_calls.txt")).unwrap();
     for _ in 0..2 {
-        ok(&round(&dir, "1", &["--tier", "2", "--smoke-test", "--cpu"]));
+        ok(&round(&dir, "1", &tier_2_args()));
         assert_eq!(
             std::fs::read_to_string(dir.join("teacher_calls.txt")).unwrap(),
             calls
@@ -768,7 +776,7 @@ fn tier_2_never_unpickles_a_planted_trainer_state() {
         format!("cbuiltins\nopen\n(V{}\nVw\ntR.", marker.display()),
     )
     .unwrap();
-    let tier2 = ["--tier", "2", "--smoke-test", "--cpu"];
+    let tier2 = tier_2_args();
     let out = round(&dir, "1", &tier2);
     assert!(!out.status.success());
     assert!(!marker.exists(), "the planted pickle ran");
