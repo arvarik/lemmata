@@ -162,7 +162,9 @@ The old names work until v0.3, with the same flags and exit codes. Each one prin
 - **A fine-tune of a Laya model on the CPU measured another model than the one it saved.** In evaluation without mixed precision, PyTorch left out the LoRA of the decision head. So the val metrics, the best step, early stopping, and the temperatures were wrong. Train such an adapter again.
 - **lemmata ran on the CPU without a message when the GPU did not open**, for example a full one. The CUDA build says it now, with the reason.
 - **On a full GPU, the error said to download the model.** It now says that the GPU has no memory left, and what to do.
-- **Two `train.py` in one directory mixed their checkpoints.** The second one now stops with a message, and `finetune run` stops before it changes the bundle or the events of the first one.
+- **Two `train.py` in one directory mixed their checkpoints.** The second one now stops with a message, and `finetune run` and `finetune prepare` stop before they change the bundle or the events of the first one.
+- **Some mistakes in the input had no message.** `--stdin` names a line that starts with `{` and is not JSON, because all of that line is then the text. `teacher label --audit-val` counts the gold labels that the schema does not have. `climb board` says when its runs were scored on different val files.
+- **`taxonomy run --format csv` wrote a broken row** for an id or an option with a quote in it.
 - **The files of an adapter named the folder of the base model on the training machine.** They name its Hub repository now.
 - **`finetune verify`, `finetune prepare`, `eval`, `compare --paired`, and `dataset verify` crashed on a SHA-256 in a manifest that was not ASCII text.** They now say that it is not the right one.
 - **A training on the CPU stopped when another program had filled the GPU.** PyTorch opened the GPU for it too. It does not now.

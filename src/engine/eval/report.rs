@@ -646,7 +646,7 @@ impl Counts {
                 weighted_sum += f1_by_support / f64::from(support_sum);
             }
         }
-        let over = |sum: f64, n: usize| (n > 0).then(|| sum / n as f64);
+        let over = |sum: f64, n: usize| (n > 0).then_some(sum / n as f64);
         [
             over(f64::from(self.correct), self.answers as usize),
             over(macro_sum, questions_with_f1),
@@ -720,11 +720,11 @@ fn decided<'a>(answers: &[&'a JudgedAnswer<'a>]) -> Vec<&'a JudgedAnswer<'a>> {
 
 fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {
     let (n, sum) = values.fold((0usize, 0.0), |(n, sum), v| (n + 1, sum + v));
-    (n > 0).then(|| sum / n as f64)
+    (n > 0).then_some(sum / n as f64)
 }
 
 fn ratio(part: usize, whole: usize) -> Option<f64> {
-    (whole > 0).then(|| part as f64 / whole as f64)
+    (whole > 0).then_some(part as f64 / whole as f64)
 }
 
 /// The 95% Wilson score interval of a share `p` of `n`.
@@ -819,7 +819,7 @@ fn equal_mass_error(ranked: &[(f64, f64)]) -> Option<f64> {
             .abs()
     });
     let sum: f64 = gaps.sum();
-    (n > 0).then(|| sum / n as f64)
+    (n > 0).then_some(sum / n as f64)
 }
 
 /// Every threshold on the probability of `true` that one `noul` question's answers can tell apart.
@@ -876,7 +876,7 @@ impl Curve {
             .map(|([fp0, tp0], [fp1, tp1])| (fp1 - fp0) * (tp0 + tp1) / 2.0)
             .sum();
         self.has_both_classes()
-            .then(|| area / (self.negatives as f64 * self.positives as f64))
+            .then_some(area / (self.negatives as f64 * self.positives as f64))
     }
 
     fn pr_auc(&self) -> Option<f64> {
@@ -885,7 +885,7 @@ impl Curve {
             .map(|([_, tp0], [fp1, tp1])| (tp1 - tp0) * tp1 / (fp1 + tp1))
             .sum();
         self.has_both_classes()
-            .then(|| area / self.positives as f64)
+            .then_some(area / self.positives as f64)
     }
 
     fn thresholds(&self, [false_positive_cost, false_negative_cost]: [f64; 2]) -> Thresholds {

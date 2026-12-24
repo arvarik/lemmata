@@ -351,7 +351,7 @@ pub fn fit_samples(
                     kept_correct,
                     coverage,
                     kept_accuracy: (!kept.is_empty())
-                        .then(|| kept_correct as f64 / kept.len() as f64),
+                        .then_some(kept_correct as f64 / kept.len() as f64),
                     accuracy_lower_bound: lower_bound,
                     deferral_cost_per_1000: (1.0 - coverage) * 1000.0 * system2_cost,
                     certified: !kept.is_empty() && lower_bound >= target_accuracy,

@@ -993,9 +993,14 @@ def golden_section_search(
 
 def calibrated_nll(samples: list[tuple[list[float], int]]) -> float:
     """The NLL of the samples at the temperature that fits them best."""
+    import torch
+
+    width = max(len(z) for z, _ in samples)
+    logits = torch.tensor([z + [-math.inf] * (width - len(z)) for z, _ in samples], dtype=torch.float64)
+    target = torch.tensor([y for _, y in samples])
 
     def nll(temp: float) -> float:
-        return compute_bucket_metrics(samples, temp)[1]
+        return torch.nn.functional.cross_entropy(logits / temp, target).item()
 
     return nll(golden_section_search(nll, MIN_TEMPERATURE, MAX_TEMPERATURE))
 
@@ -3090,6 +3095,8 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
     flags = {k: settings[k] for k in ("chunking", "class_weights", "focal_gamma", "distill")}
     flags |= {"max_len": max_seq_len, "head_max_len": head_max_len, "lr_head": lr_head}
     flags |= {"eval_every": eval_every, "patience": patience, "smoke_test": args.smoke_test}
+    if paradigm == "direct_classifier":
+        flags["val_loss"] = "calibrated"  # an older train.py kept a `best_val_nll` of another kind
     identity = {
         "run_id": bundle["run_id"],
         "bundle_manifest_sha256": bundle_sha256(bundle),

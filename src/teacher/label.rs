@@ -25,7 +25,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::datasource::DataItem;
 use crate::engine::cache::{uv_run, write_script};
-use crate::engine::metrics::cohens_kappa;
+use crate::engine::eval::InvalidLabel;
+use crate::engine::metrics::{cohens_kappa, label_warning};
 use crate::engine::{
     DeterministicRng, TrainedInputsFilter, choice_labels, compute_item_set_digest,
     read_dataset_items, resolve_ground_truth_for_question, sha256_hex, write_dataset_jsonl,
@@ -547,15 +548,23 @@ fn audit(
     let gated = gate(&asked, &ids, questions, 0.0);
 
     let mut pairs: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
+    let mut unknown = Vec::new();
     for item in &sample {
         for (qid, q) in questions {
-            let Some(gold) = resolve_ground_truth_for_question(
+            let Some(label) = resolve_ground_truth_for_question(
                 item.ground_truth.as_ref(),
                 qid,
                 q,
                 questions.len(),
-            )
-            .and_then(|v| canonical_label(q, v)) else {
+            ) else {
+                continue;
+            };
+            let Some(gold) = canonical_label(q, label) else {
+                unknown.push(InvalidLabel {
+                    item_id: item.id.clone(),
+                    question_id: qid.clone(),
+                    reason: format!("{label} is not in the schema"),
+                });
                 continue;
             };
             let said = gated
@@ -565,6 +574,9 @@ fn audit(
                 .map_or_else(|| "<none>".to_string(), label_key);
             pairs.entry(qid).or_default().push((label_key(&gold), said));
         }
+    }
+    if let Some(warning) = label_warning(&unknown) {
+        eprintln!("⚠️  --audit-val: {warning}");
     }
     let right = |p: &[(String, String)]| p.iter().filter(|(g, t)| g == t).count();
     let total: usize = pairs.values().map(Vec::len).sum();

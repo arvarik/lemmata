@@ -3200,7 +3200,7 @@ fn slice_rows(base: &Predictions, by: &SliceBy, pairs: &[Pair]) -> Vec<PairedSli
                 .collect();
             let mean_nll = |side: usize| {
                 let sum: f64 = nll.iter().map(|sides| sides[side]).sum();
-                (!nll.is_empty()).then(|| sum / nll.len() as f64)
+                (!nll.is_empty()).then_some(sum / nll.len() as f64)
             };
             let (base_nll, candidate_nll) = (mean_nll(0), mean_nll(1));
             PairedSliceRow {

@@ -979,6 +979,12 @@ pub fn board_rows(
     rows
 }
 
+/// On how many val files the runs of a board were scored. A rank across two of them means little.
+pub fn val_files(records: &[LedgerRecord]) -> usize {
+    let val = records.iter().filter(|r| r.split_eval == "val");
+    val.map(|r| &r.split_sha256).collect::<BTreeSet<_>>().len()
+}
+
 /// What the ledger's fine-tunes have cost, for the board.
 pub fn training_spend(records: &[LedgerRecord]) -> String {
     let runs: BTreeSet<&str> = billed(records).map(LedgerRecord::trained_run).collect();
@@ -1344,6 +1350,7 @@ mod tests {
                 rec("a", "val", 0.8),
                 rec("b", "val", 0.9),
             ];
+            assert_eq!(val_files(&records), 1, "the test file is not one of them");
             let ids: Vec<String> = board_rows(records, Metric::Accuracy, &[], pareto)
                 .into_iter()
                 .map(|r| r.run_id)

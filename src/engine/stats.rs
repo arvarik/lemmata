@@ -583,7 +583,7 @@ pub(crate) fn escalate_rate(answers: &[&DecisionAnswer], threshold: f64) -> Opti
         .filter(|a| can_abstain || a.act_probability.is_some());
     let all = says.clone().count();
     let escalated = says.filter(|a| a.escalates(threshold)).count();
-    (all > 0).then(|| escalated as f64 / all as f64)
+    (all > 0).then_some(escalated as f64 / all as f64)
 }
 
 /// The gap between an answer's two largest option probabilities, and the entropy of all of them as

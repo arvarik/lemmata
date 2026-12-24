@@ -591,6 +591,12 @@ fn what_a_server_cannot_do_is_refused() {
         &format!("{CLASSIFY} -c @|m --multi-label"),
         "one noul question per label",
     );
+    for flag in ["--chunk-strategy head-tail", "--hypothesis-template {}"] {
+        w.fails(
+            &format!("{CLASSIFY} -c @|m {flag}"),
+            "words and cuts the input itself",
+        );
+    }
     w.fails(
         &format!("{CLASSIFY} -c @|m --adapter runs/x"),
         "--adapter needs the weights",

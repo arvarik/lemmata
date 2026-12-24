@@ -27,6 +27,7 @@ fn read_lines(
     questions: Option<&BTreeMap<String, Question>>,
 ) -> Result<Vec<DataItem>> {
     let mut file = RawFile::default();
+    let mut broken = Vec::new();
     for (idx, line) in lines.lines().enumerate() {
         let line = line?;
         let trimmed = line.trim_start_matches('\u{FEFF}').trim();
@@ -34,8 +35,19 @@ fn read_lines(
             continue;
         }
         let value = serde_json::from_str(trimmed).unwrap_or_default();
-        let record = json_record(value).or_else(|_| json_record(trimmed.into()));
+        let record = json_record(value).or_else(|_| {
+            if trimmed.starts_with('{') {
+                broken.push(idx + 1);
+            }
+            json_record(trimmed.into())
+        });
         file.rows.push((idx + 1, record));
+    }
+    if let Some(first) = broken.first() {
+        eprintln!(
+            "⚠️  stdin: {} line(s) start with `{{` and are not JSON, so all of the line is the text. The first is line {first}",
+            broken.len()
+        );
     }
     let config = ImportConfig::reading(questions);
     let mut loader = Loader::new(&config, false);

@@ -220,7 +220,7 @@ pub(super) fn metrics(all: &[Vec<f64>]) -> Map<String, Value> {
     let items: Vec<&Vec<f64>> = all.iter().filter(tells).collect();
     let mean = |f: &dyn Fn(&[f64]) -> f64| {
         let sum: f64 = items.iter().map(|gains| f(gains)).sum();
-        metric((!items.is_empty()).then(|| sum / items.len() as f64))
+        metric((!items.is_empty()).then_some(sum / items.len() as f64))
     };
     let dcg = |gains: &[f64], k: usize| -> f64 {
         let top = gains.iter().take(k).enumerate();

@@ -244,7 +244,7 @@ impl SpanQuestion {
                 }
             }
         }
-        let ratio = |n: usize, of: usize| metric((of > 0).then(|| n as f64 / of as f64));
+        let ratio = |n: usize, of: usize| metric((of > 0).then_some(n as f64 / of as f64));
         let name = match self.unit {
             Unit::Token => "exact",
             Unit::Turn => "turn",

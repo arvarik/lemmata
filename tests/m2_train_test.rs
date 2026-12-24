@@ -149,8 +149,8 @@ fn the_flags_of_train_py_reach_the_bundles_command_and_the_run() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// `finetune run` changes nothing in a directory where a train.py still trains, and its own train.py
-/// finds the lock free.
+/// `finetune run` and `prepare` change nothing in a directory where a train.py still trains, and the
+/// train.py of the run finds the lock free.
 #[cfg(unix)]
 #[test]
 fn a_run_leaves_the_directory_of_a_running_training_alone() {
@@ -167,8 +167,12 @@ fn a_run_leaves_the_directory_of_a_running_training_alone() {
     std::fs::write(&events, "{}\n").unwrap();
     let lock = std::fs::File::open(&artifacts).unwrap();
     lock.try_lock().unwrap();
-    for flags in ["--cpu", "--cpu --resume"] {
-        let said = finetune(&dir, "run", "run", flags);
+    for (action, flags) in [
+        ("run", "--cpu"),
+        ("run", "--cpu --resume"),
+        ("prepare", "--epochs 1"),
+    ] {
+        let said = finetune(&dir, action, "run", flags);
         assert!(said.contains("Another train.py still writes"), "{said}");
         assert!(
             events.exists() && !dir.join("run/bundle").exists(),

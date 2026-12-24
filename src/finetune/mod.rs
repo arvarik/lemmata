@@ -800,6 +800,7 @@ pub fn write_bundle(
         create_tar: tar,
         ..opts
     };
+    let _lock = lock_artifacts(&opts.out_dir)?;
     let report = match &ext {
         Some(ext) => external::prepare_external(&opts, ext)?,
         None => prepare_bundle(&opts)?,

@@ -113,6 +113,12 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
             let (objective, constraints) = climb::ranking(&plan);
             let sort = sort.unwrap_or(objective);
             let records = l::board_rows(all, sort, &constraints, pareto);
+            let files = l::val_files(&records);
+            if files > 1 {
+                eprintln!(
+                    "⚠️  These runs were scored on {files} different val files (`split_sha256` in the ledger), so compare only runs of the same one"
+                );
+            }
             let slice_by = slice_by
                 .map(|by| by.parse::<lemmata::engine::SliceBy>())
                 .transpose()
