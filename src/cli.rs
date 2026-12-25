@@ -3335,9 +3335,46 @@ pub struct TeacherRoundArgs {
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
     pub max_windows: Option<u32>,
 
+    /// Tier 2: number of training epochs (default: fine-tuning's default)
+    #[arg(long)]
+    pub epochs: Option<usize>,
+
+    /// Tier 2: LoRA / DoRA rank `r` (default: fine-tuning's default)
+    #[arg(long, visible_alias = "rank")]
+    pub lora_rank: Option<usize>,
+
+    /// Tier 2: encoder learning rate override (default: family-tuned recipe)
+    #[arg(long)]
+    pub lr: Option<f64>,
+
+    /// Tier 2: decision head learning rate override
+    #[arg(long)]
+    pub lr_head: Option<f64>,
+
+    /// How to show Tier 2 training progress on stderr
+    #[arg(long, value_enum, default_value_t)]
+    pub progress: crate::ui::progress::ProgressMode,
+
+    /// Selection: prefer varied rows across distinct topics and leakage groups before repeating
+    /// similar cases (enabled by default; disable with --no-diverse)
+    #[arg(long, conflicts_with = "no_diverse")]
+    pub diverse: bool,
+
+    /// Selection: disable diversity-aware selection and rank purely by uncertainty/signals
+    #[arg(long)]
+    pub no_diverse: bool,
+
+    /// Selection: similarity threshold (0 to 1) at or above which a row is deferred so distinct
+    /// cases are labelled first
+    #[arg(long, default_value_t = crate::teacher::select::DEFAULT_MAX_SIMILARITY)]
+    pub max_similarity: f64,
+
     /// Flywheel directory: `round_<k>/` per round, with the round's progress in `round.json`
     #[arg(long)]
     pub out: PathBuf,
+
+    #[command(flatten)]
+    pub remote: FinetuneRemoteArgs,
 
     #[command(flatten)]
     pub ledger: LedgerArgs,
@@ -3404,13 +3441,27 @@ pub struct TeacherSelectArgs {
     pub only_flagged: bool,
 
     /// Queue at most this many items
-    #[arg(long)]
+    #[arg(long, visible_alias = "limit")]
     pub max_queries: Option<usize>,
 
     /// Estimated Jaccard similarity at or above which an item is a near-duplicate of a
     /// higher-ranked one and is dropped
     #[arg(long, default_value_t = crate::teacher::select::NEAR_DUP_THRESHOLD)]
     pub near_dup_threshold: f64,
+
+    /// Prefer varied rows across distinct topics and leakage groups before repeating similar cases
+    /// (enabled by default; disable with --no-diverse)
+    #[arg(long, conflicts_with = "no_diverse")]
+    pub diverse: bool,
+
+    /// Disable diversity-aware selection and rank purely by uncertainty/signals
+    #[arg(long)]
+    pub no_diverse: bool,
+
+    /// Similarity threshold (0 to 1) at or above which an item is deferred in diversity-aware
+    /// selection so distinct cases are picked first
+    #[arg(long, default_value_t = crate::teacher::select::DEFAULT_MAX_SIMILARITY)]
+    pub max_similarity: f64,
 
     /// Queue file (JSONL); its summary goes next to it as `<name>.summary.json`
     #[arg(short, long)]

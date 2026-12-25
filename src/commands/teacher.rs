@@ -7,6 +7,7 @@ use anyhow::Result;
 use lemmata::engine::ledger::{LedgerRecord, record_run};
 
 use super::probe::handle_probe_refresh;
+use super::provider::{AwsTrainOutcome, train_on_aws};
 use super::{keep_inputs, resolve_model_spec};
 
 pub fn handle_teacher(args: lemmata::cli::TeacherArgs, max_len: Option<u32>) -> Result<()> {
@@ -41,11 +42,18 @@ pub fn handle_teacher(args: lemmata::cli::TeacherArgs, max_len: Option<u32>) -> 
                     only_flagged: a.only_flagged,
                     max_queries: a.max_queries,
                     near_dup_threshold: a.near_dup_threshold,
+                    diverse: !a.no_diverse,
+                    max_similarity: a.max_similarity,
                     exclude: a.exclude,
                     output: a.output,
                 })?;
+            let deferred_note = if summary.diversity_deferred > 0 {
+                format!(", {} deferred for diversity", summary.diversity_deferred)
+            } else {
+                String::new()
+            };
             println!(
-                "🧑‍🏫 Queued {} of {} pool items in {} ({} already in a split, {} near-duplicates). Flagged: {:?}",
+                "🧑‍🏫 Queued {} of {} pool items in {} ({} already in a split, {} near-duplicates{deferred_note}). Flagged: {:?}",
                 summary.queued,
                 summary.pool_rows,
                 summary.output.display(),
@@ -100,21 +108,36 @@ pub fn handle_teacher(args: lemmata::cli::TeacherArgs, max_len: Option<u32>) -> 
             super::deprecated("teacher refresh", "'lemmata probe refresh'");
             handle_probe_refresh(r)?;
         }
-        TeacherCommands::Round(r) => match lemmata::teacher::round::run(&r, max_len)? {
-            std::ops::ControlFlow::Continue(rounds) => {
-                println!(
-                    "\n{}",
-                    lemmata::teacher::round::flywheel_table(&rounds, r.target_accuracy)
-                );
+        TeacherCommands::Round(r) => {
+            let outcome = lemmata::teacher::round::run_with_trainer(
+                &r,
+                max_len,
+                &|ft, max_len| match ft.remote.on.provider {
+                    Some(lemmata::cli::ProviderName::Aws) => match train_on_aws(ft, max_len)? {
+                        AwsTrainOutcome::Finished(outcome, usd) => Ok((outcome, Some(usd))),
+                        AwsTrainOutcome::Detached => anyhow::bail!(
+                            "--detach cannot be used with `teacher round`: each round must wait for training to finish so it can verify artifacts, evaluate on gold val, and gate promotion."
+                        ),
+                    },
+                    None => Ok((lemmata::finetune::run_from_args(ft, max_len)?, None)),
+                },
+            )?;
+            match outcome {
+                std::ops::ControlFlow::Continue(rounds) => {
+                    println!(
+                        "\n{}",
+                        lemmata::teacher::round::flywheel_table(&rounds, r.target_accuracy)
+                    );
+                }
+                std::ops::ControlFlow::Break(checkpoints) => {
+                    println!(
+                        "\n⏸  Tier 2 training stopped at a checkpoint in {} (Spot interruption or a signal). Run the same command again to resume it.",
+                        checkpoints.display()
+                    );
+                    std::process::exit(lemmata::finetune::EXIT_INTERRUPTED);
+                }
             }
-            std::ops::ControlFlow::Break(checkpoints) => {
-                println!(
-                    "\n⏸  Tier 2 training stopped at a checkpoint in {} (Spot interruption or a signal). Run the same command again to resume it.",
-                    checkpoints.display()
-                );
-                std::process::exit(lemmata::finetune::EXIT_INTERRUPTED);
-            }
-        },
+        }
     }
     Ok(())
 }

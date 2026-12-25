@@ -16,7 +16,7 @@ use serde_json::json;
 
 use super::label::{self, LabelOptions};
 use super::select::{self, NEAR_DUP_THRESHOLD, SelectOptions, SelectSummary};
-use crate::cli::{TeacherRoundArgs, Tier};
+use crate::cli::{FinetuneRunArgs, ProviderName, TeacherRoundArgs, Tier};
 use crate::datasource::DataItem;
 use crate::engine::cache::replace_file;
 use crate::engine::cascade::DeferFit;
@@ -35,6 +35,13 @@ use crate::engine::{
 };
 use crate::finetune::RunOutcome;
 use crate::model::{ModelSpec, Question};
+use crate::provider::aws::AwsProvider;
+use crate::provider::spec::remote_run;
+use crate::provider::watch::{Watch, explain};
+use crate::provider::{
+    ComputeProvider, DispatchOpts, JobState, active_launch_id, run_jobs, worst_case_usd,
+};
+use crate::ui::progress::Dashboard;
 
 /// A round's system: what `-c` loads, the probe bundle it scores with, and its deferral policy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -76,6 +83,18 @@ pub struct Round {
     pub cascade: Option<LedgerCascade>,
     /// Its `teacher_round` ledger record.
     pub run_id: Option<String>,
+    /// Tier 2 training hyperparameters explicitly set for this round (omitted when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epochs: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lora_rank: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lr_head: Option<f64>,
+    /// Remote provider used for Tier 2 training (e.g. `"aws"`), omitted for local training.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 impl Round {
@@ -121,11 +140,154 @@ struct Flywheel<'a> {
     rates: Rates,
 }
 
+/// Tier 2 trainer hook: trains a prepared `FinetuneRunArgs` locally or on a remote provider and
+/// returns the training outcome alongside optional provider-billed USD.
+pub type Tier2Trainer<'a> =
+    dyn Fn(&FinetuneRunArgs, Option<u32>) -> Result<(RunOutcome, Option<f64>)> + 'a;
+
+/// Validate hyperparameter, diversity, and remote-provider bounds before spending teacher budget
+/// or touching cloud resources.
+fn validate_args(a: &TeacherRoundArgs) -> Result<()> {
+    if a.epochs == Some(0) {
+        bail!("--epochs must be >= 1, not 0");
+    }
+    if a.lora_rank == Some(0) {
+        bail!("--lora-rank must be >= 1, not 0");
+    }
+    if let Some(lr) = a.lr
+        && !(lr.is_finite() && lr > 0.0)
+    {
+        bail!("--lr must be finite and > 0, not {lr}");
+    }
+    if let Some(lr_head) = a.lr_head
+        && !(lr_head.is_finite() && lr_head > 0.0)
+    {
+        bail!("--lr-head must be finite and > 0, not {lr_head}");
+    }
+    if !(a.max_similarity.is_finite() && (0.0..=1.0).contains(&a.max_similarity)) {
+        bail!(
+            "--max-similarity must be between 0 and 1, not {}",
+            a.max_similarity
+        );
+    }
+    if a.remote.detach {
+        bail!(
+            "--detach cannot be used with `teacher round`: each round must wait for training to finish so it can verify artifacts, evaluate on gold val, and gate promotion. Run without --detach, or use `lemmata finetune run --provider aws --detach`."
+        );
+    }
+    if a.remote.on.provider.is_some() && a.cpu {
+        bail!("--cpu does not work with --provider: the rented machine has a GPU.");
+    }
+    if let Some(budget) = a.remote.budget_usd
+        && !(budget.is_finite() && budget > 0.0)
+    {
+        bail!("--budget-usd must be finite and > 0, not {budget}");
+    }
+    if let Some(hours) = a.remote.max_hours
+        && !(hours.is_finite() && hours > 0.0)
+    {
+        bail!("--max-hours must be finite and > 0, not {hours}");
+    }
+    Ok(())
+}
+
+/// Default Tier 2 trainer for direct library callers of [`run`]: runs locally via
+/// [`crate::finetune::run_from_args`] or on AWS via [`crate::provider`].
+fn default_tier2_trainer(
+    ft: &FinetuneRunArgs,
+    max_len: Option<u32>,
+) -> Result<(RunOutcome, Option<f64>)> {
+    match ft.remote.on.provider {
+        None => Ok((crate::finetune::run_from_args(ft, max_len)?, None)),
+        Some(ProviderName::Aws) => train_on_aws_direct(ft, max_len),
+    }
+}
+
+/// Runs a Tier 2 fine-tune on AWS via the shared provider pipeline (respecting budgets,
+/// time limits, leakage checks, and 5-layer verification).
+fn train_on_aws_direct(
+    ft: &FinetuneRunArgs,
+    max_len: Option<u32>,
+) -> Result<(RunOutcome, Option<f64>)> {
+    let aws = AwsProvider::open(ft.remote.on.aws.options())?;
+    aws.identity()?;
+    let remote = remote_run(ft, max_len)?;
+    for w in &remote.bundle.warnings {
+        eprintln!("⚠️  {w}");
+    }
+    let name = remote.request.spec.name.clone();
+    let opts = DispatchOpts {
+        max_hours: ft.remote.max_hours,
+        budget_usd: ft.remote.budget_usd,
+        budget_scope: name.clone(),
+        spot: ft.remote.on.on_demand.then_some(false),
+        keep_warm: ft.remote.on.keep_warm,
+        ..DispatchOpts::default()
+    };
+    let hours = opts.max_hours.unwrap_or(aws.config().max_hours_default);
+    let (_, rationale) = aws.explain_instance(&remote.request.spec.hardware)?;
+    let hourly = aws.estimate_hourly_usd(&remote.request.spec.hardware)?;
+    println!("==> Machine: {rationale}");
+    println!(
+        "==> {name} trains on AWS in {}. The instance powers itself off {hours} h after its boot, and costs at most ${:.2}",
+        aws.region(),
+        worst_case_usd(hourly, (hours * 3600.0) as u64)
+    );
+    let active_launch = active_launch_id(&remote.request.out_dir, aws.name())?;
+    let before: f64 = aws
+        .budget()
+        .reservations()?
+        .iter()
+        .filter(|r| r.scope == name)
+        .filter(|r| !(r.is_open() && active_launch.as_deref() == Some(r.id.as_str())))
+        .map(|r| r.spent_usd.unwrap_or(r.reserved_usd))
+        .sum();
+    let requests = [remote.request.clone()];
+    let mut watch = Watch::new(
+        Dashboard::new(ft.progress, &format!("finetune {name}")),
+        &requests,
+        opts.budget_usd,
+        before,
+    );
+    let outcomes = run_jobs(&aws, &requests, &opts, &mut |update| watch.update(update))?;
+    watch.finish(&outcomes);
+    let end = outcomes.first().context("The job has no outcome")?;
+    let why = match (end.state, end.error.as_deref()) {
+        (JobState::Interrupted, Some(why)) => format!(" ({})", explain(why).trim_end_matches('.')),
+        _ => String::new(),
+    };
+    let usd = aws.budget().committed_usd(&name)?;
+    let mins = end.uptime_secs as i64 / 60;
+    println!("==> {name}: {mins} min on AWS, ${usd:.2} for all launches of this run{why}");
+    Ok((remote.outcome(end)?, Some(usd)))
+}
+
 /// Run rounds 1 to `--rounds` after the starting system, skipping the complete ones; one that
 /// lacks a tier of `--tier` runs it on the rows already labelled. Stops early when the teacher
 /// budget is spent or the pool has no row left to queue. `Break` carries the checkpoints of Tier 2
 /// training that was interrupted.
 pub fn run(a: &TeacherRoundArgs, max_len: Option<u32>) -> Result<ControlFlow<PathBuf, Vec<Round>>> {
+    run_with_trainer(a, max_len, &default_tier2_trainer)
+}
+
+/// [`run`] with a custom Tier 2 trainer (used by the CLI binary to share `commands::provider::train_on_aws`).
+pub fn run_with_trainer(
+    a: &TeacherRoundArgs,
+    max_len: Option<u32>,
+    trainer: &Tier2Trainer<'_>,
+) -> Result<ControlFlow<PathBuf, Vec<Round>>> {
+    validate_args(a)?;
+    if a.remote.on.provider == Some(ProviderName::Aws) {
+        if a.tier == Tier::One {
+            eprintln!(
+                "⚠️  --provider aws applies to Tier 2 fine-tuning; pass --tier 2 or --tier both to train on AWS."
+            );
+        } else if a.rounds > 0 {
+            // Fail fast on missing AWS credentials/config before spending teacher budget.
+            let aws = AwsProvider::open(a.remote.on.aws.options())?;
+            aws.identity()?;
+        }
+    }
     let questions = crate::load_questions_from_file(&a.schema)?;
     crate::datasource::trajectory::ensure_split_rewrite(&a.split_dir)?;
     let split = |name: &str| a.split_dir.join(format!("{name}.jsonl"));
@@ -197,6 +359,11 @@ pub fn run(a: &TeacherRoundArgs, max_len: Option<u32>) -> Result<ControlFlow<Pat
                 val: ValMetrics::default(),
                 cascade: None,
                 run_id: None,
+                epochs: None,
+                lora_rank: None,
+                lr: None,
+                lr_head: None,
+                provider: None,
             };
             fw.score(&mut r)?;
             fw.save(&r)?;
@@ -205,7 +372,7 @@ pub fn run(a: &TeacherRoundArgs, max_len: Option<u32>) -> Result<ControlFlow<Pat
     };
     let mut rounds = vec![r0];
     for k in 1..=a.rounds {
-        match fw.round(k, &rounds, &gold, max_len)? {
+        match fw.round(k, &rounds, &gold, max_len, trainer)? {
             ControlFlow::Continue(Some(r)) => rounds.push(r),
             ControlFlow::Continue(None) => break,
             ControlFlow::Break(checkpoints) => return Ok(ControlFlow::Break(checkpoints)),
@@ -286,6 +453,7 @@ impl Flywheel<'_> {
         done: &[Round],
         gold: &[DataItem],
         max_len: Option<u32>,
+        trainer: &Tier2Trainer<'_>,
     ) -> Result<ControlFlow<PathBuf, Option<Round>>> {
         let a = self.a;
         let dir = self.dir(k);
@@ -311,6 +479,23 @@ impl Flywheel<'_> {
                 {
                     println!("⏹  The teacher budget is spent: ${spent:.4} of ${max}");
                     return Ok(ControlFlow::Continue(None));
+                }
+                if a.remote.on.provider == Some(ProviderName::Aws)
+                    && matches!(a.tier, Tier::Two | Tier::Both)
+                    && let Some(max_aws) = a.remote.budget_usd
+                {
+                    let spent_aws: f64 = done
+                        .iter()
+                        .filter(|prev_r| prev_r.provider.as_deref() == Some("aws"))
+                        .filter_map(|prev_r| prev_r.training.as_ref())
+                        .map(|t| t.estimated_train_cost_usd)
+                        .sum();
+                    if spent_aws >= max_aws {
+                        println!(
+                            "⏹  The AWS training budget is spent: ${spent_aws:.4} of ${max_aws}"
+                        );
+                        return Ok(ControlFlow::Continue(None));
+                    }
                 }
                 // 1. Select, leaving out the rows answered in earlier rounds. The queue of an
                 // earlier attempt at this round is kept, so label reuses its answers item for item. An
@@ -349,6 +534,8 @@ impl Flywheel<'_> {
                         only_flagged: a.only_flagged,
                         max_queries: a.max_queries_per_round,
                         near_dup_threshold: NEAR_DUP_THRESHOLD,
+                        diverse: !a.no_diverse,
+                        max_similarity: a.max_similarity,
                         exclude: self.answered_before(k)?,
                         output: queue.clone(),
                     })?,
@@ -439,6 +626,11 @@ impl Flywheel<'_> {
                     val: prev.val.clone(),
                     cascade: None,
                     run_id: None,
+                    epochs: None,
+                    lora_rank: None,
+                    lr: None,
+                    lr_head: None,
+                    provider: None,
                 };
                 self.save(&r)?;
                 r
@@ -513,9 +705,22 @@ impl Flywheel<'_> {
             }
             ft.smoke_test = a.smoke_test;
             ft.cpu = a.cpu;
+            ft.progress = a.progress;
+            ft.remote = a.remote.clone();
+            // Cap total AWS training spend across rounds when `--budget-usd` is set.
+            if let Some(budget) = ft.remote.budget_usd {
+                let spent_aws: f64 = done
+                    .iter()
+                    .filter(|prev_r| prev_r.provider.as_deref() == Some("aws"))
+                    .filter_map(|prev_r| prev_r.training.as_ref())
+                    .map(|t| t.estimated_train_cost_usd)
+                    .sum();
+                ft.remote.budget_usd = Some((budget - spent_aws).max(0.0));
+            }
             ft.resume = out.join("checkpoints/last/trainer_state.pt").exists();
             let max_len = tier2_settings(a, &mut ft.prepare, max_len)?;
-            let artifacts = match crate::finetune::run_from_args(&ft, max_len)? {
+            let (outcome, billed_usd) = trainer(&ft, max_len)?;
+            let artifacts = match outcome {
                 RunOutcome::Trained { artifacts, .. } => artifacts,
                 RunOutcome::Interrupted { checkpoints } => {
                     return Ok(ControlFlow::Break(checkpoints));
@@ -527,6 +732,16 @@ impl Flywheel<'_> {
             let (promoted, reason) = val_gate(&r.val, &candidate, drop, rise, "system");
             println!("🎓 Round {k}, tier 2: {reason}");
             r.training = LedgerRecord::from_finetune("", &model, &artifacts, &self.rates)?.training;
+            if let (Some(usd), Some(training)) = (billed_usd, r.training.as_mut()) {
+                training.estimated_train_cost_usd = usd;
+            }
+            r.epochs = a.epochs;
+            r.lora_rank = a.lora_rank;
+            r.lr = a.lr;
+            r.lr_head = a.lr_head;
+            r.provider = a.remote.on.provider.map(|p| match p {
+                ProviderName::Aws => "aws".to_string(),
+            });
             if promoted {
                 r.system = System {
                     model,
@@ -553,7 +768,7 @@ impl Flywheel<'_> {
             g.as_ref()
                 .map(|g| json!({"promoted": g.promoted, "reason": g.reason}))
         };
-        let config = json!({
+        let mut config = json!({
             "round": k,
             "tier": a.tier,
             "gold_rows": r.gold_rows,
@@ -569,6 +784,23 @@ impl Flywheel<'_> {
             "inputs": r.inputs,
             "rates": self.rates,
         });
+        if let Some(obj) = config.as_object_mut() {
+            if let Some(v) = r.epochs {
+                obj.insert("epochs".into(), json!(v));
+            }
+            if let Some(v) = r.lora_rank {
+                obj.insert("lora_rank".into(), json!(v));
+            }
+            if let Some(v) = r.lr {
+                obj.insert("lr".into(), json!(v));
+            }
+            if let Some(v) = r.lr_head {
+                obj.insert("lr_head".into(), json!(v));
+            }
+            if let Some(v) = &r.provider {
+                obj.insert("provider".into(), json!(v));
+            }
+        }
         let mut rec = LedgerRecord::new(
             "teacher_round",
             content_id("teacher_round", &(&config, &r.system)),
@@ -741,6 +973,18 @@ fn tier2_settings(
     }
     if let Some(n) = a.max_windows {
         p.max_windows = n;
+    }
+    if let Some(epochs) = a.epochs {
+        p.epochs = epochs;
+    }
+    if let Some(rank) = a.lora_rank {
+        p.rank = rank;
+    }
+    if let Some(lr) = a.lr {
+        p.lr = Some(lr);
+    }
+    if let Some(lr_head) = a.lr_head {
+        p.lr_head = Some(lr_head);
     }
     Ok(max_len)
 }
@@ -1014,5 +1258,74 @@ mod tests {
             .collect();
         assert!(stray_tmp.is_empty(), "stray tmp files: {stray_tmp:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tier_2_forwards_epochs_lora_rank_and_learning_rates() {
+        let (p, _) = tier2(
+            &[
+                "--epochs",
+                "3",
+                "--lora-rank",
+                "8",
+                "--lr",
+                "0.00005",
+                "--lr-head",
+                "0.0002",
+            ],
+            None,
+        );
+        assert_eq!(p.epochs, 3);
+        assert_eq!(p.rank, 8);
+        assert_eq!(p.lr, Some(5e-5));
+        assert_eq!(p.lr_head, Some(2e-4));
+
+        // `--rank` visible alias works identically.
+        let (p2, _) = tier2(&["--rank", "32"], None);
+        assert_eq!(p2.rank, 32);
+    }
+
+    #[test]
+    fn validate_args_rejects_bad_bounds_and_aws_detach() {
+        #[derive(Parser)]
+        #[command(no_binary_name = true)]
+        struct Wrap {
+            #[command(flatten)]
+            a: TeacherRoundArgs,
+        }
+        let parse = |extra: &[&str]| {
+            let base = [
+                "--unlabeled",
+                "u",
+                "--split-dir",
+                "s",
+                "--schema",
+                "q.json",
+                "--teacher-cmd",
+                "t",
+                "--out",
+                "o",
+            ];
+            Wrap::try_parse_from(base.iter().chain(extra)).unwrap().a
+        };
+        assert!(validate_args(&parse(&[])).is_ok());
+        assert!(validate_args(&parse(&["--epochs", "0"])).is_err());
+        assert!(validate_args(&parse(&["--lora-rank", "0"])).is_err());
+        assert!(validate_args(&parse(&["--lr", "0"])).is_err());
+        assert!(validate_args(&parse(&["--lr=-1e-4"])).is_err());
+        assert!(validate_args(&parse(&["--lr-head", "0"])).is_err());
+        assert!(validate_args(&parse(&["--max-similarity", "1.1"])).is_err());
+        let mut nan_lr = parse(&[]);
+        nan_lr.lr = Some(f64::NAN);
+        assert!(validate_args(&nan_lr).is_err());
+        let mut inf_lr = parse(&[]);
+        inf_lr.lr = Some(f64::INFINITY);
+        assert!(validate_args(&inf_lr).is_err());
+        let err = validate_args(&parse(&["--provider", "aws", "--detach"])).unwrap_err();
+        assert!(err.to_string().contains("--detach"), "{err}");
+        let err = validate_args(&parse(&["--provider", "aws", "--cpu"])).unwrap_err();
+        assert!(err.to_string().contains("--cpu"), "{err}");
+        assert!(validate_args(&parse(&["--provider", "aws", "--budget-usd", "0"])).is_err());
+        assert!(validate_args(&parse(&["--provider", "aws", "--max-hours", "0"])).is_err());
     }
 }

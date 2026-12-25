@@ -5,9 +5,10 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::datasource::DataItem;
 use crate::engine::cache::{replace_file, write_output};
 use crate::engine::conformal::prediction_sets;
 use crate::engine::{
@@ -19,10 +20,22 @@ use crate::engine::{
 use crate::model::{ModelSpec, Question};
 
 /// How rows are ranked, as the summary records it.
-pub const RANKING: &str = "rows flagged by more signals first (abstained, defer_risk, conformal_set_size, ensemble_mi, ood_anomaly); equal counts by higher deferral risk; then pool order";
+pub const RANKING: &str = "rows flagged by more signals first (abstained, defer_risk, conformal_set_size, ensemble_mi, ood_anomaly); equal counts by higher deferral risk; then pool order (with diversity across topics and leakage groups by default)";
 
 /// Estimated 5-gram Jaccard at or above which a row is a near-duplicate (`--near-dup-threshold`).
 pub const NEAR_DUP_THRESHOLD: f64 = 0.85;
+
+/// Default similarity threshold at or above which a row is deferred in diversity-aware selection
+/// (`--max-similarity`) so distinct cases are picked before repeating similar phrasings.
+pub const DEFAULT_MAX_SIMILARITY: f64 = 0.75;
+
+/// Above this deferred pool size, backfill switches from pairwise similarity tracking to O(N)
+/// round-robin waves by group count so unbounded selections on large pools stay fast.
+const PAIRWISE_BACKFILL_LIMIT: usize = 2_000;
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
 
 /// Options of [`run`].
 #[derive(Debug, Clone)]
@@ -51,6 +64,12 @@ pub struct SelectOptions {
     pub max_queries: Option<usize>,
     /// Estimated 5-gram Jaccard at or above which a row is a near-duplicate of a higher one.
     pub near_dup_threshold: f64,
+    /// Prefer varied rows across distinct topics and `leakage_group_id` groups before repeating
+    /// similar cases.
+    pub diverse: bool,
+    /// Similarity threshold (0 to 1) at or above which a row is deferred in diversity-aware
+    /// selection so distinct cases are picked first.
+    pub max_similarity: f64,
     /// Earlier queues: a pool row whose state (exact or normalized) is in one is not queued again.
     pub exclude: Vec<PathBuf>,
     pub output: PathBuf,
@@ -71,12 +90,28 @@ pub struct SelectSummary {
     pub defer_threshold: f64,
     pub ranking: String,
     pub output: PathBuf,
+    /// Whether diversity-aware selection was enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diverse: Option<bool>,
+    /// Similarity threshold used for diversity-aware selection, when enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_similarity: Option<f64>,
+    /// Rows deferred during the diversity pass because they were similar to or shared a
+    /// `leakage_group_id` with a higher-ranked selected row.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub diversity_deferred: usize,
 }
 
 /// Rank the pool and write the queue and its summary.
 pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
-    if !(0.0..=1.0).contains(&opts.near_dup_threshold) {
+    if !(opts.near_dup_threshold.is_finite() && (0.0..=1.0).contains(&opts.near_dup_threshold)) {
         bail!("--near-dup-threshold must be between 0 and 1");
+    }
+    if !(opts.max_similarity.is_finite() && (0.0..=1.0).contains(&opts.max_similarity)) {
+        bail!(
+            "--max-similarity must be between 0 and 1, not {}",
+            opts.max_similarity
+        );
     }
     let questions = crate::load_questions_from_file(&opts.schema)?;
     crate::datasource::trajectory::ensure_split_rewrite(&opts.split_dir)?;
@@ -220,30 +255,17 @@ pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
     // A stable sort: equal priorities keep pool order.
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-    // 4. Walk the ranking: drop (near-)duplicates of kept rows, stop at --max-queries.
-    // ponytail: each row is compared with every kept row, O(pool x queue); band the signatures
-    // as DatasetSplitter does if queues grow past ~10k rows.
-    let minhash = MinHashIndex::new(42);
-    let (mut kept, mut kept_sigs, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
-    let mut near_duplicates = 0;
-    for (i, _, reasons) in ranked {
-        if opts.max_queries.is_some_and(|m| kept.len() >= m) {
-            break;
-        }
-        let norm = normalize_state_for_leakage(&pool[i].state_text());
-        let sig = minhash.signature(&norm);
-        let near = sig.as_ref().is_some_and(|s| {
-            kept_sigs
-                .iter()
-                .any(|k| MinHashIndex::jaccard_estimate(s, k) >= opts.near_dup_threshold)
-        });
-        if near || !seen.insert(norm) {
-            near_duplicates += 1;
-            continue;
-        }
-        kept_sigs.extend(sig);
-        kept.push((i, reasons));
-    }
+    // 4. Walk the ranking: drop hard (near-)duplicates, apply diversity-aware deferral (at most
+    // one row per similarity cluster and per `leakage_group_id` before backfilling remaining
+    // budget), and stop at --max-queries.
+    let (kept, near_duplicates, diversity_deferred) = select_diverse(
+        &pool,
+        ranked,
+        opts.max_queries,
+        opts.near_dup_threshold,
+        opts.diverse,
+        opts.max_similarity,
+    );
 
     // 5. The queue and its summary.
     let schema = serde_json::to_value(&questions)?;
@@ -286,11 +308,294 @@ pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
         defer_threshold,
         ranking: RANKING.to_string(),
         output: opts.output.clone(),
+        diverse: Some(opts.diverse),
+        max_similarity: opts.diverse.then_some(opts.max_similarity),
+        diversity_deferred,
     };
     replace_file(&opts.output.with_extension("summary.json"), |out| {
         Ok(serde_json::to_writer_pretty(out, &summary)?)
     })?;
     Ok(summary)
+}
+
+/// Deterministic 64-bit FNV-1a hash for normalized tokens.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Sorted, deduplicated hashes of normalized alphanumeric tokens.
+fn token_hashes(norm: &str) -> Vec<u64> {
+    let mut hashes: Vec<u64> = norm
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| fnv1a64(tok.as_bytes()))
+        .collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes
+}
+
+/// Ochiai / binary cosine similarity `|A ∩ B| / sqrt(|A| * |B|)` over sorted token hash sets.
+fn token_cosine(a: &[u64], b: &[u64]) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let (mut i, mut j, mut inter) = (0usize, 0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    inter as f64 / ((a.len() as f64) * (b.len() as f64)).sqrt()
+}
+
+/// `metadata.leakage_group_id` as a non-empty key, when present.
+fn leakage_group(item: &DataItem) -> Option<String> {
+    match item.metadata.get("leakage_group_id")? {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) if s.trim().is_empty() => None,
+        serde_json::Value::String(s) => Some(s.clone()),
+        other => Some(other.to_string()),
+    }
+}
+
+struct Candidate {
+    pool_idx: usize,
+    priority: f64,
+    reasons: Vec<String>,
+    norm: String,
+    sig: Option<[u64; 128]>,
+    tokens: Vec<u64>,
+    group: Option<String>,
+    max_sim: f64,
+}
+
+fn similarity(a: &Candidate, b: &Candidate) -> f64 {
+    let mh = match (&a.sig, &b.sig) {
+        (Some(sa), Some(sb)) => MinHashIndex::jaccard_estimate(sa, sb),
+        _ => 0.0,
+    };
+    mh.max(token_cosine(&a.tokens, &b.tokens))
+}
+
+fn is_hard_dup(
+    norm: &str,
+    sig: Option<&[u64; 128]>,
+    seen_exact: &HashSet<String>,
+    kept: &[Candidate],
+    near_dup_threshold: f64,
+) -> bool {
+    if seen_exact.contains(norm) {
+        return true;
+    }
+    sig.is_some_and(|s| {
+        kept.iter()
+            .filter_map(|k| k.sig.as_ref())
+            .any(|ks| MinHashIndex::jaccard_estimate(s, ks) >= near_dup_threshold)
+    })
+}
+
+/// Select up to `max_queries` rows from `ranked`, dropping exact and hard near-duplicates
+/// (`>= near_dup_threshold`). When `diverse` is true, Pass 1 picks at most one row per similarity
+/// cluster (`>= max_similarity`) and per `leakage_group_id`; Pass 2 fills any remaining budget
+/// from deferred non-duplicate rows balanced by group count and lowest similarity to kept items.
+fn select_diverse(
+    pool: &[DataItem],
+    ranked: Vec<(usize, f64, Vec<String>)>,
+    max_queries: Option<usize>,
+    near_dup_threshold: f64,
+    diverse: bool,
+    max_similarity: f64,
+) -> (Vec<(usize, Vec<String>)>, usize, usize) {
+    if max_queries == Some(0) {
+        return (Vec::new(), 0, 0);
+    }
+    let minhash = MinHashIndex::new(42);
+    let mut kept: Vec<Candidate> = Vec::new();
+    let mut deferred: Vec<Candidate> = Vec::new();
+    let mut seen_exact: HashSet<String> = HashSet::new();
+    let mut group_counts: HashMap<String, usize> = HashMap::new();
+    let mut near_duplicates = 0usize;
+    let mut diversity_deferred = 0usize;
+
+    // Pass 1: priority order, dropping hard near-duplicates and deferring similar / same-group rows.
+    for (pool_idx, priority, reasons) in ranked {
+        if max_queries.is_some_and(|m| kept.len() >= m) {
+            break;
+        }
+        let norm = normalize_state_for_leakage(&pool[pool_idx].state_text());
+        let sig = minhash.signature(&norm);
+        if is_hard_dup(&norm, sig.as_ref(), &seen_exact, &kept, near_dup_threshold) {
+            near_duplicates += 1;
+            continue;
+        }
+        let tokens = if diverse {
+            token_hashes(&norm)
+        } else {
+            Vec::new()
+        };
+        let group = if diverse {
+            leakage_group(&pool[pool_idx])
+        } else {
+            None
+        };
+        let mut cand = Candidate {
+            pool_idx,
+            priority,
+            reasons,
+            norm,
+            sig,
+            tokens,
+            group,
+            max_sim: 0.0,
+        };
+        if diverse {
+            let same_group = cand
+                .group
+                .as_ref()
+                .is_some_and(|g| group_counts.contains_key(g));
+            let mut max_sim = 0.0_f64;
+            for k in &kept {
+                let s = similarity(&cand, k);
+                if s > max_sim {
+                    max_sim = s;
+                }
+            }
+            cand.max_sim = max_sim;
+            if same_group || max_sim >= max_similarity {
+                diversity_deferred += 1;
+                deferred.push(cand);
+                continue;
+            }
+        }
+        seen_exact.insert(cand.norm.clone());
+        if let Some(g) = &cand.group {
+            *group_counts.entry(g.clone()).or_insert(0) += 1;
+        }
+        kept.push(cand);
+    }
+
+    // Pass 2: if remaining budget exists after covering all distinct clusters/groups, backfill from
+    // deferred rows while still dropping any exact or hard near-duplicates of newly kept rows.
+    if diverse && !deferred.is_empty() && max_queries.is_none_or(|m| kept.len() < m) {
+        if deferred.len() <= PAIRWISE_BACKFILL_LIMIT {
+            // Recompute max_sim against all Pass 1 kept rows (including those added after deferral).
+            for d in &mut deferred {
+                for k in &kept {
+                    let s = similarity(d, k);
+                    if s > d.max_sim {
+                        d.max_sim = s;
+                    }
+                }
+            }
+            let mut active: Vec<Option<Candidate>> = deferred.into_iter().map(Some).collect();
+            let mut remaining = active.len();
+            while remaining > 0 && max_queries.is_none_or(|m| kept.len() < m) {
+                // Pick deterministically: smallest current group count (ungrouped deferred items
+                // count as 1 since they matched an already-kept cluster), then highest priority,
+                // then lowest max_sim to kept items, then earliest pool order.
+                let mut best: Option<(usize, usize, f64, f64, usize)> = None;
+                for (idx, slot) in active.iter_mut().enumerate() {
+                    let Some(c) = slot.as_ref() else { continue };
+                    if is_hard_dup(
+                        &c.norm,
+                        c.sig.as_ref(),
+                        &seen_exact,
+                        &kept,
+                        near_dup_threshold,
+                    ) {
+                        *slot = None;
+                        remaining -= 1;
+                        near_duplicates += 1;
+                        continue;
+                    }
+                    let cg = c
+                        .group
+                        .as_ref()
+                        .map_or(1, |g| *group_counts.get(g).unwrap_or(&0));
+                    let better = match best {
+                        None => true,
+                        Some((_, bg, b_prio, b_sim, b_pool)) => {
+                            cg.cmp(&bg)
+                                .then_with(|| b_prio.total_cmp(&c.priority))
+                                .then_with(|| c.max_sim.total_cmp(&b_sim))
+                                .then_with(|| c.pool_idx.cmp(&b_pool))
+                                == std::cmp::Ordering::Less
+                        }
+                    };
+                    if better {
+                        best = Some((idx, cg, c.priority, c.max_sim, c.pool_idx));
+                    }
+                }
+                let Some((idx, _, _, _, _)) = best else { break };
+                let chosen = active[idx].take().unwrap();
+                remaining -= 1;
+                seen_exact.insert(chosen.norm.clone());
+                if let Some(g) = &chosen.group {
+                    *group_counts.entry(g.clone()).or_insert(0) += 1;
+                }
+                // Update incremental max_sim for remaining deferred candidates against chosen.
+                for c in active.iter_mut().flatten() {
+                    let s = similarity(c, &chosen);
+                    if s > c.max_sim {
+                        c.max_sim = s;
+                    }
+                }
+                kept.push(chosen);
+            }
+        } else {
+            // Large-pool O(N) round-robin waves by group count in priority order.
+            let mut queue = deferred;
+            let mut cap = 2usize;
+            while !queue.is_empty() && max_queries.is_none_or(|m| kept.len() < m) {
+                let mut next_wave = Vec::new();
+                for cand in queue {
+                    if max_queries.is_some_and(|m| kept.len() >= m) {
+                        break;
+                    }
+                    if is_hard_dup(
+                        &cand.norm,
+                        cand.sig.as_ref(),
+                        &seen_exact,
+                        &kept,
+                        near_dup_threshold,
+                    ) {
+                        near_duplicates += 1;
+                        continue;
+                    }
+                    let count = cand
+                        .group
+                        .as_ref()
+                        .map_or(1, |g| *group_counts.get(g).unwrap_or(&0));
+                    if count >= cap {
+                        next_wave.push(cand);
+                        continue;
+                    }
+                    seen_exact.insert(cand.norm.clone());
+                    if let Some(g) = &cand.group {
+                        *group_counts.entry(g.clone()).or_insert(0) += 1;
+                    }
+                    kept.push(cand);
+                }
+                queue = next_wave;
+                cap += 1;
+            }
+        }
+    }
+
+    let out = kept.into_iter().map(|c| (c.pool_idx, c.reasons)).collect();
+    (out, near_duplicates, diversity_deferred)
 }
 
 /// The quantile of each question, from a `conformal fit` profile of this System 1. A `conformal
@@ -323,4 +628,92 @@ fn load_conformal(
     let profile = ConformalProfile::load(path)?;
     profile.ensure_fits(system1, questions)?;
     Ok(profile.q_hat)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, text: &str, group: Option<&str>) -> DataItem {
+        let mut d = DataItem::new(id, json!({"text": text}), "test");
+        if let Some(g) = group {
+            d.metadata.insert("leakage_group_id".into(), json!(g));
+        }
+        d
+    }
+
+    #[test]
+    fn token_cosine_measures_normalized_overlap() {
+        let a = token_hashes(&normalize_state_for_leakage("Refund order 101 please"));
+        let b = token_hashes(&normalize_state_for_leakage("refund order 102 please!"));
+        assert!((token_cosine(&a, &b) - 0.75).abs() < 1e-12);
+        let c = token_hashes(&normalize_state_for_leakage("Database server crashed"));
+        assert_eq!(token_cosine(&a, &c), 0.0);
+    }
+
+    #[test]
+    fn select_diverse_balances_groups_and_backfills_deterministically() {
+        let pool = vec![
+            item(
+                "g1_a",
+                "Alpha operations desk ticket pending review",
+                Some("g1"),
+            ),
+            item(
+                "g1_b",
+                "Legal compliance audit awaiting director signoff",
+                Some("g1"),
+            ),
+            item(
+                "g2_a",
+                "Sandbox provisioning stalled on domain check",
+                Some("g2"),
+            ),
+            item(
+                "g2_b",
+                "Partner workspace onboarding needs confirmation",
+                Some("g2"),
+            ),
+            item("s_0", "Invoice double charge on annual billing plan", None),
+        ];
+        let ranked = vec![
+            (0, 1.5, vec!["defer_risk=0.5000".into()]),
+            (1, 1.49, vec!["defer_risk=0.4900".into()]),
+            (2, 1.48, vec!["defer_risk=0.4800".into()]),
+            (3, 1.47, vec!["defer_risk=0.4700".into()]),
+            (4, 0.30, vec![]),
+        ];
+        let (kept, near, deferred) = select_diverse(
+            &pool,
+            ranked,
+            Some(5),
+            NEAR_DUP_THRESHOLD,
+            true,
+            DEFAULT_MAX_SIMILARITY,
+        );
+        assert_eq!(near, 0);
+        assert_eq!(deferred, 2);
+        let picked: Vec<&str> = kept.iter().map(|(i, _)| pool[*i].id.as_str()).collect();
+        // Pass 1 picks 1 per group + singleton (g1_a, g2_a, s_0), Pass 2 balances g1_b then g2_b.
+        assert_eq!(picked, ["g1_a", "g2_a", "s_0", "g1_b", "g2_b"]);
+    }
+
+    #[test]
+    fn old_select_summary_json_deserializes_without_diversity_fields() {
+        let legacy = json!({
+            "pool_rows": 10,
+            "excluded": {"in_val": 1},
+            "near_duplicates": 2,
+            "queued": 7,
+            "flagged": {"defer_risk": 3},
+            "defer_threshold": 0.45,
+            "ranking": "legacy",
+            "output": "queue.jsonl"
+        });
+        let s: SelectSummary = serde_json::from_value(legacy).unwrap();
+        assert_eq!(s.queued, 7);
+        assert_eq!(s.diverse, None);
+        assert_eq!(s.max_similarity, None);
+        assert_eq!(s.diversity_deferred, 0);
+    }
 }
