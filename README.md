@@ -150,14 +150,14 @@ Every major inspection and reporting command writes a single self-contained offl
 
 | Group | Commands |
 |---|---|
-| **Run & serve** | `classify`, `serve`, `taxonomy`, `defer`, `ensemble`, `explain`, `ood`, `conformal`, `attest`, `cache` |
+| **Run & serve** | `classify`, `serve`, `explain`, `taxonomy`, `ensemble` |
 | **Prepare data** | `dataset`, `schema`, `teacher` |
-| **Train & tune** | `finetune`, `probe`, `calibrate`, `climb` |
-| **Measure & decide** | `eval`, `compare`, `bench` |
-| **Models & cloud** | `models`, `gpu`, `provider` |
+| **Train & tune** | `finetune`, `climb`, `probe`, `calibrate` |
+| **Measure & decide** | `eval`, `compare`, `bench`, `defer`, `conformal`, `ood` |
+| **Models & cloud** | `models`, `gpu`, `provider`, `cache`, `attest` |
 | **Learn & shell** | `guide`, `completions` |
 
-Pass `--json` for machine-readable output on `stdout` (progress and warnings always stay on `stderr`), `--progress plain|tui|jsonl|none` to control progress formatting (non-TTY defaults to readable `plain` lines), or `NO_COLOR=1` for plain text.
+Pass `--json` for machine-readable output on `stdout` (progress and warnings always stay on `stderr`), `--progress auto|plain|tui|jsonl|none` to control progress formatting (non-TTY defaults to readable `plain` lines), or `NO_COLOR=1` for plain text.
 
 ---
 
