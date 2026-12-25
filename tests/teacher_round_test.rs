@@ -506,7 +506,7 @@ fn a_mock_teacher_flywheel_promotes_resumes_and_rejects_a_poisoned_round() {
         "2 + 0",
         "2 + 10",
         "2 + 20",
-        "Gold + Teacher rows",
+        "Gold + Teach",
     ] {
         assert!(out.contains(row), "{row}: {out}");
     }
@@ -608,8 +608,13 @@ fn a_budget_too_small_for_an_answer_ends_the_flywheel_before_any_training() {
     let args = "teacher round --unlabeled pool.jsonl --split-dir splits --schema schema.json \
                 -c english --teacher mock:first,cost=0.1 --max-teacher-usd 0.05 \
                 --max-queries-per-round 4 --out flywheel";
-    let out = ok(&lemmata(&dir, &args.split_whitespace().collect::<Vec<_>>()));
-    assert!(out.contains("budget is spent"), "{out}");
+    let raw = lemmata(&dir, &args.split_whitespace().collect::<Vec<_>>());
+    let _ = ok(&raw);
+    let stderr = String::from_utf8_lossy(&raw.stderr);
+    assert!(
+        stderr.contains("Teacher budget spent") || stderr.contains("budget is spent"),
+        "expected budget-spent notice on stderr:\n{stderr}"
+    );
     let round_1 = dir.join("flywheel/round_1");
     let summary = read_json(&round_1.join("labeled.summary.json"));
     assert_eq!(summary["cost_usd"], 0.0, "{summary}");
@@ -801,7 +806,7 @@ for n, line in enumerate(sys.stdin):
     )
     .unwrap();
     // Every pool row fits in the queue of a round: 24.
-    let run = |rounds: &str, usd: &str, more: &[&str]| -> String {
+    let run = |rounds: &str, usd: &str, more: &[&str]| -> (String, String) {
         let args = format!(
             "teacher round --unlabeled pool.jsonl --split-dir splits --schema schema.json \
              -c english --max-teacher-usd {usd} --rounds {rounds} --out flywheel --teacher-cmd"
@@ -810,7 +815,10 @@ for n, line in enumerate(sys.stdin):
             .split_whitespace()
             .chain(["python3 errors.py"])
             .collect();
-        ok(&lemmata(&dir, &[&args, more].concat()))
+        let raw = lemmata(&dir, &[&args, more].concat());
+        let stdout = ok(&raw);
+        let stderr = String::from_utf8_lossy(&raw.stderr).into_owned();
+        (stdout, stderr)
     };
     let ids = |k: u32, file: &str| -> BTreeSet<String> {
         read_jsonl(&dir.join(format!("flywheel/round_{k}/{file}")))
@@ -839,7 +847,11 @@ for n, line in enumerate(sys.stdin):
     run("2", "1", &[]);
     assert_eq!(ids(2, "queue.jsonl"), cut_off);
     assert_eq!(ids(2, "labeled.jsonl"), cut_off);
-    assert!(run("3", "1", &[]).contains("no pool row is left"));
+    let (_, err3) = run("3", "1", &[]);
+    assert!(
+        err3.contains("no pool row is left"),
+        "expected empty-pool notice on stderr:\n{err3}"
+    );
     // Its queue is empty, so a rerun selects again.
     run("3", "1", &["--retry-errors"]);
     assert_eq!(ids(3, "queue.jsonl"), errors);

@@ -54,10 +54,10 @@ pub(super) fn embed(
     if path.exists() {
         match load(path, &index_path, &index) {
             Some((keys, cached)) => (index.keys, rows) = (keys, cached),
-            None => eprintln!(
-                "⚠️  Ignoring the embedding cache {}: it is unreadable, or holds another model's, chunk strategy's, or window length's embeddings. This fit replaces it.",
+            None => crate::ui::warn(&format!(
+                "Ignoring the embedding cache {}: it is unreadable, or holds another model's, chunk strategy's, or window length's embeddings. This fit replaces it.",
                 path.display()
-            ),
+            )),
         }
     }
     let mut row_of: HashMap<String, usize> = index

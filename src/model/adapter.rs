@@ -643,10 +643,10 @@ impl ModelSpec {
         }
         static NOTICE: Once = Once::new();
         NOTICE.call_once(|| {
-            eprintln!(
-                "ℹ️  A file names {} by an older fingerprint, which does not cover its training manifest or the content of its base weights. It still matches. If the model changed since, fit that file again.",
+            let _ = crate::ui::term::eprint_status(&format!(
+                "A file names {} by an older fingerprint, which does not cover its training manifest or the content of its base weights. It still matches. If the model changed since, fit that file again.",
                 self.display_model_id()
-            );
+            ));
         });
         Ok(true)
     }
@@ -1079,7 +1079,9 @@ fn base_mismatch(what: &str, allow: bool) -> Result<()> {
     if !allow {
         bail!("{what}, or --allow-base-mismatch to load it anyway");
     }
-    eprintln!("⚠️  {what}. Loading it anyway (--allow-base-mismatch).");
+    crate::ui::warn(&format!(
+        "{what}. Loading it anyway (--allow-base-mismatch)."
+    ));
     Ok(())
 }
 

@@ -1,7 +1,6 @@
 //! `lemmata schema`.
 
 use anyhow::{Result, bail};
-use comfy_table::{Cell, Color, Table};
 
 use lemmata::cli::{
     SchemaArgs, SchemaCommands, SchemaInferArgs, SchemaOptimizeArgs, SchemaValidateArgs,
@@ -11,6 +10,7 @@ use lemmata::engine::primitives::Schema;
 use lemmata::engine::{SchemaKnapsackOptimizer, SchemaSynthesizer};
 use lemmata::load_questions_from_file;
 use lemmata::teacher::{draft::write_questions, label::Teacher};
+use lemmata::ui::term::{self, Cell, Column, Report, Table, Verdict};
 
 use super::{keep_inputs, parse_checkpoint, resolve_model_spec, write_json_file, write_output};
 
@@ -27,46 +27,97 @@ fn handle_schema_validate(val_args: SchemaValidateArgs) -> Result<()> {
     let schema = Schema::load(&val_args.schema)?;
     let head_budget = checkpoint.head_budget();
 
-    println!(
-        "\n📋 Validating Schema '{}' against Checkpoint '{}' (Head Budget: {} tokens)",
-        val_args.schema.display(),
-        checkpoint.repo_id(),
-        head_budget
-    );
+    let mut table = Table::new([
+        Column::left("Question"),
+        Column::left("Type"),
+        Column::right("Options"),
+        Column::left("Status"),
+    ]);
 
     let mut all_valid = true;
-    let mut total_warnings = 0;
+    let mut warnings = term::WarningBag::new();
+    let mut errors = Vec::new();
 
     for (qid, q) in &schema.heads {
-        println!("  ✅ Question '{qid}' (type: {}): valid", q.kind());
+        table.row([
+            Cell::text(qid),
+            Cell::text(q.kind()),
+            Cell::text(term::DASH),
+            Cell::status(Verdict::Pass, "valid"),
+        ]);
     }
     for (qid, q) in &schema.questions {
+        let qtype = format!("{:?}", q.qtype).to_lowercase();
+        let opts = q.render_options().len();
         match q.validate(qid, head_budget) {
-            Ok(warnings) => {
-                println!(
-                    "  ✅ Question '{}' (type: {:?}, {} options): valid",
-                    qid,
-                    q.qtype,
-                    q.render_options().len()
-                );
-                for w in warnings {
-                    println!("     ⚠️  {}", w);
-                    total_warnings += 1;
+            Ok(ws) => {
+                let status = if ws.is_empty() {
+                    Cell::status(Verdict::Pass, "valid")
+                } else {
+                    Cell::status(Verdict::Warn, format!("{} warn", ws.len()))
+                };
+                table.row([
+                    Cell::text(qid),
+                    Cell::text(qtype),
+                    Cell::text(opts.to_string()),
+                    status,
+                ]);
+                for w in ws {
+                    warnings.push(format!("{qid}: {w}"));
                 }
             }
             Err(err) => {
-                println!("  ❌ Question '{}': {}", qid, err);
+                table.row([
+                    Cell::text(qid),
+                    Cell::text(qtype),
+                    Cell::text(opts.to_string()),
+                    Cell::status(Verdict::Fail, "invalid"),
+                ]);
+                errors.push(format!("{qid}: {err}"));
                 all_valid = false;
             }
         }
     }
 
-    println!();
+    let total_q = schema.heads.len() + schema.questions.len();
+    let headline = if all_valid {
+        format!(
+            "Schema {} is valid for {} ({total_q} questions, {} warnings).",
+            val_args.schema.display(),
+            checkpoint.short_name(),
+            warnings.len()
+        )
+    } else {
+        format!(
+            "Schema {} failed validation for {} ({} errors).",
+            val_args.schema.display(),
+            checkpoint.short_name(),
+            errors.len()
+        )
+    };
+
+    let mut report = Report::status(
+        if all_valid {
+            Verdict::Pass
+        } else {
+            Verdict::Fail
+        },
+        headline,
+    )
+    .table(table)
+    .note(format!(
+        "Checkpoint {} head budget: {} tokens.",
+        checkpoint.repo_id(),
+        term::fmt_count(head_budget as u64)
+    ))
+    .warnings(warnings);
+
+    for err in &errors {
+        report = report.note(format!("{} {err}", term::FAIL));
+    }
+    report.print()?;
+
     if all_valid {
-        println!(
-            "✨ Schema validation passed successfully ({} warnings).\n",
-            total_warnings
-        );
         Ok(())
     } else {
         bail!("Schema validation failed! Resolve errors above.");
@@ -90,11 +141,12 @@ fn handle_schema_infer(args: SchemaInferArgs) -> Result<()> {
         synth = synth.with_target_cols(cols);
     }
 
-    println!(
-        "🔍 Analyzing dataset for schema induction: {}",
+    let _ = term::eprint_status(&format!(
+        "Analyzing {} for schema inference...",
         args.data.display()
-    );
+    ));
     let mut rep = synth.infer_from_file(&args.data)?;
+    let mut llm_note = None;
     if let Some(spec) = args.llm {
         let teacher = Teacher::Provider {
             spec,
@@ -105,20 +157,17 @@ fn handle_schema_infer(args: SchemaInferArgs) -> Result<()> {
             prices_file: args.prices_file,
         };
         let cost = write_questions(&teacher, &mut rep, args.max_llm_usd)?;
-        println!("✍️  --llm wrote the text of the questions, for ${cost:.4}");
+        llm_note = Some(format!(
+            "Question wording refined by --llm ({}).",
+            term::fmt_cost_usd(cost)
+        ));
     }
-    println!(
-        "\n✨ Successfully inferred {} questions from {} samples:",
-        rep.total_questions, rep.total_samples_analyzed
-    );
 
-    let mut table = Table::new();
-    table.set_header(vec![
-        Cell::new("Question ID").fg(Color::Cyan),
-        Cell::new("Inferred Type").fg(Color::Green),
-        Cell::new("Tokens / Budget").fg(Color::Yellow),
-        Cell::new("Instructions").fg(Color::White),
-        Cell::new("Candidate Criteria / Rubric").fg(Color::DarkGrey),
+    let mut table = Table::new([
+        Column::left("Question"),
+        Column::left("Type"),
+        Column::right("Tokens"),
+        Column::left("Criteria"),
     ]);
 
     for (qid, q) in &rep.schema {
@@ -127,40 +176,68 @@ fn handle_schema_infer(args: SchemaInferArgs) -> Result<()> {
             .get(qid)
             .copied()
             .unwrap_or((0, checkpoint.head_budget()));
+        let qtype = format!("{:?}", q.qtype).to_lowercase();
         let criteria_snippet = match q.qtype {
             lemmata::model::QuestionType::Choice => match &q.criteria {
                 Some(serde_json::Value::Object(map)) => {
                     let keys: Vec<&str> = map.keys().map(|s| s.as_str()).collect();
                     format!("{} labels: {}", keys.len(), keys.join(", "))
                 }
-                _ => "-".into(),
+                _ => term::DASH.into(),
             },
             lemmata::model::QuestionType::Score => match &q.criteria {
                 Some(serde_json::Value::Array(arr)) => format!("{} rubric levels", arr.len()),
-                _ => "-".into(),
+                _ => term::DASH.into(),
             },
-            lemmata::model::QuestionType::Noul => "boolean assertion [false, true]".into(),
+            lemmata::model::QuestionType::Noul => "boolean [false, true]".into(),
         };
 
-        table.add_row(vec![
-            Cell::new(qid),
-            Cell::new(format!("{:?}", q.qtype)),
-            Cell::new(format!("{tokens} / {budget} tokens")),
-            Cell::new(&q.instructions),
-            Cell::new(criteria_snippet),
+        table.row([
+            Cell::text(qid),
+            Cell::text(qtype),
+            Cell::text(format!("{tokens}/{budget}")),
+            Cell::text(criteria_snippet),
         ]);
-    }
-    println!("{table}\n");
-    for note in &rep.notes {
-        eprintln!("⚠️  {note}");
     }
 
     let json_schema = serde_json::to_string_pretty(&rep.schema)?;
-    if let Some(out_path) = args.output {
-        write_output(&out_path, &json_schema)?;
-        println!("💾 Inferred schema written to: {}\n", out_path.display());
-    } else {
-        println!("Generated Schema JSON:\n{}\n", json_schema);
+    let headline = match &args.output {
+        Some(out_path) => {
+            write_output(out_path, &json_schema)?;
+            format!(
+                "Inferred {} questions from {} samples -> {}.",
+                rep.total_questions,
+                term::fmt_count(rep.total_samples_analyzed as u64),
+                out_path.display()
+            )
+        }
+        None => format!(
+            "Inferred {} questions from {} samples.",
+            rep.total_questions,
+            term::fmt_count(rep.total_samples_analyzed as u64)
+        ),
+    };
+
+    let mut warnings = term::WarningBag::new();
+    warnings.extend(&rep.notes);
+
+    let mut report = Report::status(Verdict::Pass, headline)
+        .table(table)
+        .warnings(warnings);
+    if let Some(note) = llm_note {
+        report = report.note(note);
+    }
+    if let Some(out_path) = &args.output {
+        report = report.next_cmd(format!(
+            "lemmata dataset import --file {} --schema {} --output imported.jsonl",
+            term::shell_path(&args.data),
+            term::shell_path(out_path)
+        ));
+    }
+    report.print()?;
+
+    if args.output.is_none() {
+        println!("\n{json_schema}");
     }
     Ok(())
 }
@@ -176,38 +253,67 @@ fn handle_schema_optimize(args: SchemaOptimizeArgs) -> Result<()> {
     let spec = resolve_model_spec(&args.checkpoint, None)?;
     let result = SchemaKnapsackOptimizer::new(&spec)?.optimize(&questions, args.budget)?;
     let reduction = if result.original_tokens > 0 {
-        (1.0 - (result.optimized_tokens as f64 / result.original_tokens as f64)) * 100.0
+        1.0 - (result.optimized_tokens as f64 / result.original_tokens as f64)
     } else {
         0.0
     };
 
-    println!(
-        "\n✂️  Schema Criteria Knapsack Token Optimizer\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\nInput Schema    : {}\nModel           : {}\nTarget Budget   : {} tokens for the instructions and options of a question\nOriginal Tokens : {} tokens\nOptimized Tokens: {} tokens\nPruned Clauses  : {}\nToken Reduction : -{:.1}%",
-        args.schema.display(),
-        spec.display_model_id(),
-        result.target_budget,
-        result.original_tokens,
-        result.optimized_tokens,
-        result.pruned_clauses,
-        reduction
-    );
+    let mut table = Table::new([Column::left("Metric"), Column::right("Value")]);
+    table
+        .row(["Input schema", &args.schema.display().to_string()])
+        .row(["Model", &spec.display_model_id()])
+        .row(["Target budget", &format!("{} tok", result.target_budget)])
+        .row([
+            "Original tokens",
+            &format!("{} tok", result.original_tokens),
+        ])
+        .row([
+            "Optimized tokens",
+            &format!("{} tok", result.optimized_tokens),
+        ])
+        .row(["Pruned clauses", &result.pruned_clauses.to_string()]);
 
-    if args.diff {
-        println!("\nPer-Question Token Allocation:");
+    let mut report = Report::status(
+        Verdict::Pass,
+        format!(
+            "Optimized schema: {} -> {} tokens (-{}).",
+            result.original_tokens,
+            result.optimized_tokens,
+            term::fmt_pct(reduction)
+        ),
+    )
+    .table(table);
+
+    if args.diff && !result.per_question_tokens.is_empty() {
+        let mut diff_tbl = Table::new([
+            Column::left("Question"),
+            Column::right("Before"),
+            Column::right("After"),
+        ]);
         for (qid, (before, after)) in &result.per_question_tokens {
-            println!("  - {}: {} -> {} tokens", qid, before, after);
+            diff_tbl.row([
+                qid.as_str(),
+                &format!("{before} tok"),
+                &format!("{after} tok"),
+            ]);
         }
+        report = report.table(diff_tbl);
     }
-    for note in &result.notes {
-        lemmata::ui::warn(note);
-    }
+
+    let mut warnings = term::WarningBag::new();
+    warnings.extend(&result.notes);
+    report = report.warnings(warnings);
 
     if let Some(out_path) = &args.output {
         write_json_file(out_path, &result.optimized_schema)?;
-        println!(
-            "\n✅ Saved optimized schema JSON to: {}",
-            out_path.display()
-        );
+        report = report
+            .note(format!("Saved optimized schema to {}.", out_path.display()))
+            .next_cmd(format!(
+                "lemmata schema validate {} -c {}",
+                term::shell_path(out_path),
+                term::shell_quote(&args.checkpoint)
+            ));
     }
+    report.print()?;
     Ok(())
 }

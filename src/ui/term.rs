@@ -1441,17 +1441,17 @@ impl WarningBag {
                     Some(tpl) if !tpl.is_empty() => {
                         if tpl.contains("{n}") {
                             let expanded = tpl.replace("{n}", &count_str);
-                            if expanded.contains("--verbose") {
+                            if expanded.contains("--json") || expanded.contains("--verbose") {
                                 expanded
                             } else {
-                                format!("{expanded} Run with --verbose to see each.")
+                                format!("{expanded} Pass --json to see each.")
                             }
                         } else {
-                            format!("{tpl} ({count_str} occurrences; pass --verbose to list each)")
+                            format!("{tpl} ({count_str} occurrences; pass --json to list each)")
                         }
                     }
                     _ => format!(
-                        "{} ({count_str} occurrences; pass --verbose to list each)",
+                        "{} ({count_str} occurrences; pass --json to list each)",
                         group.details[0]
                     ),
                 };
@@ -1827,7 +1827,7 @@ fn split_prefix_by_width(s: &str, max_w: usize) -> (&str, &str) {
 /// 1. Verdict or status headline
 /// 2. Frameless table(s) (`<= 80` columns)
 /// 3. Concise notes (2-space indented, wrapped `<= 80` columns)
-/// 4. Grouped warnings (expanded with `--verbose`)
+/// 4. Grouped warnings (full detail available via `--json`)
 /// 5. `Next:` footer with exact commands
 ///
 /// Use [`Report::print`] or [`Report::write_split`] to keep results on `stdout`
@@ -2175,6 +2175,64 @@ pub fn eprint_status(msg: &str) -> io::Result<()> {
     writeln!(err, "{line}")
 }
 
+/// Writes a single unwrapped `! <warning>` line to `stderr`, respecting
+/// `NO_COLOR` and `stderr` TTY (never splitting paths or commands across lines).
+pub fn eprint_warn(msg: &str) {
+    let safe = sanitize(msg);
+    let trimmed = safe.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let line = status_line_styled(Verdict::Warn, trimmed, ColorMode::Auto.enabled_for_stderr());
+    let mut err = io::stderr().lock();
+    let _ = writeln!(err, "{line}");
+}
+
+/// Writes a `Next:` block to `stdout`, respecting `NO_COLOR` and `stdout` TTY.
+pub fn print_next<S: AsRef<str>>(commands: &[S]) {
+    let text = render_next(commands, ColorMode::for_stdout());
+    if !text.is_empty() {
+        let mut out = io::stdout().lock();
+        let _ = writeln!(out, "\n{text}");
+    }
+}
+
+/// Writes a `Next:` block to `stderr`, respecting `NO_COLOR` and `stderr` TTY.
+pub fn eprint_next<S: AsRef<str>>(commands: &[S]) {
+    let text = render_next_styled(
+        commands,
+        ColorMode::for_stderr().enabled_for_stderr(),
+        MAX_WIDTH,
+    );
+    if !text.is_empty() {
+        let mut err = io::stderr().lock();
+        let _ = writeln!(err, "\n{text}");
+    }
+}
+
+/// Quotes one POSIX shell word only when needed, keeping clean paths and flags
+/// bare so copy-pasted `Next:` commands stay readable.
+///
+/// Sanitizes terminal escape sequences and control characters *before* quoting
+/// so a subsequent [`sanitize`] pass is a no-op and cannot eat a closing quote.
+pub fn shell_quote(word: &str) -> String {
+    let safe = sanitize(word);
+    let plain = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '/' | '.' | '-' | '_' | ':' | '=' | '@' | ',' | '+')
+    };
+    if !safe.is_empty() && safe.chars().all(plain) {
+        safe
+    } else {
+        format!("'{}'", safe.replace('\'', "'\\''"))
+    }
+}
+
+/// Formats a filesystem path as a copy-paste-safe POSIX shell argument.
+pub fn shell_path(path: &std::path::Path) -> String {
+    shell_quote(&path.display().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2200,6 +2258,25 @@ mod tests {
         assert!(safe.contains("red"));
         assert!(safe.contains("link"));
         assert!(safe.contains("rtl"));
+    }
+
+    #[test]
+    fn shell_quote_sanitizes_before_quoting_preventing_escape_breakout() {
+        let cmd = format!(
+            "lemmata eval --file {} --schema {}",
+            shell_quote("a\x1b"),
+            shell_quote(";echo PWNED;#")
+        );
+        let rendered = render_next(&[&cmd], ColorMode::Never);
+        assert!(!rendered.contains('\x1b'), "{rendered}");
+        assert!(
+            rendered.contains("--file a --schema ';echo PWNED;#'"),
+            "escape byte must not eat closing quote:\n{rendered}"
+        );
+        // Single-quoted argument containing a literal single quote + trailing ESC.
+        let tricky = shell_quote("o'brien\x1b");
+        assert_eq!(tricky, "'o'\\''brien'");
+        assert_eq!(sanitize(&tricky), tricky);
     }
 
     #[test]

@@ -15,6 +15,7 @@ use lemmata::engine::{
     infer_base_checkpoint_from_artifact, read_dataset_items,
 };
 use lemmata::model::{Checkpoint, ChunkStrategy, ModelSpec, QuestionType};
+use lemmata::ui::term;
 use lemmata::{load_questions_from_file, resolve_data_source};
 
 use super::{
@@ -63,14 +64,28 @@ pub fn handle_compare(args: CompareArgs) -> Result<()> {
         bail!("No data items found for Model Arena comparison.");
     }
 
-    let specs: Vec<ModelSpec> = if args.checkpoints.eq_ignore_ascii_case("all") {
-        lemmata::model::native::runnable_checkpoints()
-            .into_iter()
-            .map(ModelSpec::from_checkpoint)
-            .collect()
-    } else {
-        ModelSpec::parse_list(&args.checkpoints)?
-    };
+    let (specs, cli_args): (Vec<ModelSpec>, Vec<String>) =
+        if args.checkpoints.eq_ignore_ascii_case("all") {
+            lemmata::model::native::runnable_checkpoints()
+                .into_iter()
+                .map(|c| {
+                    (
+                        ModelSpec::from_checkpoint(c),
+                        checkpoint_cli_slug(c).to_string(),
+                    )
+                })
+                .unzip()
+        } else {
+            let raw_tokens: Vec<String> = args
+                .checkpoints
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            let specs = ModelSpec::parse_list(&args.checkpoints)?;
+            (specs, raw_tokens)
+        };
 
     let slice_mode = match &args.slice_by {
         Some(slice_str) => Some(
@@ -110,7 +125,7 @@ pub fn handle_compare(args: CompareArgs) -> Result<()> {
         );
         ensure_parent_dir(path)?;
         write_output(path, html)?;
-        eprintln!("HTML report written to: {}", path.display());
+        let _ = term::eprint_status(&format!("HTML report written to: {}", path.display()));
         anyhow::Ok(())
     });
 
@@ -120,6 +135,21 @@ pub fn handle_compare(args: CompareArgs) -> Result<()> {
         ExperimentRunner::print_arena_report(&report);
         if let Some(matrix) = &report.slice_matrix {
             lemmata::engine::print_arena_slice_matrix(&matrix.slices, &matrix.rows);
+        }
+        if let Some(file) = &args.file {
+            let schema_flag = args
+                .schema
+                .as_ref()
+                .map(|s| format!(" --schema {}", term::shell_path(s)))
+                .unwrap_or_default();
+            if cli_args.len() >= 2 {
+                term::print_next(&[format!(
+                    "lemmata compare --paired --base {} --candidate {} --file {}{schema_flag} --html-out compare.html",
+                    term::shell_quote(&cli_args[0]),
+                    term::shell_quote(&cli_args[1]),
+                    term::shell_path(file)
+                )]);
+            }
         }
     }
     html_written.transpose()?;
@@ -394,6 +424,13 @@ pub fn handle_experiment(args: ExperimentArgs) -> Result<()> {
             resolved_candidate_serve_flags(raw_c, cand_spec, ensemble.is_some())
         })
         .collect();
+    let candidate_is_remote: Vec<bool> = resolved_candidates
+        .iter()
+        .map(|(cand_spec, _art_dir, ensemble)| {
+            ensemble.is_none()
+                && (cand_spec.family == Checkpoint::Remote || cand_spec.remote.is_some())
+        })
+        .collect();
 
     let mut reports = Vec::with_capacity(resolved_candidates.len());
     for (cand_spec, art_dir, ensemble) in resolved_candidates {
@@ -434,7 +471,7 @@ pub fn handle_experiment(args: ExperimentArgs) -> Result<()> {
         PairedExperimentRunner::export_reports(&reports, path)?;
         log_status(
             want_json,
-            format!("💾 Experiment report written to: {}", path.display()),
+            format!("Experiment report written to: {}", path.display()),
         );
         anyhow::Ok(())
     });
@@ -466,7 +503,7 @@ pub fn handle_experiment(args: ExperimentArgs) -> Result<()> {
         let html = render_paired_reports_html(&reports, &html_opts);
         ensure_parent_dir(path)?;
         write_output(path, html)?;
-        eprintln!("HTML report written to: {}", path.display());
+        let _ = term::eprint_status(&format!("HTML report written to: {}", path.display()));
         anyhow::Ok(())
     });
     if want_json {
@@ -483,7 +520,19 @@ pub fn handle_experiment(args: ExperimentArgs) -> Result<()> {
         }
     } else {
         for r in &reports {
-            print!("{}", PairedExperimentRunner::format_table(r));
+            PairedExperimentRunner::print_table(r)?;
+        }
+        let next = paired_next_cmds(
+            &args,
+            &reports,
+            &candidate_serve_flags,
+            &candidate_is_remote,
+            resolved_schema_path.as_deref(),
+            &test_path,
+            cal_path.as_deref(),
+        );
+        if !next.is_empty() {
+            term::print_next(&next);
         }
     }
     written.transpose()?;
@@ -509,17 +558,6 @@ fn build_paired_command_line(
     test_path: &Path,
     cal_path: Option<&Path>,
 ) -> String {
-    let quote = |s: &str| {
-        if !s.is_empty()
-            && s.chars().all(|c| {
-                c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':' | '=')
-            })
-        {
-            s.to_string()
-        } else {
-            format!("'{}'", s.replace('\'', "'\\''"))
-        }
-    };
     let mut parts = vec![
         "lemmata".to_string(),
         "compare".to_string(),
@@ -527,37 +565,37 @@ fn build_paired_command_line(
     ];
     if let Some(b) = &args.base {
         parts.push("--base".to_string());
-        parts.push(quote(b));
+        parts.push(term::shell_quote(b));
     }
     for c in &args.candidate {
         parts.push("--candidate".to_string());
-        parts.push(quote(c));
+        parts.push(term::shell_quote(c));
     }
     if let Some(sd) = &args.split_dir {
         parts.push("--split-dir".to_string());
-        parts.push(quote(&sd.display().to_string()));
+        parts.push(term::shell_path(sd));
     } else {
         parts.push("--file".to_string());
-        parts.push(quote(&test_path.display().to_string()));
+        parts.push(term::shell_path(test_path));
         if let Some(cp) = cal_path {
             parts.push("--cal-file".to_string());
-            parts.push(quote(&cp.display().to_string()));
+            parts.push(term::shell_path(cp));
         }
     }
     if let Some(s) = &args.schema {
         parts.push("--schema".to_string());
-        parts.push(quote(&s.display().to_string()));
+        parts.push(term::shell_path(s));
     }
     if args.calibration_mode != "both" {
         parts.push("--calibration-mode".to_string());
-        parts.push(quote(&args.calibration_mode));
+        parts.push(term::shell_quote(&args.calibration_mode));
     }
     if args.allow_leakage {
         parts.push("--allow-leakage".to_string());
     }
     if let Some(h) = &args.html_out {
         parts.push("--html-out".to_string());
-        parts.push(quote(&h.display().to_string()));
+        parts.push(term::shell_path(h));
     }
     if args.html_examples {
         parts.push("--html-examples".to_string());
@@ -581,21 +619,61 @@ fn checkpoint_cli_slug(family: Checkpoint) -> &'static str {
     }
 }
 
-fn quote_cli_arg(s: &str) -> String {
-    if !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':' | '='))
-    {
-        s.to_string()
+fn paired_next_cmds(
+    args: &ExperimentArgs,
+    reports: &[lemmata::engine::PairedExperimentReport],
+    candidate_serve_flags: &[String],
+    candidate_is_remote: &[bool],
+    schema_path: Option<&Path>,
+    test_path: &Path,
+    cal_path: Option<&Path>,
+) -> Vec<String> {
+    let schema_flag = schema_path
+        .map(|s| format!(" --schema {}", term::shell_path(s)))
+        .unwrap_or_default();
+    let mut cmds = Vec::new();
+    let promoted = reports.iter().enumerate().find(|(_, r)| {
+        matches!(
+            r.verdict,
+            ExperimentVerdict::Promote | ExperimentVerdict::PromoteWithCalibration
+        )
+    });
+    if let Some((idx, _)) = promoted {
+        let flags = candidate_serve_flags
+            .get(idx)
+            .map(String::as_str)
+            .unwrap_or("-c multilingual");
+        let is_remote = candidate_is_remote.get(idx).copied().unwrap_or(false);
+        if !is_remote {
+            cmds.push(format!("lemmata serve {flags}{schema_flag} --port 8080"));
+        }
+        if let Some(schema) = schema_path {
+            let defer_data = cal_path.unwrap_or(test_path);
+            cmds.push(format!(
+                "lemmata defer fit {flags} --val-data {} --schema {} --export-policy policy.json --html-out defer.html",
+                term::shell_path(defer_data),
+                term::shell_path(schema)
+            ));
+        }
     } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
+        if args.html_out.is_none() {
+            let base_cmd = build_paired_command_line(args, test_path, cal_path);
+            cmds.push(format!("{base_cmd} --html-out compare.html"));
+        }
+        if let Some(flags) = candidate_serve_flags.first() {
+            cmds.push(format!(
+                "lemmata eval {flags} --file {}{schema_flag} --html-out eval.html --html-examples",
+                term::shell_path(test_path)
+            ));
+        }
     }
+    cmds
 }
 
 fn resolved_candidate_serve_flags(raw_c: &str, spec: &ModelSpec, is_ensemble: bool) -> String {
     let norm = normalize_candidate_arg(raw_c);
     if is_ensemble {
-        return format!("--ensemble {}", quote_cli_arg(&norm));
+        return format!("--ensemble {}", term::shell_quote(&norm));
     }
     if let Some(adapter_dir) = &spec.adapter_dir {
         let base_str = spec
@@ -605,12 +683,12 @@ fn resolved_candidate_serve_flags(raw_c: &str, spec: &ModelSpec, is_ensemble: bo
             .unwrap_or_else(|| checkpoint_cli_slug(spec.family).to_string());
         return format!(
             "-c {} --adapter {}",
-            quote_cli_arg(&base_str),
-            quote_cli_arg(&adapter_dir.display().to_string())
+            term::shell_quote(&base_str),
+            term::shell_path(adapter_dir)
         );
     }
     if let Some(model_dir) = &spec.model_dir {
-        return format!("-c {}", quote_cli_arg(&model_dir.display().to_string()));
+        return format!("-c {}", term::shell_path(model_dir));
     }
-    format!("-c {}", quote_cli_arg(raw_c.trim()))
+    format!("-c {}", term::shell_quote(raw_c.trim()))
 }

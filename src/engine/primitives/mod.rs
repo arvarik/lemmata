@@ -416,10 +416,10 @@ impl Schema {
         }
         let mut partly = out.iter().filter(|(_, r)| r.read_in_part());
         if let Some((first, _)) = partly.next() {
-            eprintln!(
-                "⚠️  The model read only a part of {} item(s), the first is '{first}'. The JSON answers say what is missing, in `cut_candidates`, `unread_spans`, and `unread_turns`. For long texts, pass --chunk-strategy sliding-window, or train with a larger --max-len.",
+            crate::ui::warn(&format!(
+                "The model read only a part of {} item(s), the first is '{first}'. The JSON answers say what is missing, in `cut_candidates`, `unread_spans`, and `unread_turns`. For long texts, pass --chunk-strategy sliding-window, or train with a larger --max-len.",
                 partly.count() + 1
-            );
+            ));
         }
         Ok(out)
     }

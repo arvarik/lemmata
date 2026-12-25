@@ -1,10 +1,10 @@
 use anyhow::{Result, bail};
-use comfy_table::{Cell, Color, Table};
 use std::collections::BTreeMap;
 
 use super::classifier::LayaClassifier;
 use super::eval::QuestionJudge;
 use crate::model::{DecisionAnswer, Question};
+use crate::ui::term::{self, ColorMode, Column, Report, Table, Verdict};
 
 #[derive(Debug, Clone)]
 pub struct TokenAttribution {
@@ -134,40 +134,41 @@ impl<'a> AttributionEngine<'a> {
     }
 
     pub fn print_report(report: &ExplanationReport) {
-        println!("\n🔍 Laya Contrastive Saliency Attribution");
-        println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-        println!(
-            "Target: '{}' vs Contrast: '{}' (Baseline Margin: {:+.3})",
-            report.target_choice, report.contrast_choice, report.baseline_margin
-        );
-        println!("Question: '{}'", report.question_id);
-
         let mut sorted = report.attributions.clone();
         sorted.sort_by(|a, b| b.delta_margin.total_cmp(&a.delta_margin));
 
-        let mut table = Table::new();
-        table.set_header(vec![
-            Cell::new("Rank").fg(Color::Cyan),
-            Cell::new("Token / Word").fg(Color::White),
-            Cell::new("Margin Delta").fg(Color::Green),
-            Cell::new("Relative Influence").fg(Color::Yellow),
-            Cell::new("Significance Bar").fg(Color::Magenta),
+        let mut table = Table::new([
+            Column::right("Rank"),
+            Column::left("Token"),
+            Column::right("Delta"),
+            Column::right("Share"),
+            Column::left("Impact"),
         ]);
 
         for (i, attr) in sorted.iter().take(10).enumerate() {
             let bar_len = ((attr.relative_influence_pct / 10.0).round() as usize).min(10);
             let bar = "█".repeat(bar_len);
-
-            table.add_row(vec![
-                Cell::new(format!("{}", i + 1)),
-                Cell::new(&attr.token),
-                Cell::new(format!("{:+.3}", attr.delta_margin)),
-                Cell::new(format!("{:.1}%", attr.relative_influence_pct)),
-                Cell::new(bar),
+            table.row([
+                (i + 1).to_string(),
+                attr.token.clone(),
+                term::fmt_score_delta(attr.delta_margin),
+                format!("{:.1} %", attr.relative_influence_pct),
+                bar,
             ]);
         }
 
-        println!("\n{table}\n");
+        let rep = Report::status(
+            Verdict::Pass,
+            format!(
+                "Saliency for '{}': '{}' vs '{}' (margin {:+.3}).",
+                report.question_id,
+                report.target_choice,
+                report.contrast_choice,
+                report.baseline_margin
+            ),
+        )
+        .table(table);
+        print!("{}", rep.render(ColorMode::for_stdout()));
     }
 }
 

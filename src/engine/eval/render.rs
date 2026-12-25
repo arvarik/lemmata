@@ -1,12 +1,12 @@
 //! A report as text. The terminal tables and the Markdown draw the same sections.
 
 use anyhow::Result;
-use comfy_table::{ContentArrangement, Table, presets};
 
 use super::predictions::InvalidLabel;
 use super::report::{EvalReport, Interval, Metrics, OperatingPoint, QuestionReport};
 use crate::engine::slicing::SliceBy;
 use crate::ui::clean;
+use crate::ui::term::{self, Cell, ColorMode, Column, Report, Table, Verdict};
 
 /// A question with more labels than this shows its most frequent mistakes, not its confusion
 /// matrix.
@@ -55,20 +55,56 @@ impl Section {
     }
 
     pub fn to_table(&self) -> String {
-        let mut text = format!("{}\n", self.title);
-        for note in &self.notes {
-            text += &format!("  {note}\n");
+        let color = ColorMode::for_stdout();
+        let mut sections = Vec::new();
+        let title = term::sanitize(&self.title);
+        if !title.trim().is_empty() {
+            sections.push(title.trim().to_string());
+        }
+        if !self.notes.is_empty() {
+            let notes: Vec<String> = self
+                .notes
+                .iter()
+                .map(|n| format!("  {}", term::sanitize(n).trim()))
+                .collect();
+            sections.push(notes.join("\n"));
         }
         if !self.rows.is_empty() {
-            let mut table = Table::new();
-            table
-                .load_style(presets::UTF8_FULL_CONDENSED)
-                .set_content_arrangement(ContentArrangement::Dynamic)
-                .set_header(&self.header)
-                .add_rows(&self.rows);
-            text += &format!("{table}\n");
+            let cols: Vec<Column> = self
+                .header
+                .iter()
+                .enumerate()
+                .map(|(i, h)| {
+                    if i == 0 {
+                        Column::left(h)
+                    } else if self
+                        .rows
+                        .iter()
+                        .all(|r| r.get(i).is_none_or(|c| is_numeric_cell(c)))
+                    {
+                        Column::right(h)
+                    } else {
+                        Column::left(h)
+                    }
+                })
+                .collect();
+            let mut table = Table::new(cols);
+            for row in &self.rows {
+                let cells: Vec<Cell> = row
+                    .iter()
+                    .map(|val| match val.as_str() {
+                        "FAIL" => Cell::fail("FAIL"),
+                        "pass" => Cell::pass("pass"),
+                        _ => Cell::text(val),
+                    })
+                    .collect();
+                table.row(cells);
+            }
+            sections.push(table.render(color));
         }
-        text
+        let mut out = sections.join("\n");
+        out.push('\n');
+        out
     }
 
     pub fn to_markdown(&self) -> String {
@@ -81,15 +117,26 @@ impl Section {
             text += "\n";
         }
         if !self.rows.is_empty() {
-            let mut table = Table::new();
-            table
-                .load_style(presets::ASCII_MARKDOWN)
-                .set_header(self.header.iter().map(cell))
-                .add_rows(self.rows.iter().map(|row| row.iter().map(cell)));
-            text += &format!("{table}\n\n");
+            let head: Vec<String> = self.header.iter().map(cell).collect();
+            text += &format!("| {} |\n", head.join(" | "));
+            let sep: Vec<&str> = self.header.iter().map(|_| "---").collect();
+            text += &format!("| {} |\n", sep.join(" | "));
+            for row in &self.rows {
+                let vals: Vec<String> = row.iter().map(cell).collect();
+                text += &format!("| {} |\n", vals.join(" | "));
+            }
+            text += "\n";
         }
         text
     }
+}
+
+fn is_numeric_cell(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty()
+        || t == "-"
+        || t == "N/A"
+        || t.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '$' | '<' | '['))
 }
 
 pub(crate) fn number(value: Option<f64>) -> String {
@@ -129,10 +176,191 @@ fn estimate(value: Option<f64>, interval: Option<Interval>) -> String {
 }
 
 impl EvalReport {
-    /// The report as tables for a terminal.
+    /// The stdout-only terminal report (omitting warnings sent to stderr),
+    /// matching `design/cli/eval.txt`.
+    pub fn to_table_stdout(&self) -> String {
+        let m = &self.overall;
+        let model_short = self.model.rsplit('/').next().unwrap_or(&self.model);
+        let lat_part = self
+            .avg_latency_ms
+            .map(|ms| format!(", {}/item", term::fmt_ms(ms)))
+            .unwrap_or_default();
+
+        let (verdict, headline) = if m.sample_count == 0 {
+            (
+                Verdict::Warn,
+                format!("0 judged answers  {model_short}{lat_part}"),
+            )
+        } else if let Some(acc) = m.accuracy {
+            let right = (acc * m.sample_count as f64).round() as u64;
+            (
+                Verdict::Pass,
+                format!(
+                    "{} right ({} of {} answers)  {model_short}{lat_part}",
+                    term::fmt_pct(acc),
+                    term::fmt_count(right),
+                    term::fmt_count(m.sample_count as u64)
+                ),
+            )
+        } else {
+            (
+                Verdict::Pass,
+                format!(
+                    "{} judged answers  {model_short}{lat_part}",
+                    term::fmt_count(m.sample_count as u64)
+                ),
+            )
+        };
+
+        let mut table = Table::new([
+            Column::left("Question"),
+            Column::right("Accuracy"),
+            Column::right("95 % interval"),
+            Column::right("Macro-F1"),
+            Column::right("NLL"),
+            Column::right("ECE"),
+        ]);
+
+        let fmt_ci = |metrics: &Metrics| -> String {
+            match metrics.accuracy_ci95.or(metrics.accuracy_wilson95) {
+                Some([lo, hi]) => term::fmt_pct_interval(lo, hi),
+                None => term::DASH.into(),
+            }
+        };
+
+        table.row([
+            "All answers".to_string(),
+            term::fmt_pct_opt(m.accuracy),
+            fmt_ci(m),
+            term::fmt_score_opt(m.macro_f1),
+            term::fmt_score_opt(m.nll),
+            term::fmt_score_opt(m.ece),
+        ]);
+
+        let mut q_rows: Vec<(&String, &QuestionReport)> = self.questions.iter().collect();
+        q_rows.sort_by(|a, b| {
+            b.1.metrics
+                .accuracy
+                .unwrap_or(-1.0)
+                .total_cmp(&a.1.metrics.accuracy.unwrap_or(-1.0))
+                .then_with(|| a.0.cmp(b.0))
+        });
+        for (qid, qr) in &q_rows {
+            let qm = &qr.metrics;
+            table.row([
+                (*qid).clone(),
+                term::fmt_pct_opt(qm.accuracy),
+                fmt_ci(qm),
+                term::fmt_score_opt(qm.macro_f1),
+                term::fmt_score_opt(qm.nll),
+                term::fmt_score_opt(qm.ece),
+            ]);
+        }
+
+        let mut rep = Report::status(verdict, headline).table(table);
+
+        if let Some(by) = &self.slice_by
+            && !self.slices.is_empty()
+        {
+            let by_label = match by {
+                SliceBy::AutoPrefix => "Slice",
+                SliceBy::Script => "Script",
+                SliceBy::LengthBucket => "Length",
+                SliceBy::Field(key) => key.as_str(),
+            };
+            let mut s_tbl = Table::new([
+                Column::left(by_label),
+                Column::right("Answers"),
+                Column::right("Accuracy"),
+                Column::right("Macro-F1"),
+                Column::right("NLL"),
+                Column::right("ECE"),
+            ]);
+            for s in &self.slices {
+                s_tbl.row([
+                    s.slice.clone(),
+                    term::fmt_count(s.metrics.sample_count as u64),
+                    term::fmt_pct_opt(s.metrics.accuracy),
+                    term::fmt_score_opt(s.metrics.macro_f1),
+                    term::fmt_score_opt(s.metrics.nll),
+                    term::fmt_score_opt(s.metrics.ece),
+                ]);
+            }
+            rep = rep.table(s_tbl);
+            if let (Some(n @ 1..), Some(items)) = (self.slices_left_out, self.slice_items_left_out)
+            {
+                rep = rep.note(format!(
+                    "Slices without a judged answer are left out: {n}, with {items} of {} items.",
+                    self.items
+                ));
+            }
+        }
+
+        // Concise summary line matching design/cli/eval.txt.
+        let mut summary = format!(
+            "{} items, {} groups, {} unlabelled.",
+            term::fmt_count(self.items as u64),
+            term::fmt_count(self.clusters as u64),
+            term::fmt_count(self.unlabelled as u64)
+        );
+        let mut extras = Vec::new();
+        if let Some(brier) = m.brier_score {
+            extras.push(format!("Brier {}", term::fmt_score(brier)));
+        }
+        if let Some(aurc) = m.aurc {
+            extras.push(format!("AURC {}", term::fmt_score(aurc)));
+        }
+        if let Some(mae) = m.score_mae {
+            extras.push(format!("Score MAE {}", term::fmt_score(mae)));
+        }
+        if !extras.is_empty() {
+            summary.push(' ');
+            summary.push_str(&extras.join(", "));
+            summary.push('.');
+        }
+        rep = rep.note(summary);
+
+        // Top mix-ups across questions.
+        let mut mixups: Vec<(usize, String)> = Vec::new();
+        for (qid, qr) in &self.questions {
+            for p in &qr.confused_pairs {
+                let text = if self.questions.len() > 1 {
+                    format!("{qid} {} -> {} ({})", p.truth, p.predicted, p.count)
+                } else {
+                    format!("{} -> {} ({})", p.truth, p.predicted, p.count)
+                };
+                mixups.push((p.count, text));
+            }
+        }
+        mixups.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        if !mixups.is_empty() {
+            let top: Vec<String> = mixups.into_iter().take(4).map(|(_, s)| s).collect();
+            rep = rep.note(format!("Top mix-ups: {}.", top.join(", ")));
+        }
+
+        if self.unanswered > 0 {
+            rep = rep.note(format!(
+                "The model left {} questions without an answer. The metrics leave them out.",
+                self.unanswered
+            ));
+        }
+        if let Some(rate) = self.act_escalate_rate {
+            rep = rep.note(format!("Escalated answers: {}.", term::fmt_pct(rate)));
+        }
+
+        rep.render(ColorMode::for_stdout())
+    }
+
+    /// Renders the terminal table including any invalid-label warning (for callers
+    /// that capture the whole report as one string, such as unit tests).
     pub fn to_table(&self) -> String {
-        let sections: Vec<String> = self.sections().iter().map(Section::to_table).collect();
-        sections.join("\n")
+        let mut out = self.to_table_stdout();
+        if let Some(w) = self.label_warning() {
+            out.push('\n');
+            out.push_str(&term::warn(&w, ColorMode::for_stdout()));
+            out.push('\n');
+        }
+        out
     }
 
     pub fn to_markdown(&self) -> String {

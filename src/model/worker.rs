@@ -291,7 +291,10 @@ impl Worker {
         isolate(&mut cmd, &private.0)?;
 
         let id = source.model_id();
-        eprintln!("⏳ Loading {id} from {} in a Python worker", dir.display());
+        let _ = crate::ui::term::eprint_status(&format!(
+            "Loading {id} from {} in a Python worker",
+            dir.display()
+        ));
         let mut process = Process::spawn(cmd, format!("The worker for {id}"), private)?;
         let line = process.receive(options.start_timeout)?;
         let expected = (family.name, &source.repo_id, &source.revision);
@@ -309,11 +312,11 @@ impl Worker {
                 return Err(process.fail(&why, Duration::ZERO));
             }
         };
-        eprintln!(
-            "🔧 Loaded {id} on {} in {:.0} ms",
+        let _ = crate::ui::term::eprint_status(&format!(
+            "Loaded {id} on {} in {:.0} ms",
             ready.device,
             started.elapsed().as_secs_f64() * 1000.0
-        );
+        ));
         Ok(Self {
             ready,
             files,
@@ -1084,10 +1087,10 @@ fn install(family: &Family) -> Result<PathBuf> {
         .map_err(no_uv)?
         .success();
     if !installed {
-        eprintln!(
-            "📦 Installing the Python packages for {} models (once, about 7 GB with CUDA)",
+        let _ = crate::ui::term::eprint_status(&format!(
+            "Installing the Python packages for {} models (once, about 7 GB with CUDA)",
             family.name
-        );
+        ));
         // `uv` shows its progress, and its errors, on stderr.
         let status = uv(&["sync", "--no-build"])
             .stdout(Stdio::null())

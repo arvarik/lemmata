@@ -135,11 +135,11 @@ pub fn refresh(opts: &RefreshOptions) -> Result<RefreshReport> {
         }
     }
     if !dropped.is_empty() {
-        eprintln!(
-            "⚠️  Dropped {} teacher rows that repeat val, cal, or test items ({})",
+        crate::ui::warn(&format!(
+            "Dropped {} teacher rows that repeat val, cal, or test items ({})",
             dropped.len(),
             dropped[..dropped.len().min(5)].join(", ")
-        );
+        ));
     }
 
     let bundle_path = opts.out.join(BUNDLE_FILE);
@@ -172,10 +172,10 @@ pub fn refresh(opts: &RefreshOptions) -> Result<RefreshReport> {
             if c.strategy == candidate.strategy {
                 candidate.probes.insert(qid.clone(), probe.clone());
             } else {
-                eprintln!(
-                    "⚠️  Dropping the '{qid}' probe: it reads text chunked by {}, and this refresh by {}.",
+                crate::ui::warn(&format!(
+                    "Dropping the '{qid}' probe: it reads text chunked by {}, and this refresh by {}.",
                     c.strategy, candidate.strategy
-                );
+                ));
             }
         }
     }
@@ -227,10 +227,10 @@ pub fn refresh(opts: &RefreshOptions) -> Result<RefreshReport> {
             // A policy fitted for the old probes does not hold for the new ones.
             None if policy_path.exists() => {
                 std::fs::remove_file(&policy_path)?;
-                eprintln!(
-                    "⚠️  Removed {}: it was fitted for the previous probes.",
+                crate::ui::warn(&format!(
+                    "Removed {}: it was fitted for the previous probes.",
                     policy_path.display()
-                );
+                ));
             }
             None => {}
         }
@@ -349,10 +349,10 @@ fn fit_temperatures(
             .collect();
         probe.temperature = best_temperature(&samples).unwrap_or_else(|| {
             let kept = before[qid];
-            eprintln!(
-                "⚠️  The '{qid}' probe keeps temperature {kept}: cal has {} labels for it, and a fit needs {DEFAULT_MIN_BUCKET_SAMPLES}.",
+            crate::ui::warn(&format!(
+                "The '{qid}' probe keeps temperature {kept}: cal has {} labels for it, and a fit needs {DEFAULT_MIN_BUCKET_SAMPLES}.",
                 samples.len()
-            );
+            ));
             kept
         });
     }
@@ -373,7 +373,7 @@ pub fn val_metrics(
     let predictions = Predictions::from_results(clf, items, questions, &results, None)?;
     let report = predictions.report(&options)?;
     if let Some(warning) = report.label_warning() {
-        eprintln!("⚠️  {warning}");
+        crate::ui::warn(&warning);
     }
     let metrics = |m: &Metrics| {
         Some(ValMetrics {

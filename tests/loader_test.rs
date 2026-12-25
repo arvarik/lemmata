@@ -653,7 +653,7 @@ fn import_names_what_it_leaves_out_or_changes() {
     let mut doctor = vec!["dataset", "doctor", "-f", &rows, "-s", schema];
     doctor.extend(["--report-dir", dir.to_str().unwrap()]);
     let checked = lemmata(&doctor, "");
-    let shown = String::from_utf8_lossy(&checked.stdout);
+    let shown = String::from_utf8_lossy(&checked.stderr);
     assert!(shown.contains("2 row(s), at line 1-2"), "{shown}");
 
     #[cfg(unix)]

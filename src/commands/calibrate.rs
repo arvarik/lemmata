@@ -85,11 +85,11 @@ pub fn handle_calibrate(args: CalibrateArgs) -> Result<()> {
 
     if let Some(fit) = label_bias_fit {
         for (qid, (n, before, after)) in &fit.questions {
-            eprintln!(
-                "🎯 Label bias for '{qid}': accuracy on these {n} samples {:.1}% -> {:.1}%",
+            let _ = lemmata::ui::term::eprint_status(&format!(
+                "Label bias for '{qid}': accuracy on {n} samples {:.1}% -> {:.1}%",
                 before * 100.0,
                 after * 100.0
-            );
+            ));
         }
         for (label, w) in fit.weights {
             *calibrated_config.cost_weights.entry(label).or_insert(1.0) *= w;
@@ -98,18 +98,18 @@ pub fn handle_calibrate(args: CalibrateArgs) -> Result<()> {
 
     if args.persist_to_model {
         let saved = lemmata::engine::save_model_calibration(&spec, &calibrated_config)?;
-        eprintln!(
-            "💾 Auto-persisted checkpoint calibration profile to: {}",
+        let _ = lemmata::ui::term::eprint_status(&format!(
+            "Persisted checkpoint calibration profile to: {}",
             saved.display()
-        );
+        ));
     }
 
     if let Some(export_path) = &args.export_config {
         write_json_file(export_path, &calibrated_config)?;
-        eprintln!(
-            "💾 Calibrated agent config exported to: {}",
+        let _ = lemmata::ui::term::eprint_status(&format!(
+            "Calibrated config exported to: {}",
             export_path.display()
-        );
+        ));
     }
 
     if args.json {
@@ -153,10 +153,43 @@ pub fn handle_calibrate(args: CalibrateArgs) -> Result<()> {
             wtr.flush()?;
         }
         OutputFormat::Table | OutputFormat::Pretty => {
-            println!(
+            print!(
                 "{}",
                 CalibrationTuner::format_table(&report, args.export_config.as_deref())
             );
+            let mut next = Vec::new();
+            let model_flag = match &args.adapter {
+                Some(ad) => format!(
+                    "-c {} --adapter {}",
+                    lemmata::ui::term::shell_quote(&args.checkpoint),
+                    lemmata::ui::term::shell_path(ad)
+                ),
+                None => format!("-c {}", lemmata::ui::term::shell_quote(&args.checkpoint)),
+            };
+            let cfg_flag = args
+                .export_config
+                .as_ref()
+                .map(|p| format!(" --config {}", lemmata::ui::term::shell_path(p)))
+                .unwrap_or_default();
+            let schema_flag = args
+                .schema
+                .as_ref()
+                .map(|p| format!(" --schema {}", lemmata::ui::term::shell_path(p)))
+                .unwrap_or_default();
+            if let Some(val_path) = &args.val_data {
+                let target_file = val_path
+                    .parent()
+                    .map(|d| d.join("test.jsonl"))
+                    .filter(|p| p.exists())
+                    .unwrap_or_else(|| val_path.clone());
+                next.push(format!(
+                    "lemmata eval {model_flag}{cfg_flag} --file {}{schema_flag}",
+                    lemmata::ui::term::shell_path(&target_file)
+                ));
+            }
+            if !next.is_empty() {
+                lemmata::ui::term::print_next(&next);
+            }
         }
     }
     Ok(())

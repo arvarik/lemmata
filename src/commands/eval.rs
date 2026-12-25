@@ -10,6 +10,7 @@ use lemmata::engine::{
     StatsEngine, SystemStatsReport, check_gates, write_predictions,
 };
 use lemmata::resolve_data_source_filtered;
+use lemmata::ui::term;
 
 use super::{
     apply_calibrated_config, chunk_strategy_arg, ensure_parent_dir, guard_leakage, keep_data_dir,
@@ -100,7 +101,7 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
         log_status(
             quiet,
             format!(
-                "🔬 Evaluating {} items against ground truth with checkpoint {}...",
+                "Evaluating {} items against ground truth with {}...",
                 items.len(),
                 model_name(&cfg)
             ),
@@ -141,15 +142,15 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
         let (rows, path) = (evaluation.predictions.rows.len(), path.display());
         log_status(
             quiet,
-            format!("💾 Wrote the answers to {rows} items to: {path}"),
+            format!("Wrote the answers to {rows} items to: {path}"),
         );
     }
-    // The tables and the Markdown have this as a note.
+    // Markdown includes this as a note; terminal table and machine formats emit it on stderr.
     let warning = report.label_warning();
     if let Some(warning) = &warning
-        && !matches!(format, ReportFormat::Table | ReportFormat::Md)
+        && format != ReportFormat::Md
     {
-        eprintln!("⚠️  {warning}");
+        lemmata::ui::warn(warning);
     }
     // Items without a gold label can still be timed.
     if report.overall.sample_count == 0 && !timed {
@@ -202,7 +203,7 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
     for (path, text) in files {
         ensure_parent_dir(path)?;
         write_output(path, text)?;
-        log_status(quiet, format!("💾 Report written to: {}", path.display()));
+        log_status(quiet, format!("Report written to: {}", path.display()));
     }
     print!("{}", text(format)?);
 
@@ -221,7 +222,13 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
     if let Some(path) = &args.save_baseline {
         write_json_file(path, report)?;
         let path = path.display();
-        log_status(quiet, format!("💾 Saved baseline metrics to: {path}"));
+        log_status(quiet, format!("Saved baseline metrics to: {path}"));
+    }
+    if format == ReportFormat::Table && !as_report {
+        let cmds = eval_terminal_next_cmds(&args);
+        if !cmds.is_empty() {
+            term::print_next(&cmds);
+        }
     }
     Ok(())
 }
@@ -242,11 +249,20 @@ fn render(
             StatsEngine::format_compact(speed) + "\n"
         }
         (ReportFormat::Table, _) => {
-            let mut text = speed.map_or_else(|| report.to_table(), StatsEngine::format_table);
+            let mut text = speed.map_or_else(
+                || report.to_table_stdout(),
+                StatsEngine::format_table_stdout,
+            );
             if !verdict.rows.is_empty() {
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
                 text += &format!("\n{}", verdict.to_table());
             }
-            text + "\n"
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text
         }
         (ReportFormat::Md, _) => {
             let mut text = speed.map_or_else(|| report.to_markdown(), StatsEngine::format_markdown);
@@ -316,74 +332,108 @@ fn baseline_diff(before: &Baseline, now: &Metrics, failures: &[&str]) -> serde_j
     })
 }
 
-fn shell_arg(s: &str) -> String {
-    if !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':' | '='))
-    {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
-    }
-}
-
 fn eval_rerun_with_examples_cmd(args: &EvalArgs, html_path: &std::path::Path) -> String {
     let mut parts = vec!["lemmata".to_string(), "eval".to_string()];
     if let Some(ens) = &args.ensemble {
         parts.push("--ensemble".to_string());
-        parts.push(shell_arg(&ens.display().to_string()));
+        parts.push(term::shell_path(ens));
     } else {
         parts.push("-c".to_string());
-        parts.push(shell_arg(&args.checkpoint));
+        parts.push(term::shell_quote(&args.checkpoint));
         if let Some(adapter) = &args.adapter {
             parts.push("--adapter".to_string());
-            parts.push(shell_arg(&adapter.display().to_string()));
+            parts.push(term::shell_path(adapter));
         }
     }
     if let Some(probe) = &args.probe {
         parts.push("--probe".to_string());
-        parts.push(shell_arg(&probe.display().to_string()));
+        parts.push(term::shell_path(probe));
     }
     if let Some(config) = &args.config {
         parts.push("--config".to_string());
-        parts.push(shell_arg(&config.display().to_string()));
+        parts.push(term::shell_path(config));
     }
     if let Some(file) = &args.file {
         parts.push("--file".to_string());
-        parts.push(shell_arg(&file.display().to_string()));
+        parts.push(term::shell_path(file));
     } else if args.stdin {
         parts.push("--stdin".to_string());
     } else if let Some(text) = &args.text {
-        parts.push("--text".to_string());
-        parts.push(shell_arg(text));
+        if text.starts_with('-') {
+            parts.push(format!("--text={}", term::shell_quote(text)));
+        } else {
+            parts.push("--text".to_string());
+            parts.push(term::shell_quote(text));
+        }
     } else {
         parts.push("--data-dir".to_string());
-        parts.push(shell_arg(&args.data_dir.display().to_string()));
+        parts.push(term::shell_path(&args.data_dir));
     }
     if let Some(schema) = &args.schema {
         parts.push("--schema".to_string());
-        parts.push(shell_arg(&schema.display().to_string()));
+        parts.push(term::shell_path(schema));
     }
     parts.push("--html-out".to_string());
-    parts.push(shell_arg(&html_path.display().to_string()));
+    parts.push(term::shell_path(html_path));
     parts.push("--html-examples".to_string());
     parts.join(" ")
+}
+
+fn eval_terminal_next_cmds(args: &EvalArgs) -> Vec<String> {
+    let mut cmds = Vec::new();
+    let model = match (&args.ensemble, &args.adapter) {
+        (Some(ens), _) => format!("--ensemble {}", term::shell_path(ens)),
+        (None, Some(adapter)) => format!(
+            "-c {} --adapter {}",
+            term::shell_quote(&args.checkpoint),
+            term::shell_path(adapter)
+        ),
+        (None, None) => format!("-c {}", term::shell_quote(&args.checkpoint)),
+    };
+    let schema_flag = args
+        .schema
+        .as_ref()
+        .map(|s| format!(" --schema {}", term::shell_path(s)))
+        .unwrap_or_default();
+
+    if let Some(primary) = eval_next_cmd(args) {
+        let with_html =
+            if primary.starts_with("lemmata compare ") && !primary.contains("--html-out") {
+                format!("{primary} --html-out compare.html")
+            } else {
+                primary
+            };
+        cmds.push(with_html);
+    }
+    // Offer direct serving for local models (skip remote URLs).
+    let is_remote = args.ensemble.is_none()
+        && lemmata::model::remote::RemoteSpec::parse(&args.checkpoint)
+            .ok()
+            .flatten()
+            .is_some();
+    if !is_remote {
+        let serve_cmd = format!("lemmata serve {model}{schema_flag} --port 8080");
+        if !cmds.contains(&serve_cmd) {
+            cmds.push(serve_cmd);
+        }
+    }
+    cmds
 }
 
 fn eval_next_cmd(args: &EvalArgs) -> Option<String> {
     if let (Some(adapter), Some(file), Some(schema)) = (&args.adapter, &args.file, &args.schema) {
         return Some(format!(
             "lemmata compare --paired --base {} --candidate {} --file {} --schema {}",
-            shell_arg(&args.checkpoint),
-            shell_arg(&adapter.display().to_string()),
-            shell_arg(&file.display().to_string()),
-            shell_arg(&schema.display().to_string()),
+            term::shell_quote(&args.checkpoint),
+            term::shell_path(adapter),
+            term::shell_path(file),
+            term::shell_path(schema),
         ));
     }
     if let (Some(file), Some(schema)) = (&args.file, &args.schema) {
         let model = match &args.ensemble {
-            Some(ens) => format!("--ensemble {}", shell_arg(&ens.display().to_string())),
-            None => format!("-c {}", shell_arg(&args.checkpoint)),
+            Some(ens) => format!("--ensemble {}", term::shell_path(ens)),
+            None => format!("-c {}", term::shell_quote(&args.checkpoint)),
         };
         let is_test_split = file
             .file_stem()
@@ -396,36 +446,36 @@ fn eval_next_cmd(args: &EvalArgs) -> Option<String> {
         if let Some(cal_path) = cal_sibling.filter(|_| is_test_split) {
             return Some(format!(
                 "lemmata defer fit {model} --val-data {} --schema {} --html-out defer.html",
-                shell_arg(&cal_path.display().to_string()),
-                shell_arg(&schema.display().to_string()),
+                term::shell_path(&cal_path),
+                term::shell_path(schema),
             ));
         }
         if is_test_split {
             return Some(format!(
                 "lemmata classify {model} --file {} --schema {}",
-                shell_arg(&file.display().to_string()),
-                shell_arg(&schema.display().to_string()),
+                term::shell_path(file),
+                term::shell_path(schema),
             ));
         }
         return Some(format!(
             "lemmata defer fit {model} --val-data {} --schema {} --html-out defer.html",
-            shell_arg(&file.display().to_string()),
-            shell_arg(&schema.display().to_string()),
+            term::shell_path(file),
+            term::shell_path(schema),
         ));
     }
     let model = match (&args.ensemble, &args.adapter) {
-        (Some(ens), _) => format!("--ensemble {}", shell_arg(&ens.display().to_string())),
+        (Some(ens), _) => format!("--ensemble {}", term::shell_path(ens)),
         (None, Some(adapter)) => format!(
             "-c {} --adapter {}",
-            shell_arg(&args.checkpoint),
-            shell_arg(&adapter.display().to_string())
+            term::shell_quote(&args.checkpoint),
+            term::shell_path(adapter)
         ),
-        (None, None) => format!("-c {}", shell_arg(&args.checkpoint)),
+        (None, None) => format!("-c {}", term::shell_quote(&args.checkpoint)),
     };
     let schema = args
         .schema
         .as_ref()
-        .map(|s| format!(" --schema {}", shell_arg(&s.display().to_string())))
+        .map(|s| format!(" --schema {}", term::shell_path(s)))
         .unwrap_or_default();
     Some(format!("lemmata classify {model}{schema}"))
 }

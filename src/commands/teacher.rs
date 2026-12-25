@@ -5,6 +5,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use lemmata::engine::ledger::{LedgerRecord, record_run};
+use lemmata::ui::term::{self, Report, Verdict};
 
 use super::probe::handle_probe_refresh;
 use super::provider::{AwsTrainOutcome, train_on_aws};
@@ -28,6 +29,7 @@ pub fn handle_teacher(args: lemmata::cli::TeacherArgs, max_len: Option<u32>) -> 
             inputs.extend(splits.iter().map(|file| ("--split-dir", Some(&**file))));
             inputs.extend(a.exclude.iter().map(|file| ("--exclude", Some(&**file))));
             keep_inputs(&[("--output", Some(&*a.output))], &inputs)?;
+            let schema_path = a.schema.clone();
             let summary =
                 lemmata::teacher::select::run(&lemmata::teacher::select::SelectOptions {
                     unlabeled: a.unlabeled,
@@ -52,15 +54,27 @@ pub fn handle_teacher(args: lemmata::cli::TeacherArgs, max_len: Option<u32>) -> 
             } else {
                 String::new()
             };
-            println!(
-                "🧑‍🏫 Queued {} of {} pool items in {} ({} already in a split, {} near-duplicates{deferred_note}). Flagged: {:?}",
-                summary.queued,
-                summary.pool_rows,
-                summary.output.display(),
+            Report::status(
+                Verdict::Pass,
+                format!(
+                    "Queued {} of {} pool items -> {}.",
+                    term::fmt_count(summary.queued as u64),
+                    term::fmt_count(summary.pool_rows as u64),
+                    summary.output.display()
+                ),
+            )
+            .note(format!(
+                "{} already in a split, {} near-duplicates{deferred_note}. Flagged: {:?}.",
                 summary.excluded.values().sum::<usize>(),
                 summary.near_duplicates,
                 summary.flagged
-            );
+            ))
+            .next_cmd(format!(
+                "lemmata teacher label --queue {} --schema {} --teacher openai:gpt-4o-mini --output labeled.jsonl",
+                term::shell_path(&summary.output),
+                term::shell_path(&schema_path)
+            ))
+            .print()?;
         }
         TeacherCommands::Label(a) => {
             use lemmata::teacher::label::{LabelOptions, run};
@@ -70,6 +84,7 @@ pub fn handle_teacher(args: lemmata::cli::TeacherArgs, max_len: Option<u32>) -> 
                 ("--audit-val", a.audit_val.as_deref()),
             ];
             keep_inputs(&[("--output", Some(&*a.output))], &inputs)?;
+            let schema_path = a.schema.clone();
             let summary = run(&LabelOptions {
                 queue: a.queue.clone(),
                 schema: a.schema,
@@ -84,23 +99,34 @@ pub fn handle_teacher(args: lemmata::cli::TeacherArgs, max_len: Option<u32>) -> 
                 output: a.output.clone(),
                 audit_cache_dir: a.audit_cache_dir,
             })?;
+            let mut rep = Report::status(
+                Verdict::Pass,
+                format!(
+                    "Labelled {} of {} items -> {} ({} spent).",
+                    term::fmt_count(summary.accepted as u64),
+                    term::fmt_count(summary.items_sent as u64),
+                    a.output.display(),
+                    term::fmt_cost_usd(summary.cost_usd)
+                ),
+            );
             if let Some(audit) = &summary.audit {
-                println!(
-                    "🔎 Val audit{}: accuracy {:.3} on {} rows, kappa {:?}",
+                rep = rep.note(format!(
+                    "Val audit{}: accuracy {} on {} rows, kappa {:?}.",
                     if audit.cached { " (cached)" } else { "" },
-                    audit.accuracy,
+                    term::fmt_score(audit.accuracy),
                     audit.sample,
                     audit.kappa
-                );
+                ));
             }
-            println!(
-                "🧑‍🏫 {} of {} items sent passed the gate and are in {} (${:.4} spent). Rejected: {:?}",
-                summary.accepted,
-                summary.items_sent,
-                a.output.display(),
-                summary.cost_usd,
-                summary.rejected_by_reason
-            );
+            if !summary.rejected_by_reason.is_empty() {
+                rep = rep.note(format!("Rejected: {:?}.", summary.rejected_by_reason));
+            }
+            rep.next_cmd(format!(
+                "lemmata dataset doctor --file {} --schema {} --fix --out clean_labeled.jsonl",
+                term::shell_path(&a.output),
+                term::shell_path(&schema_path)
+            ))
+            .print()?;
             let rec = LedgerRecord::from_teacher_label(&summary, &a.queue, a.round)?;
             record_run(&a.ledger, &rec);
         }
@@ -130,10 +156,14 @@ pub fn handle_teacher(args: lemmata::cli::TeacherArgs, max_len: Option<u32>) -> 
                     );
                 }
                 std::ops::ControlFlow::Break(checkpoints) => {
-                    println!(
-                        "\n⏸  Tier 2 training stopped at a checkpoint in {} (Spot interruption or a signal). Run the same command again to resume it.",
-                        checkpoints.display()
-                    );
+                    let _ = Report::status(
+                        Verdict::Warn,
+                        format!(
+                            "Tier 2 training stopped at a checkpoint in {} (Spot interruption or signal). Run the same command again to resume.",
+                            checkpoints.display()
+                        ),
+                    )
+                    .print();
                     std::process::exit(lemmata::finetune::EXIT_INTERRUPTED);
                 }
             }

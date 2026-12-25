@@ -1051,7 +1051,7 @@ fn a_run_with_axolotl_ends_as_a_verified_artifact() {
     assert!(base.is_symlink(), "it trained on the planted base: {text}");
     assert!(text.contains("weights_verified: true"), "{text}");
     assert!(
-        text.contains("⚠️  Axolotl trains with plain cross-entropy"),
+        text.contains("! Axolotl trains with plain cross-entropy"),
         "{text}"
     );
     // The bridge's events, and the trainer's own output, as one stream of progress.

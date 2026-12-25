@@ -93,7 +93,7 @@ fn sample_compare_report() -> Report {
     for q in ["department", "needs_human", "urgency"] {
         report = report.warning_group(
             "conformal_small_cal",
-            "Prediction sets of {n} questions are not reliable: cal has 16 groups, and 19 are needed for 95 % coverage. Run with --verbose to see each question.",
+            "Prediction sets of {n} questions are not reliable: cal has 16 groups, and 19 are needed for 95 % coverage. Pass --json to see each question.",
             format!("{q}: cal has 16 groups, and 19 are needed for 95 % coverage."),
         );
     }
@@ -693,7 +693,7 @@ fn warning_grouping_collapses_when_concise_and_expands_when_verbose() {
         "expected 2 collapsed warnings:\n{concise}"
     );
     assert!(concise.contains("3 occurrences"));
-    assert!(concise.contains("--verbose"));
+    assert!(concise.contains("--json"));
     assert!(concise.contains("! Unlabelled row skipped."));
 
     let expanded = render_warnings(&dupes, true, ColorMode::Never);
@@ -724,7 +724,7 @@ fn warning_grouping_collapses_when_concise_and_expands_when_verbose() {
     let grouped = bag.render(false, ColorMode::Never);
     assert_eq!(grouped.matches("! ").count(), 2);
     assert!(grouped.contains("Prediction sets of 3 questions are not reliable"));
-    assert!(grouped.contains("--verbose"));
+    assert!(grouped.contains("--json"));
     // Single-item group renders its specific detail directly (no "1 questions").
     assert!(grouped.contains("! billing: has empty labels."));
     assert!(!grouped.contains("1 questions"));

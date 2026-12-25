@@ -523,7 +523,9 @@ pub fn fit_probe_bundle(
             teacher_weight,
         ) {
             Ok(rows) => plans.push((qid, q, rows)),
-            Err(reason) if opts.only.is_none() => eprintln!("⚠️  No probe for '{qid}': {reason}."),
+            Err(reason) if opts.only.is_none() => {
+                crate::ui::warn(&format!("No probe for '{qid}': {reason}."));
+            }
             Err(reason) => bail!("Cannot fit a probe for '{qid}': {reason}."),
         }
     }

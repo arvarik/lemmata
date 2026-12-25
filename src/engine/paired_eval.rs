@@ -15,7 +15,6 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use comfy_table::{Cell, Color, ContentArrangement, Table};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -1603,226 +1602,250 @@ impl PairedExperimentRunner {
         )
     }
 
-    /// Render the paired experiment report as a rich ANSI terminal table.
-    pub fn format_table(report: &PairedExperimentReport) -> String {
+    /// Render the paired experiment report as a frameless `<= 80`-column terminal report
+    /// matching `design/cli/compare.txt`, with grouped conformal reliability warnings.
+    fn build_table_report(report: &PairedExperimentReport) -> crate::ui::term::Report {
+        use crate::ui::term::{self, Column, Report, Table, Verdict, WarningBag};
+
         let p = &report.primary;
-        let verdict_badge = match report.verdict {
-            ExperimentVerdict::Promote => "✅ PROMOTE",
-            ExperimentVerdict::PromoteWithCalibration => "✅ PROMOTE (WITH CALIBRATION)",
-            ExperimentVerdict::Inconclusive => "⚖️  INCONCLUSIVE",
-            ExperimentVerdict::Regressed => "❌ REGRESSED",
+        let (verdict, tag) = match report.verdict {
+            ExperimentVerdict::Promote => (Verdict::Pass, "PROMOTE"),
+            ExperimentVerdict::PromoteWithCalibration => {
+                (Verdict::Pass, "PROMOTE (WITH CALIBRATION)")
+            }
+            ExperimentVerdict::Inconclusive => (Verdict::Warn, "INCONCLUSIVE"),
+            ExperimentVerdict::Regressed => (Verdict::Fail, "REGRESSED"),
         };
-        let mut out = format!(
-            "\n🧪 Lemmata Paired Experiment — {verdict_badge}\nBase      : {}\nCandidate : {}{}\nRegime    : {} ({} items, {} groups, {} decisions)\n",
+
+        let acc = &p.accuracy;
+        let headline = match report.verdict {
+            ExperimentVerdict::Promote | ExperimentVerdict::PromoteWithCalibration => format!(
+                "Use the new model: {} right vs {} base ({}).",
+                term::fmt_pct(acc.candidate),
+                term::fmt_pct(acc.base),
+                term::fmt_pts_delta(acc.delta)
+            ),
+            ExperimentVerdict::Regressed => format!(
+                "Keep the base model: {} right vs {} base ({}).",
+                term::fmt_pct(acc.candidate),
+                term::fmt_pct(acc.base),
+                term::fmt_pts_delta(acc.delta)
+            ),
+            ExperimentVerdict::Inconclusive => format!(
+                "No clear change: {} right vs {} base ({}).",
+                term::fmt_pct(acc.candidate),
+                term::fmt_pct(acc.base),
+                term::fmt_pts_delta(acc.delta)
+            ),
+        };
+
+        let interval_str = report.interval();
+        let ci_num = interval_str
+            .trim_end_matches(" CI")
+            .trim_end_matches('%')
+            .trim();
+        let ci_col = format!("{ci_num} % interval");
+
+        let mut table = Table::new([
+            Column::left("Question"),
+            Column::right("Base"),
+            Column::right("New"),
+            Column::right("Change"),
+            Column::right(ci_col),
+        ]);
+        table.row([
+            "All answers".to_string(),
+            term::fmt_pct(acc.base),
+            term::fmt_pct(acc.candidate),
+            term::fmt_pts_delta(acc.delta),
+            term::fmt_pts_interval(acc.ci_low, acc.ci_high),
+        ]);
+
+        let mut q_rows: Vec<(&String, &QuestionPairedReport)> = p.questions.iter().collect();
+        q_rows.sort_by(|a, b| {
+            b.1.accuracy
+                .candidate
+                .total_cmp(&a.1.accuracy.candidate)
+                .then_with(|| a.0.cmp(b.0))
+        });
+        for (qid, qr) in &q_rows {
+            let qa = &qr.accuracy;
+            table.row([
+                (*qid).clone(),
+                term::fmt_pct(qa.base),
+                term::fmt_pct(qa.candidate),
+                term::fmt_pts_delta(qa.delta),
+                term::fmt_pts_interval(qa.ci_low, qa.ci_high),
+            ]);
+        }
+
+        let mut rep = Report::verdict(verdict, tag, headline).table(table);
+
+        // Concise summary notes matching design/cli/compare.txt.
+        let among = report.among();
+        rep = rep.note(format!(
+            "Base {} vs candidate {}{among}. Regime: {} ({} items, {} groups).",
             report.base_label,
             report.candidate_label,
-            report.among(),
             report.active_regime,
-            p.total_items,
-            p.total_groups,
-            p.total_decisions
-        );
-        for reason in &report.verdict_reasons {
-            out.push_str(&format!("  • {reason}\n"));
-        }
-        for w in &report.provenance.warnings {
-            out.push_str(&format!("  ⚠️  {w}\n"));
-        }
-        if let Some(w) = label_warning(&p.invalid_labels) {
-            out.push_str(&format!("  ⚠️  {w}\n"));
-        }
-
-        let mut summary_tbl = Table::new();
-        summary_tbl
-            .load_style(comfy_table::presets::UTF8_FULL)
-            .set_content_arrangement(ContentArrangement::Dynamic)
-            .set_header(vec![
-                Cell::new("Metric").fg(Color::Cyan),
-                Cell::new("Base").fg(Color::White),
-                Cell::new("Candidate").fg(Color::Green),
-                Cell::new(format!("Delta [{}]", report.interval())).fg(Color::Yellow),
-                Cell::new("p-value").fg(Color::Magenta),
-            ]);
-
-        let fmt_row = |name: &str, m: &MetricDeltaCi, pct: bool| -> Vec<Cell> {
-            let (b_s, c_s, d_s) = if pct {
-                (
-                    format!("{:.2}%", m.base * 100.0),
-                    format!("{:.2}%", m.candidate * 100.0),
-                    format!(
-                        "{:+.2}% [{:+.2}%, {:+.2}%]",
-                        m.delta * 100.0,
-                        m.ci_low * 100.0,
-                        m.ci_high * 100.0
-                    ),
-                )
-            } else {
-                (
-                    format!("{:.4}", m.base),
-                    format!("{:.4}", m.candidate),
-                    format!("{:+.4} [{:+.4}, {:+.4}]", m.delta, m.ci_low, m.ci_high),
-                )
-            };
-            vec![
-                Cell::new(name),
-                Cell::new(b_s),
-                Cell::new(c_s),
-                Cell::new(d_s),
-                Cell::new(format!("p_perm={:.4}", m.p_perm)),
-            ]
-        };
-
-        // A row that every report has. `None` says that no answer could be measured.
-        let fmt_or_na = |name: &str, m: &Option<MetricDeltaCi>| match m {
-            Some(m) => fmt_row(name, m, false),
-            None => [name, "N/A", "N/A", "N/A", "N/A"].map(Cell::new).to_vec(),
-        };
-
-        summary_tbl.add_row(fmt_row("Accuracy", &p.accuracy, true));
-        if let Some(mf1) = &p.macro_f1 {
-            summary_tbl.add_row(fmt_row("Macro-F1", mf1, false));
-        }
-        if let Some(wf1) = &p.weighted_f1 {
-            summary_tbl.add_row(fmt_row("Weighted-F1", wf1, false));
-        }
-        if let Some(mlf1) = &p.multi_label_f1 {
-            summary_tbl.add_row(fmt_row("Multi-Label Micro-F1", mlf1, false));
-        }
-        summary_tbl.add_row(fmt_or_na("NLL (Log-Softmax)", &p.nll));
-        summary_tbl.add_row(fmt_or_na("Top-Label ECE", &p.ece));
-        summary_tbl.add_row(fmt_or_na("Adaptive ECE (ACE)", &p.ace));
-        summary_tbl.add_row(fmt_or_na("Brier Score", &p.brier));
-        summary_tbl.add_row(fmt_row("AURC", &p.aurc, false));
-        summary_tbl.add_row(fmt_row("Excess-AURC", &p.e_aurc, false));
-        if let Some(mae) = &p.score_mae {
-            summary_tbl.add_row(fmt_row("Score MAE", mae, false));
-        }
-        if let Some(rps) = &p.score_rps {
-            summary_tbl.add_row(fmt_row("Ordinal Score RPS", rps, false));
-        }
-        if let Some(sr) = &p.selective_risk {
-            if let Some(size) = &sr.conformal_set_size {
-                summary_tbl.add_row(fmt_row("Conformal Set Size", size, false));
-            }
-            if let Some(rate) = &sr.conformal_singleton_rate {
-                summary_tbl.add_row(fmt_row("Conformal Singleton %", rate, true));
-            }
-            summary_tbl.add_row(fmt_row("Defer System-1 Coverage", &sr.defer_coverage, true));
-        }
-        out.push('\n');
-        out.push_str(&summary_tbl.to_string());
-        out.push('\n');
+            term::fmt_count(p.total_items as u64),
+            term::fmt_count(p.total_groups as u64)
+        ));
 
         let mc = &p.overall_mcnemar;
-        out.push_str(&format!(
-            "\n🔀 2x2 Flip Matrix (All Decisions): Both ✓ = {} | +Fixed (Base ✗ -> Cand ✓) = {} | -Broken (Base ✓ -> Cand ✗) = {} | Persistent ✗ = {}\n   McNemar mid-p = {:.4} (exact p = {:.4}, Haldane-Anscombe Win/Loss OR = {:.2}x)\n",
-            mc.n11_both_correct,
-            mc.n01_fixed,
-            mc.n10_broken,
-            mc.n00_both_wrong,
-            mc.p_mid,
-            mc.p_exact,
-            mc.haldane_anscombe_or
+        rep = rep.note(format!(
+            "{} fixed, {} broken, {} right in both, {} wrong in both (McNemar p {}, perm p {}).",
+            term::fmt_count(mc.n01_fixed as u64),
+            term::fmt_count(mc.n10_broken as u64),
+            term::fmt_count(mc.n11_both_correct as u64),
+            term::fmt_count(mc.n00_both_wrong as u64),
+            term::fmt_p_value(mc.p_mid),
+            term::fmt_p_value(acc.p_perm)
         ));
         if let Some(note) = p.flip_matrix_note() {
-            out.push_str(&format!("   {note}\n"));
+            rep = rep.note(note);
         }
 
-        for (qid, qr) in &p.questions {
-            out.push_str(&format!(
-                "\n📋 Question `{qid}` ({}, n={}): ΔAcc={:+.2}% (McNemar mid-p={:.4}, Holm={:.4}) | ΔNLL={}\n",
-                qr.question_type,
-                qr.evaluated_samples,
-                qr.accuracy.delta * 100.0,
-                qr.mcnemar.p_mid,
-                qr.mcnemar.p_mid_holm.unwrap_or(qr.mcnemar.p_mid),
-                signed(qr.nll.as_ref().map(|m| m.delta))
+        let mut metric_parts = Vec::new();
+        if let Some(mf1) = &p.macro_f1 {
+            metric_parts.push(format!(
+                "Macro-F1 {} -> {}",
+                term::fmt_score(mf1.base),
+                term::fmt_score(mf1.candidate)
             ));
-            if !qr.labels.is_empty() {
-                let delta_f1 = format!("ΔF1 [{}]", report.interval());
-                let mut l_tbl = Table::new();
-                l_tbl
-                    .load_style(comfy_table::presets::UTF8_FULL)
-                    .set_content_arrangement(ContentArrangement::Dynamic)
-                    .set_header(vec![
-                        "Label", "Support", "Base F1", "Cand F1", &delta_f1, "+Fixed", "-Broken",
-                    ]);
-                for l in &qr.labels {
-                    l_tbl.add_row(vec![
-                        l.label.clone(),
-                        l.support.to_string(),
-                        format!("{:.3}", l.base_f1),
-                        format!("{:.3}", l.candidate_f1),
-                        format!("{:+.3} [{:+.3}, {:+.3}]", l.delta_f1, l.ci_low, l.ci_high),
-                        format!("+{}", l.fixed_count),
-                        format!("-{}", l.broken_count),
-                    ]);
-                }
-                out.push_str(&l_tbl.to_string());
-                out.push('\n');
-            }
         }
-
-        if !p.slices.is_empty() {
-            let mut s_tbl = Table::new();
-            s_tbl
-                .load_style(comfy_table::presets::UTF8_FULL)
-                .set_content_arrangement(ContentArrangement::Dynamic)
-                .set_header(vec![
-                    "Slice",
-                    "Samples",
-                    "Base Acc",
-                    "Cand Acc",
-                    "ΔAcc",
-                    "ΔNLL",
-                    "+Fixed / -Broken",
-                ]);
-            for s in &p.slices {
-                s_tbl.add_row(vec![
-                    s.slice.clone(),
-                    s.samples.to_string(),
-                    format!("{:.1}%", s.base_accuracy * 100.0),
-                    format!("{:.1}%", s.candidate_accuracy * 100.0),
-                    format!("{:+.1}%", s.delta_accuracy * 100.0),
-                    signed(s.delta_nll),
-                    format!("+{} / -{}", s.fixed, s.broken),
-                ]);
-            }
-            out.push_str("\n🧩 Slice Breakdown:\n");
-            out.push_str(&s_tbl.to_string());
-            out.push('\n');
+        if let Some(nll) = &p.nll {
+            metric_parts.push(format!(
+                "NLL {} -> {}",
+                term::fmt_score(nll.base),
+                term::fmt_score(nll.candidate)
+            ));
         }
-
-        if !p.top_regressions.is_empty() {
-            out.push_str("\n🚨 Top High-Confidence Regressions (Base ✓ -> Candidate ✗):\n");
-            for reg in &p.top_regressions {
-                let line = format!(
-                    "[{}:{}] truth='{}' | base='{}' ({:.1}%) -> cand='{}' ({:.1}%) | \"{}\"",
-                    reg.item_id,
-                    reg.question_id,
-                    reg.truth,
-                    reg.base_pred,
-                    reg.base_prob * 100.0,
-                    reg.candidate_pred,
-                    reg.candidate_prob * 100.0,
-                    reg.snippet
-                );
-                out.push_str(&format!("  • {}\n", clean(&line)));
-            }
+        if let Some(ece) = &p.ece {
+            metric_parts.push(format!(
+                "ECE {} -> {}",
+                term::fmt_score(ece.base),
+                term::fmt_score(ece.candidate)
+            ));
         }
-
         if let Some(lat) = &report.latency {
-            out.push_str(&format!(
-                "\n⚡ Latency (ABBA interleaved): Base p50={:.2}ms ({:.1} it/s) | Cand p50={:.2}ms ({:.1} it/s) | Speedup={:.2}x\n",
-                lat.base_p50_ms,
-                lat.base_items_per_sec,
-                lat.candidate_p50_ms,
-                lat.candidate_items_per_sec,
+            metric_parts.push(format!(
+                "p50 {} -> {} ({:.2}x)",
+                term::fmt_ms(lat.base_p50_ms),
+                term::fmt_ms(lat.candidate_p50_ms),
                 lat.speedup_ratio
             ));
         }
+        if !metric_parts.is_empty() {
+            rep = rep.note(format!("{}.", metric_parts.join(", ")));
+        }
 
-        out
+        for reason in &report.verdict_reasons {
+            rep = rep.note(clean(reason));
+        }
+
+        if !p.slices.is_empty() {
+            let mut s_tbl = Table::new([
+                Column::left("Slice"),
+                Column::right("Rows"),
+                Column::right("Base"),
+                Column::right("New"),
+                Column::right("Change"),
+                Column::right("+/-"),
+            ]);
+            for s in &p.slices {
+                s_tbl.row([
+                    s.slice.clone(),
+                    term::fmt_count(s.samples as u64),
+                    term::fmt_pct(s.base_accuracy),
+                    term::fmt_pct(s.candidate_accuracy),
+                    term::fmt_pts_delta(s.delta_accuracy),
+                    format!("+{}/-{}", s.fixed, s.broken),
+                ]);
+            }
+            rep = rep.table(s_tbl);
+        }
+
+        if !p.top_regressions.is_empty() {
+            rep = rep.note("Top regressions (base right -> candidate wrong):");
+            for reg in p.top_regressions.iter().take(5) {
+                rep = rep.note(format!(
+                    "  {}:{} truth={} | {} ({}) -> {} ({})",
+                    clean(&reg.item_id),
+                    reg.question_id,
+                    clean(&reg.truth),
+                    clean(&reg.base_pred),
+                    term::fmt_pct(reg.base_prob),
+                    clean(&reg.candidate_pred),
+                    term::fmt_pct(reg.candidate_prob)
+                ));
+            }
+        }
+
+        // Group identical / same-template warnings (especially per-question conformal floor notices).
+        fn parse_conformal_warning_group(w: &str) -> Option<(String, String)> {
+            if !w.starts_with("Conformal sets:") {
+                return None;
+            }
+            let after_has = w.rsplit_once("' has ")?.1;
+            let (before_alpha, after_alpha) = after_has.split_once(", and alpha ")?;
+            let (count, unit) =
+                if let Some((_, after_in)) = before_alpha.split_once(" labelled items in ") {
+                    (after_in.split(" groups").next()?.trim(), "groups")
+                } else {
+                    (
+                        before_alpha.strip_suffix(" labelled items")?.trim(),
+                        "labelled items",
+                    )
+                };
+            if count.is_empty() || !count.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let alpha_str = after_alpha.split_whitespace().next()?;
+            let needed: String = after_alpha
+                .split_once("takes at least ")?
+                .1
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if needed.is_empty() {
+                return None;
+            }
+            let cov = alpha_str
+                .parse::<f64>()
+                .ok()
+                .filter(|a| a.is_finite() && *a > 0.0 && *a < 1.0)
+                .map(|a| format!("{:.0} %", (1.0 - a) * 100.0))
+                .unwrap_or_else(|| "target".to_string());
+            let key = format!("conformal:{count}:{unit}:{needed}:{alpha_str}");
+            let tpl = format!(
+                "Prediction sets of {{n}} questions are not reliable: cal has {count} {unit}, and {needed} are needed for {cov} coverage."
+            );
+            Some((key, tpl))
+        }
+
+        let mut warnings = WarningBag::new();
+        for w in &report.provenance.warnings {
+            if let Some((key, tpl)) = parse_conformal_warning_group(w) {
+                warnings.push_group(key, tpl, w);
+            } else {
+                warnings.push(w);
+            }
+        }
+        if let Some(w) = label_warning(&p.invalid_labels) {
+            warnings.push(w);
+        }
+
+        rep.warnings(warnings)
+    }
+
+    pub fn format_table(report: &PairedExperimentReport) -> String {
+        Self::build_table_report(report).render(crate::ui::term::ColorMode::for_stdout())
+    }
+
+    /// Prints results to `stdout` and grouped warnings to `stderr`.
+    pub fn print_table(report: &PairedExperimentReport) -> std::io::Result<()> {
+        Self::build_table_report(report).print()
     }
 
     /// Render the paired experiment report as GitHub-flavored Markdown (PR / model-card ready).
@@ -1844,7 +1867,7 @@ impl PairedExperimentRunner {
         }
         let labels = label_warning(&p.invalid_labels);
         for w in report.provenance.warnings.iter().chain(&labels) {
-            md.push_str(&format!("- ⚠️ {w}\n"));
+            md.push_str(&format!("- ! {w}\n"));
         }
         md.push_str(&format!(
             "\n## Aggregate Paired Metrics\n\n| Metric | Base | Candidate | Delta [{}] | p_perm |\n|---|---:|---:|---:|---:|\n",

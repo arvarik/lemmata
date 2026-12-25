@@ -237,7 +237,7 @@ impl ClassifierConfig {
 
         let active_dir = spec.active_config_dir();
         if let Some(mismatch) = crate::finetune::transform_mismatch(&active_dir) {
-            eprintln!("⚠️  {}: {mismatch}", active_dir.display());
+            crate::ui::warn(&format!("{}: {mismatch}", active_dir.display()));
         }
         let base_st = spec.base_weights_dir().join("model.safetensors");
         let local_weights_path = Some(base_st);
@@ -661,8 +661,8 @@ impl LayaClassifier {
         if empty {
             static WARNED_EMPTY: std::sync::Once = std::sync::Once::new();
             WARNED_EMPTY.call_once(|| {
-                eprintln!(
-                    "⚠️  An input text is empty. Its decisions reflect the model's prior, not the input."
+                crate::ui::warn(
+                    "An input text is empty. Its decisions reflect the model's prior, not the input.",
                 )
             });
         }
@@ -716,8 +716,8 @@ impl LayaClassifier {
         if empty {
             static WARNED_EMPTY: std::sync::Once = std::sync::Once::new();
             WARNED_EMPTY.call_once(|| {
-                eprintln!(
-                    "⚠️  An input text is empty. Its decisions reflect the model's prior, not the input."
+                crate::ui::warn(
+                    "An input text is empty. Its decisions reflect the model's prior, not the input.",
                 )
             });
         }
@@ -919,10 +919,10 @@ impl LayaClassifier {
                         .and_then(|m| m.base_model.head_max_len)
                         .unwrap_or(0)
                 {
-                    eprintln!(
-                        "⚠️  Warning: Question '{}' options (~{} tokens) exceed the Laya head budget ({} tokens). lemmata scores them in rounds, which is slower. `route` sends questions with more than 20 options to an NLI model.",
+                    crate::ui::warn(&format!(
+                        "Question '{}' options (~{} tokens) exceed the Laya head budget ({} tokens). lemmata scores them in rounds, which is slower. `route` sends questions with more than 20 options to an NLI model.",
                         qid, est_option_tokens, head_budget
-                    );
+                    ));
                 }
             }
 
@@ -1292,7 +1292,7 @@ impl LayaClassifier {
 
         static CUT: std::sync::Once = std::sync::Once::new();
         if replies.iter().flatten().any(|reply| reply.truncated) {
-            CUT.call_once(|| eprintln!("⚠️  The server cut a text to fit its model."));
+            CUT.call_once(|| crate::ui::warn("The server cut a text to fit its model."));
         }
         let results = items.iter().zip(&plans).zip(replies);
         Ok(results

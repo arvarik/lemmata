@@ -531,8 +531,9 @@ fn every_command_reads_a_preprocessed_split_as_it_is() {
     );
 
     // Without the flags the split is still read as it is, but the model could not say so.
-    let out = ok(&[&prepare[..], &[&path("unnamed"), "-s", &schema]].concat());
-    assert!(out.contains("Pass the flags of the split"), "{out}");
+    let (code, _, stderr) = run(&[&prepare[..], &[&path("unnamed"), "-s", &schema]].concat());
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("Pass the flags of the split"), "{stderr}");
 
     // Split again without the flag, its rows still hold the output.
     let again = path("again");

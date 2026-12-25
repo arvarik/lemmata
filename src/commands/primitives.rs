@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use comfy_table::Table;
 use serde_json::{Map, Value, json};
 
 use lemmata::cli::{ClassifyArgs, EvalArgs, OutputFormat, ReportFormat};
@@ -16,6 +15,7 @@ use lemmata::engine::{
 };
 use lemmata::model::ModelSpec;
 use lemmata::resolve_data_source_filtered;
+use lemmata::ui::term::{self, Cell, ColorMode, Column, Report, Table, Verdict};
 
 use super::classify::format_answer_value;
 use super::{
@@ -139,7 +139,7 @@ pub fn classify(args: &ClassifyArgs, schema: &Schema) -> Result<()> {
     let (mut config, mut items) = run.load(schema)?;
     items.truncate(args.limit.unwrap_or(usize::MAX));
     if items.is_empty() {
-        eprintln!("⚠️  No data items found to classify. Check input path or data/ folder.");
+        lemmata::ui::warn("No data items found to classify. Check input path or data/ folder.");
         return Ok(());
     }
     config.multi_label_threshold = args.multi_label_threshold;
@@ -194,38 +194,48 @@ pub fn classify(args: &ClassifyArgs, schema: &Schema) -> Result<()> {
             }
         }
         OutputFormat::Table => {
-            let mut table = Table::new();
-            table.set_header([
-                "Item ID",
-                "Input Snippet",
-                "Question",
-                "Prediction",
-                "Confidence",
-                "Escalate?",
-                "Latency",
+            let color = if args.output.is_some() {
+                ColorMode::Never
+            } else {
+                ColorMode::for_stdout()
+            };
+            let mut table = Table::new([
+                Column::left("Item"),
+                Column::left("Question"),
+                Column::left("Answer"),
+                Column::right("Conf"),
+                Column::left("Esc"),
+                Column::right("Time"),
             ]);
             for (item, qid, text, sure, plain, ms) in answers {
-                table.add_row([
-                    item.id.clone(),
-                    item.preview_text(40),
-                    qid,
-                    text,
-                    format!("{:.1}%", sure * 100.0),
-                    match plain {
-                        Some(a) if a.escalates(args.escalate_threshold) => "YES (⚠️)".to_string(),
-                        Some(_) => "no".to_string(),
-                        None => "N/A".to_string(),
-                    },
-                    format!("{ms:.1}ms"),
+                let esc = match plain {
+                    Some(a) if a.escalates(args.escalate_threshold) => {
+                        Cell::status(Verdict::Warn, "yes")
+                    }
+                    Some(_) => Cell::text("no"),
+                    None => Cell::text(term::DASH),
+                };
+                table.row([
+                    Cell::text(&item.id),
+                    Cell::text(qid),
+                    Cell::text(text),
+                    Cell::text(term::fmt_pct(sure)),
+                    esc,
+                    Cell::text(term::fmt_ms(ms)),
                 ]);
             }
-            writeln!(
-                out,
-                "\n{table}\n\nClassified {} items across {} questions using {} checkpoint.\n",
-                results.len(),
-                schema.entries.len(),
-                model_name(classifier.config())
-            )?;
+            let model_full = model_name(classifier.config());
+            let model_short = model_full.rsplit('/').next().unwrap_or(&model_full);
+            let rep = Report::status(
+                Verdict::Pass,
+                format!(
+                    "Classified {} items across {} questions  {model_short}",
+                    term::fmt_count(results.len() as u64),
+                    schema.entries.len()
+                ),
+            )
+            .table(table);
+            write!(out, "{}", rep.render(color))?;
         }
     }
     Ok(())
@@ -250,10 +260,10 @@ impl Measured {
         let primitives = schema.metrics(&items, &results);
         for (id, m) in &primitives {
             if let Some(first) = m.get("first_invalid_label").and_then(Value::as_str) {
-                eprintln!(
-                    "⚠️  {} labels of question '{id}' were left out, first of {first}",
+                lemmata::ui::warn(&format!(
+                    "{} labels of question '{id}' were left out, first of {first}",
                     m["invalid_labels"]
-                );
+                ));
             }
         }
         let questions = schema.plain();
@@ -270,7 +280,7 @@ impl Measured {
             }
             let evaluation = engine.evaluate_results(&items, &questions, &results)?;
             if let Some(warning) = evaluation.report.label_warning() {
-                eprintln!("⚠️  {warning}");
+                lemmata::ui::warn(&warning);
             }
             Some(evaluation.report)
         };
@@ -295,25 +305,33 @@ impl Measured {
     }
 
     fn to_table(&self) -> String {
+        let color = ColorMode::for_stdout();
         let mut text = self
             .plain
             .as_ref()
-            .map_or(String::new(), |r| r.to_table() + "\n");
+            .map_or(String::new(), |r| r.to_table_stdout() + "\n");
         for (id, metrics) in &self.primitives {
-            let mut table = Table::new();
-            table.set_header(["Metric", "Value"]);
+            let mut table = Table::new([Column::left("Metric"), Column::right("Value")]);
             for (name, value) in metrics {
                 match value {
-                    Value::Null => table.add_row([name.as_str(), "N/A"]),
-                    Value::Number(n) if n.is_f64() => {
-                        table.add_row([name.clone(), format!("{:.4}", n.as_f64().unwrap_or(0.0))])
+                    Value::Null => {
+                        table.row([name.as_str(), term::DASH]);
                     }
-                    Value::Number(n) => table.add_row([name.clone(), n.to_string()]),
+                    Value::Number(n) if n.is_f64() => {
+                        table.row([name.clone(), term::fmt_score(n.as_f64().unwrap_or(0.0))]);
+                    }
+                    Value::Number(n) => {
+                        table.row([name.clone(), n.to_string()]);
+                    }
                     _ => continue,
-                };
+                }
             }
             let kind = metrics["type"].as_str().unwrap_or_default();
-            text += &format!("Question {id} ({kind})\n{table}\n\n");
+            text += &format!(
+                "{}\n{}\n\n",
+                term::pass(&format!("Question {id} ({kind})"), color),
+                table.render(color)
+            );
         }
         text
     }
@@ -384,16 +402,16 @@ pub fn eval(args: &EvalArgs, schema: &Schema) -> Result<()> {
     let measured = Measured::new(&run, schema)?;
     if gated {
         let ids: Vec<&str> = measured.primitives.keys().map(String::as_str).collect();
-        eprintln!(
-            "⚠️  The gates measure the choice, score, and noul questions, and not: {}",
+        lemmata::ui::warn(&format!(
+            "The gates measure the choice, score, and noul questions, and not: {}",
             ids.join(", ")
-        );
+        ));
     }
     if args.iterations.is_some() || args.warmup.is_some() {
         let (id, kind) = schema.first_primitive().unwrap_or_default();
-        eprintln!(
-            "⚠️  Nothing is timed: question '{id}' has the type {kind}, so --iterations and --warmup change nothing."
-        );
+        lemmata::ui::warn(&format!(
+            "Nothing is timed: question '{id}' has the type {kind}, so --iterations and --warmup change nothing."
+        ));
     }
     let verdict = measured.plain.as_ref().map(|r| check_gates(r, &gates));
     let rows = verdict.as_ref().filter(|v| !v.rows.is_empty());
@@ -403,7 +421,7 @@ pub fn eval(args: &EvalArgs, schema: &Schema) -> Result<()> {
     }
     if let Some(path) = &args.output {
         write_json_file(path, &report)?;
-        log_status(json, format!("💾 Report written to: {}", path.display()));
+        log_status(json, format!("Report written to: {}", path.display()));
     }
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);

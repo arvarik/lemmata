@@ -3,17 +3,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
-use comfy_table::{Cell, Color, Table};
 use serde_json::Value;
 
 use super::classifier::{ClassifierConfig, LayaClassifier};
-use super::eval::{EvalEngine, EvalOptions, number};
+use super::eval::{EvalEngine, EvalOptions};
 use super::metrics::{SETS_FOR_STOCK, cohens_kappa, has_label_sets};
 use super::paired_eval::{compute_mcnemar_over_records, holm_bonferroni};
 use super::slicing::{ArenaSliceRow, SliceBy};
 use crate::benchmark::{BenchMode, BenchmarkRunner};
 use crate::datasource::DataItem;
 use crate::model::{ChunkStrategy, ModelSpec, Question};
+use crate::ui::term::{self, ColorMode, Column, Report, Table, Verdict};
 
 /// A model differs from the reference when its adjusted p-value is below this.
 const ALPHA: f64 = 0.05;
@@ -85,7 +85,7 @@ impl ExperimentRunner {
         }
         let (_, reference, reference_ms, _) = &runs[0];
         if let Some(warning) = reference.report.label_warning() {
-            eprintln!("⚠️  {warning}");
+            crate::ui::warn(&warning);
         }
 
         let mut models = Vec::with_capacity(runs.len());
@@ -198,45 +198,67 @@ impl ExperimentRunner {
     }
 
     pub fn print_arena_report(report: &ModelArenaReport) {
-        println!(
-            "\n🏛️  System 1 Model Arena (Reference: {}, Samples: {})",
-            report.reference_model, report.sample_count
-        );
-        let mut table = Table::new();
-        table.set_header(vec![
-            Cell::new("Checkpoint").fg(Color::Cyan),
-            Cell::new("Backbone").fg(Color::Blue),
-            Cell::new("Accuracy").fg(Color::Green),
-            Cell::new("ECE").fg(Color::Magenta),
-            Cell::new("Agree %").fg(Color::White),
-            Cell::new("Cohen's κ").fg(Color::White),
-            Cell::new("McNemar p (Holm)").fg(Color::Yellow),
-            Cell::new("Latency (Speedup)").fg(Color::Yellow),
+        let mut table = Table::new([
+            Column::left("Model"),
+            Column::right("Acc"),
+            Column::right("ECE"),
+            Column::right("Agree"),
+            Column::right("Kappa"),
+            Column::right("p"),
+            Column::right("Latency"),
         ]);
 
         for m in &report.models {
-            let percent = |v: Option<f64>, digits: usize| {
-                v.map_or("N/A".to_string(), |v| format!("{:.digits$}%", v * 100.0))
-            };
             let sig = if m.significant_diff { "*" } else { "" };
-            table.add_row(vec![
-                Cell::new(&m.checkpoint),
-                Cell::new(&m.backbone),
-                Cell::new(percent(m.accuracy, 2)),
-                Cell::new(number(m.ece)),
-                Cell::new(percent(m.agreement_with_ref, 1)),
-                Cell::new(number(m.cohens_kappa)),
-                Cell::new(format!("{}{sig}", number(m.mcnemar_p_holm))),
-                Cell::new(format!(
-                    "{:.2} ms ({:.2}x)",
-                    m.avg_latency_ms, m.speedup_vs_ref
-                )),
+            let p_str = match m.mcnemar_p_holm {
+                Some(p) => format!("{}{sig}", term::fmt_p_value(p)),
+                None => term::DASH.into(),
+            };
+            let short = m.checkpoint.rsplit('/').next().unwrap_or(&m.checkpoint);
+            table.row([
+                short.to_string(),
+                term::fmt_pct_opt(m.accuracy),
+                term::fmt_score_opt(m.ece),
+                term::fmt_pct_opt(m.agreement_with_ref),
+                term::fmt_score_opt(m.cohens_kappa),
+                p_str,
+                format!(
+                    "{} ({:.2}x)",
+                    term::fmt_ms(m.avg_latency_ms),
+                    m.speedup_vs_ref
+                ),
             ]);
         }
-        println!("{table}");
+
+        let best = report
+            .models
+            .iter()
+            .filter_map(|m| m.accuracy.map(|a| (a, &m.checkpoint)))
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        let headline = match best {
+            Some((acc, ckpt)) => {
+                let short = ckpt.rsplit('/').next().unwrap_or(ckpt);
+                format!(
+                    "Arena ({} models, {} items): best {short} at {}.",
+                    report.models.len(),
+                    term::fmt_count(report.sample_count as u64),
+                    term::fmt_pct(acc)
+                )
+            }
+            None => format!(
+                "Arena ({} models, {} items, reference {}).",
+                report.models.len(),
+                term::fmt_count(report.sample_count as u64),
+                report.reference_model
+            ),
+        };
+
+        let mut rep = Report::status(Verdict::Pass, headline)
+            .table(table)
+            .note(format!("Reference model: {}.", report.reference_model));
+
         if !report.top_disagreements.is_empty() {
-            println!("\n⚡ Top Model Disagreements (by confidence spread):");
-            for d in &report.top_disagreements {
+            for d in report.top_disagreements.iter().take(5) {
                 let preds: Vec<String> = d
                     .predictions
                     .iter()
@@ -245,15 +267,15 @@ impl ExperimentRunner {
                         format!("{short}={v}")
                     })
                     .collect();
-                println!(
-                    "   • [{}] (Δconf={:.2}): {}",
+                rep = rep.note(format!(
+                    "Disagreement [{}] (spread {:.2}): {}",
                     d.item_question,
                     d.confidence_spread,
-                    preds.join(" | ")
-                );
+                    preds.join(", ")
+                ));
             }
         }
-        println!();
+        print!("{}", rep.render(ColorMode::for_stdout()));
     }
 }
 

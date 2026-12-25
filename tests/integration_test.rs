@@ -679,7 +679,10 @@ fn schema_optimize_fits_a_question_into_the_head_budget_of_the_model() {
 
     let (ok, out, err) = optimize(&["-c", model.to_str().unwrap()]);
     assert!(ok, "{err}");
-    assert!(out.contains("dept: 117 -> 100 tokens"), "{out}");
+    assert!(
+        out.contains("dept") && out.contains("117 tok") && out.contains("100 tok"),
+        "{out}"
+    );
     assert!(err.contains("'reason' takes"), "{err}");
     assert!(err.contains("The model cuts"), "{err}");
     assert!(err.contains("1 option(s) of 'kind'"), "{err}");
@@ -890,7 +893,7 @@ fn test_calibration_tuner_fit_and_metrics() {
 
     // Check rendered outputs
     let table = CalibrationTuner::format_table(&report, None);
-    assert!(table.contains("Lemmata Temperature Calibration Tuner"));
+    assert!(table.contains("Temperature calibration"), "{table}");
     assert!(table.contains("choice:3-5"));
     assert!(table.contains("noul:2"));
     assert!(table.contains("score:3-5"));
@@ -1026,7 +1029,12 @@ fn test_stats_engine_speed_performance_accuracy() {
 
     // 6. Formatters Verification
     let table_str = StatsEngine::format_table(&report);
-    for title in ["Evaluation of", "Probabilities", "Labels of", "Speed"] {
+    for title in [
+        "All answers",
+        "How sure the answers are",
+        "Speed",
+        "Items per second",
+    ] {
         assert!(table_str.contains(title), "{title}: {table_str}");
     }
 

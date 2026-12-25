@@ -12,6 +12,7 @@ use lemmata::engine::{
 };
 use lemmata::load_questions_from_file;
 use lemmata::model::ModelSpec;
+use lemmata::ui::term;
 
 use super::{chunk_strategy_arg, ensure_parent_dir, keep_inputs, parse_checkpoint};
 
@@ -87,13 +88,27 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
             if imp.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                print!("{}", DatasetImporter::format_table(&report));
+                DatasetImporter::print_table(&report)?;
+                if let Some(out) = &imp.output {
+                    let next = match &imp.schema {
+                        Some(schema_path) => format!(
+                            "lemmata dataset doctor --file {} --schema {} --fix --out clean.jsonl --html-out doctor.html",
+                            term::shell_path(out),
+                            term::shell_path(schema_path)
+                        ),
+                        None => format!(
+                            "lemmata schema infer --data {} --output schema.json",
+                            term::shell_path(out)
+                        ),
+                    };
+                    term::print_next(&[next]);
+                }
             }
             if let (Some(out), Some(_)) = (&imp.output, &item_transform().preprocessor) {
-                eprintln!(
-                    "⚠️  {} now holds the output of --preprocessor, and nothing records that: a later command with the flag rewrites its rows again. Import without the flag and pass it to `dataset split`, which records it",
+                lemmata::ui::warn(&format!(
+                    "{} now holds the output of --preprocessor, and nothing records that: a later command with the flag rewrites its rows again. Import without the flag and pass it to `dataset split`, which records it",
                     out.display()
-                );
+                ));
             }
             Ok(())
         }
@@ -133,6 +148,11 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&manifest)?);
             } else {
                 print!("{}", DatasetSplitter::format_table(&manifest));
+                term::print_next(&[format!(
+                    "lemmata dataset verify --split-dir {} --schema {}",
+                    term::shell_path(&sp.out_dir),
+                    term::shell_path(&sp.schema)
+                )]);
             }
             Ok(())
         }
@@ -163,7 +183,28 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
             if ver.json {
                 println!("{}", DatasetVerifier::format_json(&report)?);
             } else {
-                print!("{}", DatasetVerifier::format_table(&report));
+                DatasetVerifier::print_table(&report)?;
+                if report.ready {
+                    let next = if let Some(sdir) = &ver.split_dir {
+                        format!(
+                            "lemmata finetune run --split-dir {} --schema {} -c {} --out runs/ft --html-out training.html",
+                            term::shell_path(sdir),
+                            term::shell_path(&ver.schema),
+                            term::shell_quote(&ver.checkpoint)
+                        )
+                    } else if let Some(fpath) = &ver.file {
+                        format!(
+                            "lemmata dataset split --file {} --schema {} --out-dir splits",
+                            term::shell_path(fpath),
+                            term::shell_path(&ver.schema)
+                        )
+                    } else {
+                        String::new()
+                    };
+                    if !next.is_empty() {
+                        term::print_next(&[next]);
+                    }
+                }
             }
             if !report.ready {
                 bail!(
@@ -244,6 +285,10 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
                 embedding_cache: d.embedding_cache,
                 compare_to: d.compare_to,
             };
+            let input_file = opts.file.clone();
+            let schema_file = d.schema.clone();
+            let out_file = opts.out.clone();
+            let did_fix = d.fix;
             let report = doctor::run(&opts, &questions)?;
             if let Some(html_path) = &d.html_out {
                 let html_opts = doctor::html::DoctorHtmlOptions {
@@ -258,12 +303,37 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
                 let html = doctor::html::render(&report, &html_opts);
                 ensure_parent_dir(html_path)?;
                 write_output(html_path, html)?;
-                eprintln!("HTML report written to: {}", html_path.display());
+                let _ = term::eprint_status(&format!(
+                    "HTML report written to: {}",
+                    html_path.display()
+                ));
             }
             if d.json {
                 println!("{}", doctor::format_json(&report)?);
             } else {
-                print!("{}", doctor::format_table(&report));
+                doctor::print_table(&report)?;
+                let has_fixable = report.findings.iter().any(|f| f.fixable && !f.fixed)
+                    || (!did_fix && !report.repairs.is_empty());
+                let next_cmds = if let Some(clean_path) = &out_file {
+                    vec![format!(
+                        "lemmata dataset split --file {} --schema {} --out-dir splits",
+                        term::shell_path(clean_path),
+                        term::shell_path(&schema_file)
+                    )]
+                } else if has_fixable {
+                    vec![format!(
+                        "lemmata dataset doctor --file {} --schema {} --fix --out clean.jsonl --html-out doctor.html",
+                        term::shell_path(&input_file),
+                        term::shell_path(&schema_file)
+                    )]
+                } else {
+                    vec![format!(
+                        "lemmata dataset split --file {} --schema {} --out-dir splits",
+                        term::shell_path(&input_file),
+                        term::shell_path(&schema_file)
+                    )]
+                };
+                term::print_next(&next_cmds);
             }
             Ok(())
         }

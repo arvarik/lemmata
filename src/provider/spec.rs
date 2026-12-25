@@ -232,7 +232,7 @@ impl RemoteRun {
                 let dir = &self.request.out_dir;
                 if dir.join("bundle/external.json").exists() {
                     for warning in finish_external(dir)? {
-                        println!("⚠️  {warning}");
+                        crate::ui::warn(&warning);
                     }
                 }
                 finetune::verify_run(&self.prepare)

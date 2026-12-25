@@ -10,7 +10,6 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use comfy_table::{Cell, Color, Table};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -1550,12 +1549,7 @@ fn uv_with(train_args: &[String]) -> Vec<String> {
 
 /// `word` as one word of a POSIX shell command.
 pub fn shell_quote(word: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./=:@,+".contains(c);
-    if !word.is_empty() && word.chars().all(plain) {
-        word.to_string()
-    } else {
-        format!("'{}'", word.replace('\'', "'\\''"))
-    }
+    crate::ui::term::shell_quote(word)
 }
 
 fn dir_files_bytes_recursive(dir: &Path) -> u64 {
@@ -3116,72 +3110,92 @@ pub fn verified_summary(rep: &ArtifactVerificationReport) -> String {
     }
 }
 
-/// Format an `ArtifactVerificationReport` as a human-readable table.
-pub fn format_verification_table(rep: &ArtifactVerificationReport) -> String {
-    let mut table = Table::new();
-    table.set_header(vec![
-        Cell::new("Verification Layer").fg(Color::Cyan),
-        Cell::new("Status").fg(Color::White),
-        Cell::new("Details").fg(Color::DarkGrey),
+/// Format an `ArtifactVerificationReport` as a frameless `<= 80`-column table.
+fn build_verification_report(rep: &ArtifactVerificationReport) -> crate::ui::term::Report {
+    use crate::ui::term::{Cell, Column, Report, Table, Verdict, WarningBag};
+
+    let mut table = Table::new([
+        Column::left("Verification Layer"),
+        Column::left("Status"),
+        Column::left("Details"),
     ]);
 
     let badge = |ok: Option<bool>| match ok {
-        Some(true) => ("PASS", Color::Green),
-        Some(false) => ("FAIL", Color::Red),
-        None => ("SKIP", Color::Yellow),
+        Some(true) => Cell::status(Verdict::Pass, "PASS"),
+        Some(false) => Cell::status(Verdict::Fail, "FAIL"),
+        None => Cell::status(Verdict::Warn, "SKIP"),
     };
 
-    let (w_txt, w_col) = badge(Some(rep.weights_verified));
-    table.add_row(vec![
-        Cell::new("1. Adapter / Weights SHA-256"),
-        Cell::new(w_txt).fg(w_col),
-        Cell::new(clean(&format!("Run {} ({})", rep.run_id, rep.method))),
+    table.row([
+        Cell::text("1. Adapter / Weights SHA-256"),
+        badge(Some(rep.weights_verified)),
+        Cell::text(clean(&format!("Run {} ({})", rep.run_id, rep.method))),
     ]);
 
-    let (b_txt, b_col) = badge(rep.base_header_verified);
-    table.add_row(vec![
-        Cell::new("2. Base Safetensors Header"),
-        Cell::new(b_txt).fg(b_col),
-        Cell::new(clean(&rep.base_checkpoint)),
+    table.row([
+        Cell::text("2. Base Safetensors Header"),
+        badge(rep.base_header_verified),
+        Cell::text(clean(&rep.base_checkpoint)),
     ]);
 
-    let (s_txt, s_col) = badge(rep.schema_verified);
-    table.add_row(vec![
-        Cell::new("3. Schema Digest Match"),
-        Cell::new(s_txt).fg(s_col),
-        Cell::new("Question & option schema compatibility"),
+    table.row([
+        Cell::text("3. Schema Digest Match"),
+        badge(rep.schema_verified),
+        Cell::text("Question & option schema compatibility"),
     ]);
 
-    let (sp_txt, sp_col) = badge(rep.split_hashes_verified);
-    table.add_row(vec![
-        Cell::new("4. Split File Hash Guard"),
-        Cell::new(sp_txt).fg(sp_col),
-        Cell::new("Test file SHA-256 disjoint from train/val/cal"),
+    table.row([
+        Cell::text("4. Split File Hash Guard"),
+        badge(rep.split_hashes_verified),
+        Cell::text("Test file SHA-256 disjoint from train/val/cal"),
     ]);
 
-    let (r_txt, r_col) = if rep.row_leakage_checked {
-        badge(Some(rep.leaked_item_ids.is_empty()))
-    } else {
-        badge(None)
-    };
-    table.add_row(vec![
-        Cell::new("5. Row-Level State Filter"),
-        Cell::new(r_txt).fg(r_col),
-        Cell::new(if rep.row_leakage_checked {
+    let row_ok = rep
+        .row_leakage_checked
+        .then_some(rep.leaked_item_ids.is_empty());
+    table.row([
+        Cell::text("5. Row-Level State Filter"),
+        badge(row_ok),
+        Cell::text(if rep.row_leakage_checked {
             format!("{} leaked item(s)", rep.leaked_item_ids.len())
         } else {
-            "Pass --test-file or --split-dir to verify eval rows".to_string()
+            "Pass --test-file or --split-dir to verify".to_string()
         }),
     ]);
 
-    let mut out = format!("{table}\n");
-    for w in &rep.warnings {
-        out.push_str(&format!("⚠️  {}\n", clean(w)));
-    }
+    let (verdict, tag, headline) = if rep.valid {
+        (
+            Verdict::Pass,
+            "VERIFIED",
+            format!("{} ({})", verified_summary(rep), rep.run_id),
+        )
+    } else {
+        (
+            Verdict::Fail,
+            "FAILED",
+            format!(
+                "Artifact verification failed ({} error(s)).",
+                rep.errors.len()
+            ),
+        )
+    };
+
+    let mut warnings = WarningBag::new();
+    warnings.extend(&rep.warnings);
+
+    let mut report = Report::verdict(verdict, tag, headline).table(table);
     for e in &rep.errors {
-        out.push_str(&format!("❌ {}\n", clean(e)));
+        report = report.note(format!("{} {}", crate::ui::term::FAIL, clean(e)));
     }
-    out
+    report.warnings(warnings)
+}
+
+pub fn format_verification_table(rep: &ArtifactVerificationReport) -> String {
+    build_verification_report(rep).render(crate::ui::term::ColorMode::for_stdout())
+}
+
+pub fn print_verification_table(rep: &ArtifactVerificationReport) -> std::io::Result<()> {
+    build_verification_report(rep).print()
 }
 
 /// Planned external shell command for `finetune push` or `finetune pull`.
@@ -3507,8 +3521,16 @@ fn run_with_controls(opts: &RunOptions, controls: &BundleControls) -> Result<Run
     // Held while the bundle, the checkpoints, and the events change.
     let lock = lock_artifacts(&opts.prepare.out_dir)?;
     let report = prepare_bundle_with_controls(&opts.prepare, controls)?;
-    for w in &report.warnings {
-        println!("⚠️  {w}");
+    if !report.warnings.is_empty() {
+        if opts.progress.emits_jsonl() {
+            for w in &report.warnings {
+                println!("! {}", clean(w));
+            }
+        } else {
+            let mut bag = crate::ui::term::WarningBag::new();
+            bag.extend(&report.warnings);
+            let _ = crate::ui::term::eprint_warnings(&bag, false);
+        }
     }
     let out = &report.out_dir;
     let checkpoints = out.join("checkpoints");
@@ -3532,10 +3554,10 @@ fn run_with_controls(opts: &RunOptions, controls: &BundleControls) -> Result<Run
     }
     let shared = shared_train_py(&cache_dir(), opts.prepare.cuda);
     let script = shared.unwrap_or_else(|e| {
-        println!(
-            "⚠️  This run starts later, because Python has to compile PyTorch again: {e:#}. Set \
+        crate::ui::warn(&format!(
+            "This run starts later, because Python has to compile PyTorch again: {e:#}. Set \
              LEMMATA_CACHE_DIR to a directory that you can write to."
-        );
+        ));
         report.bundle_dir.join("train.py")
     });
     let mut cmd = uv_run("uv", &uv_with(&opts.train_args), &script)?;
@@ -3652,7 +3674,7 @@ pub(crate) fn verify_run(prep: &PrepareOptions) -> Result<RunOutcome> {
         schema_path: Some(prep.out_dir.join("bundle/schema.json")),
         base_dir: base.join("model.safetensors").exists().then_some(base),
     })?;
-    print!("{}", format_verification_table(&report));
+    let _ = print_verification_table(&report);
     if !report.valid {
         bail!(
             "Fine-tuning artifact verification failed: {}",
@@ -3794,8 +3816,10 @@ fn s3_sync(from: &std::ffi::OsStr, to: &std::ffi::OsStr) {
         .status()
     {
         Ok(s) if s.success() => {}
-        Ok(s) => eprintln!("⚠️  aws s3 sync {from_s} {to_s} exited with {s}"),
-        Err(e) => eprintln!("⚠️  Cannot run the AWS CLI ({e}) to copy {from_s} to {to_s}"),
+        Ok(s) => crate::ui::warn(&format!("aws s3 sync {from_s} {to_s} exited with {s}")),
+        Err(e) => crate::ui::warn(&format!(
+            "Cannot run the AWS CLI ({e}) to copy {from_s} to {to_s}"
+        )),
     }
 }
 

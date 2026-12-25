@@ -115,10 +115,10 @@ pub fn handle_explain(args: ExplainArgs) -> Result<()> {
                     .unwrap_or_else(|| opt_keys[1].clone())
             };
             if user_specified {
-                eprintln!(
-                    "ℹ️  Option(s) '{}'/'{}' not in question '{}'; using '{}' vs '{}'",
+                let _ = lemmata::ui::term::eprint_status(&format!(
+                    "Option(s) '{}'/'{}' not in question '{}'; using '{}' vs '{}'",
                     raw_target, raw_contrast, qid, t, c
-                );
+                ));
             }
             (t, c)
         } else {

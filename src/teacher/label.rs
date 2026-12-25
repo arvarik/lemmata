@@ -589,7 +589,7 @@ fn audit(
         }
     }
     if let Some(warning) = label_warning(&unknown) {
-        eprintln!("⚠️  --audit-val: {warning}");
+        crate::ui::warn(&format!("--audit-val: {warning}"));
     }
     let right = |p: &[(String, String)]| p.iter().filter(|(g, t)| g == t).count();
     let total: usize = pairs.values().map(Vec::len).sum();
@@ -803,10 +803,10 @@ fn ask(
             "Another run is writing its teacher's answers to {}. Wait until it ends, or use another --output",
             journal.display()
         ),
-        Err(TryLockError::Error(e)) => eprintln!(
-            "⚠️  Cannot lock {} ({e}). Do not start another run with the same --output",
+        Err(TryLockError::Error(e)) => crate::ui::warn(&format!(
+            "Cannot lock {} ({e}). Do not start another run with the same --output",
             journal.display()
-        ),
+        )),
     }
     let mut record = Record(file);
     let mut text = String::new();

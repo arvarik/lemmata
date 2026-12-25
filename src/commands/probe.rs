@@ -1,11 +1,11 @@
 //! `lemmata probe`.
 
 use anyhow::Result;
-use comfy_table::Table;
 
 use lemmata::engine::ClassifierConfig;
 use lemmata::engine::ledger::{LedgerRecord, record_run};
 use lemmata::model::ModelSpec;
+use lemmata::ui::term::{self, Column, Report, Table, Verdict, WarningBag};
 use lemmata::{load_questions_from_file, resolve_data_source};
 
 use super::{chunk_strategy_arg, keep_inputs, resolve_model_spec, write_json_file};
@@ -38,37 +38,72 @@ pub fn handle_probe_fit(args: lemmata::cli::ProbeFitArgs) -> Result<()> {
     };
     let bundle = lemmata::engine::fit_probe_bundle(&spec, &items, &questions, &opts)?;
     write_json_file(&args.output, &bundle)?;
+
+    let mut table = Table::new([
+        Column::left("Question"),
+        Column::left("Kind"),
+        Column::right("Rows"),
+        Column::right("Probe"),
+        Column::right("Zero-shot"),
+        Column::right("Loss"),
+    ]);
+    let mut warnings = WarningBag::new();
     for (qid, probe) in &bundle.probes {
-        let loss = probe
-            .validation_loss
-            .map(|l| format!(", loss {l:.3}"))
-            .unwrap_or_default();
-        println!(
-            "🧭 '{qid}' ({}): {} kind, {} labels, {} training items, L2 {}. Held-out accuracy: probe {:.1}%, zero-shot {:.1}%{loss}.",
-            format!("{:?}", probe.qtype).to_lowercase(),
-            probe.mode(),
-            probe.labels.len(),
-            probe.train_samples,
-            probe.l2,
-            probe.validation_accuracy * 100.0,
-            probe.zero_shot_validation_accuracy * 100.0,
-        );
+        table.row([
+            qid.clone(),
+            probe.mode().to_string(),
+            term::fmt_count(probe.train_samples as u64),
+            term::fmt_pct(probe.validation_accuracy),
+            term::fmt_pct(probe.zero_shot_validation_accuracy),
+            term::fmt_score_opt(probe.validation_loss),
+        ]);
         if probe.validation_accuracy < probe.zero_shot_validation_accuracy {
-            eprintln!(
-                "⚠️  The '{qid}' probe is less accurate than zero-shot scoring here. Fine-tuned checkpoints (Laya, NLI) usually do better with `lemmata calibrate --fit-label-bias`."
-            );
+            warnings.push(format!(
+                "The '{qid}' probe is less accurate than zero-shot scoring here. Fine-tuned checkpoints (Laya, NLI) usually do better with `lemmata calibrate --fit-label-bias`."
+            ));
         }
     }
-    println!(
-        "💾 {} probes on {} ({} gold rows, {} teacher rows; embedded {} new, {} cached). Saved to {}",
-        bundle.probes.len(),
-        spec.display_model_id(),
-        bundle.gold_rows,
-        bundle.teacher_rows,
-        bundle.embedded_new,
-        bundle.embedded_cached,
-        args.output.display()
-    );
+
+    let model_flag = match &args.adapter {
+        Some(ad) => format!(
+            "-c {} --adapter {}",
+            term::shell_quote(&args.checkpoint),
+            term::shell_path(ad)
+        ),
+        None => format!("-c {}", term::shell_quote(&args.checkpoint)),
+    };
+    let eval_file = args
+        .data
+        .parent()
+        .map(|d| d.join("test.jsonl"))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| args.data.clone());
+    Report::status(
+        Verdict::Pass,
+        format!(
+            "Fitted {} probes on {} -> {}.",
+            bundle.probes.len(),
+            spec.display_model_id(),
+            args.output.display()
+        ),
+    )
+    .table(table)
+    .note(format!(
+        "{} gold rows, {} teacher rows (embedded {} new, {} cached).",
+        term::fmt_count(bundle.gold_rows as u64),
+        term::fmt_count(bundle.teacher_rows as u64),
+        term::fmt_count(bundle.embedded_new as u64),
+        term::fmt_count(bundle.embedded_cached as u64)
+    ))
+    .warnings(warnings)
+    .next_cmd(format!(
+        "lemmata eval {model_flag} --probe {} --file {} --schema {}",
+        term::shell_path(&args.output),
+        term::shell_path(&eval_file),
+        term::shell_path(&args.schema)
+    ))
+    .print()?;
+
     // Scored on the held-out fifth of --data: a validation split, unless --data is the test split.
     let (split, sha) = lemmata::engine::ledger::split_of(&args.data)?;
     let spec_str = spec.as_arg(&args.checkpoint, args.adapter.as_deref());
@@ -145,43 +180,50 @@ pub fn handle_probe_refresh(args: lemmata::cli::ProbeRefreshArgs) -> Result<()> 
         return Ok(());
     }
     let (current, candidate) = (&report.current, &report.candidate);
-    let mut table = Table::new();
-    table.set_header(vec![
-        "Val (current → candidate)",
-        "Accuracy",
-        "Macro-F1",
-        "NLL",
-        "ECE",
+    let mut table = Table::new([
+        Column::left("Question"),
+        Column::right("Acc"),
+        Column::right("F1"),
+        Column::right("NLL"),
+        Column::right("ECE"),
     ]);
     let rows = current
         .questions
         .iter()
         .filter_map(|(qid, c)| Some((qid.as_str(), c, candidate.questions.get(qid)?)))
-        .chain([("all questions", current, candidate)]);
+        .chain([("All", current, candidate)]);
     for (name, c, n) in rows {
-        let cell = |a: f64, b: f64| format!("{a:.3} → {b:.3}");
-        table.add_row(vec![
+        let cell = |a: f64, b: f64| format!("{a:.3}->{b:.3}");
+        table.row([
             name.to_string(),
             cell(c.accuracy, n.accuracy),
             cell(c.macro_f1, n.macro_f1),
             cell(c.nll, n.nll),
             match (c.ece, n.ece) {
                 (Some(a), Some(b)) => cell(a, b),
-                _ => "N/A".to_string(),
+                _ => term::DASH.to_string(),
             },
         ]);
     }
-    println!("{table}");
-    println!(
-        "{} {}.\nTrained on {} gold and {} teacher rows (embedded {} new, {} cached) in {:.1}s. Report: {}",
-        if report.promoted { "✅" } else { "⏸️ " },
-        report.reason,
-        report.gold_rows,
-        report.teacher_rows,
-        report.embedded_new,
-        report.embedded_cached,
-        report.seconds,
+    Report::verdict(
+        if report.promoted {
+            Verdict::Pass
+        } else {
+            Verdict::Warn
+        },
+        if report.promoted { "PROMOTED" } else { "HELD" },
+        &report.reason,
+    )
+    .table(table)
+    .note(format!(
+        "Trained on {} gold, {} teacher rows (embedded {} new, {} cached) in {}. Report: {}.",
+        term::fmt_count(report.gold_rows as u64),
+        term::fmt_count(report.teacher_rows as u64),
+        term::fmt_count(report.embedded_new as u64),
+        term::fmt_count(report.embedded_cached as u64),
+        term::fmt_secs(report.seconds),
         opts.out.join(lemmata::engine::probe::REPORT_FILE).display()
-    );
+    ))
+    .print()?;
     Ok(())
 }

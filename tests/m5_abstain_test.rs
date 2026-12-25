@@ -249,11 +249,7 @@ fn the_commands_report_abstentions_apart_from_deferrals() {
         assert_eq!(decision["tier"], tier, "{decision}");
     }
     let (table, summary) = lemmata(&dir, run);
-    assert_eq!(
-        table.matches("🤷 ABSTAIN (System 2)").count(),
-        10,
-        "{table}"
-    );
+    assert_eq!(table.matches("ABSTAIN (System 2)").count(), 10, "{table}");
     for line in [
         "System 1 keeps 75.0% of the items. The model abstained on 25.0%. The threshold defers 0.0%.",
         "Accuracy of the kept items with a label: 100.0%",

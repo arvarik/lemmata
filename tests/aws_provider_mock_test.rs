@@ -2945,7 +2945,7 @@ mod worker {
         .unwrap();
         assert_eq!(manifest["base_model"]["hf_revision"], commit);
         assert!(
-            out_text.contains("VERIFIED") || out_text.contains("✅"),
+            out_text.contains("VERIFIED") || out_text.contains("✓"),
             "{out_text}"
         );
     }

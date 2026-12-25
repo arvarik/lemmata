@@ -252,10 +252,11 @@ fn an_import_gives_each_node_on_the_path_its_label() {
     );
     let (raw, out) = (raw.to_str().unwrap(), out.to_str().unwrap());
     let import = ["dataset", "import", "-f", raw, "-s", BANKING, "-o", out];
-    let report = lemmata(&import);
+    let (ok, report, err) = run(&import);
+    assert!(ok, "{err}");
     assert!(
-        report.contains("'typo': 'cards' has no option 'lost'"),
-        "{report}"
+        err.contains("'typo': 'cards' has no option 'lost'"),
+        "expected import warning on stderr:\nstdout:\n{report}\nstderr:\n{err}"
     );
     let rows = read_rows(Path::new(out));
     let labels: Vec<&Value> = rows.iter().map(|r| &r["ground_truth"]).collect();
@@ -293,9 +294,10 @@ fn the_data_doctor_reads_the_labels_of_every_level() {
         ],
     );
     let (raw, out) = (raw.to_str().unwrap(), out.to_str().unwrap());
-    let report = lemmata(&[
+    let (ok, report, err) = run(&[
         "dataset", "doctor", "-f", raw, "-s", BANKING, "--fix", "--out", out,
     ]);
+    assert!(ok, "{err}");
     let rows = read_rows(Path::new(out));
     let of = |key: &str| -> Vec<Value> { rows.iter().map(|r| r[key].clone()).collect() };
     // A `fine` column in the state would show the model the answer.
@@ -315,7 +317,10 @@ fn the_data_doctor_reads_the_labels_of_every_level() {
             json!({"coarse": "cards"}),
         ]
     );
-    assert!(report.contains("no path through the taxonomy"), "{report}");
+    assert!(
+        err.contains("no path through the taxonomy"),
+        "expected unfixed taxonomy warning on stderr:\nstdout:\n{report}\nstderr:\n{err}"
+    );
 }
 
 #[test]
@@ -372,22 +377,27 @@ fn every_label_of_a_row_counts_or_is_told() {
         rows.map(|mut r| r["ground_truth"].take()).collect()
     };
 
-    let told = lemmata(&["dataset", "import", "-f", &raw, "-s", &tree, "-o", &out]);
+    let (ok, told, err) = run(&["dataset", "import", "-f", &raw, "-s", &tree, "-o", &out]);
+    assert!(ok, "{err}");
     assert!(
-        told.contains("5 item(s) with labels that disagree"),
-        "{told}"
+        err.contains("5 item(s) with labels that disagree"),
+        "expected import warning on stderr:\nstdout:\n{told}\nstderr:\n{err}"
     );
     assert_eq!(written(&out), labels);
 
     let doctor = [
         "dataset", "doctor", "-f", &raw, "-s", &tree, "--fix", "--out", &fixed,
     ];
-    let told = lemmata(&doctor);
+    let (ok, told, err) = run(&doctor);
+    assert!(ok, "{err}");
     assert!(
-        told.contains("under 'fine'") && told.contains("under 'taxonomy'"),
-        "{told}"
+        err.contains("under 'fine'") && err.contains("under 'taxonomy'"),
+        "expected doctor warnings on stderr:\nstdout:\n{told}\nstderr:\n{err}"
     );
-    assert!(!told.contains("labels of no question"), "{told}");
+    assert!(
+        !told.contains("labels of no question") && !err.contains("labels of no question"),
+        "stdout:\n{told}\nstderr:\n{err}"
+    );
     assert_eq!(told.matches("LABEL_OFF_PATH").count(), 1, "{told}");
     assert_eq!(written(&fixed), labels);
 }
@@ -470,10 +480,11 @@ fn a_column_with_the_labels_of_a_node_never_reaches_the_model() {
     let rows = "id,text,coarse,cards\na,a thief,cards,2\nb,any news,transfers,0\nc,hi,security,\n";
     std::fs::write(&csv, rows).unwrap();
     let out = path("inputs.jsonl");
-    let told = lemmata(&["dataset", "import", "-f", &csv, "-s", BANKING, "-o", &out]);
+    let (ok, told, err) = run(&["dataset", "import", "-f", &csv, "-s", BANKING, "-o", &out]);
+    assert!(ok, "{err}");
     assert!(
-        told.contains(r#"{"cards"} have the name of a question, but none of its options"#),
-        "{told}"
+        err.contains(r#"{"cards"} have the name of a question, but none of its options"#),
+        "expected import warning on stderr:\nstdout:\n{told}\nstderr:\n{err}"
     );
     let first = read_rows(Path::new(&out)).remove(0);
     assert_eq!(first["state"], json!({"text": "a thief", "cards": "2"}));

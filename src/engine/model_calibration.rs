@@ -83,7 +83,9 @@ fn save_with_store(
         .with_context(|| format!("Failed to create {}", store.display()))?;
     let path = store.join(store_name(spec)?);
     replace_text(&path, &serde_json::to_string_pretty(cfg)?)?;
-    eprintln!("⚠️  {dir} {why}, so the profile is in your calibration store, for this model only");
+    crate::ui::warn(&format!(
+        "{dir} {why}, so the profile is in your calibration store, for this model only"
+    ));
     Ok(path)
 }
 
@@ -173,20 +175,20 @@ pub fn save_checkpoint_calibration_at(dir: &Path, cfg: &CalibratedAgentConfig) -
                 aside.display()
             )
         })?;
-        eprintln!(
-            "⚠️  {} was a directory, a v0.1.5 bug. Moved it to {}",
+        crate::ui::warn(&format!(
+            "{} was a directory, a v0.1.5 bug. Moved it to {}",
             path.display(),
             aside.display()
-        );
+        ));
     }
     let payload = serde_json::to_string_pretty(cfg)
         .context("Failed to serialize CalibratedAgentConfig to JSON")?;
     replace_text(&path, &payload)?;
     if record_calibration_sha256(dir)? {
-        eprintln!(
-            "⚠️  Replaced the profile that training fitted, and its SHA-256 in {}",
+        crate::ui::warn(&format!(
+            "Replaced the profile that training fitted, and its SHA-256 in {}",
             dir.join("training_manifest.json").display()
-        );
+        ));
     }
     Ok(path)
 }
@@ -241,11 +243,11 @@ pub fn load_checkpoint_calibration_from(dir: &Path) -> Option<CalibratedAgentCon
             serde_json::from_value(profile)
         })
         .inspect_err(|e| {
-            eprintln!(
-                "⚠️  {} is not a calibration profile ({}), so the model runs without it. Fit it again with `lemmata calibrate --persist-to-model`.",
+            crate::ui::warn(&format!(
+                "{} is not a calibration profile ({}), so the model runs without it. Fit it again with `lemmata calibrate --persist-to-model`.",
                 path.display(),
                 clean(&e.to_string())
-            )
+            ))
         })
         .ok()
 }
@@ -258,10 +260,10 @@ pub fn warn_qats_ignored(path: &Path, config: &serde_json::Value) {
         .iter()
         .any(|key| config.get(key).is_some_and(|q| !q.is_null()));
     if has_qats && WARNED.lock().is_ok_and(|mut w| w.insert(path.into())) {
-        eprintln!(
-            "⚠️  {} holds a Q-ATS profile, which lemmata no longer applies (`calibrate --adaptive` was removed). Its temperatures and cost weights still apply. Fit it again with `lemmata calibrate`.",
+        crate::ui::warn(&format!(
+            "{} holds a Q-ATS profile, which lemmata no longer applies (`calibrate --adaptive` was removed). Its temperatures and cost weights still apply. Fit it again with `lemmata calibrate`.",
             path.display()
-        );
+        ));
     }
 }
 

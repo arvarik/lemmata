@@ -72,9 +72,9 @@ pub fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
     if backend() != Backend::Mock {
         for (spec, name) in members.iter().zip(engine.member_names()) {
             if spec.remote.is_none() && lemmata::engine::load_model_calibration(spec).is_none() {
-                eprintln!(
-                    "⚠️  {name} has no saved calibration, so its probabilities may be over-confident. Run `lemmata calibrate -c <model> --persist-to-model` on labelled data."
-                );
+                lemmata::ui::warn(&format!(
+                    "{name} has no saved calibration, so its probabilities may be over-confident. Run `lemmata calibrate -c <model> --persist-to-model` on labelled data."
+                ));
             }
         }
     }
@@ -104,8 +104,8 @@ pub fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
         )?;
         let members = engine.member_results(&labelled, &questions)?;
         let fit = engine.fit_weights(&labelled, &questions, &members)?;
-        eprintln!(
-            "⚖️  Fitted weights on {} labelled decisions: {} (log loss {:.4}, equal weights {:.4}). Reuse them with -w {}",
+        let _ = lemmata::ui::term::eprint_status(&format!(
+            "Fitted weights on {} labelled decisions: {} (log loss {:.3}, equal {:.3}). Reuse with -w {}",
             fit.labelled_decisions,
             fit.checkpoints
                 .iter()
@@ -120,7 +120,7 @@ pub fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
                 .map(|w| format!("{w:.2}"))
                 .collect::<Vec<_>>()
                 .join(",")
-        );
+        ));
         fit_record = Some(lemmata::engine::EnsembleFit {
             file_sha256: lemmata::engine::file_sha256_hex(path)?,
             labelled_decisions: fit.labelled_decisions,
@@ -160,25 +160,43 @@ pub fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
         log_status(
             quiet_stdout,
             format!(
-                "💾 Ensemble {} written to {}. Score with it: --ensemble {}",
+                "Ensemble {} written to {}. Score with --ensemble {}",
                 engine.id(),
                 path.display(),
                 path.display()
             ),
         );
         if args.file.is_none() && !args.stdin && args.text.is_none() {
+            if !quiet_stdout {
+                println!(
+                    "{}",
+                    lemmata::ui::term::pass(
+                        &format!("Ensemble {} written to {}.", engine.id(), path.display()),
+                        lemmata::ui::term::ColorMode::for_stdout()
+                    )
+                );
+                let schema_flag = args
+                    .schema
+                    .as_ref()
+                    .map(|s| format!(" --schema {}", lemmata::ui::term::shell_path(s)))
+                    .unwrap_or_default();
+                lemmata::ui::term::print_next(&[format!(
+                    "lemmata serve --ensemble {}{schema_flag} --port 8080",
+                    lemmata::ui::term::shell_path(path)
+                )]);
+            }
             return Ok(());
         }
     }
 
     let items = source.read_items_for(&questions)?;
     if items.is_empty() {
-        eprintln!("⚠️  No data items found for the ensemble.");
+        lemmata::ui::warn("No data items found for the ensemble.");
         return Ok(());
     }
     log_status(
         quiet_stdout,
-        format!("🏛️  Pooling {} items across {}...", items.len(), ckpt_list),
+        format!("Pooling {} items across {}...", items.len(), ckpt_list),
     );
 
     let results = engine.evaluate_batch(&items, &questions)?;
@@ -187,7 +205,7 @@ pub fn handle_ensemble(args: EnsembleArgs) -> Result<()> {
         write_json_file(out_path, &results)?;
         log_status(
             quiet_stdout,
-            format!("🏛️  Saved ensemble results to: {}", out_path.display()),
+            format!("Saved ensemble results to: {}", out_path.display()),
         );
     }
 

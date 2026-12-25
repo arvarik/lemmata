@@ -56,9 +56,9 @@ impl Baseline {
         // The older format has no digest. Its ECE counted score answers, its Brier score left them out
         // and was twice as high for yes/no, and its soft accuracy divided a score's error by 5.
         if baseline.items_sha256.is_none() {
-            eprintln!(
-                "⚠️  The baseline {name} is from 0.1.6 or older, whose ECE counts score answers. Its ECE, Brier score, and soft accuracy are not compared. Save the baseline again."
-            );
+            crate::ui::warn(&format!(
+                "The baseline {name} is from 0.1.6 or older, whose ECE counts score answers. Its ECE, Brier score, and soft accuracy are not compared. Save the baseline again."
+            ));
             (baseline.ece, baseline.brier_score, baseline.soft_accuracy) = (None, None, None);
         }
         Ok(baseline)

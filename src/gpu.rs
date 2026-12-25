@@ -297,79 +297,167 @@ pub fn doctor() -> Doctor {
 }
 
 pub fn print_doctor(d: &Doctor) {
-    let mark = |ok: bool| if ok { "✅" } else { "⚠️ " };
+    use crate::ui::term::{Cell, Column, Report, Table, Verdict, WarningBag};
+
+    let mut table = Table::new([
+        Column::left("Check"),
+        Column::left("Status"),
+        Column::left("Details"),
+    ]);
+    let mut warnings = WarningBag::new();
+
     if d.gpus.is_empty() {
-        println!("⚠️  GPU: none found (`nvidia-smi` is missing or sees no GPU)");
-    }
-    for g in &d.gpus {
-        println!(
-            "✅ GPU {}: {} ({:.0} GiB, compute {}, driver {})",
-            g.index,
-            g.name,
-            g.memory_mib as f64 / 1024.0,
-            g.compute_capability,
-            g.driver_version
-        );
+        table.row([
+            Cell::text("GPU"),
+            Cell::status(Verdict::Warn, "none"),
+            Cell::text("nvidia-smi missing or sees no GPU"),
+        ]);
+    } else {
+        for g in &d.gpus {
+            table.row([
+                Cell::text(format!("GPU {}", g.index)),
+                Cell::status(Verdict::Pass, "ready"),
+                Cell::text(format!(
+                    "{} ({:.0} GiB, sm_{}, drv {})",
+                    g.name,
+                    g.memory_mib as f64 / 1024.0,
+                    g.compute_capability,
+                    g.driver_version
+                )),
+            ]);
+        }
     }
     if let Some(v) = &d.driver_cuda_version {
-        println!("✅ Driver supports CUDA {v}");
+        table.row([
+            Cell::text("Driver CUDA"),
+            Cell::status(Verdict::Pass, "ok"),
+            Cell::text(format!("CUDA {v}")),
+        ]);
     }
-    println!(
-        "{} lemmata CUDA: {}",
-        mark(d.lemmata_cuda.ok),
-        d.lemmata_cuda.detail
-    );
-    println!(
-        "{} uv: {}",
-        mark(d.uv.is_some()),
-        d.uv.as_deref()
-            .unwrap_or("missing (`lemmata gpu setup` installs it)")
-    );
-    println!(
-        "{} Hugging Face CLI: {}",
-        mark(d.hf_cli.is_some()),
-        d.hf_cli
-            .as_deref()
-            .unwrap_or("missing (`dataset import --hf` needs it; install uv for `uvx`)")
-    );
-    println!(
-        "{} Hugging Face token: {}",
-        mark(d.hf_auth),
+    table.row([
+        Cell::text("lemmata CUDA"),
+        if d.lemmata_cuda.ok {
+            Cell::status(Verdict::Pass, "ok")
+        } else {
+            Cell::status(Verdict::Warn, "check")
+        },
+        Cell::text(&d.lemmata_cuda.detail),
+    ]);
+    table.row([
+        Cell::text("uv"),
+        if d.uv.is_some() {
+            Cell::status(Verdict::Pass, "ok")
+        } else {
+            Cell::status(Verdict::Warn, "missing")
+        },
+        Cell::text(d.uv.as_deref().unwrap_or("missing (run lemmata gpu setup)")),
+    ]);
+    table.row([
+        Cell::text("HF CLI"),
+        if d.hf_cli.is_some() {
+            Cell::status(Verdict::Pass, "ok")
+        } else {
+            Cell::status(Verdict::Warn, "missing")
+        },
+        Cell::text(d.hf_cli.as_deref().unwrap_or("missing (needed for --hf)")),
+    ]);
+    table.row([
+        Cell::text("HF token"),
         if d.hf_auth {
+            Cell::status(Verdict::Pass, "set")
+        } else {
+            Cell::status(Verdict::Warn, "unset")
+        },
+        Cell::text(if d.hf_auth {
             "found"
         } else {
-            "none (public models only; set HF_TOKEN for gated ones)"
-        }
-    );
+            "public models only; set HF_TOKEN for gated"
+        }),
+    ]);
     for disk in &d.disks {
-        println!(
-            "✅ Disk {}: {:.0} GiB free on {}",
-            disk.path.display(),
-            disk.free_gib,
-            disk.mount
-        );
+        table.row([
+            Cell::text(format!("Disk {}", disk.path.display())),
+            Cell::status(Verdict::Pass, "ok"),
+            Cell::text(format!("{:.0} GiB free on {}", disk.free_gib, disk.mount)),
+        ]);
     }
     let writable = |dir: &PathBuf| d.disks.iter().any(|x| &x.path == dir && x.writable);
     match &d.scratch_dir {
-        Some(dir) if writable(dir) => println!("✅ Instance storage: {}", dir.display()),
-        Some(dir) => println!(
-            "⚠️  Instance storage: {} is not writable by you; run `{}`",
-            dir.display(),
-            make_writable(dir)
-        ),
-        None => println!("⚠️  Instance storage: none; caches stay on the root volume"),
+        Some(dir) if writable(dir) => {
+            table.row([
+                Cell::text("Scratch disk"),
+                Cell::status(Verdict::Pass, "ok"),
+                Cell::text(dir.display().to_string()),
+            ]);
+        }
+        Some(dir) => {
+            table.row([
+                Cell::text("Scratch disk"),
+                Cell::status(Verdict::Warn, "ro"),
+                Cell::text(format!("{} not writable", dir.display())),
+            ]);
+            warnings.push(format!(
+                "Instance storage {} is not writable; run `{}`.",
+                dir.display(),
+                make_writable(dir)
+            ));
+        }
+        None => {
+            table.row([
+                Cell::text("Scratch disk"),
+                Cell::status(Verdict::Warn, "none"),
+                Cell::text("caches stay on root volume"),
+            ]);
+        }
     }
     if let Some(ec2) = &d.ec2 {
-        println!("✅ EC2: {} ({})", ec2.instance_type, ec2.lifecycle);
+        table.row([
+            Cell::text("EC2"),
+            Cell::status(Verdict::Pass, "ok"),
+            Cell::text(format!("{} ({})", ec2.instance_type, ec2.lifecycle)),
+        ]);
     }
+
+    let (verdict, headline) = if let Some(g) = d.gpus.first() {
+        (
+            Verdict::Pass,
+            format!(
+                "GPU host ready: {} ({:.0} GiB, {} GPU(s)).",
+                g.name,
+                g.memory_mib as f64 / 1024.0,
+                d.gpus.len()
+            ),
+        )
+    } else {
+        (
+            Verdict::Warn,
+            "No local NVIDIA GPU detected (CPU / remote training available).".to_string(),
+        )
+    };
+
+    let mut rep = Report::status(verdict, headline)
+        .table(table)
+        .warnings(warnings);
     if let Some(a) = &d.advice {
-        println!(
-            "👉 Fine-tune with `--cuda {}` and `--batch-size {}`; train.py trains in {}.",
+        rep = rep.note(format!(
+            "Recommended flags: --cuda {} --batch-size {} ({}).",
             a.cuda_wheels.as_str(),
             a.train_batch_size,
             a.precision
-        );
+        ));
     }
+    if d.gpus.is_empty() {
+        rep = rep.next_cmd("lemmata provider aws status");
+    } else if d.uv.is_none() || !d.lemmata_cuda.ok {
+        rep = rep.next_cmd("lemmata gpu setup");
+    } else if let Some(a) = &d.advice {
+        rep = rep.next_cmd(format!(
+            "lemmata finetune run --split-dir splits --schema schema.json -c multilingual --cuda {} --batch-size {} --out runs/ft",
+            a.cuda_wheels.as_str(),
+            a.train_batch_size
+        ));
+    }
+    let _ = rep.print();
 }
 
 pub struct SetupOptions {
@@ -463,12 +551,11 @@ pub fn setup(opts: &SetupOptions) -> Result<()> {
     if scratch.is_none() {
         match scratch_dir(&disks) {
             Some(d) if d.writable => scratch = Some(d.path.clone()),
-            Some(d) => println!(
-                "⚠️  Instance storage {} is not writable by you, so the caches stay on the root \
-                 volume. To use it, run `{}` and then `lemmata gpu setup` again.",
+            Some(d) => crate::ui::warn(&format!(
+                "Instance storage {} is not writable by you, so the caches stay on the root volume. To use it, run `{}` and then `lemmata gpu setup` again.",
                 d.path.display(),
                 make_writable(&d.path)
-            ),
+            )),
             None => say("No instance storage found: the caches stay on the root volume"),
         }
     }
@@ -497,8 +584,14 @@ pub fn setup(opts: &SetupOptions) -> Result<()> {
     // 3. lemmata's own CUDA kernels.
     if !opts.dry_run {
         match lemmata_cuda() {
-            Ok(msg) => println!("✅ lemmata CUDA: {msg}"),
-            Err(e) => println!("⚠️  lemmata CUDA: {e}"),
+            Ok(msg) => println!(
+                "{}",
+                crate::ui::term::pass(
+                    &format!("lemmata CUDA: {msg}"),
+                    crate::ui::term::ColorMode::for_stdout()
+                )
+            ),
+            Err(e) => crate::ui::warn(&format!("lemmata CUDA: {e}")),
         }
     }
 
@@ -525,12 +618,13 @@ pub fn setup(opts: &SetupOptions) -> Result<()> {
             }
         }
     }
-    let next =
-        "lemmata finetune run --split-dir <dir> --schema <file> -c <checkpoint> --out runs/ft_v1";
+    let next = "lemmata finetune run --split-dir splits --schema schema.json -c multilingual --out runs/ft";
     if opts.dry_run {
-        println!("[dry run] Then: {next}");
+        println!("[dry run] Next: {next}");
     } else {
-        println!("✅ GPU host ready. Next: {next}");
+        crate::ui::term::Report::status(crate::ui::term::Verdict::Pass, "GPU host ready.")
+            .next_cmd(next)
+            .print()?;
     }
     Ok(())
 }

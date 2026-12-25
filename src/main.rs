@@ -114,9 +114,9 @@ fn main() -> Result<()> {
     };
     if let Some(script) = transform.preprocessor.as_deref().and_then(unhashed_script) {
         let direct = if script.contains('/') { "" } else { "./" };
-        eprintln!(
-            "⚠️  The --preprocessor SHA-256 does not cover {script}, so an edit to it goes unnoticed. Make it executable with a #! line, and start the command with {direct}{script}"
-        );
+        lemmata::ui::warn(&format!(
+            "The --preprocessor SHA-256 does not cover {script}, so an edit to it goes unnoticed. Make it executable with a #! line, and start the command with {direct}{script}"
+        ));
     }
     // The teacher pipeline reads split and pipeline files that hold the preprocessor's output
     // already; only its raw pool is preprocessed.

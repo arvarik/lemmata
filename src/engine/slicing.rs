@@ -1,5 +1,4 @@
 use anyhow::{Result, bail};
-use comfy_table::{Cell, Color, Table};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -8,6 +7,7 @@ use super::classifier::LayaClassifier;
 use super::eval::{EvalOptions, Predictions};
 use crate::datasource::DataItem;
 use crate::model::{Checkpoint, Question, estimate_tokens};
+use crate::ui::term::{self, ColorMode, Column, Table};
 
 /// Diagnostic slicing dimension for disaggregated evaluation in `lemmata test` and `lemmata compare`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,50 +166,51 @@ pub fn evaluate_slices_with_results(
 
 /// Print a formatted diagnostic slice report table for a single checkpoint.
 pub fn print_slice_report(entries: &[SliceMetricEntry]) {
-    let mut table = Table::new();
-    table.set_header(vec![
-        Cell::new("Slice").fg(Color::Cyan),
-        Cell::new("Samples").fg(Color::White),
-        Cell::new("Accuracy").fg(Color::Green),
-        Cell::new("ECE").fg(Color::Yellow),
-        Cell::new("Avg Confidence").fg(Color::Blue),
+    let mut table = Table::new([
+        Column::left("Slice"),
+        Column::right("Samples"),
+        Column::right("Accuracy"),
+        Column::right("ECE"),
+        Column::right("Confidence"),
     ]);
 
     for e in entries {
-        table.add_row(vec![
-            Cell::new(&e.slice),
-            Cell::new(e.sample_count.to_string()),
-            Cell::new(format!("{:.2}%", e.accuracy * 100.0)),
-            Cell::new(e.ece.map_or("N/A".to_string(), |ece| format!("{ece:.4}"))),
-            Cell::new(format!("{:.4}", e.avg_confidence)),
+        table.row([
+            e.slice.clone(),
+            term::fmt_count(e.sample_count as u64),
+            term::fmt_pct(e.accuracy),
+            term::fmt_score_opt(e.ece),
+            term::fmt_score(e.avg_confidence),
         ]);
     }
 
-    println!("🔎 Diagnostic Slice Breakdown:\n{table}\n");
+    println!(
+        "Slice breakdown\n{}\n",
+        table.render(ColorMode::for_stdout())
+    );
 }
 
 /// Print a compact Checkpoint × Slice accuracy matrix table.
 pub fn print_arena_slice_matrix(slices: &[String], rows: &[ArenaSliceRow]) {
-    let mut table = Table::new();
-    let mut header = vec![Cell::new("Checkpoint").fg(Color::Cyan)];
+    let mut cols = vec![Column::left("Model")];
     for s in slices {
-        header.push(Cell::new(s).fg(Color::Yellow));
+        cols.push(Column::right(s));
     }
-    header.push(Cell::new("Overall").fg(Color::Green));
-    table.set_header(header);
-    let percent = |accuracy: Option<f64>| {
-        let text = accuracy.map(|a| format!("{:.1}%", a * 100.0));
-        Cell::new(text.unwrap_or_else(|| "N/A".to_string()))
-    };
+    cols.push(Column::right("Overall"));
+    let mut table = Table::new(cols);
 
     for row in rows {
-        let mut cells = vec![Cell::new(&row.checkpoint)];
+        let short = row.checkpoint.rsplit('/').next().unwrap_or(&row.checkpoint);
+        let mut cells = vec![short.to_string()];
         for s in slices {
-            cells.push(percent(row.slice_accuracies.get(s).copied()));
+            cells.push(term::fmt_pct_opt(row.slice_accuracies.get(s).copied()));
         }
-        cells.push(percent(row.overall_accuracy));
-        table.add_row(cells);
+        cells.push(term::fmt_pct_opt(row.overall_accuracy));
+        table.row(cells);
     }
 
-    println!("🧩 Arena Per-Slice Accuracy Matrix:\n{table}\n");
+    println!(
+        "\nPer-slice accuracy\n{}\n",
+        table.render(ColorMode::for_stdout())
+    );
 }

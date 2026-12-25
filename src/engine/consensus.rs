@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, bail};
-use comfy_table::{Cell, Color, Table};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -26,8 +25,8 @@ pub enum ConsensusStatus {
 impl ConsensusStatus {
     pub fn badge(&self) -> &'static str {
         match self {
-            Self::Agreed => "✅ AGREED",
-            Self::Disputed => "🚨 DISPUTED (review)",
+            Self::Agreed => "AGREED",
+            Self::Disputed => "DISPUTED",
         }
     }
 }
@@ -604,7 +603,7 @@ impl ConsensusEngine {
             }
         }
         if let Some(warning) = label_warning(&invalid) {
-            eprintln!("⚠️  {warning}");
+            crate::ui::warn(&warning);
         }
         if labelled_decisions == 0 {
             bail!(
@@ -642,61 +641,59 @@ impl ConsensusEngine {
     }
 
     pub fn print_report(results: &[ConsensusResult]) {
-        println!("\n🏛️  lemmata ensemble: pooled decisions and member disagreement");
-        println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+        use crate::ui::term::{self, Cell, ColorMode, Column, Report, Table, Verdict};
 
-        let mut table = Table::new();
-        table.set_header(vec![
-            Cell::new("Item ID").fg(Color::Cyan),
-            Cell::new("Question").fg(Color::Blue),
-            Cell::new("Pooled Decision").fg(Color::Green),
-            Cell::new("Confidence").fg(Color::Yellow),
-            Cell::new("Disagreement (MI)").fg(Color::Magenta),
-            Cell::new("Status").fg(Color::White),
-            Cell::new("Member Votes").fg(Color::DarkGrey),
+        let mut table = Table::new([
+            Column::left("Item"),
+            Column::left("Question"),
+            Column::left("Decision"),
+            Column::right("Conf"),
+            Column::right("MI"),
+            Column::left("Status"),
         ]);
 
-        let mut agreed_count = 0;
-        let mut disputed_count = 0;
+        let mut agreed_count = 0usize;
+        let mut disputed_count = 0usize;
         for res in results {
             for (qid, qc) in &res.questions {
                 let status_cell = match qc.status {
                     ConsensusStatus::Agreed => {
                         agreed_count += 1;
-                        Cell::new(qc.status.badge()).fg(Color::Green)
+                        Cell::status(Verdict::Pass, "agreed")
                     }
                     ConsensusStatus::Disputed => {
                         disputed_count += 1;
-                        Cell::new(qc.status.badge()).fg(Color::Red)
+                        Cell::status(Verdict::Warn, "disputed")
                     }
                 };
-                let votes: Vec<String> = qc
-                    .checkpoint_votes
-                    .iter()
-                    .map(|(ckpt, vote)| {
-                        let short_name = ckpt.split('/').next_back().unwrap_or(ckpt);
-                        format!("{short_name}: {vote}")
-                    })
-                    .collect();
-                table.add_row(vec![
-                    Cell::new(clean(&res.item_id)),
-                    Cell::new(qid),
-                    Cell::new(&qc.consensus_prediction),
-                    Cell::new(format!("{:.1}%", qc.consensus_confidence * 100.0)),
-                    Cell::new(format!("{:.4}", qc.disagreement)),
+                table.row([
+                    Cell::text(clean(&res.item_id)),
+                    Cell::text(qid),
+                    Cell::text(&qc.consensus_prediction),
+                    Cell::text(term::fmt_pct(qc.consensus_confidence)),
+                    Cell::text(term::fmt_score(qc.disagreement)),
                     status_cell,
-                    Cell::new(votes.join(" | ")),
                 ]);
             }
         }
 
-        println!("{table}\n");
-        println!(
-            "Summary: {} decisions | {} agreed | {} disputed (flagged for review)\n",
-            agreed_count + disputed_count,
-            agreed_count,
-            disputed_count
-        );
+        let total = agreed_count + disputed_count;
+        let verdict = if disputed_count > 0 {
+            Verdict::Warn
+        } else {
+            Verdict::Pass
+        };
+        let rep = Report::status(
+            verdict,
+            format!(
+                "Ensemble pooled {} decisions ({} agreed, {} disputed).",
+                term::fmt_count(total as u64),
+                term::fmt_count(agreed_count as u64),
+                term::fmt_count(disputed_count as u64)
+            ),
+        )
+        .table(table);
+        print!("{}", rep.render(ColorMode::for_stdout()));
     }
 }
 
