@@ -196,10 +196,18 @@ impl Remote {
         let records = ledger::read(&b.plan.ledger)?;
         let mut trials = Trials::new(b.plan.objective);
         // Without the seeds that fall behind, a recipe would rank by the mean of its lucky ones.
-        let prune = self.prune.filter(|_| stage.seeds.is_empty());
+        // Learning-curve runs at 10%/30% are expected to trail 100%, so never prune them either.
+        let prune = self
+            .prune
+            .filter(|_| stage.seeds.is_empty() && stage.learning_curve.is_empty());
         if self.prune.is_some() && prune.is_none() {
+            let reason = if !stage.seeds.is_empty() {
+                "`seeds`"
+            } else {
+                "`learning_curve`"
+            };
             println!(
-                "ℹ️  {} has `seeds`, so --prune-after-epoch gives up none of its fine-tunes",
+                "ℹ️  {} has {reason}, so --prune-after-epoch gives up none of its fine-tunes",
                 stage.name
             );
         }

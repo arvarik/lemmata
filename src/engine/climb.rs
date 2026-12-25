@@ -17,7 +17,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::cli::FinetuneRunArgs;
+use crate::datasource::DataItem;
 use crate::engine::cache::{replace_file, write_output};
+use crate::engine::calibrate::{
+    DEFAULT_MIN_BUCKET_SAMPLES, MAX_TEMPERATURE, MIN_TEMPERATURE, ValidationSample,
+    compute_bucket_metrics, golden_section_search,
+};
 use crate::engine::cascade::CascadeRouter;
 use crate::engine::classifier::ClassifierConfig;
 use crate::engine::consensus::{ConsensusEngine, EnsembleFit};
@@ -29,13 +34,18 @@ use crate::engine::eval::{EvalOptions, cluster_key};
 use crate::engine::ledger::{
     self, Constraint, LedgerCascade, LedgerMetrics, LedgerRecord, LedgerTraining, Metric, Rates,
 };
-use crate::engine::metrics::{SETS_FOR_FINETUNE, has_label_sets};
+use crate::engine::metrics::{
+    SETS_FOR_FINETUNE, has_label_sets, parse_noul_ground_truth, resolve_ground_truth_for_question,
+};
 use crate::engine::paired_eval::{
     ExperimentParticipant, PairedExperimentConfig, PairedExperimentReport, PairedExperimentRunner,
 };
+use crate::engine::probe::{
+    DEFAULT_TEACHER_WEIGHT, ProbeBundle, ProbeFitOptions, fit_probe_bundle,
+};
 use crate::engine::slicing::{SliceBy, SliceMetricEntry, print_slice_report};
-use crate::finetune::{CudaBackend, RunOutcome};
-use crate::model::{Checkpoint, ModelSpec, Question};
+use crate::finetune::{CudaBackend, MaxTrainRows, RunOutcome};
+use crate::model::{Checkpoint, ChunkStrategy, ModelSpec, Question, QuestionType};
 use crate::provider::{
     BUDGET_LEDGER_FILE, BudgetLedger, DispatchOpts, LAUNCHED_FILE, job_that_may_run,
 };
@@ -87,10 +97,18 @@ pub struct ClimbPlan {
     /// They judge the leaders, so that the champion's score is not the luck of the best of many.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm_fraction: Option<f64>,
+    /// Named training data variants (e.g. `{"raw": "splits/train.jsonl", "cleaned": "data/cleaned.jsonl"}`).
+    /// Every variant trains on its own rows while strictly sharing `split_dir`'s `val`, `cal`,
+    /// and `test` splits.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub data_variants: BTreeMap<String, PathBuf>,
     pub stages: Vec<Stage>,
     /// The part of val that ranks and trains, when `confirm_fraction` holds the rest out.
     #[serde(skip)]
     val_file: Option<PathBuf>,
+    /// Resolved training `.jsonl` file for each entry of `data_variants`.
+    #[serde(skip)]
+    variant_train_files: BTreeMap<String, PathBuf>,
     /// What nothing here reads: a note, or a misspelt field.
     #[serde(flatten, skip_serializing)]
     unknown: Map<String, Value>,
@@ -113,10 +131,20 @@ pub struct Stage {
     pub candidates: Vec<Candidate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_k_from_previous: Option<usize>,
+    /// Base fine-tune settings applied when `top_k_from_previous` promotes `probe` winners into
+    /// fine-tune candidates.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub finetune_defaults: Map<String, Value>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vary: BTreeMap<String, Vec<Value>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schemas: Vec<PathBuf>,
+    /// Named data variants from `plan.data_variants` to run each trainable candidate across.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_variants: Vec<String>,
+    /// Percentages of training rows (e.g. `[10, 30, 100]`) for a learning curve via `--max-train-rows`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub learning_curve: Vec<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seeds: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,10 +156,14 @@ pub struct Stage {
 }
 
 impl Stage {
-    /// Its candidates, each in every wording.
-    fn listed(&self) -> impl Iterator<Item = Candidate> {
-        let candidates = self.candidates.iter();
-        candidates.flat_map(|c| worded(c, &self.schemas))
+    /// Its listed candidates, expanded across `schemas`, `data_variants`, and `learning_curve`.
+    fn listed(&self) -> Vec<(Candidate, Option<f64>)> {
+        self.candidates
+            .iter()
+            .flat_map(|c| worded(c, &self.schemas))
+            .flat_map(|c| varianted(&c, &self.data_variants))
+            .flat_map(|c| apply_learning_curve(&c, &self.learning_curve))
+            .collect()
     }
 
     /// Refuse what would fail only when its step comes, after the stages before it have run.
@@ -163,23 +195,133 @@ impl Stage {
         {
             bail!("it has `seeds` and also sets `seed`. Keep one of them");
         }
+        let distinct_variants: BTreeSet<&String> = self.data_variants.iter().collect();
+        ensure!(
+            distinct_variants.len() == self.data_variants.len(),
+            "`data_variants` names a variant twice"
+        );
+        if !self.learning_curve.is_empty() {
+            ensure!(
+                !self.candidates.is_empty() || self.top_k_from_previous.is_some(),
+                "`learning_curve` needs either `candidates` or `top_k_from_previous`"
+            );
+            let mut seen_pcts = BTreeSet::new();
+            for &pct in &self.learning_curve {
+                ensure!(
+                    pct.is_finite() && pct > 0.0 && pct <= 100.0,
+                    "each `learning_curve` entry must be in (0, 100], not {pct}"
+                );
+                let canon = MaxTrainRows::Percent(pct).canonical();
+                ensure!(
+                    seen_pcts.insert(canon.clone()),
+                    "`learning_curve` lists {canon} twice"
+                );
+            }
+            let own_max_rows = |c: &&Candidate| {
+                c.finetune
+                    .as_ref()
+                    .is_some_and(|m| m.contains_key("max_train_rows"))
+                    || c.probe
+                        .as_ref()
+                        .is_some_and(|p| p.max_train_rows().is_some())
+            };
+            if self.candidates.iter().any(|c| own_max_rows(&c))
+                || self.vary.contains_key("max_train_rows")
+                || self.finetune_defaults.contains_key("max_train_rows")
+            {
+                bail!("it has `learning_curve` and also sets `max_train_rows`. Keep one of them");
+            }
+        }
         Ok(())
     }
 }
 
-/// A model to score (`eval`: a `-c` spec) or to fine-tune (`finetune`: `finetune run` options by
-/// long name, e.g. `{"checkpoint": "eurobert", "max_len": 4096, "method": "dora"}`).
+/// Frozen-embedding linear probe specification for a climb candidate: either a checkpoint spec
+/// string (`"eurobert"`) or an options object.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ProbeSpec {
+    Checkpoint(String),
+    Options(ProbeCandidateOptions),
+}
+
+/// Options for a frozen-embedding `probe` candidate in a climb plan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProbeCandidateOptions {
+    pub checkpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_strategy: Option<ChunkStrategy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teacher_weight: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_train_rows: Option<String>,
+}
+
+impl ProbeSpec {
+    pub fn checkpoint(&self) -> &str {
+        match self {
+            Self::Checkpoint(s) => s.as_str(),
+            Self::Options(o) => o.checkpoint.as_str(),
+        }
+    }
+
+    pub fn chunk_strategy(&self) -> Option<ChunkStrategy> {
+        match self {
+            Self::Checkpoint(_) => None,
+            Self::Options(o) => o.chunk_strategy,
+        }
+    }
+
+    pub fn teacher_weight(&self) -> f64 {
+        match self {
+            Self::Checkpoint(_) => DEFAULT_TEACHER_WEIGHT,
+            Self::Options(o) => o.teacher_weight.unwrap_or(DEFAULT_TEACHER_WEIGHT),
+        }
+    }
+
+    pub fn max_train_rows(&self) -> Option<&str> {
+        match self {
+            Self::Checkpoint(_) => None,
+            Self::Options(o) => o.max_train_rows.as_deref(),
+        }
+    }
+
+    fn with_max_train_rows(&self, max_train_rows: Option<String>) -> Self {
+        match (self, max_train_rows) {
+            (Self::Checkpoint(cp), None) => Self::Checkpoint(cp.clone()),
+            (Self::Checkpoint(cp), Some(m)) => Self::Options(ProbeCandidateOptions {
+                checkpoint: cp.clone(),
+                chunk_strategy: None,
+                teacher_weight: None,
+                max_train_rows: Some(m),
+            }),
+            (Self::Options(o), m) => Self::Options(ProbeCandidateOptions {
+                max_train_rows: m,
+                ..o.clone()
+            }),
+        }
+    }
+}
+
+/// A model to score (`eval`: a `-c` spec), probe on frozen embeddings (`probe`: checkpoint spec or
+/// options), or fine-tune (`finetune`: `finetune run` options by long name, e.g.
+/// `{"checkpoint": "eurobert", "max_len": 4096, "method": "dora"}`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Candidate {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<ProbeSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finetune: Option<Map<String, Value>>,
     /// A schema file that this candidate answers, and trains with, in place of the plan's. It asks
     /// the same questions with the same options, in other words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<PathBuf>,
+    /// Optional named training data variant from `plan.data_variants`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_variant: Option<String>,
 }
 
 impl ClimbPlan {
@@ -198,9 +340,17 @@ impl ClimbPlan {
             );
         }
         let questions = crate::load_questions_from_file(&plan.schema)?;
+        plan.resolve_data_variants()
+            .with_context(|| format!("The plan {}", path.display()))?;
         // Parsed, so no JSON escape hides a name, and every field is here, unknown ones too.
         let fields: Value = serde_json::from_str(&text)?;
-        refuse_test_leakage(&fields, &plan.split_dir, &questions, None)?;
+        refuse_test_leakage_with_variants(
+            &fields,
+            &plan.split_dir,
+            &questions,
+            None,
+            &plan.variant_train_files,
+        )?;
         let unknown = plan.stages.iter().flat_map(|s| s.unknown.keys());
         let unknown: Vec<&str> = (plan.unknown.keys().chain(unknown))
             .map(String::as_str)
@@ -250,6 +400,11 @@ impl ClimbPlan {
                     c.finetune = Some(m);
                 }
             }
+            let defaults = std::mem::take(&mut stage.finetune_defaults);
+            if !defaults.is_empty() {
+                stage.finetune_defaults =
+                    normalized(defaults).with_context(|| format!("Stage {}", stage.name))?;
+            }
             let vary = std::mem::take(&mut stage.vary).into_iter();
             stage.vary = vary
                 .map(|(k, v)| Ok((setting(&k)?, v)))
@@ -260,25 +415,153 @@ impl ClimbPlan {
             stage
                 .check()
                 .with_context(|| format!("Stage {}", stage.name))?;
+            for name in &stage.data_variants {
+                ensure!(
+                    plan.variant_train_files.contains_key(name),
+                    "Stage {} names unknown data_variant `{name}`; declared variants: {}",
+                    stage.name,
+                    if plan.data_variants.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        plan.data_variants
+                            .keys()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }
+                );
+            }
             for c in &stage.candidates {
-                match (&c.eval, &c.finetune) {
-                    (Some(spec), None) => {
+                match (&c.eval, &c.probe, &c.finetune) {
+                    (Some(spec), None, None) => {
+                        ensure!(
+                            c.data_variant.is_none(),
+                            "Candidate {} sets `data_variant`, which applies only to `probe` and `finetune` candidates",
+                            c.id
+                        );
                         check_eval_spec(spec, path)
                             .with_context(|| format!("Candidate {}", c.id))?;
                     }
-                    (None, Some(_)) => {}
-                    _ => bail!("Candidate {} needs either `eval` or `finetune`", c.id),
+                    (None, Some(probe), None) => {
+                        check_probe_spec(probe).with_context(|| format!("Candidate {}", c.id))?;
+                    }
+                    (None, None, Some(_)) => {}
+                    _ => bail!(
+                        "Candidate {} needs exactly one of `eval`, `probe`, or `finetune`",
+                        c.id
+                    ),
                 }
+                if let Some(variant) = &c.data_variant {
+                    ensure!(
+                        plan.variant_train_files.contains_key(variant),
+                        "Candidate {} names unknown data_variant `{variant}`; declare it in top-level `data_variants`",
+                        c.id
+                    );
+                }
+            }
+            if !stage.finetune_defaults.is_empty() {
+                finetune_args(&stage.finetune_defaults, None, None, &plan, Path::new("."))
+                    .with_context(|| format!("Stage {} finetune_defaults", stage.name))?;
             }
             for (k, values) in &stage.vary {
                 for v in values {
                     let one = Map::from_iter([(k.clone(), v.clone())]);
-                    finetune_args(&one, None, &plan, Path::new("."))
+                    finetune_args(&one, None, None, &plan, Path::new("."))
                         .with_context(|| format!("Stage {}", stage.name))?;
                 }
             }
         }
         Ok((plan, questions))
+    }
+
+    /// Resolve and validate every named training data variant declared at plan level:
+    /// - each variant name uses safe identifier characters;
+    /// - if a variant path is a split directory, its `val.jsonl`, `cal.jsonl`, and `test.jsonl`
+    ///   (whenever present) must have IDENTICAL SHA-256 to `plan.split_dir`'s splits;
+    /// - no variant training file may alias `val.jsonl` or `cal.jsonl`.
+    fn resolve_data_variants(&mut self) -> Result<()> {
+        let mut resolved = BTreeMap::new();
+        let mut protected: Vec<(&str, PathBuf, String)> = Vec::new();
+        for name in ["val", "cal"] {
+            let p = self.split_dir.join(format!("{name}.jsonl"));
+            if p.exists() {
+                protected.push((name, p.canonicalize()?, file_sha256_hex(&p)?));
+            }
+        }
+        for (name, path) in &self.data_variants {
+            ensure!(
+                !name.is_empty() && name.chars().all(id_char),
+                "Data variant name `{name}` may use only letters, digits, `_`, `.`, and `-`"
+            );
+            let train_file = if path.is_dir() {
+                let tr = path.join("train.jsonl");
+                ensure!(
+                    tr.is_file(),
+                    "Data variant `{name}` directory {} has no train.jsonl",
+                    path.display()
+                );
+                for split in ["val", "cal", "test"] {
+                    let v_split = path.join(format!("{split}.jsonl"));
+                    if v_split.exists() {
+                        let base_split = self.split_dir.join(format!("{split}.jsonl"));
+                        ensure!(
+                            base_split.exists(),
+                            "Data variant `{name}` has {split}.jsonl, but {} does not: all variants must share identical val, cal, and test splits",
+                            self.split_dir.display()
+                        );
+                        let (v_sha, b_sha) =
+                            (file_sha256_hex(&v_split)?, file_sha256_hex(&base_split)?);
+                        ensure!(
+                            v_sha == b_sha,
+                            "Data variant `{name}` ({}) has a different {split}.jsonl ({}) than {} ({}): all variants must share identical val, cal, and test splits",
+                            v_split.display(),
+                            &v_sha[..12],
+                            base_split.display(),
+                            &b_sha[..12],
+                        );
+                    }
+                }
+                tr
+            } else if path.is_file() {
+                path.clone()
+            } else {
+                bail!(
+                    "Data variant `{name}` path {} does not exist",
+                    path.display()
+                );
+            };
+            let canon = train_file.canonicalize()?;
+            let sha = file_sha256_hex(&train_file)?;
+            for (split_name, p_canon, p_sha) in &protected {
+                ensure!(
+                    canon != *p_canon && sha != *p_sha,
+                    "Data variant `{name}` ({}) is identical to {split_name}.jsonl; training variants must be disjoint from val and cal",
+                    train_file.display()
+                );
+            }
+            resolved.insert(name.clone(), train_file);
+        }
+        self.variant_train_files = resolved;
+        Ok(())
+    }
+
+    /// The resolved training `.jsonl` file for an optional named variant (or `split_dir/train.jsonl`).
+    pub(super) fn train_file_for(&self, variant: Option<&str>) -> Result<PathBuf> {
+        match variant {
+            Some(name) => self
+                .variant_train_files
+                .get(name)
+                .cloned()
+                .with_context(|| format!("Unknown data_variant `{name}`")),
+            None => self
+                .split("train")
+                .with_context(|| format!("No train.jsonl in {}", self.split_dir.display())),
+        }
+    }
+
+    /// Iterator over all resolved variant training files (used by leakage checks).
+    pub(super) fn variant_train_files(&self) -> impl Iterator<Item = &PathBuf> {
+        self.variant_train_files.values()
     }
 
     /// Refuse a fine-tune that cannot be trained or scored now, not at its turn. A recipe is
@@ -301,29 +584,63 @@ impl ClimbPlan {
     }
 
     /// Every fine-tune each stage may run. Which ones score best is not known before they do, so
-    /// a stage with `top_k_from_previous` may vary any fine-tune of the stage before it.
+    /// a stage with `top_k_from_previous` may vary any fine-tune (or promote any probe) of the
+    /// stage before it.
     fn fine_tunes(&self) -> Result<Vec<Vec<Candidate>>> {
-        let mut stages: Vec<Vec<Candidate>> = Vec::new();
+        let mut stages_ft: Vec<Vec<Candidate>> = Vec::new();
+        let mut prev_probes: Vec<Candidate> = Vec::new();
         for stage in &self.stages {
-            let own = stage.listed().filter(|c| c.finetune.is_some());
-            let mut all: Vec<Candidate> = own.collect();
-            let parents = stages
-                .last()
-                .filter(|_| stage.top_k_from_previous.is_some_and(|k| k > 0));
-            if let Some(parents) = parents {
-                let recipes = stage.vary.values().map(Vec::len);
-                let recipes = recipes.chain([1 + stage.schemas.len()]);
-                let possible = recipes.fold(parents.len(), usize::saturating_mul);
-                ensure!(
-                    possible <= MAX_FINE_TUNES,
-                    "Stage {} could run {possible} different fine-tunes, more than {MAX_FINE_TUNES}: give `vary` fewer settings or values",
-                    stage.name
-                );
-                all.extend(parents.iter().flat_map(|p| varied(p, stage)));
+            let listed = stage.listed();
+            let mut all: Vec<Candidate> = listed
+                .iter()
+                .filter(|(c, _)| c.finetune.is_some())
+                .map(|(c, _)| c.clone())
+                .collect();
+            let cur_probes: Vec<Candidate> = listed
+                .iter()
+                .filter(|(c, _)| c.probe.is_some())
+                .map(|(c, _)| c.clone())
+                .collect();
+            let wants_prev = stage.top_k_from_previous.is_some_and(|k| k > 0);
+            if wants_prev {
+                let prev_ft = stages_ft.last().map(Vec::as_slice).unwrap_or(&[]);
+                let count_combos = |parents_len: usize| -> Result<()> {
+                    let recipes = stage.vary.values().map(Vec::len);
+                    let variants = stage.data_variants.len().max(1);
+                    let curve = stage.learning_curve.len().max(1);
+                    let recipes = recipes.chain([1 + stage.schemas.len(), variants, curve]);
+                    let possible = recipes.fold(parents_len, usize::saturating_mul);
+                    ensure!(
+                        possible <= MAX_FINE_TUNES,
+                        "Stage {} could run {possible} different fine-tunes, more than {MAX_FINE_TUNES}: give `vary` fewer settings or values",
+                        stage.name
+                    );
+                    Ok(())
+                };
+                if !prev_ft.is_empty() {
+                    count_combos(prev_ft.len())?;
+                    all.extend(
+                        prev_ft
+                            .iter()
+                            .flat_map(|p| varied(p, stage).into_iter().map(|(c, _)| c)),
+                    );
+                } else if !prev_probes.is_empty() {
+                    count_combos(prev_probes.len())?;
+                    for p in &prev_probes {
+                        if let Some(probe) = &p.probe {
+                            all.extend(
+                                promoted_from_probe(p, probe.checkpoint(), stage)
+                                    .into_iter()
+                                    .map(|(c, _)| c),
+                            );
+                        }
+                    }
+                }
             }
-            stages.push(all);
+            stages_ft.push(all);
+            prev_probes = cur_probes;
         }
-        Ok(stages)
+        Ok(stages_ft)
     }
 
     fn split(&self, name: &str) -> Option<PathBuf> {
@@ -353,11 +670,26 @@ pub fn refuse_test_leakage(
     questions: &BTreeMap<String, Question>,
     test: Option<&Path>,
 ) -> Result<()> {
-    let mut splits = Vec::new();
+    refuse_test_leakage_with_variants(plan, split_dir, questions, test, &BTreeMap::new())
+}
+
+fn refuse_test_leakage_with_variants(
+    plan: &Value,
+    split_dir: &Path,
+    questions: &BTreeMap<String, Question>,
+    test: Option<&Path>,
+    variants: &BTreeMap<String, PathBuf>,
+) -> Result<()> {
+    let mut splits: Vec<(String, PathBuf)> = Vec::new();
     for name in ["train", "val", "cal"] {
         let path = split_dir.join(format!("{name}.jsonl"));
         if path.exists() {
-            splits.push((name, path.canonicalize()?));
+            splits.push((name.to_string(), path.canonicalize()?));
+        }
+    }
+    for (name, path) in variants {
+        if path.exists() {
+            splits.push((format!("data_variant:{name}"), path.canonicalize()?));
         }
     }
     let (mut test_shas, mut test_files) = (BTreeSet::new(), BTreeSet::new());
@@ -470,7 +802,7 @@ pub(crate) struct FinetuneArgv {
 
 /// What a plan's candidate may set for `finetune run`: training settings only, never a path, a
 /// command, or a network destination. A plan is a file people share.
-const CANDIDATE_SETTINGS: [&str; 27] = [
+const CANDIDATE_SETTINGS: [&str; 28] = [
     "checkpoint",
     "direct_head",
     "head_max_len",
@@ -498,6 +830,7 @@ const CANDIDATE_SETTINGS: [&str; 27] = [
     "seed",
     "eval_steps",
     "patience",
+    "max_train_rows",
 ];
 
 /// A candidate setting's name (`max-len` is `max_len`), refused unless it is one of
@@ -513,15 +846,21 @@ fn setting(key: &str) -> Result<String> {
     Ok(name)
 }
 
-/// `finetune run` arguments for a candidate's settings, on the plan's splits, writing to `out`.
+/// `finetune run` arguments for a candidate's settings, on the plan's splits (or named
+/// `data_variant`'s training file, strictly sharing val/cal/test), writing to `out`.
 /// It trains with the plan's schema, or with the candidate's own.
 fn finetune_args(
     map: &Map<String, Value>,
     schema: Option<&Path>,
+    data_variant: Option<&str>,
     plan: &ClimbPlan,
     out: &Path,
 ) -> Result<(FinetuneRunArgs, Option<u32>)> {
     let schema = schema.unwrap_or(&plan.schema);
+    let expected_train = match data_variant {
+        Some(v) => Some(plan.train_file_for(Some(v))?),
+        None => None,
+    };
     let mut argv: Vec<OsString> = vec![
         "--split-dir".into(),
         plan.split_dir.clone().into(),
@@ -530,6 +869,9 @@ fn finetune_args(
         "--out".into(),
         out.into(),
     ];
+    if let Some(train) = &expected_train {
+        argv.extend(["--train".into(), train.into()]);
+    }
     if let Some(val) = &plan.val_file {
         argv.extend(["--val".into(), val.into()]);
     }
@@ -561,12 +903,15 @@ fn finetune_args(
     }
     let a = FinetuneArgv::try_parse_from(argv)?;
     let p = &a.run.prepare;
+    if let Some(spec) = p.max_train_rows.as_deref() {
+        MaxTrainRows::parse(spec)?;
+    }
     ensure!(
         p.split_dir.as_deref() == Some(plan.split_dir.as_path())
             && p.val == plan.val_file
-            && [&p.train, &p.cal, &p.forbid_test]
-                .iter()
-                .all(|f| f.is_none())
+            && p.train == expected_train
+            && p.cal.is_none()
+            && p.forbid_test.is_none()
             && p.schema == schema
             && p.out == out
             && a.run.on_checkpoint_cmd.is_none()
@@ -576,10 +921,36 @@ fn finetune_args(
     Ok((a.run, a.max_len))
 }
 
+/// Refuse a probe candidate that cannot fit on frozen embeddings.
+fn check_probe_spec(probe: &ProbeSpec) -> Result<()> {
+    let spec = ModelSpec::locate(probe.checkpoint(), None)?;
+    if matches!(spec.family, Checkpoint::AutoRoute | Checkpoint::Remote) {
+        bail!(
+            "A probe reads one local model's embeddings, not `{}`",
+            probe.checkpoint()
+        );
+    }
+    let tw = probe.teacher_weight();
+    ensure!(
+        tw.is_finite() && (0.0..=1.0).contains(&tw),
+        "`teacher_weight` must be between 0 and 1, not {tw}"
+    );
+    if let Some(spec_str) = probe.max_train_rows() {
+        MaxTrainRows::parse(spec_str)?;
+    }
+    Ok(())
+}
+
 /// Refuse a fine-tune that `finetune run` would refuse, or whose model could not be scored.
 fn check_fine_tune(c: &Candidate, plan: &ClimbPlan) -> Result<()> {
     let map = c.finetune.as_ref().context("not a fine-tune")?;
-    let (args, max_len) = finetune_args(map, c.schema.as_deref(), plan, Path::new("."))?;
+    let (args, max_len) = finetune_args(
+        map,
+        c.schema.as_deref(),
+        c.data_variant.as_deref(),
+        plan,
+        Path::new("."),
+    )?;
     // The wheels change nothing that is checked here.
     let opts = crate::finetune::prepare_options(&args.prepare, CudaBackend::Cpu, max_len)?;
     crate::finetune::check_training_setup(&opts).map(drop)
@@ -597,6 +968,12 @@ pub struct InitOptions {
     pub gpu_hourly_usd: Option<f64>,
     pub objective: Metric,
     pub constraints: Vec<Constraint>,
+    /// Include a frozen-embedding probe screening stage before fine-tuning.
+    pub probe: bool,
+    /// Named training data variants (`name -> path`) declared at the plan level.
+    pub data_variants: Vec<(String, PathBuf)>,
+    /// Include a 10% / 30% / 100% learning curve stage over training rows.
+    pub learning_curve: bool,
 }
 
 /// Stock encoders by the name `-c` takes, and whether a starter plan fine-tunes them.
@@ -658,14 +1035,29 @@ pub fn init(o: &InitOptions) -> Result<String> {
             None => specs.push((c.clone(), true)),
         }
     }
-    let (mut baselines, mut finetunes) = (Vec::new(), Vec::new());
+    let (mut baselines, mut probes, mut finetunes) = (Vec::new(), Vec::new(), Vec::new());
     for (spec, tune) in &specs {
         if ModelSpec::resolve(spec, None).is_ok() {
             baselines.push(Candidate {
                 id: format!("zs_{}", slug(spec)),
                 eval: Some(spec.clone()),
+                probe: None,
                 finetune: None,
                 schema: None,
+                data_variant: None,
+            });
+        }
+        if o.probe
+            && ModelSpec::locate(spec, None)
+                .is_ok_and(|m| !matches!(m.family, Checkpoint::AutoRoute | Checkpoint::Remote))
+        {
+            probes.push(Candidate {
+                id: format!("probe_{}", slug(spec)),
+                eval: None,
+                probe: Some(ProbeSpec::Checkpoint(spec.clone())),
+                finetune: None,
+                schema: None,
+                data_variant: None,
             });
         }
         if *tune {
@@ -680,9 +1072,16 @@ pub fn init(o: &InitOptions) -> Result<String> {
             finetunes.push(candidate);
         }
     }
-    if baselines.is_empty() && finetunes.is_empty() {
+    if baselines.is_empty() && probes.is_empty() && finetunes.is_empty() {
         bail!(
             "No encoders installed to climb with. Download one (`lemmata models download eurobert`) or name one with --candidate"
+        );
+    }
+    let mut data_variants = BTreeMap::new();
+    for (name, path) in &o.data_variants {
+        ensure!(
+            data_variants.insert(name.clone(), path.clone()).is_none(),
+            "--data-variant names `{name}` twice"
         );
     }
     let mut summary = format!(
@@ -692,8 +1091,60 @@ pub fn init(o: &InitOptions) -> Result<String> {
         finetunes.len(),
         gpu.as_ref().map_or("the CPU", |g| g.name.as_str())
     );
+    if !probes.is_empty() {
+        summary += &format!(
+            ". {} frozen-embedding probe(s) screen backbones before fine-tuning",
+            probes.len()
+        );
+    }
+    if !data_variants.is_empty() {
+        summary += &format!(
+            ". {} named data variant(s) share val/cal/test ({})",
+            data_variants.len(),
+            data_variants.keys().cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
+    if o.learning_curve {
+        summary += ". Includes a 10% / 30% / 100% learning curve stage";
+    }
     if label_sets {
         summary += ". At least 1 in 20 gold labels of val is a set, so each fine-tune learns sets (multi_label)";
+    }
+    let mut stages = vec![Stage {
+        name: "baselines".into(),
+        candidates: baselines,
+        ..Stage::default()
+    }];
+    if !probes.is_empty() {
+        stages.push(Stage {
+            name: "probe".into(),
+            candidates: probes,
+            ..Stage::default()
+        });
+    }
+    let variant_names: Vec<String> = data_variants.keys().cloned().collect();
+    stages.push(Stage {
+        name: "backbone_x_context".into(),
+        candidates: finetunes,
+        data_variants: variant_names,
+        ..Stage::default()
+    });
+    stages.push(Stage {
+        name: "recipe".into(),
+        top_k_from_previous: Some(2),
+        vary: BTreeMap::from([
+            ("method".into(), vec![json!("lora"), json!("dora")]),
+            ("rank".into(), vec![json!(8), json!(16)]),
+        ]),
+        ..Stage::default()
+    });
+    if o.learning_curve {
+        stages.push(Stage {
+            name: "learning_curve".into(),
+            top_k_from_previous: Some(1),
+            learning_curve: vec![10.0, 30.0, 100.0],
+            ..Stage::default()
+        });
     }
     let mut plan = ClimbPlan {
         version: PLAN_VERSION,
@@ -708,30 +1159,20 @@ pub fn init(o: &InitOptions) -> Result<String> {
         constraints: o.constraints.clone(),
         slice_by: None,
         confirm_fraction: None,
+        data_variants,
         val_file: None,
+        variant_train_files: BTreeMap::new(),
         unknown: Map::new(),
-        stages: vec![
-            Stage {
-                name: "baselines".into(),
-                candidates: baselines,
-                ..Stage::default()
-            },
-            Stage {
-                name: "backbone_x_context".into(),
-                candidates: finetunes,
-                ..Stage::default()
-            },
-            Stage {
-                name: "recipe".into(),
-                top_k_from_previous: Some(2),
-                vary: BTreeMap::from([
-                    ("method".into(), vec![json!("lora"), json!("dora")]),
-                    ("rank".into(), vec![json!(8), json!(16)]),
-                ]),
-                ..Stage::default()
-            },
-        ],
+        stages,
     };
+    plan.resolve_data_variants()?;
+    refuse_test_leakage_with_variants(
+        &Value::Null,
+        &plan.split_dir,
+        &questions,
+        None,
+        &plan.variant_train_files,
+    )?;
     if plan.split("cal").is_some() {
         plan.stages.push(Stage {
             name: "ensemble_and_defer".into(),
@@ -801,8 +1242,10 @@ fn sized(spec: &str, limit: usize, p95: usize, batch: usize) -> Candidate {
     Candidate {
         id: format!("{}_{}{len}", slug(spec), if cut { "ht" } else { "tp" }),
         eval: None,
+        probe: None,
         finetune: finetune.as_object().cloned(),
         schema: None,
+        data_variant: None,
     }
 }
 
@@ -818,6 +1261,8 @@ pub struct RunOptions {
     pub gpu_hourly_usd: Option<f64>,
     /// Score a model that trained on rows which judge it, and record that it did.
     pub allow_leakage: bool,
+    /// Run a 10% / 30% / 100% learning curve on the selected candidate if the plan has none.
+    pub learning_curve: bool,
     /// Fine-tunes train on a provider's machines, several at a time. Without it, they train on this
     /// host, one after another.
     pub remote: Option<Remote>,
@@ -838,6 +1283,35 @@ pub enum ClimbOutcome {
 /// tries them again.
 pub fn run(opts: &RunOptions) -> Result<ClimbOutcome> {
     let mut b = Bench::load(&opts.plan)?;
+    if opts.learning_curve && b.plan.stages.iter().all(|s| s.learning_curve.is_empty()) {
+        let has_trainable = b.plan.stages.iter().any(|s| {
+            s.candidates
+                .iter()
+                .any(|c| c.finetune.is_some() || c.probe.is_some())
+        });
+        ensure!(
+            has_trainable,
+            "--learning-curve needs at least one `finetune` or `probe` candidate in {}",
+            opts.plan.display()
+        );
+        let lc_stage = Stage {
+            name: "learning_curve".into(),
+            top_k_from_previous: Some(1),
+            learning_curve: vec![10.0, 30.0, 100.0],
+            ..Stage::default()
+        };
+        let insert_at = b
+            .plan
+            .stages
+            .iter()
+            .position(|s| {
+                s.candidates.is_empty()
+                    && s.top_k_from_previous.is_none()
+                    && (s.ensemble_top_k.is_some() || !s.defer_targets.is_empty())
+            })
+            .unwrap_or(b.plan.stages.len());
+        b.plan.stages.insert(insert_at, lc_stage);
+    }
     if let Some(remote) = &opts.remote {
         remote.check(b.plan.objective)?;
     }
@@ -848,6 +1322,7 @@ pub fn run(opts: &RunOptions) -> Result<ClimbOutcome> {
             && s.top_k_from_previous.is_none()
             && s.ensemble_top_k.is_none()
             && s.defer_targets.is_empty()
+            && s.learning_curve.is_empty()
     };
     ensure!(
         !b.plan.stages.iter().all(idle),
@@ -857,7 +1332,7 @@ pub fn run(opts: &RunOptions) -> Result<ClimbOutcome> {
     let listed: Vec<&Candidate> = b.plan.stages.iter().flat_map(|s| &s.candidates).collect();
     let mut same: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
     for c in &listed {
-        let model = json!([c.eval, c.finetune, c.schema]).to_string();
+        let model = json!([c.eval, c.probe, c.finetune, c.schema, c.data_variant]).to_string();
         same.entry(model).or_default().insert(&c.id);
     }
     for ids in same.into_values().filter(|ids| ids.len() > 1) {
@@ -875,7 +1350,10 @@ pub fn run(opts: &RunOptions) -> Result<ClimbOutcome> {
             "ℹ️  Each stock model is asked for sets, because at least half of the gold labels of val are sets, or the plan uses micro_f1. Pass --multi-label where you serve one"
         );
     }
-    if listed.iter().any(|c| c.finetune.is_some()) {
+    if listed
+        .iter()
+        .any(|c| c.finetune.is_some() || c.probe.is_some())
+    {
         b.own_leaks = b.leaks_of_fine_tunes(opts.allow_leakage)?;
     }
     if let Some(rate) = opts.gpu_hourly_usd {
@@ -976,6 +1454,8 @@ struct Due {
     recipe: Candidate,
     /// The run that `cand` refines.
     parent: Option<String>,
+    /// Percentage from a `learning_curve` stage (e.g. `10.0`, `30.0`, `100.0`).
+    learning_curve_pct: Option<f64>,
 }
 
 fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<ClimbOutcome> {
@@ -983,6 +1463,11 @@ fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<
     // A result depends on the candidate, the splits, the schema, smoke-test training, and what
     // the model reads.
     let sha = |name: &str| plan.split(name).map(|p| file_sha256_hex(&p)).transpose();
+    let variant_shas: BTreeMap<String, String> = plan
+        .variant_train_files
+        .iter()
+        .map(|(k, p)| Ok((k.clone(), file_sha256_hex(p)?)))
+        .collect::<Result<_>>()?;
     let inputs = json!({
         "train": sha("train")?,
         "val": b.val.sha,
@@ -994,9 +1479,14 @@ fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<
         "max_len": crate::model::native::max_len_override(),
     });
     let key = |c: &Candidate| {
-        let id = match &c.schema {
-            None => ledger::content_id(&c.id, &(c, &inputs)),
-            Some(path) => ledger::content_id(&c.id, &(c, &inputs, &b.wordings[path].sha)),
+        let v_sha = c.data_variant.as_deref().and_then(|v| variant_shas.get(v));
+        let id = match (&c.schema, v_sha) {
+            (None, None) => ledger::content_id(&c.id, &(c, &inputs)),
+            (Some(path), None) => ledger::content_id(&c.id, &(c, &inputs, &b.wordings[path].sha)),
+            (None, Some(vs)) => ledger::content_id(&c.id, &(c, &inputs, vs)),
+            (Some(path), Some(vs)) => {
+                ledger::content_id(&c.id, &(c, &inputs, &b.wordings[path].sha, vs))
+            }
         };
         match b.label_sets && c.eval.as_deref().is_some_and(is_stock) {
             // An older lemmata asked it for one label. That run does not stand for this one.
@@ -1009,7 +1499,11 @@ fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<
         let done = plan
             .stages
             .iter()
-            .flat_map(|s| s.listed().flat_map(|c| seeded(&c, &s.seeds)))
+            .flat_map(|s| {
+                s.listed()
+                    .into_iter()
+                    .flat_map(|(c, _)| seeded(&c, &s.seeds))
+            })
             .filter(|(_, c)| records.iter().any(|r| r.run_id == key(c)))
             .count();
         if done > 0 {
@@ -1022,8 +1516,11 @@ fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<
     let started = Instant::now();
     let mut previous: Vec<String> = Vec::new();
     for stage in &plan.stages {
-        let mut todo: Vec<(Candidate, Option<String>)> =
-            stage.listed().map(|c| (c, None)).collect();
+        let mut todo: Vec<(Candidate, Option<String>, Option<f64>)> = stage
+            .listed()
+            .into_iter()
+            .map(|(c, pct)| (c, None, pct))
+            .collect();
         if let Some(k) = stage.top_k_from_previous {
             let records = ledger::read(&plan.ledger)?;
             let parents = parents(b, &records, &previous, k);
@@ -1039,7 +1536,7 @@ fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<
         }
         let mut runs: Vec<Due> = todo
             .into_iter()
-            .flat_map(|(recipe, parent)| {
+            .flat_map(|(recipe, parent, learning_curve_pct)| {
                 let seeds = seeded(&recipe, &stage.seeds).into_iter();
                 seeds.map(move |(seed, cand)| Due {
                     run_id: key(&cand),
@@ -1047,6 +1544,7 @@ fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<
                     seed,
                     recipe: recipe.clone(),
                     parent: parent.clone(),
+                    learning_curve_pct,
                 })
             })
             .collect();
@@ -1233,27 +1731,56 @@ fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<
     Ok(ClimbOutcome::Done)
 }
 
-/// The best `k` recipes among the fine-tunes of `previous`.
+/// The best `k` recipes among the fine-tunes of `previous`, or among its `probe` runs when the
+/// previous stage screened backbones on frozen embeddings.
 fn parents(
     b: &Bench,
     records: &[LedgerRecord],
     previous: &[String],
     k: usize,
 ) -> Vec<LedgerRecord> {
-    let mut parents = b.ranked(records);
-    parents.retain(|r| r.kind == "finetune" && previous.contains(&r.run_id));
-    parents.truncate(k);
-    parents
+    let ranked = b.ranked(records);
+    let mut ft: Vec<LedgerRecord> = ranked
+        .iter()
+        .filter(|r| r.kind == "finetune" && previous.contains(&r.run_id))
+        .cloned()
+        .collect();
+    if !ft.is_empty() {
+        ft.truncate(k);
+        return ft;
+    }
+    let mut probes: Vec<LedgerRecord> = ranked
+        .into_iter()
+        .filter(|r| r.kind == "probe" && previous.contains(&r.run_id))
+        .collect();
+    probes.truncate(k);
+    probes
 }
 
-/// Each of `parents` under every combination of the stage's `vary` and `schemas` that changes it,
-/// with its run id.
-fn refinements(parents: &[LedgerRecord], stage: &Stage) -> Vec<(Candidate, Option<String>)> {
+/// Each of `parents` under every combination of the stage's `vary`, `schemas`, `data_variants`,
+/// and `learning_curve`, with its run id and optional learning-curve percentage.
+fn refinements(
+    parents: &[LedgerRecord],
+    stage: &Stage,
+) -> Vec<(Candidate, Option<String>, Option<f64>)> {
     let mut out = Vec::new();
     for p in parents {
-        if let Ok(parent) = serde_json::from_value(p.config["candidate"].clone()) {
-            let children = varied(&parent, stage).into_iter();
-            out.extend(children.map(|c| (c, Some(p.run_id.clone()))));
+        if let Ok(parent) = serde_json::from_value::<Candidate>(p.config["candidate"].clone()) {
+            let children = if p.kind == "probe" {
+                let cp = parent
+                    .probe
+                    .as_ref()
+                    .map(ProbeSpec::checkpoint)
+                    .unwrap_or(p.model_spec.as_str());
+                promoted_from_probe(&parent, cp, stage)
+            } else {
+                varied(&parent, stage)
+            };
+            out.extend(
+                children
+                    .into_iter()
+                    .map(|(c, pct)| (c, Some(p.run_id.clone()), pct)),
+            );
         }
     }
     out
@@ -1303,10 +1830,106 @@ fn worded(c: &Candidate, schemas: &[PathBuf]) -> Vec<Candidate> {
         .collect()
 }
 
-/// The fine-tune `parent` under every combination of the stage's `vary` and `schemas` that changes
-/// it.
-fn varied(parent: &Candidate, stage: &Stage) -> Vec<Candidate> {
-    let Some(map) = &parent.finetune else {
+/// Expands a trainable candidate across `variants` when the candidate has not pinned its own
+/// `data_variant`.
+fn varianted(c: &Candidate, variants: &[String]) -> Vec<Candidate> {
+    if variants.is_empty() || c.eval.is_some() || c.data_variant.is_some() {
+        return vec![c.clone()];
+    }
+    variants
+        .iter()
+        .map(|v| {
+            let id = format!("{}_data-{v}", c.id).replace(|ch| !id_char(ch), "_");
+            Candidate {
+                id,
+                data_variant: Some(v.clone()),
+                ..c.clone()
+            }
+        })
+        .collect()
+}
+
+fn lc_suffix(pct: f64) -> String {
+    let label = if (pct - pct.round()).abs() < 1e-9 {
+        format!("{}", pct.round() as u64)
+    } else {
+        format!("{pct}")
+    };
+    format!("rows-{label}pct").replace(|c| !id_char(c), "_")
+}
+
+fn lc_max_train_rows(pct: f64) -> Option<String> {
+    if (pct - 100.0).abs() < 1e-9 {
+        None
+    } else {
+        Some(MaxTrainRows::Percent(pct).canonical())
+    }
+}
+
+/// Expands a trainable candidate across learning-curve percentages (e.g. `[10, 30, 100]`).
+fn apply_learning_curve(c: &Candidate, curve: &[f64]) -> Vec<(Candidate, Option<f64>)> {
+    if curve.is_empty() || c.eval.is_some() {
+        return vec![(c.clone(), None)];
+    }
+    curve
+        .iter()
+        .map(|&pct| {
+            let id = format!("{}_{}", c.id, lc_suffix(pct));
+            let spec = lc_max_train_rows(pct);
+            let next = if let Some(map) = &c.finetune {
+                let mut m = map.clone();
+                match spec {
+                    Some(s) => {
+                        m.insert("max_train_rows".into(), json!(s));
+                    }
+                    None => {
+                        m.remove("max_train_rows");
+                    }
+                }
+                Candidate {
+                    id,
+                    finetune: Some(m),
+                    ..c.clone()
+                }
+            } else if let Some(probe) = &c.probe {
+                Candidate {
+                    id,
+                    probe: Some(probe.with_max_train_rows(spec)),
+                    ..c.clone()
+                }
+            } else {
+                c.clone()
+            };
+            (next, Some(pct))
+        })
+        .collect()
+}
+
+/// Promotes a winning `probe` parent into fine-tune candidate(s) for `stage`, merging
+/// `stage.finetune_defaults`, `stage.vary`, `stage.schemas`, `stage.data_variants`, and
+/// `stage.learning_curve`.
+fn promoted_from_probe(
+    parent: &Candidate,
+    checkpoint: &str,
+    stage: &Stage,
+) -> Vec<(Candidate, Option<f64>)> {
+    let mut base_map = stage.finetune_defaults.clone();
+    base_map.insert("checkpoint".into(), json!(checkpoint));
+    let stem = parent.id.strip_prefix("probe_").unwrap_or(&parent.id);
+    let base_id = format!("ft_{stem}").replace(|c| !id_char(c), "_");
+    let base = Candidate {
+        id: base_id,
+        eval: None,
+        probe: None,
+        finetune: Some(base_map),
+        schema: parent.schema.clone(),
+        data_variant: parent.data_variant.clone(),
+    };
+    expand_finetune_combos(&base, stage)
+}
+
+fn expand_finetune_combos(base: &Candidate, stage: &Stage) -> Vec<(Candidate, Option<f64>)> {
+    let Some(map) = &base.finetune else {
         return Vec::new();
     };
     let mut combos: Vec<Vec<(&String, &Value)>> = vec![Vec::new()];
@@ -1324,7 +1947,7 @@ fn varied(parent: &Candidate, stage: &Stage) -> Vec<Candidate> {
     }
     let mut out = Vec::new();
     for combo in &combos {
-        let (mut m, mut child) = (map.clone(), parent.id.clone());
+        let (mut m, mut child) = (map.clone(), base.id.clone());
         for (key, v) in combo {
             m.insert((*key).clone(), (*v).clone());
             let v = v.as_str().map_or_else(|| v.to_string(), str::to_string);
@@ -1334,11 +1957,26 @@ fn varied(parent: &Candidate, stage: &Stage) -> Vec<Candidate> {
             // Values and the parent's id come from the plan and the ledger.
             id: child.replace(|c| !id_char(c), "_"),
             finetune: Some(m),
-            ..parent.clone()
+            ..base.clone()
         };
-        out.extend(worded(&child, &stage.schemas));
+        for w in worded(&child, &stage.schemas) {
+            for v in varianted(&w, &stage.data_variants) {
+                out.extend(apply_learning_curve(&v, &stage.learning_curve));
+            }
+        }
     }
-    out.retain(|c| c.finetune != parent.finetune || c.schema != parent.schema);
+    out
+}
+
+/// The fine-tune `parent` under every combination of the stage's `vary`, `schemas`,
+/// `data_variants`, and `learning_curve` that changes it.
+fn varied(parent: &Candidate, stage: &Stage) -> Vec<(Candidate, Option<f64>)> {
+    let mut out = expand_finetune_combos(parent, stage);
+    out.retain(|(c, _)| {
+        c.finetune != parent.finetune
+            || c.schema != parent.schema
+            || c.data_variant != parent.data_variant
+    });
     out
 }
 
@@ -1410,7 +2048,7 @@ fn spent_here(records: &[LedgerRecord]) -> f64 {
 }
 
 /// Seconds a fine-tune will train: the longest fine-tune like it in the ledger (same checkpoint,
-/// `max_len`, and smoke test), else [`DEFAULT_TRAIN_SECS`].
+/// `max_len`, `max_train_rows`, and smoke test), else [`DEFAULT_TRAIN_SECS`].
 fn estimate_secs(map: &Map<String, Value>, records: &[LedgerRecord], smoke_test: bool) -> f64 {
     records
         .iter()
@@ -1421,6 +2059,7 @@ fn estimate_secs(map: &Map<String, Value>, records: &[LedgerRecord], smoke_test:
                 && r.config["smoke_test"].as_bool().unwrap_or(false) == smoke_test
                 && same("checkpoint")
                 && same("max_len")
+                && same("max_train_rows")
         })
         .filter_map(|r| r.training.as_ref().map(|t| t.wall_secs))
         .reduce(f64::max)
@@ -1436,15 +2075,229 @@ fn training_args(
     let map = run.cand.finetune.as_ref();
     let map = map.context("checked by ClimbPlan::load")?;
     let out = run_dir(&b.plan, &run.run_id);
-    let (mut args, max_len) = finetune_args(map, run.cand.schema.as_deref(), &b.plan, &out)?;
+    let (mut args, max_len) = finetune_args(
+        map,
+        run.cand.schema.as_deref(),
+        run.cand.data_variant.as_deref(),
+        &b.plan,
+        &out,
+    )?;
     args.resume = opts.resume;
     args.cpu |= opts.cpu;
     args.smoke_test |= opts.smoke_test;
     Ok((args, max_len))
 }
 
-/// Score an eval candidate, or a fine-tune: `trained` elsewhere, or now through `finetune run`'s
-/// code. `Break` carries the checkpoints of training that was interrupted.
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn sample_items_deterministic(items: Vec<DataItem>, keep: usize, seed: u64) -> Vec<DataItem> {
+    let total = items.len();
+    if keep >= total {
+        return items;
+    }
+    let mut rng = seed ^ 0x5452_4149_4E52_4F57;
+    let mut chosen = BTreeSet::new();
+    for j in (total - keep)..total {
+        let t = (splitmix64(&mut rng) as usize) % (j + 1);
+        if !chosen.insert(t) {
+            chosen.insert(j);
+        }
+    }
+    items
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, _)| chosen.contains(idx))
+        .map(|(_, item)| item)
+        .collect()
+}
+
+fn probe_target_index(value: &Value, qtype: QuestionType, labels: &[String]) -> Option<usize> {
+    match qtype {
+        QuestionType::Choice => {
+            let t = value.as_str()?.to_lowercase();
+            labels.iter().position(|l| l.to_lowercase() == t)
+        }
+        QuestionType::Noul => parse_noul_ground_truth(value).map(usize::from),
+        QuestionType::Score => value
+            .as_f64()
+            .or_else(|| value.as_str()?.trim().parse().ok())
+            .filter(|y| y.fract() == 0.0 && *y >= 0.0 && (*y as usize) < labels.len())
+            .map(|y| y as usize),
+    }
+}
+
+/// Calibrate each fitted probe's temperature on `cal` (never touching `val` or `test`).
+fn fit_probe_temperatures(
+    bundle: &mut ProbeBundle,
+    spec: &ModelSpec,
+    cal: &[DataItem],
+    questions: &BTreeMap<String, Question>,
+) -> Result<()> {
+    for probe in bundle.probes.values_mut() {
+        probe.temperature = 1.0;
+    }
+    let probed: BTreeMap<String, Question> = questions
+        .iter()
+        .filter(|(qid, _)| bundle.probes.contains_key(*qid))
+        .map(|(qid, q)| (qid.clone(), q.clone()))
+        .collect();
+    if probed.is_empty() {
+        return Ok(());
+    }
+    let results =
+        crate::engine::probe::classifier(spec, Some(bundle), None).classify_batch(cal, &probed)?;
+    for (qid, probe) in &mut bundle.probes {
+        let Some(q) = questions.get(qid) else {
+            continue;
+        };
+        let samples: Vec<ValidationSample> = cal
+            .iter()
+            .zip(&results)
+            .filter_map(|(item, (_, res))| {
+                let truth = resolve_ground_truth_for_question(
+                    item.ground_truth.as_ref(),
+                    qid,
+                    q,
+                    questions.len(),
+                )?;
+                Some(ValidationSample {
+                    raw_logits: res.answers.get(qid)?.logits.clone()?,
+                    target_index: probe_target_index(truth, q.qtype, &probe.labels)?,
+                    option_weights: vec![1.0; probe.labels.len()],
+                })
+            })
+            .collect();
+        if samples.len() >= DEFAULT_MIN_BUCKET_SAMPLES {
+            let nll = |t: f64| compute_bucket_metrics(&samples, t, 10).1;
+            let (t, _, _) = golden_section_search(nll, MIN_TEMPERATURE, MAX_TEMPERATURE, 1e-4, 60);
+            probe.temperature = if nll(t) < nll(1.0) {
+                (t * 1000.0).round() / 1000.0
+            } else {
+                1.0
+            };
+        }
+    }
+    Ok(())
+}
+
+/// Fit a frozen-embedding probe bundle on the candidate's training split (reusing
+/// `src/engine/probe/`), calibrate temperatures on `cal` when available, write `probe_bundle.json`
+/// atomically, and return the record ready to be scored on `val`.
+fn run_probe_candidate(
+    b: &Bench,
+    run: &Due,
+    probe: &ProbeSpec,
+    questions: &BTreeMap<String, Question>,
+) -> Result<LedgerRecord> {
+    let t0 = Instant::now();
+    let run_id = run.run_id.as_str();
+    let checkpoint = probe.checkpoint();
+    let spec = ModelSpec::locate(checkpoint, None)?;
+    let train_path = b.plan.train_file_for(run.cand.data_variant.as_deref())?;
+    let train_sha = file_sha256_hex(&train_path)?;
+    let mut train_items = read_dataset_items(&train_path, questions)?;
+    let source_train_rows = train_items.len();
+    let (effective_rows, fraction) = match probe.max_train_rows() {
+        Some(raw) => {
+            let parsed = MaxTrainRows::parse(raw)?;
+            let keep = parsed.resolve(source_train_rows);
+            train_items = sample_items_deterministic(train_items, keep, 42);
+            let frac = match parsed {
+                MaxTrainRows::Percent(p) => p / 100.0,
+                MaxTrainRows::Count(_) => keep as f64 / source_train_rows.max(1) as f64,
+            };
+            (train_items.len(), frac)
+        }
+        None => (source_train_rows, 1.0),
+    };
+
+    let strategy = probe
+        .chunk_strategy()
+        .unwrap_or_else(|| ClassifierConfig::with_model_spec(&spec).chunk_strategy);
+    let cache_dir = climb_dir(&b.plan).join("probe_cache");
+    std::fs::create_dir_all(&cache_dir)?;
+    let cache_path = cache_dir.join(format!("{}.safetensors", slug(checkpoint)));
+    let fit_opts = ProbeFitOptions {
+        strategy,
+        teacher_weight: probe.teacher_weight(),
+        embedding_cache: Some(cache_path),
+        only: None,
+    };
+    let mut bundle = fit_probe_bundle(&spec, &train_items, questions, &fit_opts)?;
+    if let Some((cal, _)) = &b.cal {
+        fit_probe_temperatures(&mut bundle, &spec, cal, questions)?;
+    }
+    let dir = run_dir(&b.plan, run_id);
+    std::fs::create_dir_all(&dir)?;
+    let bundle_path = dir.join("probe_bundle.json");
+    replace_file(&bundle_path, |out| {
+        Ok(serde_json::to_writer_pretty(out, &bundle)?)
+    })?;
+    let fit_secs = t0.elapsed().as_secs_f64();
+
+    let per_q: Map<String, Value> = bundle
+        .probes
+        .iter()
+        .map(|(qid, p)| {
+            (
+                qid.clone(),
+                json!({
+                    "mode": p.mode(),
+                    "l2": p.l2,
+                    "train_samples": p.train_samples,
+                    "cv_accuracy": p.validation_accuracy,
+                    "zero_shot_cv_accuracy": p.zero_shot_validation_accuracy,
+                    "temperature": p.temperature,
+                }),
+            )
+        })
+        .collect();
+    let mode_summary = {
+        let modes: BTreeSet<&str> = bundle.probes.values().map(|p| p.mode()).collect();
+        modes.into_iter().collect::<Vec<_>>().join("/")
+    };
+
+    let mut rec = LedgerRecord::new("probe", run_id, checkpoint);
+    rec.artifact_dir = Some(dir);
+    rec.locked_test_verified_clean = true;
+    rec.config = json!({
+        "probe_bundle": bundle_path,
+        "probe": {
+            "checkpoint": checkpoint,
+            "chunk_strategy": strategy.as_str(),
+            "teacher_weight": probe.teacher_weight(),
+            "mode": mode_summary,
+            "fit_secs": fit_secs,
+            "gold_rows": bundle.gold_rows,
+            "teacher_rows": bundle.teacher_rows,
+            "embedded_new": bundle.embedded_new,
+            "embedded_cached": bundle.embedded_cached,
+            "questions": per_q,
+        },
+        "train_rows": effective_rows,
+        "source_train_rows": source_train_rows,
+        "train_fraction": fraction,
+        "rates": b.plan.rates,
+    });
+    if let Some(variant) = &run.cand.data_variant {
+        rec.config["data_variant"] = json!(variant);
+        rec.config["train_sha256"] = json!(train_sha);
+    }
+    if let Some(pct) = run.learning_curve_pct {
+        rec.config["learning_curve"] = json!(true);
+        rec.config["learning_curve_pct"] = json!(pct);
+    }
+    Ok(rec)
+}
+
+/// Score an eval candidate, a frozen-embedding probe, or a fine-tune: `trained` elsewhere, or now
+/// through `finetune run`'s code. `Break` carries the checkpoints of training that was interrupted.
 fn run_candidate(
     b: &Bench,
     opts: &RunOptions,
@@ -1453,10 +2306,28 @@ fn run_candidate(
     trained: Option<Result<RunOutcome>>,
 ) -> Result<ControlFlow<PathBuf, LedgerRecord>> {
     let (cand, run_id) = (&run.cand, run.run_id.as_str());
+    let questions = b.questions_for(cand);
     let mut rec = if let Some(spec) = &cand.eval {
         LedgerRecord::new("climb", run_id, spec.as_str())
+    } else if let Some(probe) = &cand.probe {
+        run_probe_candidate(b, run, probe, questions)?
     } else {
         let (args, max_len) = training_args(b, opts, run)?;
+        let train_path = b.plan.train_file_for(cand.data_variant.as_deref())?;
+        let train_sha = file_sha256_hex(&train_path)?;
+        let source_train_rows = read_dataset_items(&train_path, questions)?.len();
+        let (effective_rows, fraction) = match args.prepare.max_train_rows.as_deref() {
+            Some(raw) => {
+                let parsed = MaxTrainRows::parse(raw)?;
+                let keep = parsed.resolve(source_train_rows);
+                let frac = match parsed {
+                    MaxTrainRows::Percent(p) => p / 100.0,
+                    MaxTrainRows::Count(_) => keep as f64 / source_train_rows.max(1) as f64,
+                };
+                (keep, frac)
+            }
+            None => (source_train_rows, 1.0),
+        };
         let outcome = match trained {
             Some(outcome) => outcome?,
             None => crate::finetune::run_from_args(&args, max_len)?,
@@ -1474,12 +2345,22 @@ fn run_candidate(
         if opts.smoke_test {
             rec.config["smoke_test"] = json!(true);
         }
+        rec.config["train_rows"] = json!(effective_rows);
+        rec.config["source_train_rows"] = json!(source_train_rows);
+        rec.config["train_fraction"] = json!(fraction);
+        if let Some(variant) = &cand.data_variant {
+            rec.config["data_variant"] = json!(variant);
+            rec.config["train_sha256"] = json!(train_sha);
+        }
+        if let Some(pct) = run.learning_curve_pct {
+            rec.config["learning_curve"] = json!(true);
+            rec.config["learning_curve_pct"] = json!(pct);
+        }
         rec
     };
     rec.parent_run_id = run.parent.clone();
     rec.config["stage"] = json!(stage);
     rec.config["candidate"] = serde_json::to_value(cand)?;
-    let questions = b.questions_for(cand);
     let leaks = match &cand.eval {
         Some(spec) => b.leaks_of(spec, questions, opts.allow_leakage)?,
         None => b.own_leaks.clone(),
@@ -1683,6 +2564,7 @@ fn ensemble_top_k(
     let mut top: Vec<LedgerRecord> = Vec::new();
     for r in b.ranked(&records) {
         if top.len() < k
+            && r.kind != "probe"
             && !is_ensemble_file(&r.model_spec)
             && top.iter().all(|t| t.model_spec != r.model_spec)
             // An ensemble asks all its members in the same words, with one --max-len.
@@ -1896,11 +2778,18 @@ pub fn finalize(
     force: bool,
 ) -> Result<(PairedExperimentReport, LedgerRecord)> {
     let b = Bench::load(plan)?;
-    refuse_test_leakage(&Value::Null, &b.plan.split_dir, &b.questions, Some(test))?;
+    refuse_test_leakage_with_variants(
+        &Value::Null,
+        &b.plan.split_dir,
+        &b.questions,
+        Some(test),
+        &b.plan.variant_train_files,
+    )?;
     let records = ledger::read(&b.plan.ledger)?;
     let model_run = |id: &str| -> Result<LedgerRecord> {
         let r = b.record(id)?;
-        if !matches!(r.kind.as_str(), "climb" | "finetune") {
+        let is_climb_probe = r.kind == "probe" && r.config["probe_bundle"].is_string();
+        if !matches!(r.kind.as_str(), "climb" | "finetune") && !is_climb_probe {
             bail!(
                 "{id} is a {} record; finalize scores a climb or fine-tune run",
                 r.kind
@@ -2062,6 +2951,7 @@ mod tests {
         let args = |options: Value| {
             finetune_args(
                 options.as_object().unwrap(),
+                None,
                 None,
                 &plan,
                 Path::new("runs/climb/x"),
@@ -2237,7 +3127,7 @@ mod tests {
         };
         let varied = stage(vary);
         let kids = refinements(&parents(&b, &records, &previous, 1), &varied);
-        let ids: Vec<&str> = kids.iter().map(|(c, _)| c.id.as_str()).collect();
+        let ids: Vec<&str> = kids.iter().map(|(c, _, _)| c.id.as_str()).collect();
         assert_eq!(
             ids,
             [
@@ -2248,7 +3138,7 @@ mod tests {
         );
         assert!(
             kids.iter()
-                .all(|(_, p)| p.as_deref() == Some("eurobert_tp512_1"))
+                .all(|(_, p, _)| p.as_deref() == Some("eurobert_tp512_1"))
         );
         let dora8 = kids[1].0.finetune.as_ref().unwrap();
         assert_eq!(
@@ -2266,7 +3156,7 @@ mod tests {
         };
         let of = |stage: &Stage| -> Vec<(String, Option<PathBuf>)> {
             let kids = refinements(&parents(&b, &records, &previous, 1), stage);
-            kids.into_iter().map(|(c, _)| (c.id, c.schema)).collect()
+            kids.into_iter().map(|(c, _, _)| (c.id, c.schema)).collect()
         };
         let id = |suffix: &str| format!("eurobert_tp512{suffix}");
         let v2 = Some(PathBuf::from("texts/v2.json"));

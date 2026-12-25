@@ -2940,6 +2940,15 @@ pub enum ClimbCommands {
         /// Bounds that the champion keeps, as `p95_ms<=45,ece<=0.04`
         #[arg(long = "constraint", value_name = "BOUND", value_delimiter = ',')]
         constraints: Vec<crate::engine::ledger::Constraint>,
+        /// Include a frozen-embedding probe screening stage before fine-tuning
+        #[arg(long)]
+        probe: bool,
+        /// Named training data variant (`NAME=PATH`, repeatable); all variants share `split_dir`'s val, cal, and test splits
+        #[arg(long = "data-variant", value_name = "NAME=PATH")]
+        data_variants: Vec<String>,
+        /// Include a 10% / 30% / 100% learning curve stage over training rows
+        #[arg(long)]
+        learning_curve: bool,
     },
     /// Run the plan's stages, recording each candidate in the ledger
     Run {
@@ -2971,6 +2980,9 @@ pub enum ClimbCommands {
         /// this flag, climb refuses it
         #[arg(long)]
         allow_leakage: bool,
+        /// Run a 10% / 30% / 100% learning curve on the selected candidate using `--max-train-rows`
+        #[arg(long)]
+        learning_curve: bool,
         #[command(flatten)]
         on: Box<RemoteArgs>,
         /// With --provider: the most fine-tunes of a stage that train at the same time

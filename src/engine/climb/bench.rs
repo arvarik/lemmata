@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use super::{Candidate, ClimbPlan, climb_dir, is_ensemble_file, is_stock, is_zero_shot};
+use super::{Candidate, ClimbPlan, climb_dir, is_ensemble_file, is_zero_shot};
 use crate::datasource::trajectory::{held_rewrite, item_transform};
 use crate::datasource::{DataItem, DataSource, FileSource};
 use crate::engine::cache::compute_schema_hash;
@@ -218,13 +218,19 @@ impl Bench {
         Ok((!leaks.is_empty()).then(|| leaks.into()))
     }
 
-    /// Refuse a climb whose fine-tunes would train on rows that judge them, before one is paid.
-    /// train.py picks each checkpoint on the rows of val that rank it, so those are in its val
-    /// split. They may be nowhere else, and the rows held out nowhere at all. With `allow`, return
-    /// what [`Self::leaks_of`] does.
+    /// Refuse a climb whose fine-tunes or probes would train on rows that judge them, before one is
+    /// paid. train.py picks each checkpoint on the rows of val that rank it, so those are in its
+    /// val split. They may be nowhere else, and the rows held out nowhere at all. Every declared
+    /// `data_variant` training file is checked too. With `allow`, return what [`Self::leaks_of`]
+    /// does.
     pub fn leaks_of_fine_tunes(&self, allow: bool) -> Result<Option<Value>> {
         let mut trained = TrainedInputsFilter::default();
-        for path in ["train", "cal"].iter().filter_map(|s| self.plan.split(s)) {
+        let mut sources: Vec<PathBuf> = ["train", "cal"]
+            .iter()
+            .filter_map(|s| self.plan.split(s))
+            .collect();
+        sources.extend(self.plan.variant_train_files().cloned());
+        for path in sources {
             let items = read_dataset_items(&path, &self.questions)?;
             trained.extend_from(&TrainedInputsFilter::from_items(&items));
         }
@@ -270,6 +276,17 @@ impl Bench {
                 ensemble.fit_leakage(sha, !r.config[LEAKS].is_null())?;
             }
             return Ok(LayaClassifier::new(ensemble.into_config()));
+        }
+        if r.kind == "probe" {
+            let bundle_path = probe_bundle_path(r, &self.plan.ledger).with_context(|| {
+                format!(
+                    "Probe run {} has no probe_bundle.json to score with",
+                    r.run_id
+                )
+            })?;
+            let bundle = crate::engine::probe::ProbeBundle::load(&bundle_path)?;
+            let spec = ModelSpec::locate(&r.model_spec, None)?;
+            return Ok(crate::engine::probe::classifier(&spec, Some(&bundle), None));
         }
         let spec = ModelSpec::resolve_in_file(&r.model_spec, &self.plan.ledger)?;
         let sets = asked_for_sets(r);
@@ -339,8 +356,8 @@ impl Bench {
             rec.config[SETTINGS] = json!({
                 "max_len": native::max_len_override(),
                 "transform": item_transform().record(),
-                "model": fingerprint(&rec.model_spec, &self.plan.ledger)?,
-                "label_sets": self.label_sets && is_stock(&rec.model_spec),
+                "model": fingerprint_record(&rec, &self.plan.ledger)?,
+                "label_sets": self.label_sets && is_zero_shot(&rec),
             });
             self.current.borrow_mut().insert(rec.run_id.clone(), true);
         }
@@ -453,7 +470,7 @@ impl Bench {
             .filter(|r| r.config["eval_source"] != "train_py_val")
             // Asked in the other form, a stock model has other numbers: before the plan used
             // `micro_f1`, or by an older lemmata.
-            .filter(|r| !is_stock(&r.model_spec) || asked_for_sets(r) == self.label_sets)
+            .filter(|r| !is_zero_shot(r) || asked_for_sets(r) == self.label_sets)
             .cloned()
             .collect();
         let mut scored = ledger::fold_seeds(scored, by, &self.plan.constraints);
@@ -475,7 +492,8 @@ impl Bench {
 
     /// Whether `r` was ranked for this plan's decisions, on any rows.
     fn is_trial(&self, r: &LedgerRecord) -> bool {
-        matches!(r.kind.as_str(), "climb" | "finetune" | "climb_pruned")
+        let is_climb_probe = r.kind == "probe" && r.config["probe_bundle"].is_string();
+        (matches!(r.kind.as_str(), "climb" | "finetune" | "climb_pruned") || is_climb_probe)
             // A smoke test trains a few steps: it only shows the run works.
             && r.config["smoke_test"] != json!(true)
             && !r.is_in_sample()
@@ -948,12 +966,46 @@ fn fingerprint(spec: &str, file: &Path) -> Result<String> {
     Ok(parts.join(" "))
 }
 
+/// Locate the saved `probe_bundle.json` for a `probe` ledger record.
+fn probe_bundle_path(r: &LedgerRecord, ledger: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(p) = r.config["probe_bundle"].as_str().filter(|s| !s.is_empty()) {
+        candidates.push(PathBuf::from(p));
+    }
+    if let Some(art) = &r.artifact_dir {
+        candidates.push(art.join("probe_bundle.json"));
+        candidates.push(art.clone());
+    }
+    if let Some(dir) = ledger.parent().filter(|p| !p.as_os_str().is_empty()) {
+        candidates.push(dir.join("climb").join(&r.run_id).join("probe_bundle.json"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Fingerprint of a ledger record's model (and probe bundle, for `kind == "probe"`).
+fn fingerprint_record(r: &LedgerRecord, ledger: &Path) -> Result<String> {
+    if r.kind == "probe" {
+        let m = ModelSpec::locate(&r.model_spec, None)?;
+        let sha = weights_sha256(&m.base_weights_dir()).unwrap_or_else(|| ABSENT.into());
+        let bundle_sha = probe_bundle_path(r, ledger)
+            .and_then(|p| file_sha256_hex(&p).ok())
+            .unwrap_or_else(|| ABSENT.into());
+        return Ok(format!(
+            "probe {} {} {}",
+            m.display_model_id_v016(),
+            sha,
+            bundle_sha
+        ));
+    }
+    fingerprint(&r.model_spec, ledger)
+}
+
 /// The fingerprint of the model at the path of `r` in `ledger`, when it is not the one that `r`
 /// scored. `None` too when that is not known: an older lemmata kept no fingerprint, or the model is
 /// gone, or the weights under it, as in a copy of this directory on another machine.
 pub(super) fn changed(r: &LedgerRecord, ledger: &Path) -> Option<String> {
     let then = r.config[SETTINGS]["model"].as_str()?;
-    let now = fingerprint(&r.model_spec, ledger).ok()?;
+    let now = fingerprint_record(r, ledger).ok()?;
     let is_gone = now.contains(ABSENT) && !then.contains(ABSENT);
     (now != then && !is_gone).then_some(now)
 }

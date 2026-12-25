@@ -1,13 +1,294 @@
 //! `lemmata climb`.
 
-use anyhow::Result;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use anyhow::{Result, bail};
 
 use lemmata::cli::{ExperimentFormat, ProviderName};
+use lemmata::engine::ledger::{LedgerRecord, Metric};
 use lemmata::engine::{PairedExperimentReport, PairedExperimentRunner};
 use lemmata::provider::{DispatchOpts, aws::AwsProvider};
 use lemmata::ui::clean;
+use lemmata::ui::term::{self, ColorMode, Column, Table};
 
 use super::finetune::exit_interrupted;
+
+fn parse_data_variant(raw: &str) -> Result<(String, PathBuf)> {
+    let Some((name, path)) = raw.split_once('=') else {
+        bail!(
+            "--data-variant expects NAME=PATH (e.g. cleaned=data/train_cleaned.jsonl), got `{raw}`"
+        );
+    };
+    let (name, path) = (name.trim(), path.trim());
+    if name.is_empty() || path.is_empty() {
+        bail!("--data-variant expects non-empty NAME=PATH, got `{raw}`");
+    }
+    Ok((name.to_string(), PathBuf::from(path)))
+}
+
+fn short_run_label(r: &LedgerRecord) -> String {
+    if let Some(id) = r.config["candidate"]["id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return id.to_string();
+    }
+    if let Some((prefix, suffix)) = r.run_id.rsplit_once('_')
+        && !prefix.is_empty()
+        && suffix.len() == 12
+        && suffix.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return prefix.to_string();
+    }
+    r.run_id.clone()
+}
+
+fn board_extra_sections(records: &[LedgerRecord], sort: Metric, markdown: bool) -> String {
+    let color = ColorMode::for_stdout();
+    let mut out = String::new();
+
+    // 1. Frozen-embedding probe screening summary
+    let probes: Vec<&LedgerRecord> = records
+        .iter()
+        .filter(|r| r.kind == "probe" && r.split_eval == "val")
+        .collect();
+    if !probes.is_empty() {
+        let best_ft = records
+            .iter()
+            .find(|r| r.kind == "finetune" && r.split_eval == "val" && r.breaks.is_empty());
+        let has_var = probes
+            .iter()
+            .any(|r| r.config["data_variant"].as_str().is_some());
+        if markdown {
+            out += "\n**Probe screening (frozen embeddings)**\n\n";
+            if has_var {
+                out += "| Run | Variant | Accuracy | Macro-F1 | ECE | p95 ms |\n| --- | --- | --- | --- | --- | --- |\n";
+            } else {
+                out += "| Run | Accuracy | Macro-F1 | ECE | p95 ms |\n| --- | --- | --- | --- | --- |\n";
+            }
+            for r in &probes {
+                let mut cells = vec![short_run_label(r)];
+                if has_var {
+                    cells.push(r.config["data_variant"].as_str().unwrap_or("-").to_string());
+                }
+                cells.extend([
+                    term::fmt_pct_opt(Metric::Accuracy.of(r)),
+                    term::fmt_score_opt(Metric::MacroF1.of(r)),
+                    term::fmt_score_opt(Metric::Ece.of(r)),
+                    Metric::P95Ms
+                        .of(r)
+                        .map_or_else(|| "-".into(), |v| format!("{v:.1}")),
+                ]);
+                out += &format!("| {} |\n", cells.join(" | "));
+            }
+        } else {
+            out += "\nProbe screening (frozen embeddings, $0 GPU spend)\n";
+            let mut cols = vec![Column::left("Probe").truncate_middle()];
+            if has_var {
+                cols.push(Column::left("Variant"));
+            }
+            cols.extend([
+                Column::right("Acc"),
+                Column::right("F1"),
+                Column::right("ECE"),
+                Column::right("p95 ms"),
+            ]);
+            let mut tbl = Table::new(cols);
+            for r in &probes {
+                let mut cells = vec![short_run_label(r)];
+                if has_var {
+                    cells.push(r.config["data_variant"].as_str().unwrap_or("-").to_string());
+                }
+                cells.extend([
+                    term::fmt_pct_opt(Metric::Accuracy.of(r)),
+                    term::fmt_score_opt(Metric::MacroF1.of(r)),
+                    term::fmt_score_opt(Metric::Ece.of(r)),
+                    Metric::P95Ms
+                        .of(r)
+                        .map_or_else(|| "-".into(), |v| format!("{v:.1}")),
+                ]);
+                tbl.row(cells);
+            }
+            out += &tbl.render(color);
+            if let (Some(p_acc), Some(ft)) = (Metric::Accuracy.of(probes[0]), best_ft)
+                && let Some(ft_acc) = Metric::Accuracy.of(ft)
+            {
+                let gap = (ft_acc - p_acc) * 100.0;
+                out += &format!(
+                    "\n  Best probe {} vs best fine-tune {}: {:+.1} pts.\n",
+                    short_run_label(probes[0]),
+                    short_run_label(ft),
+                    -gap
+                );
+            } else {
+                out.push('\n');
+            }
+        }
+    }
+
+    // 2. Named data variants summary
+    let mut by_variant: BTreeMap<&str, Vec<&LedgerRecord>> = BTreeMap::new();
+    for r in records
+        .iter()
+        .filter(|r| r.split_eval == "val" && !r.kind.starts_with("climb_"))
+    {
+        if let Some(v) = r.config["data_variant"].as_str().filter(|s| !s.is_empty()) {
+            by_variant.entry(v).or_default().push(r);
+        }
+    }
+    if !by_variant.is_empty() {
+        let mut groups: Vec<(&str, &LedgerRecord, usize)> = by_variant
+            .into_iter()
+            .filter_map(|(v, runs)| {
+                let best = runs
+                    .iter()
+                    .copied()
+                    .find(|r| r.breaks.is_empty())
+                    .or_else(|| runs.first().copied())?;
+                Some((v, best, runs.len()))
+            })
+            .collect();
+        groups.sort_by(|a, b| {
+            let gain = |v: f64| if sort.higher_is_better() { v } else { -v };
+            let ga = sort.of(a.1).map_or(f64::NEG_INFINITY, gain);
+            let gb = sort.of(b.1).map_or(f64::NEG_INFINITY, gain);
+            gb.total_cmp(&ga).then_with(|| a.0.cmp(b.0))
+        });
+        if markdown {
+            out += "\n**Data variants (shared val/cal/test)**\n\n";
+            out += "| Variant | Best run | Runs | Accuracy | Macro-F1 | NLL | ECE |\n| --- | --- | --- | --- | --- | --- | --- |\n";
+            for (v, best, n) in &groups {
+                out += &format!(
+                    "| {v} | {} | {n} | {} | {} | {} | {} |\n",
+                    short_run_label(best),
+                    term::fmt_pct_opt(Metric::Accuracy.of(best)),
+                    term::fmt_score_opt(Metric::MacroF1.of(best)),
+                    term::fmt_score_opt(Metric::Nll.of(best)),
+                    term::fmt_score_opt(Metric::Ece.of(best)),
+                );
+            }
+        } else {
+            out += "\nData variants (shared val/cal/test)\n";
+            let mut tbl = Table::new([
+                Column::left("Variant"),
+                Column::left("Best run").truncate_middle(),
+                Column::right("Runs"),
+                Column::right("Acc"),
+                Column::right("F1"),
+                Column::right("NLL"),
+                Column::right("ECE"),
+            ]);
+            for (v, best, n) in &groups {
+                tbl.row([
+                    (*v).to_string(),
+                    short_run_label(best),
+                    n.to_string(),
+                    term::fmt_pct_opt(Metric::Accuracy.of(best)),
+                    term::fmt_score_opt(Metric::MacroF1.of(best)),
+                    term::fmt_score_opt(Metric::Nll.of(best)),
+                    term::fmt_score_opt(Metric::Ece.of(best)),
+                ]);
+            }
+            out += &tbl.render(color);
+            out.push('\n');
+        }
+    }
+
+    // 3. Learning curve summary (2+ distinct training row counts; grouped per data variant
+    //    when a variant has multiple row counts so single-point variants are not mixed in).
+    type LcMap<'a> = BTreeMap<u64, (&'a LedgerRecord, Option<f64>)>;
+    let mut lc_by_variant: BTreeMap<&str, LcMap<'_>> = BTreeMap::new();
+    let mut lc_flat: LcMap<'_> = BTreeMap::new();
+    for r in records
+        .iter()
+        .filter(|r| r.split_eval == "val" && matches!(r.kind.as_str(), "finetune" | "probe"))
+    {
+        let Some(rows) = r.config["train_rows"].as_u64().filter(|&n| n > 0) else {
+            continue;
+        };
+        let frac = r.config["train_fraction"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| {
+                let src = r.config["source_train_rows"].as_u64().filter(|&n| n > 0)?;
+                Some(rows as f64 / src as f64)
+            });
+        let acc = Metric::Accuracy.of(r).unwrap_or(f64::NEG_INFINITY);
+        let variant = r.config["data_variant"].as_str().unwrap_or("");
+        for map in [lc_by_variant.entry(variant).or_default(), &mut lc_flat] {
+            map.entry(rows)
+                .and_modify(|prev| {
+                    let prev_acc = Metric::Accuracy.of(prev.0).unwrap_or(f64::NEG_INFINITY);
+                    if acc > prev_acc {
+                        *prev = (r, frac);
+                    }
+                })
+                .or_insert((r, frac));
+        }
+    }
+    let multi_variants: Vec<(&str, LcMap<'_>)> = lc_by_variant
+        .into_iter()
+        .filter(|(_, m)| m.len() >= 2)
+        .collect();
+    let lc_groups: Vec<(&str, LcMap<'_>)> = if !multi_variants.is_empty() {
+        multi_variants
+    } else if lc_flat.len() >= 2 {
+        vec![("", lc_flat)]
+    } else {
+        Vec::new()
+    };
+    let share_label = |frac: Option<f64>| match frac {
+        Some(f) => format!("{:.0}%", (f * 100.0).round()),
+        None => "-".to_string(),
+    };
+    for (variant, lc_points) in &lc_groups {
+        let heading = if variant.is_empty() {
+            "Learning curve".to_string()
+        } else {
+            format!("Learning curve ({variant})")
+        };
+        if markdown {
+            out += &format!("\n**{heading}**\n\n");
+            out += "| Share | Rows | Run | Accuracy | Macro-F1 | NLL |\n| --- | --- | --- | --- | --- | --- |\n";
+            for (rows, (r, frac)) in lc_points {
+                out += &format!(
+                    "| {} | {rows} | {} | {} | {} | {} |\n",
+                    share_label(*frac),
+                    short_run_label(r),
+                    term::fmt_pct_opt(Metric::Accuracy.of(r)),
+                    term::fmt_score_opt(Metric::MacroF1.of(r)),
+                    term::fmt_score_opt(Metric::Nll.of(r)),
+                );
+            }
+        } else {
+            out += &format!("\n{heading}\n");
+            let mut tbl = Table::new([
+                Column::right("Share"),
+                Column::right("Rows"),
+                Column::left("Run").truncate_middle(),
+                Column::right("Acc"),
+                Column::right("F1"),
+                Column::right("NLL"),
+            ]);
+            for (rows, (r, frac)) in lc_points {
+                tbl.row([
+                    share_label(*frac),
+                    rows.to_string(),
+                    short_run_label(r),
+                    term::fmt_pct_opt(Metric::Accuracy.of(r)),
+                    term::fmt_score_opt(Metric::MacroF1.of(r)),
+                    term::fmt_score_opt(Metric::Nll.of(r)),
+                ]);
+            }
+            out += &tbl.render(color);
+            out.push('\n');
+        }
+    }
+
+    out
+}
 
 pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
     use lemmata::cli::ClimbCommands as C;
@@ -22,7 +303,14 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
             gpu_hourly_usd,
             objective,
             constraints,
+            probe,
+            data_variants,
+            learning_curve,
         } => {
+            let parsed_variants = data_variants
+                .iter()
+                .map(|raw| parse_data_variant(raw))
+                .collect::<Result<Vec<_>>>()?;
             let opts = climb::InitOptions {
                 split_dir,
                 schema,
@@ -32,6 +320,9 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
                 gpu_hourly_usd,
                 objective,
                 constraints,
+                probe,
+                data_variants: parsed_variants,
+                learning_curve,
             };
             println!("{}", climb::init(&opts)?);
             println!(
@@ -48,6 +339,7 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
             smoke_test,
             gpu_hourly_usd,
             allow_leakage,
+            learning_curve,
             on,
             max_parallel,
             pack,
@@ -85,6 +377,7 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
                 smoke_test,
                 gpu_hourly_usd,
                 allow_leakage,
+                learning_curve,
                 remote,
             };
             match climb::run(&opts)? {
@@ -170,11 +463,13 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&board)?);
                 }
                 (_, by) => {
+                    let extra =
+                        board_extra_sections(&records, sort, format == ExperimentFormat::Md);
                     match format {
                         ExperimentFormat::Md => {
-                            print!("{}\n{spend}\n", l::board_markdown(&records, sort))
+                            print!("{}\n{spend}\n{extra}", l::board_markdown(&records, sort))
                         }
-                        _ => println!("{}\n{spend}", l::board_table(&records, sort)),
+                        _ => print!("{}\n{spend}\n{extra}", l::board_table(&records, sort)),
                     }
                     if let Some(by) = by {
                         climb::slice_champion(&plan, &by)?;

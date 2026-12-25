@@ -18,10 +18,10 @@ use crate::engine::dataset::file_sha256_hex;
 use crate::engine::ledger::{self, Constraint, LedgerRecord, Metric, Rates};
 use crate::ui::html::{
     self, ChartUnit, ExampleRow, LegendKind, LineChart, LineSeries, Page, PointStyle, ScatterChart,
-    ScatterPoint, TableCol, TableRow, Tone, TrackLegendItem, data_table, escape, example_list,
-    examples_included_note, figure, fmt_cost_per_1k, fmt_cost_usd, fmt_count, fmt_ms, fmt_pct,
-    fmt_pct_opt, fmt_pts_delta, fmt_ratio_of_100, fmt_score, fmt_score_opt, fmt_secs, ident,
-    kv_table, line_chart, metric_glossary, prose, scatter_chart, track_legend,
+    ScatterPoint, TableCol, TableRow, Tone, TrackBaseStyle, TrackLegendItem, data_table, escape,
+    example_list, examples_included_note, figure, fmt_cost_per_1k, fmt_cost_usd, fmt_count, fmt_ms,
+    fmt_pct, fmt_pct_opt, fmt_pts_delta, fmt_ratio_of_100, fmt_score, fmt_score_opt, fmt_secs,
+    ident, kv_table, line_chart, metric_glossary, prose, scatter_chart, track_legend, track_svg,
 };
 use crate::ui::progress::{Event, EventKind};
 
@@ -184,6 +184,20 @@ pub fn render_board_html(opts: &ClimbBoardHtmlOptions<'_>) -> String {
             );
         }
         (None, None) => {}
+    }
+
+    // Optional Section 2b: Frozen-embedding probe screening (before GPU fine-tuning)
+    let probe_html =
+        build_probe_screening_section(opts, &ranked_indices, &short_names, baseline, baseline_name);
+    if !probe_html.is_empty() {
+        page = page.section("probes", "Frozen-embedding probe screening", probe_html);
+    }
+
+    // Optional Section 2c: Named training data variants (shared val/cal/test)
+    let variants_html =
+        build_data_variants_section(opts, &ranked_indices, &short_names, baseline, baseline_name);
+    if !variants_html.is_empty() {
+        page = page.section("data-variants", "Data variants", variants_html);
     }
 
     // Section 3: Frameless runs table (+ separate defer policies table if present)
@@ -1431,14 +1445,92 @@ fn extract_train_rows(
     (total > 0).then_some(total)
 }
 
+fn extract_train_fraction(r: &LedgerRecord, train_rows: Option<u64>) -> Option<f64> {
+    if let Some(f) = r.config["train_fraction"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0 + 1e-9)
+    {
+        return Some(f.clamp(0.0, 1.0));
+    }
+    if let Some(pct) = r.config["learning_curve_pct"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 100.0)
+    {
+        return Some(pct / 100.0);
+    }
+    if let Some(raw) = r.config["candidate"]["finetune"]["max_train_rows"]
+        .as_str()
+        .and_then(|s| s.trim().strip_suffix('%'))
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 100.0)
+    {
+        return Some(raw / 100.0);
+    }
+    if let (Some(rows), Some(src)) = (
+        train_rows,
+        r.config["source_train_rows"].as_u64().filter(|&n| n > 0),
+    ) && rows <= src
+    {
+        return Some(rows as f64 / src as f64);
+    }
+    None
+}
+
+fn fmt_share_pct(frac: f64) -> String {
+    let pct = frac * 100.0;
+    if (pct - pct.round()).abs() < 0.05 {
+        format!("{:.0} %", pct.round())
+    } else {
+        format!("{pct:.1} %")
+    }
+}
+
 fn build_learning_curve(
     opts: &ClimbBoardHtmlOptions<'_>,
     ranked_indices: &[usize],
     baseline: Option<&LedgerRecord>,
     baseline_name: Option<&str>,
 ) -> Option<String> {
-    let collect = |feasible_only: bool| {
-        let mut by_rows: BTreeMap<u64, f64> = BTreeMap::new();
+    type RowMap = BTreeMap<u64, (f64, Option<f64>)>;
+
+    let collect_by_variant =
+        |feasible_only: bool, finetune_only: bool| -> BTreeMap<String, RowMap> {
+            let mut by_variant: BTreeMap<String, RowMap> = BTreeMap::new();
+            for &i in ranked_indices {
+                let r = &opts.board_rows[i];
+                if feasible_only && !r.breaks.is_empty() {
+                    continue;
+                }
+                if finetune_only && r.kind != "finetune" {
+                    continue;
+                }
+                let Some(rows) = extract_train_rows(r, opts.ledger_path, opts.plan_path) else {
+                    continue;
+                };
+                let Some(acc) = Metric::Accuracy
+                    .of(r)
+                    .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                else {
+                    continue;
+                };
+                let frac = extract_train_fraction(r, Some(rows));
+                let variant = r.config["data_variant"].as_str().unwrap_or("").to_string();
+                by_variant
+                    .entry(variant)
+                    .or_default()
+                    .entry(rows)
+                    .and_modify(|prev| {
+                        if acc > prev.0 {
+                            *prev = (acc, frac);
+                        }
+                    })
+                    .or_insert((acc, frac));
+            }
+            by_variant
+        };
+
+    let collect_flat = |feasible_only: bool| -> RowMap {
+        let mut by_rows: RowMap = BTreeMap::new();
         for &i in ranked_indices {
             let r = &opts.board_rows[i];
             if feasible_only && !r.breaks.is_empty() {
@@ -1453,56 +1545,129 @@ fn build_learning_curve(
             else {
                 continue;
             };
+            let frac = extract_train_fraction(r, Some(rows));
             by_rows
                 .entry(rows)
                 .and_modify(|prev| {
-                    if acc > *prev {
-                        *prev = acc;
+                    if acc > prev.0 {
+                        *prev = (acc, frac);
                     }
                 })
-                .or_insert(acc);
+                .or_insert((acc, frac));
         }
         by_rows
     };
 
-    // Prefer feasible runs so constraint-breaking models don't distort the shippable curve.
-    let feasible = collect(true);
-    let best_by_rows = if feasible.len() >= 2 {
-        feasible
-    } else {
-        collect(false)
+    // First look for variants that genuinely have >= 2 row counts so we never blend single-point
+    // runs from different data variants into one zigzag curve.
+    let pick_multi = |feasible: bool, ft_only: bool| -> Vec<(String, RowMap)> {
+        collect_by_variant(feasible, ft_only)
+            .into_iter()
+            .filter(|(_, m)| m.len() >= 2)
+            .collect()
     };
-    if best_by_rows.len() < 2 {
-        return None;
+    let mut curves = pick_multi(true, true);
+    if curves.is_empty() {
+        curves = pick_multi(true, false);
     }
+    if curves.is_empty() {
+        curves = pick_multi(false, false);
+    }
+    if curves.is_empty() {
+        let flat = {
+            let f = collect_flat(true);
+            if f.len() >= 2 { f } else { collect_flat(false) }
+        };
+        if flat.len() < 2 {
+            return None;
+        }
+        curves.push((String::new(), flat));
+    }
+
+    // Order so the curve with highest peak accuracy is last (highlighted in blue).
+    curves.sort_by(|a, b| {
+        let peak = |m: &RowMap| {
+            m.values()
+                .map(|(acc, _)| *acc)
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        peak(&a.1)
+            .total_cmp(&peak(&b.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
 
     let base_acc = baseline
         .and_then(|b| Metric::Accuracy.of(b))
         .filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
 
-    let mut points: Vec<(f64, f64)> = Vec::with_capacity(best_by_rows.len() + 1);
-    let mut tooltips: Vec<(f64, String)> = Vec::with_capacity(best_by_rows.len() + 1);
-    if let Some(ba) = base_acc {
-        points.push((0.0, ba));
-        tooltips.push((0.0, format!("0 rows (base): {}", fmt_pct(ba))));
-    }
-    for (&rows, &acc) in &best_by_rows {
-        points.push((rows as f64, acc));
-        tooltips.push((
-            rows as f64,
-            format!("{} rows: {}", fmt_count(rows), fmt_pct(acc)),
-        ));
+    let best_curve_idx = curves.len() - 1;
+    let max_rows = curves
+        .iter()
+        .filter_map(|(_, m)| m.keys().last().copied())
+        .max()
+        .unwrap_or(1);
+
+    let mut series: Vec<LineSeries> = Vec::with_capacity(curves.len());
+    let mut tooltips: Vec<(f64, String)> = Vec::new();
+    for (idx, (variant, by_rows)) in curves.iter().enumerate() {
+        let highlight = idx == best_curve_idx;
+        let mut points: Vec<(f64, f64)> = Vec::with_capacity(by_rows.len() + 1);
+        if let Some(ba) = base_acc {
+            points.push((0.0, ba));
+            if highlight {
+                tooltips.push((0.0, format!("0 rows (base): {}", fmt_pct(ba))));
+            }
+        }
+        for (&rows, &(acc, frac)) in by_rows {
+            points.push((rows as f64, acc));
+            if highlight {
+                let lbl = match frac {
+                    Some(f) => format!(
+                        "{} rows ({}): {}",
+                        fmt_count(rows),
+                        fmt_share_pct(f),
+                        fmt_pct(acc)
+                    ),
+                    None => format!("{} rows: {}", fmt_count(rows), fmt_pct(acc)),
+                };
+                tooltips.push((rows as f64, lbl));
+            }
+        }
+        series.push(LineSeries {
+            name: if curves.len() > 1 {
+                variant.clone()
+            } else {
+                String::new()
+            },
+            points,
+            highlight,
+            dashed: false,
+            show_dots: true,
+        });
     }
 
+    let (best_variant, best_by_rows) = &curves[best_curve_idx];
     let aria_steps: Vec<String> = best_by_rows
         .iter()
-        .map(|(&rows, &acc)| format!("{} rows reaches {}", fmt_count(rows), fmt_pct(acc)))
+        .map(|(&rows, &(acc, frac))| match frac {
+            Some(f) => format!(
+                "{} rows ({}) reaches {}",
+                fmt_count(rows),
+                fmt_share_pct(f),
+                fmt_pct(acc)
+            ),
+            None => format!("{} rows reaches {}", fmt_count(rows), fmt_pct(acc)),
+        })
         .collect();
     let aria_label = format!(
-        "Learning curve over training rows: {}.",
+        "Learning curve over training rows{}: {}.",
+        if best_variant.is_empty() {
+            String::new()
+        } else {
+            format!(" ({best_variant})")
+        },
         aria_steps.join("; ")
     );
-    let max_rows = *best_by_rows.keys().last().unwrap();
     let base_lbl = fit_short_label(baseline_name.unwrap_or("base"), 16);
 
     let svg = line_chart(&LineChart {
@@ -1512,13 +1677,7 @@ fn build_learning_curve(
         y_unit: ChartUnit::Percent,
         x_bounds: Some((0.0, max_rows as f64)),
         y_bounds: Some((0.0, 1.0)),
-        series: vec![LineSeries {
-            name: String::new(),
-            points,
-            highlight: true,
-            dashed: false,
-            show_dots: true,
-        }],
+        series,
         h_marker: base_acc.map(|ba| (ba, base_lbl)),
         tooltips,
         width: 400.0,
@@ -1527,22 +1686,418 @@ fn build_learning_curve(
         ..LineChart::default()
     })?;
 
-    let entries: Vec<(u64, f64)> = best_by_rows.into_iter().collect();
-    let (_, prev_acc) = entries[entries.len() - 2];
-    let (max_rows, max_acc) = entries[entries.len() - 1];
+    let legend_html = if curves.len() > 1 {
+        let best_lbl = if best_variant.is_empty() {
+            "best variant".to_string()
+        } else {
+            best_variant.clone()
+        };
+        let other_lbl = if curves.len() == 2 && !curves[0].0.is_empty() {
+            curves[0].0.clone()
+        } else {
+            format!("other variants ({})", curves.len() - 1)
+        };
+        track_legend(&[
+            TrackLegendItem::new(LegendKind::ValLine, best_lbl),
+            TrackLegendItem::new(LegendKind::TrainLine, other_lbl),
+        ])
+    } else {
+        String::new()
+    };
+
+    let entries: Vec<(u64, f64, Option<f64>)> =
+        best_by_rows.iter().map(|(&r, &(a, f))| (r, a, f)).collect();
+    let (_, prev_acc, _) = entries[entries.len() - 2];
+    let (end_rows, max_acc, _) = entries[entries.len() - 1];
     let gain = max_acc - prev_acc;
-    let cap_rest = if gain >= 0.03 {
+    let step_summary: Vec<String> = entries
+        .iter()
+        .map(|&(r, a, f)| match f {
+            Some(fr) => format!(
+                "{} rows ({}) {}",
+                fmt_count(r),
+                fmt_share_pct(fr),
+                fmt_pct(a)
+            ),
+            None => format!("{} rows {}", fmt_count(r), fmt_pct(a)),
+        })
+        .collect();
+    let trend = if gain >= 0.03 {
         format!(
             "Still rising at {} rows, so more labelled rows are likely to help.",
-            fmt_count(max_rows)
+            fmt_count(end_rows)
         )
     } else {
         format!(
             "Flattening near {} rows, suggesting diminishing returns from more rows alone.",
-            fmt_count(max_rows)
+            fmt_count(end_rows)
         )
     };
-    Some(figure(&svg, "Learning curve over row counts.", &cap_rest))
+    let cap_rest = format!("{} — {trend}", step_summary.join(" → "));
+    Some(format!(
+        "<figure>\n{svg}\n{legend_html}<figcaption><strong>Learning curve over row counts.</strong> {}</figcaption>\n</figure>\n",
+        prose(&cap_rest)
+    ))
+}
+
+// ============================================================================
+// Frozen-embedding probe screening & named data variants (`track_svg` + `.stack-table`)
+// ============================================================================
+
+fn build_probe_screening_section(
+    opts: &ClimbBoardHtmlOptions<'_>,
+    ranked_indices: &[usize],
+    short_names: &[String],
+    baseline: Option<&LedgerRecord>,
+    baseline_name: Option<&str>,
+) -> String {
+    let probes: Vec<usize> = ranked_indices
+        .iter()
+        .copied()
+        .filter(|&i| opts.board_rows[i].kind == "probe")
+        .collect();
+    if probes.is_empty() {
+        return String::new();
+    }
+
+    let best_probe_idx = probes
+        .iter()
+        .copied()
+        .find(|&i| opts.board_rows[i].breaks.is_empty())
+        .unwrap_or(probes[0]);
+    let base_acc = baseline
+        .and_then(|b| Metric::Accuracy.of(b))
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
+    let best_ft_idx = ranked_indices
+        .iter()
+        .copied()
+        .find(|&i| opts.board_rows[i].kind == "finetune" && opts.board_rows[i].breaks.is_empty());
+
+    let mut out = String::new();
+    if let Some(p_acc) = Metric::Accuracy
+        .of(&opts.board_rows[best_probe_idx])
+        .filter(|v| v.is_finite())
+    {
+        let p_name = &short_names[best_probe_idx];
+        let summary = match best_ft_idx.and_then(|fi| {
+            Some((
+                &short_names[fi],
+                Metric::Accuracy
+                    .of(&opts.board_rows[fi])
+                    .filter(|v| v.is_finite())?,
+            ))
+        }) {
+            Some((ft_name, ft_acc)) => {
+                let delta = p_acc - ft_acc;
+                if delta >= -1e-4 {
+                    format!(
+                        "Best frozen-embedding probe ({p_name}) reaches {} with $0 GPU training spend, matching or beating the best fine-tune ({ft_name}).",
+                        fmt_pct(p_acc)
+                    )
+                } else {
+                    format!(
+                        "Best frozen-embedding probe ({p_name}) reaches {} with $0 GPU training spend ({} vs best fine-tune {ft_name}).",
+                        fmt_pct(p_acc),
+                        fmt_pts_delta(delta)
+                    )
+                }
+            }
+            None => format!(
+                "Linear probes fit on frozen embeddings with $0 GPU training spend; {} leads at {}.",
+                p_name,
+                fmt_pct(p_acc)
+            ),
+        };
+        let _ = writeln!(out, "<p class=\"note\">{}</p>", prose(&summary));
+    }
+
+    let mut legend_items = Vec::new();
+    if base_acc.is_some() {
+        legend_items.push(TrackLegendItem::new(
+            LegendKind::BaseRing,
+            baseline_name.unwrap_or("stock"),
+        ));
+    }
+    legend_items.push(TrackLegendItem::new(LegendKind::NewDot, "best probe"));
+    out.push_str(&track_legend(&legend_items));
+
+    let show_delta = base_acc.is_some();
+    let show_mode = probes.iter().any(|&i| {
+        opts.board_rows[i].config["probe"]["mode"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    });
+    let show_fit = probes.iter().any(|&i| {
+        opts.board_rows[i].config["probe"]["fit_secs"]
+            .as_f64()
+            .is_some_and(|v| v.is_finite() && v >= 0.0)
+    });
+
+    out.push_str(
+        "<div class=\"track-axis-mobile\" aria-hidden=\"true\">\
+         <span>0 %</span><span>25</span><span>50</span><span>75</span><span>100 %</span></div>\n",
+    );
+    out.push_str("<div class=\"scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Frozen-embedding probe screening\">\n");
+    out.push_str("<table class=\"stack-table\">\n<thead>\n<tr>");
+    out.push_str("<th scope=\"col\">Probe</th>");
+    out.push_str(
+        "<th scope=\"col\" class=\"track-col\">\
+         <div class=\"scale-head\" aria-hidden=\"true\">\
+         <span>0 %</span><span class=\"mid-tick\">25</span><span>50</span>\
+         <span class=\"mid-tick\">75</span><span>100 %</span></div></th>",
+    );
+    out.push_str("<th scope=\"col\" class=\"num\">Accuracy</th>");
+    if show_delta {
+        out.push_str("<th scope=\"col\" class=\"num\">vs stock</th>");
+    }
+    if show_mode {
+        out.push_str("<th scope=\"col\">Mode</th>");
+    }
+    if show_fit {
+        out.push_str("<th scope=\"col\" class=\"num\">Fit</th>");
+    }
+    out.push_str("</tr>\n</thead>\n<tbody>\n");
+
+    for &i in &probes {
+        let r = &opts.board_rows[i];
+        let acc = Metric::Accuracy.of(r).filter(|v| v.is_finite());
+        let selected = i == best_probe_idx;
+        let tr_cls = if selected {
+            " class=\"summary-row\""
+        } else {
+            ""
+        };
+        let aria = match (acc, base_acc) {
+            (Some(a), Some(b)) => format!(
+                "{}: {} validation accuracy compared with {} stock baseline.",
+                short_names[i],
+                fmt_pct(a),
+                fmt_pct(b)
+            ),
+            (Some(a), None) => format!(
+                "{}: {} validation accuracy on frozen embeddings.",
+                short_names[i],
+                fmt_pct(a)
+            ),
+            _ => format!("{}: frozen-embedding probe run.", short_names[i]),
+        };
+        let base_style = if base_acc.is_some() {
+            TrackBaseStyle::Ring
+        } else {
+            TrackBaseStyle::None
+        };
+        let track = track_svg(base_style, acc, None, base_acc, selected, &aria);
+        let _ = write!(
+            out,
+            "<tr{tr_cls}><th scope=\"row\">{}</th>",
+            ident(&short_names[i])
+        );
+        let _ = write!(out, "<td class=\"track-col\">{track}</td>");
+        let _ = write!(
+            out,
+            "<td class=\"num\" data-label=\"Accuracy\">{}</td>",
+            escape(&fmt_pct_opt(acc))
+        );
+        if show_delta {
+            let delta = match (acc, base_acc) {
+                (Some(a), Some(b)) => fmt_pts_delta(a - b),
+                _ => html::DASH.to_string(),
+            };
+            let _ = write!(
+                out,
+                "<td class=\"num\" data-label=\"vs stock\">{}</td>",
+                escape(&delta)
+            );
+        }
+        if show_mode {
+            let mode = r.config["probe"]["mode"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(html::DASH);
+            let _ = write!(out, "<td data-label=\"Mode\">{}</td>", escape(mode));
+        }
+        if show_fit {
+            let fit = r.config["probe"]["fit_secs"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map_or_else(|| html::DASH.to_string(), fmt_secs);
+            let _ = write!(
+                out,
+                "<td class=\"num\" data-label=\"Fit\">{}</td>",
+                escape(&fit)
+            );
+        }
+        out.push_str("</tr>\n");
+    }
+    out.push_str("</tbody>\n</table>\n</div>\n");
+    out
+}
+
+fn build_data_variants_section(
+    opts: &ClimbBoardHtmlOptions<'_>,
+    ranked_indices: &[usize],
+    short_names: &[String],
+    baseline: Option<&LedgerRecord>,
+    baseline_name: Option<&str>,
+) -> String {
+    let mut by_variant: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for &i in ranked_indices {
+        let r = &opts.board_rows[i];
+        if let Some(v) = r.config["data_variant"].as_str().filter(|s| !s.is_empty()) {
+            by_variant.entry(v).or_default().push(i);
+        }
+    }
+    if by_variant.is_empty() {
+        return String::new();
+    }
+
+    let mut groups: Vec<(&str, usize, usize)> = by_variant
+        .into_iter()
+        .filter_map(|(v, idxs)| {
+            let best = idxs
+                .iter()
+                .copied()
+                .find(|&i| opts.board_rows[i].breaks.is_empty())
+                .or_else(|| idxs.first().copied())?;
+            Some((v, best, idxs.len()))
+        })
+        .collect();
+    groups.sort_by(|a, b| {
+        let gain = |i: usize| {
+            opts.sort
+                .of(&opts.board_rows[i])
+                .map_or(f64::NEG_INFINITY, |v| opts.sort.gain(v))
+        };
+        gain(b.1).total_cmp(&gain(a.1)).then_with(|| a.0.cmp(b.0))
+    });
+
+    // Prefer `"raw"` variant as the reference ring when >= 2 variants exist, else stock baseline.
+    let (ref_acc, ref_label) = if groups.len() >= 2
+        && let Some((_, raw_idx, _)) = groups.iter().find(|(v, _, _)| *v == "raw")
+        && let Some(acc) = Metric::Accuracy
+            .of(&opts.board_rows[*raw_idx])
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+    {
+        (Some(acc), "raw")
+    } else {
+        let acc = baseline
+            .and_then(|b| Metric::Accuracy.of(b))
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
+        (acc, baseline_name.unwrap_or("stock"))
+    };
+
+    let mut out = String::new();
+    out.push_str(
+        "<p class=\"note\">All named data variants share identical val, cal, and test splits so scores compare training data cleanly.</p>\n",
+    );
+
+    let mut legend_items = Vec::new();
+    if ref_acc.is_some() {
+        legend_items.push(TrackLegendItem::new(LegendKind::BaseRing, ref_label));
+    }
+    legend_items.push(TrackLegendItem::new(LegendKind::NewDot, "best variant"));
+    out.push_str(&track_legend(&legend_items));
+
+    let show_delta = ref_acc.is_some();
+    let delta_head = format!("vs {ref_label}");
+    out.push_str(
+        "<div class=\"track-axis-mobile\" aria-hidden=\"true\">\
+         <span>0 %</span><span>25</span><span>50</span><span>75</span><span>100 %</span></div>\n",
+    );
+    out.push_str("<div class=\"scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Named data variants\">\n");
+    out.push_str("<table class=\"stack-table\">\n<thead>\n<tr>");
+    out.push_str("<th scope=\"col\">Variant</th>");
+    out.push_str("<th scope=\"col\">Best run</th>");
+    out.push_str(
+        "<th scope=\"col\" class=\"track-col\">\
+         <div class=\"scale-head\" aria-hidden=\"true\">\
+         <span>0 %</span><span class=\"mid-tick\">25</span><span>50</span>\
+         <span class=\"mid-tick\">75</span><span>100 %</span></div></th>",
+    );
+    out.push_str("<th scope=\"col\" class=\"num\">Accuracy</th>");
+    if show_delta {
+        let _ = write!(
+            out,
+            "<th scope=\"col\" class=\"num\">{}</th>",
+            escape(&delta_head)
+        );
+    }
+    out.push_str("<th scope=\"col\" class=\"num\">Runs</th>");
+    out.push_str("</tr>\n</thead>\n<tbody>\n");
+
+    for (pos, &(variant, best_i, count)) in groups.iter().enumerate() {
+        let acc = Metric::Accuracy
+            .of(&opts.board_rows[best_i])
+            .filter(|v| v.is_finite());
+        let selected = pos == 0;
+        let tr_cls = if selected {
+            " class=\"summary-row\""
+        } else {
+            ""
+        };
+        let aria = match (acc, ref_acc) {
+            (Some(a), Some(b)) => format!(
+                "Data variant {variant} (best run {}): {} accuracy compared with {} {ref_label}.",
+                short_names[best_i],
+                fmt_pct(a),
+                fmt_pct(b)
+            ),
+            (Some(a), None) => format!(
+                "Data variant {variant} (best run {}): {} validation accuracy.",
+                short_names[best_i],
+                fmt_pct(a)
+            ),
+            _ => format!("Data variant {variant}: {} run(s).", count),
+        };
+        let is_ref_row = variant == ref_label && ref_acc.is_some();
+        let (track_val, track_base, base_style) = if is_ref_row {
+            // Draw the reference variant as the clean hollow ring matching the legend.
+            (None, acc, TrackBaseStyle::Ring)
+        } else if ref_acc.is_some() {
+            (acc, ref_acc, TrackBaseStyle::Ring)
+        } else {
+            (acc, None, TrackBaseStyle::None)
+        };
+        let track = track_svg(base_style, track_val, None, track_base, selected, &aria);
+        let _ = write!(out, "<tr{tr_cls}><th scope=\"row\">{}</th>", ident(variant));
+        let _ = write!(
+            out,
+            "<td data-label=\"Best run\">{}</td>",
+            ident(&short_names[best_i])
+        );
+        let _ = write!(out, "<td class=\"track-col\">{track}</td>");
+        let _ = write!(
+            out,
+            "<td class=\"num\" data-label=\"Accuracy\">{}</td>",
+            escape(&fmt_pct_opt(acc))
+        );
+        if show_delta {
+            let delta = match (acc, ref_acc) {
+                (Some(a), Some(b)) => {
+                    if variant == ref_label {
+                        html::DASH.to_string()
+                    } else {
+                        fmt_pts_delta(a - b)
+                    }
+                }
+                _ => html::DASH.to_string(),
+            };
+            let _ = write!(
+                out,
+                "<td class=\"num\" data-label=\"{}\">{}</td>",
+                escape(&delta_head),
+                escape(&delta)
+            );
+        }
+        let _ = write!(
+            out,
+            "<td class=\"num\" data-label=\"Runs\">{}</td>",
+            escape(&fmt_count(count as u64))
+        );
+        out.push_str("</tr>\n");
+    }
+    out.push_str("</tbody>\n</table>\n</div>\n");
+    out
 }
 
 // ============================================================================
@@ -1725,6 +2280,23 @@ fn build_runs_section(
                 );
 
                 let mut desc_parts = Vec::new();
+                if let Some(variant) = r.config["data_variant"].as_str().filter(|s| !s.is_empty()) {
+                    desc_parts.push(format!("data: {variant}"));
+                }
+                let tr_rows = extract_train_rows(r, opts.ledger_path, opts.plan_path);
+                let tr_frac = extract_train_fraction(r, tr_rows);
+                if let Some(frac) = tr_frac
+                    && (frac < 0.999 || r.config["learning_curve"].as_bool() == Some(true))
+                {
+                    match tr_rows {
+                        Some(n) => desc_parts.push(format!(
+                            "{} ({} rows)",
+                            fmt_share_pct(frac),
+                            fmt_count(n)
+                        )),
+                        None => desc_parts.push(fmt_share_pct(frac)),
+                    }
+                }
                 let trained = r.seeds.as_ref().map_or(1, |s| s.run_ids.len());
                 match r.config["seeds"].as_u64() {
                     Some(planned) if planned > trained as u64 => {
@@ -2121,17 +2693,34 @@ fn build_all_numbers_details(opts: &ClimbBoardHtmlOptions<'_>, short_names: &[St
             .board_rows
             .iter()
             .any(|r| Metric::WorstSliceAcc.of(r).is_some());
+        let has_variant = opts.board_rows.iter().any(|r| {
+            r.config["data_variant"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        });
+        let has_train_rows = opts
+            .board_rows
+            .iter()
+            .any(|r| extract_train_rows(r, opts.ledger_path, opts.plan_path).is_some());
 
         let mut q_cols = vec![
             TableCol::text("Run ID"),
             TableCol::text("Kind"),
             TableCol::text("Split"),
+        ];
+        if has_variant {
+            q_cols.push(TableCol::text("Variant"));
+        }
+        if has_train_rows {
+            q_cols.push(TableCol::num("Train rows"));
+        }
+        q_cols.extend([
             TableCol::num("Accuracy"),
             TableCol::num("Macro-F1"),
             TableCol::num("NLL"),
             TableCol::num("ECE"),
             TableCol::num("AURC"),
-        ];
+        ]);
         if has_score_mae {
             q_cols.push(TableCol::num("Score MAE"));
         }
@@ -2143,16 +2732,35 @@ fn build_all_numbers_details(opts: &ClimbBoardHtmlOptions<'_>, short_names: &[St
             .board_rows
             .iter()
             .map(|r| {
-                let mut cells = vec![
-                    r.run_id.clone(),
-                    r.kind.clone(),
-                    r.split_eval.clone(),
+                let mut cells = vec![r.run_id.clone(), r.kind.clone(), r.split_eval.clone()];
+                if has_variant {
+                    cells.push(
+                        r.config["data_variant"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(html::DASH)
+                            .to_string(),
+                    );
+                }
+                if has_train_rows {
+                    let tr = extract_train_rows(r, opts.ledger_path, opts.plan_path);
+                    let frac = extract_train_fraction(r, tr);
+                    let cell = match (tr, frac) {
+                        (Some(n), Some(f)) => {
+                            format!("{} ({})", fmt_count(n), fmt_share_pct(f))
+                        }
+                        (Some(n), None) => fmt_count(n),
+                        _ => html::DASH.to_string(),
+                    };
+                    cells.push(cell);
+                }
+                cells.extend([
                     format_metric_full_with_sd(r, Metric::Accuracy),
                     format_metric_full_with_sd(r, Metric::MacroF1),
                     format_metric_full_with_sd(r, Metric::Nll),
                     format_metric_full_with_sd(r, Metric::Ece),
                     format_metric_full_with_sd(r, Metric::Aurc),
-                ];
+                ]);
                 if has_score_mae {
                     cells.push(format_metric_full_with_sd(r, Metric::ScoreMae));
                 }
@@ -2482,6 +3090,21 @@ fn build_settings_details(opts: &ClimbBoardHtmlOptions<'_>, short_names: &[Strin
         kv.push((key, sha.to_string(), true));
     }
 
+    if let Some(plan) = opts.plan {
+        for (name, path) in &plan.data_variants {
+            let mut val = display_path(path);
+            let file_for_sha = if path.is_dir() {
+                path.join("train.jsonl")
+            } else {
+                path.clone()
+            };
+            if let Ok(sha) = file_sha256_hex(&file_for_sha) {
+                let _ = write!(val, " · SHA-256 {sha}");
+            }
+            kv.push((format!("Data variant: {name}"), val, true));
+        }
+    }
+
     for (i, r) in opts
         .board_rows
         .iter()
@@ -2491,6 +3114,18 @@ fn build_settings_details(opts: &ClimbBoardHtmlOptions<'_>, short_names: &[Strin
         let mut details = vec![r.run_id.clone()];
         if !r.model_spec.is_empty() {
             details.push(r.model_spec.clone());
+        }
+        if let Some(v) = r.config["data_variant"].as_str().filter(|s| !s.is_empty()) {
+            details.push(format!("data_variant {v}"));
+        }
+        if let Some(tr) = extract_train_rows(r, opts.ledger_path, opts.plan_path) {
+            match extract_train_fraction(r, Some(tr)) {
+                Some(f) => details.push(format!("{} rows ({})", fmt_count(tr), fmt_share_pct(f))),
+                None => details.push(format!("{} rows", fmt_count(tr))),
+            }
+        }
+        if let Some(mode) = r.config["probe"]["mode"].as_str().filter(|s| !s.is_empty()) {
+            details.push(format!("probe {mode}"));
         }
         if let Some(m) = r.config["method"].as_str() {
             let rank = r.config["rank"]
