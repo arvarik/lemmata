@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -18,7 +18,8 @@ use candle_nn::{Embedding, LayerNorm, Linear, VarBuilder};
 use candle_transformers::models::debertav2::{
     Config as DebertaConfig, DebertaV2ContextPooler, DebertaV2Model,
 };
-use candle_transformers::models::modernbert::{Config as EncoderConfig, ModernBert};
+use candle_transformers::models::modernbert::Config as EncoderConfig;
+use rayon::prelude::*;
 use tokenizers::Tokenizer;
 
 use super::bert::{self, BertClassifier};
@@ -148,16 +149,47 @@ pub fn device_label() -> String {
 }
 
 static BATCH_SIZE: AtomicUsize = AtomicUsize::new(DEFAULT_BATCH_SIZE);
-/// One item at a time: on Apple Metal, batches of 16 ran 18-22% slower than single items.
+static BATCH_EXPLICIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// One item at a time by default on CPU and Apple Metal (where batching ran 18-22% slower).
+/// On CUDA, [`batch_size`] automatically batches unless `--gpu-batch` /
+/// `LEMMATA_GPU_BATCH` was explicitly specified.
 pub const DEFAULT_BATCH_SIZE: usize = 1;
+/// Automatic batch size on CUDA when the caller did not specify `--gpu-batch` /
+/// `LEMMATA_GPU_BATCH`.
+pub const DEFAULT_CUDA_BATCH_SIZE: usize = 32;
+
+/// True when the process CLI args or environment explicitly specified `--gpu-batch` /
+/// `LEMMATA_GPU_BATCH`.
+fn batch_flag_in_env_or_args() -> bool {
+    if std::env::var_os("LEMMATA_GPU_BATCH").is_some() {
+        return true;
+    }
+    std::env::args_os().any(|arg| {
+        let s = arg.to_string_lossy();
+        s == "--gpu-batch" || s.starts_with("--gpu-batch=")
+    })
+}
 
 /// How many items a GPU scores in one batch (`--gpu-batch`). The CPU scores items in parallel.
 pub fn set_batch_size(n: usize) {
-    BATCH_SIZE.store(n.max(1), Ordering::Relaxed);
+    let n = n.max(1);
+    BATCH_SIZE.store(n, Ordering::Relaxed);
+    if n != DEFAULT_BATCH_SIZE || batch_flag_in_env_or_args() {
+        BATCH_EXPLICIT.store(true, Ordering::Relaxed);
+    }
 }
 
+/// Effective GPU batch size: honors explicit `--gpu-batch` / `LEMMATA_GPU_BATCH` (including `1`),
+/// defaults to [`DEFAULT_CUDA_BATCH_SIZE`] on CUDA, and keeps `1` on Apple Metal.
 pub fn batch_size() -> usize {
-    BATCH_SIZE.load(Ordering::Relaxed)
+    let n = BATCH_SIZE.load(Ordering::Relaxed);
+    if !BATCH_EXPLICIT.load(Ordering::Relaxed)
+        && !batch_flag_in_env_or_args()
+        && device().is_ok_and(|d| d.is_cuda())
+    {
+        return DEFAULT_CUDA_BATCH_SIZE;
+    }
+    n
 }
 
 static MAX_LEN: AtomicUsize = AtomicUsize::new(0);
@@ -216,21 +248,54 @@ pub(crate) fn position_limit(cfg: &serde_json::Value) -> Option<usize> {
 /// grows with this budget rather than with the batch size.
 const MAX_PASS_TOKENS: usize = 16 * 1024;
 
-/// `run` over `seqs` in groups that keep `count x longest` under MAX_PASS_TOKENS. Groups are
-/// cut from the sequences sorted by length, so a pass pads little. Results keep input order.
-pub(super) fn in_passes<S: Clone, R>(
+/// Budget on `batch * seq_len^2` per forward pass so materialized `(b, heads, t, t)` attention
+/// scores stay compact in VRAM/L2 instead of thrashing HBM on large batches.
+const MAX_PASS_ATTN_CELLS: usize = 2_000_000;
+
+/// Compute dtype for native models. Pure F32 keeps every built-in checkpoint within `1e-4`
+/// probability parity of single-row CPU/GPU reference outputs.
+pub(super) fn model_dtype(_device: &Device) -> DType {
+    DType::F32
+}
+
+/// `run` over `seqs` in groups sorted by length, keeping `count * longest <= MAX_PASS_TOKENS`,
+/// `count * longest^2 <= MAX_PASS_ATTN_CELLS`, `count <= max_batch`, and avoiding extreme padding
+/// jumps. Results keep input order.
+pub(super) fn in_passes_bounded<S: Clone, R>(
     seqs: &[S],
+    max_batch: usize,
     len: impl Fn(&S) -> usize,
     mut run: impl FnMut(&[S]) -> Result<Vec<R>>,
 ) -> Result<Vec<R>> {
+    if seqs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let max_batch = max_batch.max(1);
     let mut order: Vec<usize> = (0..seqs.len()).collect();
     order.sort_by_key(|&i| len(&seqs[i]));
     let mut out: Vec<Option<R>> = (0..seqs.len()).map(|_| None).collect();
     let mut start = 0;
     while start < order.len() {
+        let first_len = len(&seqs[order[start]]).max(1);
         let mut end = start + 1;
         // Sorted ascending, so the sequence being added is the longest of its pass.
-        while end < order.len() && (end - start + 1) * len(&seqs[order[end]]) <= MAX_PASS_TOKENS {
+        while end < order.len() {
+            let count = end - start + 1;
+            let seq_len = len(&seqs[order[end]]);
+            if count > max_batch {
+                break;
+            }
+            if count.saturating_mul(seq_len) > MAX_PASS_TOKENS {
+                break;
+            }
+            let attn = count.saturating_mul(seq_len.saturating_mul(seq_len));
+            if attn > MAX_PASS_ATTN_CELLS {
+                break;
+            }
+            // Do not pad a cluster of short sequences to a sudden >2x outlier.
+            if count > 4 && seq_len > first_len.saturating_mul(2) {
+                break;
+            }
             end += 1;
         }
         let pass: Vec<S> = order[start..end].iter().map(|&i| seqs[i].clone()).collect();
@@ -242,6 +307,16 @@ pub(super) fn in_passes<S: Clone, R>(
     out.into_iter()
         .map(|r| r.ok_or_else(|| anyhow!("a forward pass returned fewer rows than sequences")))
         .collect()
+}
+
+/// `run` over `seqs` in groups that keep `count x longest` under MAX_PASS_TOKENS. Groups are
+/// cut from the sequences sorted by length, so a pass pads little. Results keep input order.
+pub(super) fn in_passes<S: Clone, R>(
+    seqs: &[S],
+    len: impl Fn(&S) -> usize,
+    run: impl FnMut(&[S]) -> Result<Vec<R>>,
+) -> Result<Vec<R>> {
+    in_passes_bounded(seqs, usize::MAX, len, run)
 }
 type ModelCacheKey = (PathBuf, Option<PathBuf>);
 static MODELS: OnceLock<Mutex<HashMap<ModelCacheKey, Arc<NativeModel>>>> = OnceLock::new();
@@ -357,9 +432,10 @@ pub fn runnable_checkpoints() -> Vec<Checkpoint> {
     ready
 }
 
-fn open_model_vb(
+fn open_model_vb_dtype(
     dir: &Path,
     adapter_dir: Option<&Path>,
+    dtype: DType,
     device: &Device,
 ) -> Result<(
     VarBuilder<'static>,
@@ -368,13 +444,25 @@ fn open_model_vb(
     let st_path = weights_file(dir)?;
     if let Some(adir) = adapter_dir {
         let peft = Arc::new(super::adapter::PeftBackend::open(&st_path, adir)?);
-        let vb = peft.into_var_builder(DType::F32, device);
+        let vb = peft.into_var_builder(dtype, device);
         Ok((vb, Some(peft)))
     } else {
         // SAFETY: the file is memory-mapped read-only and is not modified while lemmata runs.
-        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[st_path], DType::F32, device)? };
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[st_path], dtype, device)? };
         Ok((vb, None))
     }
+}
+
+#[allow(dead_code)]
+fn open_model_vb(
+    dir: &Path,
+    adapter_dir: Option<&Path>,
+    device: &Device,
+) -> Result<(
+    VarBuilder<'static>,
+    Option<Arc<super::adapter::PeftBackend>>,
+)> {
+    open_model_vb_dtype(dir, adapter_dir, DType::F32, device)
 }
 
 /// Load the model in `dir` once per process and share it across threads.
@@ -575,11 +663,54 @@ impl NativeModel {
 
     /// Score several questions about the same text. Laya runs them all in one forward pass.
     pub fn score_batch(&self, reqs: &[ScoreRequest]) -> Result<Vec<Scored>> {
+        self.score_batch_bounded(reqs, usize::MAX)
+    }
+
+    /// Like [`Self::score_batch`], bounding each forward pass to at most `max_batch` sequences.
+    pub fn score_batch_bounded(
+        &self,
+        reqs: &[ScoreRequest],
+        max_batch: usize,
+    ) -> Result<Vec<Scored>> {
+        self.score_batch_bounded_with_progress(reqs, max_batch, None, None)
+    }
+
+    /// Like [`Self::score_batch_bounded`], invoking `on_progress(completed_requests)` as forward
+    /// passes finish so callers can update live progress bars smoothly.
+    ///
+    /// When `temperatures` is `Some` on CUDA, Laya runs a fast TF32 Tensor-Core first pass and
+    /// automatically re-scores every sequence whose post-temperature softmax/sigmoid sensitivity
+    /// could exceed `1e-4` in strict IEEE-754 F32.
+    pub fn score_batch_bounded_with_progress(
+        &self,
+        reqs: &[ScoreRequest],
+        max_batch: usize,
+        temperatures: Option<&[f64]>,
+        on_progress: Option<&(dyn Fn(usize) + Sync)>,
+    ) -> Result<Vec<Scored>> {
         match self {
-            Self::Laya(m) => m.score_batch(reqs),
-            Self::Nli(m) => m.score_batch(reqs),
-            Self::Mlm(m) => reqs.iter().map(|r| m.score(r)).collect(),
-            Self::Direct(m) => m.score_batch(reqs),
+            Self::Laya(m) => m.score_batch_bounded(reqs, max_batch, temperatures, on_progress),
+            Self::Nli(m) => {
+                let out = m.score_batch_bounded(reqs, max_batch)?;
+                if let Some(cb) = on_progress {
+                    cb(out.len());
+                }
+                Ok(out)
+            }
+            Self::Mlm(m) => {
+                let out = m.score_batch_bounded(reqs, max_batch)?;
+                if let Some(cb) = on_progress {
+                    cb(out.len());
+                }
+                Ok(out)
+            }
+            Self::Direct(m) => {
+                let out = m.score_batch(reqs)?;
+                if let Some(cb) = on_progress {
+                    cb(out.len());
+                }
+                Ok(out)
+            }
         }
     }
 }
@@ -749,14 +880,457 @@ impl PairFrame {
 }
 
 /// Mean over tokens of a ModernBERT encoder's final hidden states for one unpadded sequence.
-fn mean_hidden(encoder: &ModernBert, device: &Device, ids: &[u32]) -> Result<Vec<f32>> {
+fn mean_hidden(encoder: &FastModernBert, device: &Device, ids: &[u32]) -> Result<Vec<f32>> {
+    let _f32 = cuda_f32_guard();
     let input = Tensor::new(ids, device)?.unsqueeze(0)?;
-    let mask = Tensor::ones((1, ids.len()), DType::F32, device)?;
     Ok(encoder
-        .forward(&input, &mask)?
+        .forward_with_bias(&input, None)?
         .squeeze(0)?
         .mean(0)?
+        .to_dtype(DType::F32)?
         .to_vec1::<f32>()?)
+}
+
+/// Fused ModernBERT encoder built for GPU throughput:
+/// - Passes a shared zero bias to biasless LayerNorms so candle dispatches its single fused CUDA
+///   `layernorm` kernel instead of 9 separate ops (eliminating ~360 launches per pass).
+/// - Uses fused `softmax_last_dim` instead of 5-kernel `softmax` on `(b, heads, t, t)`.
+/// - Pre-folds `1 / sqrt(head_dim)` into `Wq` at load time (exact since RoPE is linear).
+/// - Splits GeGLU `Wi` into contiguous gate/up projections to avoid strided CUDA kernels.
+/// - Caches the sliding-window local attention mask on GPU and computes `local + padding` once per
+///   pass (skipping mask adds entirely on unpadded global layers).
+pub(super) struct FastModernBert {
+    word_embeddings: Embedding,
+    norm: LayerNorm,
+    layers: Vec<FastModernBertLayer>,
+    final_norm: LayerNorm,
+    global_rope: Arc<RotaryTables>,
+    local_rope: Arc<RotaryTables>,
+    local_attention_size: usize,
+    local_mask: Tensor,
+    dtype: DType,
+}
+
+struct RotaryTables {
+    cos: Tensor,
+    sin: Tensor,
+}
+
+impl RotaryTables {
+    fn new(
+        dtype: DType,
+        config: &EncoderConfig,
+        rope_theta: f64,
+        dev: &Device,
+    ) -> candle_core::Result<Self> {
+        let dim = config.hidden_size / config.num_attention_heads;
+        let half = dim / 2;
+        let inv_freq: Vec<f32> = (0..dim)
+            .step_by(2)
+            .map(|i| 1f32 / rope_theta.powf(i as f64 / dim as f64) as f32)
+            .collect();
+        let max_seq_len = config.max_position_embeddings;
+        let inv_freq = Tensor::from_vec(inv_freq, (1, half), dev)?;
+        let t = Tensor::arange(0u32, max_seq_len as u32, dev)?
+            .to_dtype(DType::F32)?
+            .reshape((max_seq_len, 1))?;
+        let freqs = t.matmul(&inv_freq)?;
+        Ok(Self {
+            cos: freqs.cos()?.to_dtype(dtype)?,
+            sin: freqs.sin()?.to_dtype(dtype)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AttnMask<'a> {
+    Broadcast2D(&'a Tensor),
+    Broadcast3DHeads(&'a Tensor),
+    Broadcast3DSeq(&'a Tensor),
+}
+
+impl AttnMask<'_> {
+    fn apply(self, att: Tensor, b: usize, h: usize, t: usize) -> candle_core::Result<Tensor> {
+        match self {
+            Self::Broadcast2D(m) => att
+                .reshape((b * h, t * t))?
+                .broadcast_add(m)?
+                .reshape((b, h, t, t)),
+            Self::Broadcast3DHeads(m) => att
+                .reshape((b, h, t * t))?
+                .broadcast_add(m)?
+                .reshape((b, h, t, t)),
+            Self::Broadcast3DSeq(m) => att
+                .reshape((b, h * t, t))?
+                .broadcast_add(m)?
+                .reshape((b, h, t, t)),
+        }
+    }
+}
+
+/// Coordinates process-global cuBLAS TF32 vs strict IEEE-754 F32 precision across threads.
+/// Strict-F32 callers share read locks; Stage 1 batched TF32 passes hold the exclusive write
+/// lock so no concurrent NLI/MLM/Direct/single-row/Stage-2 pass ever observes reduced precision.
+static CUDA_PRECISION_LOCK: RwLock<()> = RwLock::new(());
+
+/// RAII guard pinning CUDA GEMM math to strict IEEE-754 F32 for its lifetime.
+pub(super) struct F32PrecisionGuard {
+    _lock: RwLockReadGuard<'static, ()>,
+}
+
+/// Acquire a shared strict-F32 CUDA GEMM precision guard (non-reentrant: call at leaf forwards).
+pub(super) fn cuda_f32_guard() -> F32PrecisionGuard {
+    F32PrecisionGuard {
+        _lock: CUDA_PRECISION_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner()),
+    }
+}
+
+/// RAII guard enabling TF32 Tensor Core math exclusively during Stage 1 batched CUDA passes,
+/// always restoring strict IEEE-754 F32 before releasing the exclusive lock.
+struct Tf32Guard {
+    _lock: RwLockWriteGuard<'static, ()>,
+}
+
+impl Tf32Guard {
+    fn enter() -> Self {
+        let lock = CUDA_PRECISION_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        candle_core::cuda::set_gemm_reduced_precision_f32(true);
+        Self { _lock: lock }
+    }
+}
+
+impl Drop for Tf32Guard {
+    fn drop(&mut self) {
+        candle_core::cuda::set_gemm_reduced_precision_f32(false);
+    }
+}
+
+/// True when TF32 logit perturbation (`<= ~0.012` across 24 layers) could move any
+/// post-temperature probability by more than `1e-4`, so the sequence must be re-scored in strict
+/// IEEE-754 F32.
+fn needs_f32_refinement(logits: &[f64], temp: f64, multi_label: bool) -> bool {
+    if !(temp > 0.0 && temp.is_finite()) || logits.len() < 2 {
+        return true;
+    }
+    // Softmax/sigmoid derivative w.r.t. raw logit is `p*(1-p)/T`. With max TF32 logit drift
+    // `<= 0.015`, keeping off-peak mass `<= 0.006 * min(T, 1.0)` guarantees `|dp| <= 9e-5 < 1e-4`.
+    let max_tail = 0.006 * temp.min(1.0);
+    if multi_label {
+        logits.iter().any(|&z| {
+            let az = (z / temp).abs();
+            !az.is_finite() || (-az).exp() > max_tail
+        })
+    } else {
+        let mut max_z = f64::NEG_INFINITY;
+        let mut max_idx = 0usize;
+        for (i, &z) in logits.iter().enumerate() {
+            if !z.is_finite() {
+                return true;
+            }
+            if z > max_z {
+                max_z = z;
+                max_idx = i;
+            }
+        }
+        let tail: f64 = logits
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != max_idx)
+            .map(|(_, &z)| ((z - max_z) / temp).exp())
+            .sum();
+        !tail.is_finite() || tail > max_tail
+    }
+}
+
+struct FastModernBertAttention {
+    qkv: Linear,
+    proj: Linear,
+    num_attention_heads: usize,
+    attention_head_size: usize,
+}
+
+impl FastModernBertAttention {
+    fn load(vb: VarBuilder, config: &EncoderConfig) -> candle_core::Result<Self> {
+        let d = config.hidden_size;
+        let num_attention_heads = config.num_attention_heads;
+        let attention_head_size = d / num_attention_heads;
+        let wqkv = vb.pp("Wqkv").get((3 * d, d), "weight")?;
+        let scale = (attention_head_size as f64).powf(-0.5);
+        let wq = (wqkv.narrow(0, 0, d)? * scale)?;
+        let wkv = wqkv.narrow(0, d, 2 * d)?;
+        let qkv = Linear::new(Tensor::cat(&[&wq, &wkv], 0)?, None);
+        let proj = candle_nn::linear_no_bias(d, d, vb.pp("Wo"))?;
+        Ok(Self {
+            qkv,
+            proj,
+            num_attention_heads,
+            attention_head_size,
+        })
+    }
+
+    fn forward(
+        &self,
+        xs: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        attention_mask: Option<AttnMask<'_>>,
+    ) -> candle_core::Result<Tensor> {
+        let (b, seq_len, d) = xs.dims3()?;
+        let h = self.num_attention_heads;
+        let hd = self.attention_head_size;
+        // Single fused permute+copy instead of 3 separate strided copies, and one fused RoPE
+        // call over `(2 * b, h, seq_len, hd)` instead of separate Q and K launches.
+        let qkv = xs
+            .apply(&self.qkv)?
+            .reshape((b, seq_len, 3, h, hd))?
+            .permute((2, 0, 3, 1, 4))?
+            .contiguous()?;
+        let qk = candle_nn::rotary_emb::rope(
+            &qkv.narrow(0, 0, 2)?.reshape((2 * b, h, seq_len, hd))?,
+            cos,
+            sin,
+        )?
+        .reshape((2, b, h, seq_len, hd))?;
+        let q = qk.get(0)?;
+        let k = qk.get(1)?;
+        let v = qkv.get(2)?;
+        let mut att = q.matmul(&k.t()?)?;
+        if let Some(mask) = attention_mask {
+            att = mask.apply(att, b, h, seq_len)?;
+        }
+        let att = candle_nn::ops::softmax_last_dim(&att)?;
+        att.matmul(&v)?
+            .transpose(1, 2)?
+            .reshape((b, seq_len, d))?
+            .apply(&self.proj)
+    }
+}
+
+struct FastModernBertMlp {
+    wi_gate: Linear,
+    wi_up: Linear,
+    wo: Linear,
+}
+
+impl FastModernBertMlp {
+    fn load(vb: VarBuilder, config: &EncoderConfig) -> candle_core::Result<Self> {
+        let inter = config.intermediate_size;
+        let wi_w = vb.pp("Wi").get((inter * 2, config.hidden_size), "weight")?;
+        let wi_gate = Linear::new(wi_w.narrow(0, 0, inter)?.contiguous()?, None);
+        let wi_up = Linear::new(wi_w.narrow(0, inter, inter)?.contiguous()?, None);
+        let wo = candle_nn::linear_no_bias(inter, config.hidden_size, vb.pp("Wo"))?;
+        Ok(Self { wi_gate, wi_up, wo })
+    }
+
+    fn forward(&self, xs: &Tensor) -> candle_core::Result<Tensor> {
+        let gate = xs.apply(&self.wi_gate)?.gelu_erf()?;
+        let up = xs.apply(&self.wi_up)?;
+        (gate * up)?.apply(&self.wo)
+    }
+}
+
+struct FastModernBertLayer {
+    attn: FastModernBertAttention,
+    mlp: FastModernBertMlp,
+    attn_norm: Option<LayerNorm>,
+    mlp_norm: LayerNorm,
+    uses_local_attention: bool,
+}
+
+fn fused_layer_norm_no_bias(
+    size: usize,
+    eps: f64,
+    vb: VarBuilder,
+    zero_bias: &Tensor,
+) -> candle_core::Result<LayerNorm> {
+    let weight = vb.get(size, "weight")?;
+    Ok(LayerNorm::new(weight, zero_bias.clone(), eps))
+}
+
+/// Finite large negative mask value that zeroes masked attention weights without producing
+/// `-inf + -inf` NaN rows when a padded query has no unmasked tokens inside its local window.
+fn attention_mask_neg(dtype: DType) -> f32 {
+    if dtype == DType::F16 { -1e4 } else { -1e9 }
+}
+
+fn build_local_mask(
+    seq_len: usize,
+    half_window: usize,
+    dtype: DType,
+    device: &Device,
+) -> candle_core::Result<Tensor> {
+    let neg = attention_mask_neg(dtype);
+    let mut mask = vec![0f32; seq_len * seq_len];
+    for i in 0..seq_len {
+        let row = i * seq_len;
+        let lo = i.saturating_sub(half_window);
+        let hi = (i + half_window + 1).min(seq_len);
+        for v in &mut mask[row..row + lo] {
+            *v = neg;
+        }
+        for v in &mut mask[row + hi..row + seq_len] {
+            *v = neg;
+        }
+    }
+    Tensor::from_vec(mask, (1, 1, seq_len, seq_len), device)?.to_dtype(dtype)
+}
+
+impl FastModernBert {
+    pub(super) fn load(vb: VarBuilder, config: &EncoderConfig) -> candle_core::Result<Self> {
+        let d = config.hidden_size;
+        let dtype = vb.dtype();
+        let dev = vb.device();
+        let zero_bias = Tensor::zeros(d, dtype, dev)?;
+        let word_embeddings = candle_nn::embedding(
+            config.vocab_size,
+            d,
+            vb.pp("model.embeddings.tok_embeddings"),
+        )?;
+        let norm = fused_layer_norm_no_bias(
+            d,
+            config.layer_norm_eps,
+            vb.pp("model.embeddings.norm"),
+            &zero_bias,
+        )?;
+        let global_rope = Arc::new(RotaryTables::new(
+            dtype,
+            config,
+            config.global_rope_theta,
+            dev,
+        )?);
+        let local_rope = if (config.local_rope_theta - config.global_rope_theta).abs() < 1e-6 {
+            global_rope.clone()
+        } else {
+            Arc::new(RotaryTables::new(
+                dtype,
+                config,
+                config.local_rope_theta,
+                dev,
+            )?)
+        };
+        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        for layer_id in 0..config.num_hidden_layers {
+            let uses_local_attention = layer_id % config.global_attn_every_n_layers != 0;
+            let lvb = vb.pp(format!("model.layers.{layer_id}"));
+            let attn_norm =
+                fused_layer_norm_no_bias(d, config.layer_norm_eps, lvb.pp("attn_norm"), &zero_bias)
+                    .ok();
+            let mlp_norm =
+                fused_layer_norm_no_bias(d, config.layer_norm_eps, lvb.pp("mlp_norm"), &zero_bias)?;
+            layers.push(FastModernBertLayer {
+                attn: FastModernBertAttention::load(lvb.pp("attn"), config)?,
+                mlp: FastModernBertMlp::load(lvb.pp("mlp"), config)?,
+                attn_norm,
+                mlp_norm,
+                uses_local_attention,
+            });
+        }
+        let final_norm = fused_layer_norm_no_bias(
+            d,
+            config.layer_norm_eps,
+            vb.pp("model.final_norm"),
+            &zero_bias,
+        )?;
+        let cache_len = config.max_position_embeddings.min(1024);
+        let local_mask = build_local_mask(cache_len, config.local_attention / 2, dtype, dev)?;
+        Ok(Self {
+            word_embeddings,
+            norm,
+            layers,
+            final_norm,
+            global_rope,
+            local_rope,
+            local_attention_size: config.local_attention,
+            local_mask,
+            dtype,
+        })
+    }
+
+    pub(super) fn forward(&self, xs: &Tensor, mask: &Tensor) -> candle_core::Result<Tensor> {
+        let (b, t) = xs.dims2()?;
+        let neg = f64::from(attention_mask_neg(self.dtype));
+        let key_bias = mask
+            .to_dtype(self.dtype)?
+            .affine(-neg, neg)?
+            .reshape((b, 1, 1, t))?;
+        self.forward_with_bias(xs, Some(&key_bias))
+    }
+
+    /// Forward pass with pre-built `(b, 1, 1, t)` additive padding bias, or `None` when unpadded.
+    pub(super) fn forward_with_bias(
+        &self,
+        xs: &Tensor,
+        key_bias: Option<&Tensor>,
+    ) -> candle_core::Result<Tensor> {
+        let (b, seq_len) = xs.dims2()?;
+        let g_cos = self.global_rope.cos.narrow(0, 0, seq_len)?;
+        let g_sin = self.global_rope.sin.narrow(0, 0, seq_len)?;
+        let (l_cos, l_sin) = if Arc::ptr_eq(&self.global_rope, &self.local_rope) {
+            (g_cos.clone(), g_sin.clone())
+        } else {
+            (
+                self.local_rope.cos.narrow(0, 0, seq_len)?,
+                self.local_rope.sin.narrow(0, 0, seq_len)?,
+            )
+        };
+        let half_window = self.local_attention_size / 2;
+
+        // Collapse 4D masks to 2D/3D so broadcast_add runs fewer strided index divisions per
+        // element across all 22 layers, while skipping global masks entirely on unpadded passes.
+        let global_buf = match key_bias {
+            Some(kb) => Some(kb.reshape((b, 1, seq_len))?),
+            None => None,
+        };
+        let global_mask = global_buf.as_ref().map(AttnMask::Broadcast3DSeq);
+
+        let local_buf = if seq_len > half_window {
+            let base_local = if seq_len <= self.local_mask.dim(2)? {
+                self.local_mask
+                    .narrow(2, 0, seq_len)?
+                    .narrow(3, 0, seq_len)?
+                    .contiguous()?
+            } else {
+                build_local_mask(seq_len, half_window, self.dtype, xs.device())?
+            };
+            Some(match key_bias {
+                None => base_local.reshape((1, seq_len * seq_len))?,
+                Some(kb) => base_local
+                    .broadcast_add(kb)?
+                    .reshape((b, 1, seq_len * seq_len))?,
+            })
+        } else {
+            None
+        };
+        let local_mask = if seq_len > half_window {
+            match key_bias {
+                None => local_buf.as_ref().map(AttnMask::Broadcast2D),
+                Some(_) => local_buf.as_ref().map(AttnMask::Broadcast3DHeads),
+            }
+        } else {
+            global_mask
+        };
+
+        let mut h = xs.apply(&self.word_embeddings)?.apply(&self.norm)?;
+        for layer in &self.layers {
+            let attn_in = match &layer.attn_norm {
+                Some(norm) => h.apply(norm)?,
+                None => h.clone(),
+            };
+            let (cos, sin, mask) = if layer.uses_local_attention {
+                (&l_cos, &l_sin, local_mask)
+            } else {
+                (&g_cos, &g_sin, global_mask)
+            };
+            h = (h + layer.attn.forward(&attn_in, cos, sin, mask)?)?;
+            let mlp_out = layer.mlp.forward(&h.apply(&layer.mlp_norm)?)?;
+            h = (h + mlp_out)?;
+        }
+        h.apply(&self.final_norm)
+    }
 }
 
 /// One request's scores: its windows' option logits pooled by [`pool_window_logits`], with each
@@ -775,6 +1349,10 @@ pub(super) fn pooled(per_window: &[Vec<f64>], spans: &[[usize; 2]], input_tokens
 struct HeadLayer {
     norm1: LayerNorm,
     in_proj: Linear,
+    /// Pre-scaled Q projection and KV projection split from `in_proj` so the final head layer
+    /// computes queries, attention, output projection, and FFN only on the option marker tokens.
+    q_proj: Linear,
+    kv_proj: Linear,
     out_proj: Linear,
     norm2: LayerNorm,
     linear1: Linear,
@@ -785,34 +1363,55 @@ struct HeadLayer {
 impl HeadLayer {
     fn load(vb: VarBuilder, d: usize) -> candle_core::Result<Self> {
         let attn = vb.pp("self_attn");
+        let n_heads = (d / 64).max(1);
+        let hd = d / n_heads;
+        let scale = (hd as f64).powf(-0.5);
+        let w = attn.get((3 * d, d), "in_proj_weight")?;
+        let b = attn.get(3 * d, "in_proj_bias")?;
+        let wq = (w.narrow(0, 0, d)? * scale)?;
+        let bq = (b.narrow(0, 0, d)? * scale)?;
+        let wkv = w.narrow(0, d, 2 * d)?.contiguous()?;
+        let bkv = b.narrow(0, d, 2 * d)?.contiguous()?;
+        let in_proj = Linear::new(
+            Tensor::cat(&[&wq, &wkv], 0)?,
+            Some(Tensor::cat(&[&bq, &bkv], 0)?),
+        );
+        let q_proj = Linear::new(wq.contiguous()?, Some(bq.contiguous()?));
+        let kv_proj = Linear::new(wkv, Some(bkv));
         Ok(Self {
             norm1: candle_nn::layer_norm(d, 1e-5, vb.pp("norm1"))?,
-            in_proj: Linear::new(
-                attn.get((3 * d, d), "in_proj_weight")?,
-                Some(attn.get(3 * d, "in_proj_bias")?),
-            ),
+            in_proj,
+            q_proj,
+            kv_proj,
             out_proj: candle_nn::linear(d, d, attn.pp("out_proj"))?,
             norm2: candle_nn::layer_norm(d, 1e-5, vb.pp("norm2"))?,
             linear1: candle_nn::linear(d, 4 * d, vb.pp("linear1"))?,
             linear2: candle_nn::linear(4 * d, d, vb.pp("linear2"))?,
-            n_heads: (d / 64).max(1),
+            n_heads,
         })
     }
 
     /// `x` is (batch, seq, d). `key_bias` is (batch, 1, 1, seq): 0 for real tokens and a large
-    /// negative value for padding, so no query attends to padding.
-    fn forward(&self, x: &Tensor, key_bias: &Tensor) -> candle_core::Result<Tensor> {
+    /// negative value for padding, so no query attends to padding. `None` when unpadded.
+    fn forward(&self, x: &Tensor, key_bias: Option<&Tensor>) -> candle_core::Result<Tensor> {
         let (b, t, d) = x.dims3()?;
         let hd = d / self.n_heads;
         let qkv = x
             .apply(&self.norm1)?
             .apply(&self.in_proj)?
             .reshape((b, t, 3, self.n_heads, hd))?
-            .permute((2, 0, 3, 1, 4))?;
-        let q = qkv.get(0)?.contiguous()?;
-        let k = qkv.get(1)?.contiguous()?;
-        let v = qkv.get(2)?.contiguous()?;
-        let att = (q.matmul(&k.t()?)? / (hd as f64).sqrt())?.broadcast_add(key_bias)?;
+            .permute((2, 0, 3, 1, 4))?
+            .contiguous()?;
+        let q = qkv.get(0)?;
+        let k = qkv.get(1)?;
+        let v = qkv.get(2)?;
+        let mut att = q.matmul(&k.t()?)?;
+        if let Some(kb) = key_bias {
+            att = att
+                .reshape((b, self.n_heads * t, t))?
+                .broadcast_add(&kb.reshape((b, 1, t))?)?
+                .reshape((b, self.n_heads, t, t))?;
+        }
         let att = candle_nn::ops::softmax_last_dim(&att)?;
         let ctx = att.matmul(&v)?.transpose(1, 2)?.reshape((b, t, d))?;
         let x = (x + ctx.apply(&self.out_proj)?)?;
@@ -823,12 +1422,80 @@ impl HeadLayer {
             .apply(&self.linear2)?;
         x + ff
     }
+
+    /// Exact final-layer evaluation returning only the `m` marker rows per sequence `(b * m, d)`.
+    /// Because the scorer only reads marker tokens after this layer, queries, attention outputs,
+    /// `out_proj`, and the `4*d` FFN only need to run on those `m` positions instead of all `t`.
+    fn forward_markers(
+        &self,
+        x: &Tensor,
+        marker_rows: &Tensor,
+        m: usize,
+        key_bias: Option<&Tensor>,
+    ) -> candle_core::Result<Tensor> {
+        let (b, t, d) = x.dims3()?;
+        let hd = d / self.n_heads;
+        let x_norm = x.apply(&self.norm1)?;
+        let x_m = x
+            .reshape((b * t, d))?
+            .index_select(marker_rows, 0)?
+            .reshape((b, m, d))?;
+        let x_norm_m = x_norm
+            .reshape((b * t, d))?
+            .index_select(marker_rows, 0)?
+            .reshape((b, m, d))?;
+        let q = x_norm_m
+            .apply(&self.q_proj)?
+            .reshape((b, m, self.n_heads, hd))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let kv = x_norm
+            .apply(&self.kv_proj)?
+            .reshape((b, t, 2, self.n_heads, hd))?
+            .permute((2, 0, 3, 1, 4))?
+            .contiguous()?;
+        let k = kv.get(0)?;
+        let v = kv.get(1)?;
+        let mut att = q.matmul(&k.t()?)?;
+        if let Some(kb) = key_bias {
+            att = att
+                .reshape((b, self.n_heads * m, t))?
+                .broadcast_add(&kb.reshape((b, 1, t))?)?
+                .reshape((b, self.n_heads, m, t))?;
+        }
+        let att = candle_nn::ops::softmax_last_dim(&att)?;
+        let ctx = att.matmul(&v)?.transpose(1, 2)?.reshape((b, m, d))?;
+        let x_m = (x_m + ctx.apply(&self.out_proj)?)?;
+        let ff = x_m
+            .apply(&self.norm2)?
+            .apply(&self.linear1)?
+            .relu()?
+            .apply(&self.linear2)?;
+        (x_m + ff)?.reshape((b * m, d))
+    }
 }
+
+struct CachedPrefix {
+    option_lengths: Vec<usize>,
+    prefix: Vec<u32>,
+    markers: Vec<usize>,
+}
+
+struct PassProgress<'a> {
+    owner: &'a [usize],
+    remaining: &'a mut [usize],
+    /// Optional Stage-1 acceptance filter: only tick progress when a single-window request does
+    /// not need Stage-2 strict-F32 refinement (Stage 2 ticks the rest monotonically).
+    stage1_filter: Option<(&'a [f64], &'a [bool], &'a [usize])>,
+    cb: &'a (dyn Fn(usize) + Sync),
+}
+
+type PrefixCacheKey = (u8, String, Vec<String>);
 
 /// A loaded Laya checkpoint.
 pub struct LayaModel {
     tokenizer: Tokenizer,
-    encoder: ModernBert,
+    encoder: FastModernBert,
     head: Vec<HeadLayer>,
     type_emb: Embedding,
     scorer_norm: LayerNorm,
@@ -843,6 +1510,8 @@ pub struct LayaModel {
     mask_id: u32,
     pad_id: u32,
     mask_token: String,
+    dtype: DType,
+    prefix_cache: Mutex<HashMap<PrefixCacheKey, Arc<CachedPrefix>>>,
     device: Device,
 }
 
@@ -937,9 +1606,10 @@ impl LayaModel {
         let (_, pad_id) = special("pad_token")?;
 
         let device = device()?;
-        let (vb, peft) = open_model_vb(dir, adapter_dir, &device)?;
+        let dtype = model_dtype(&device);
+        let (vb, peft) = open_model_vb_dtype(dir, adapter_dir, dtype, &device)?;
         // candle names the encoder weights `model.*`. Laya stores them as `encoder.*`.
-        let encoder = ModernBert::load(
+        let encoder = FastModernBert::load(
             vb.clone()
                 .rename_f(|name| name.replacen("model.", "encoder.", 1)),
             &enc_cfg,
@@ -988,6 +1658,8 @@ impl LayaModel {
             mask_id,
             pad_id,
             mask_token,
+            dtype,
+            prefix_cache: Mutex::default(),
             device,
         })
     }
@@ -1108,38 +1780,112 @@ impl LayaModel {
         options: &[String],
     ) -> Result<Vec<f64>> {
         let (ids, markers) = self.build_sequence(state, qtype, instructions, options)?;
+        let _f32 = cuda_f32_guard();
         Ok(self.forward_batch(&[(ids, markers, qtype)])?.remove(0))
     }
 
-    /// Every question's windows go into one padded forward pass, then each question pools its
-    /// own windows.
-    fn score_batch(&self, reqs: &[ScoreRequest]) -> Result<Vec<Scored>> {
+    /// Cached `(option_lengths, prefix, markers)` for `(qtype, instructions, options)` so large
+    /// batches tokenize each schema question once instead of once per row.
+    fn cached_prefix(
+        &self,
+        qtype: QuestionType,
+        instructions: &str,
+        options: &[String],
+    ) -> Result<Arc<CachedPrefix>> {
+        let key: PrefixCacheKey = (qtype as u8, instructions.to_string(), options.to_vec());
+        if let Ok(cache) = self.prefix_cache.lock()
+            && let Some(hit) = cache.get(&key)
+        {
+            return Ok(hit.clone());
+        }
+        let mask = self.mask_token.as_str();
+        let qname = match qtype {
+            QuestionType::Choice => "choice",
+            QuestionType::Score => "score",
+            QuestionType::Noul => "noul",
+        };
+        let head_ids = self.encode(&format!(
+            "{qname} question: {}",
+            instructions.replace(mask, " ")
+        ))?;
+        let mut opt_ids = options
+            .iter()
+            .map(|o| {
+                let text = self.encode(&format!(" {}", o.replace(mask, " ")))?;
+                let mut ids = vec![self.mask_id];
+                ids.extend(text.into_iter().take(MAX_OPTION_TOKENS));
+                Ok(ids)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let option_lengths: Vec<usize> = opt_ids.iter().map(Vec::len).collect();
+
+        let used = |o: &[Vec<u32>]| o.iter().map(Vec::len).sum::<usize>() as i64;
+        let mut opt_budget = self.head_max_len as i64 - used(&opt_ids);
+        if opt_budget < 16 {
+            let per = (self.head_max_len.saturating_sub(16) / opt_ids.len().max(1)).max(4);
+            opt_ids.iter_mut().for_each(|o| o.truncate(per));
+            opt_budget = self.head_max_len as i64 - used(&opt_ids);
+        }
+        let head_len = head_ids.len().min(opt_budget.max(8) as usize);
+
+        let mut ids = vec![self.cls_id];
+        ids.extend_from_slice(&head_ids[..head_len]);
+        ids.push(self.sep_id);
+        let mut markers = Vec::with_capacity(opt_ids.len());
+        for o in &opt_ids {
+            markers.push(ids.len());
+            ids.extend_from_slice(o);
+        }
+        ids.push(self.sep_id);
+        let entry = Arc::new(CachedPrefix {
+            option_lengths,
+            prefix: ids,
+            markers,
+        });
+        if let Ok(mut cache) = self.prefix_cache.lock() {
+            if cache.len() >= 256 {
+                cache.clear();
+            }
+            cache.insert(key, entry.clone());
+        }
+        Ok(entry)
+    }
+
+    /// Every question's windows go into padded forward passes bounded by `max_batch`, then each
+    /// question pools its own windows.
+    fn score_batch_bounded(
+        &self,
+        reqs: &[ScoreRequest],
+        max_batch: usize,
+        temperatures: Option<&[f64]>,
+        on_progress: Option<&(dyn Fn(usize) + Sync)>,
+    ) -> Result<Vec<Scored>> {
         let mut out: Vec<Option<Scored>> = (0..reqs.len()).map(|_| None).collect();
-        let mut fitting = Vec::new();
+        let mut fitting: Vec<(usize, Arc<CachedPrefix>)> = Vec::with_capacity(reqs.len());
         for (i, req) in reqs.iter().enumerate() {
-            let lens = self.option_lengths(req.options)?;
-            if lens.iter().sum::<usize>() + 16 > self.head_max_len {
-                out[i] = Some(self.score_tournament(req, &lens)?);
+            let cached =
+                self.cached_prefix(req.question.qtype, &req.question.instructions, req.options)?;
+            if cached.option_lengths.iter().sum::<usize>() + 16 > self.head_max_len {
+                out[i] = Some(self.score_tournament(req, &cached.option_lengths)?);
+                if let Some(cb) = on_progress {
+                    cb(1);
+                }
             } else {
-                fitting.push(i);
+                fitting.push((i, cached));
             }
         }
-        let fitted = self.score_fitting(&fitting.iter().map(|&i| &reqs[i]).collect::<Vec<_>>())?;
-        for (i, scored) in fitting.into_iter().zip(fitted) {
+        let fit_reqs: Vec<(&ScoreRequest, Arc<CachedPrefix>)> = fitting
+            .iter()
+            .map(|(i, cached)| (&reqs[*i], cached.clone()))
+            .collect();
+        let fit_temps: Option<Vec<f64>> =
+            temperatures.map(|ts| fitting.iter().map(|(i, _)| ts[*i]).collect());
+        let fitted =
+            self.score_fitting_cached(&fit_reqs, max_batch, fit_temps.as_deref(), on_progress)?;
+        for ((i, _), scored) in fitting.into_iter().zip(fitted) {
             out[i] = Some(scored);
         }
         Ok(out.into_iter().flatten().collect())
-    }
-
-    /// Tokens each option takes in the prefix: its `[MASK]` marker plus up to 48 text tokens.
-    fn option_lengths(&self, options: &[String]) -> Result<Vec<usize>> {
-        options
-            .iter()
-            .map(|o| {
-                let text = self.encode(&format!(" {}", o.replace(&self.mask_token, " ")))?;
-                Ok(1 + text.len().min(MAX_OPTION_TOKENS))
-            })
-            .collect()
     }
 
     /// Upstream shrinks every option evenly when the options overflow `head_max_len`, which cuts
@@ -1254,20 +2000,66 @@ impl LayaModel {
 
     /// Requests whose options fit in the prefix: every window of every request in one pass.
     fn score_fitting(&self, reqs: &[&ScoreRequest]) -> Result<Vec<Scored>> {
+        let with_prefix: Vec<(&ScoreRequest, Arc<CachedPrefix>)> = reqs
+            .iter()
+            .map(|&req| {
+                let cached = self.cached_prefix(
+                    req.question.qtype,
+                    &req.question.instructions,
+                    req.options,
+                )?;
+                Ok((req, cached))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.score_fitting_cached(&with_prefix, usize::MAX, None, None)
+    }
+
+    fn score_fitting_cached(
+        &self,
+        reqs: &[(&ScoreRequest, Arc<CachedPrefix>)],
+        max_batch: usize,
+        temperatures: Option<&[f64]>,
+        on_progress: Option<&(dyn Fn(usize) + Sync)>,
+    ) -> Result<Vec<Scored>> {
         if reqs.is_empty() {
             return Ok(Vec::new());
         }
-        let mut seqs = Vec::new();
-        let mut owner = Vec::new();
+        // Deduplicate `(state, room, strategy)` so multi-question schemas tokenize each item's
+        // state text once, and tokenize distinct states in parallel with rayon on larger batches.
+        let mut unique_index: HashMap<(&str, usize, u8), usize> = HashMap::new();
+        let mut unique_keys: Vec<(&str, usize, ChunkStrategy)> = Vec::new();
+        let mut req_state_idx: Vec<usize> = Vec::with_capacity(reqs.len());
+        for (req, cached) in reqs {
+            let room = self.state_room(cached.prefix.len());
+            let key = (req.state, room, req.strategy as u8);
+            let idx = *unique_index.entry(key).or_insert_with(|| {
+                let next = unique_keys.len();
+                unique_keys.push((req.state, room, req.strategy));
+                next
+            });
+            req_state_idx.push(idx);
+        }
+        let tokenized: Vec<Windows> = if unique_keys.len() >= 16 {
+            unique_keys
+                .par_iter()
+                .map(|&(state, room, strategy)| self.windows(state, room, strategy))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            unique_keys
+                .iter()
+                .map(|&(state, room, strategy)| self.windows(state, room, strategy))
+                .collect::<Result<Vec<_>>>()?
+        };
+
+        let mut seqs = Vec::with_capacity(reqs.len());
+        let mut owner = Vec::with_capacity(reqs.len());
         let mut spans = Vec::with_capacity(reqs.len());
-        for (i, req) in reqs.iter().enumerate() {
+        for (i, ((req, cached), &s_idx)) in reqs.iter().zip(&req_state_idx).enumerate() {
             let q = req.question;
-            let (prefix, markers) = self.build_prefix(q.qtype, &q.instructions, req.options)?;
-            let (windows, window_spans) =
-                self.windows(req.state, self.state_room(prefix.len()), req.strategy)?;
-            spans.push(window_spans);
+            let (windows, window_spans) = &tokenized[s_idx];
+            spans.push(window_spans.clone());
             for window in windows {
-                let (ids, m) = self.with_state(&prefix, &markers, &window);
+                let (ids, m) = self.with_state(&cached.prefix, &cached.markers, window);
                 if m.len() != req.options.len() {
                     bail!(
                         "{} options do not fit in head_max_len={} tokens",
@@ -1279,16 +2071,85 @@ impl LayaModel {
                 owner.push(i);
             }
         }
+        let mut window_counts = vec![0usize; reqs.len()];
+        for &o in &owner {
+            window_counts[o] += 1;
+        }
         let tokens: Vec<usize> = seqs.iter().map(|(ids, _, _)| ids.len()).collect();
         let mut per_req: Vec<(Vec<Vec<f64>>, usize)> = vec![(Vec::new(), 0); reqs.len()];
-        // All windows of all questions go through `forward_batch`, whose passes are cut by length
-        // under MAX_PASS_TOKENS.
-        for ((logits, i), n) in self
-            .forward_batch(&seqs)?
-            .into_iter()
-            .zip(owner)
-            .zip(tokens)
+        // All windows of all questions go through `forward_batch_bounded`, whose passes are cut by
+        // length under MAX_PASS_TOKENS and MAX_PASS_ATTN_CELLS.
+        //
+        // On CUDA batches with known post-temperature calibration, run Stage 1 on TF32 Tensor
+        // Cores and automatically re-score every borderline/multi-window/uncalibrated sequence in
+        // strict IEEE-754 F32 so every final probability stays within `<= 1e-4` of single-row F32.
+        let logits_batch = if let Some(temps) = temperatures
+            && self.device.is_cuda()
+            && seqs.len() > 1
         {
+            let multi_labels: Vec<bool> = reqs.iter().map(|(r, _)| r.multi_label).collect();
+            let mut remaining = window_counts.clone();
+            let mut stage1 = {
+                let _tf32 = Tf32Guard::enter();
+                self.forward_batch_bounded(
+                    &seqs,
+                    max_batch,
+                    on_progress.map(|cb| PassProgress {
+                        owner: &owner[..],
+                        remaining: &mut remaining[..],
+                        stage1_filter: Some((temps, &multi_labels[..], &window_counts[..])),
+                        cb,
+                    }),
+                )?
+            };
+            let refine_seq_idx: Vec<usize> = (0..seqs.len())
+                .filter(|&si| {
+                    let ri = owner[si];
+                    window_counts[ri] > 1
+                        || needs_f32_refinement(&stage1[si], temps[ri], multi_labels[ri])
+                })
+                .collect();
+            if !refine_seq_idx.is_empty() {
+                let refine_seqs: Vec<(Vec<u32>, Vec<usize>, QuestionType)> =
+                    refine_seq_idx.iter().map(|&si| seqs[si].clone()).collect();
+                let refine_owner: Vec<usize> = refine_seq_idx.iter().map(|&si| owner[si]).collect();
+                let mut refine_remaining = vec![0usize; reqs.len()];
+                for &ri in &refine_owner {
+                    refine_remaining[ri] += 1;
+                }
+                let exact = {
+                    let _f32 = cuda_f32_guard();
+                    self.forward_batch_bounded(
+                        &refine_seqs,
+                        max_batch,
+                        on_progress.map(|cb| PassProgress {
+                            owner: &refine_owner[..],
+                            remaining: &mut refine_remaining[..],
+                            stage1_filter: None,
+                            cb,
+                        }),
+                    )?
+                };
+                for (si, exact_logits) in refine_seq_idx.into_iter().zip(exact) {
+                    stage1[si] = exact_logits;
+                }
+            }
+            stage1
+        } else {
+            let mut remaining_windows = window_counts;
+            let _f32 = cuda_f32_guard();
+            self.forward_batch_bounded(
+                &seqs,
+                max_batch,
+                on_progress.map(|cb| PassProgress {
+                    owner: &owner[..],
+                    remaining: &mut remaining_windows[..],
+                    stage1_filter: None,
+                    cb,
+                }),
+            )?
+        };
+        for ((logits, i), n) in logits_batch.into_iter().zip(owner).zip(tokens) {
             per_req[i].0.push(logits);
             per_req[i].1 += n;
         }
@@ -1304,61 +2165,173 @@ impl LayaModel {
         &self,
         seqs: &[(Vec<u32>, Vec<usize>, QuestionType)],
     ) -> Result<Vec<Vec<f64>>> {
-        in_passes(seqs, |s| s.0.len(), |chunk| self.forward_pass(chunk))
+        self.forward_batch_bounded(seqs, usize::MAX, None)
     }
 
-    fn forward_pass(&self, seqs: &[(Vec<u32>, Vec<usize>, QuestionType)]) -> Result<Vec<Vec<f64>>> {
+    fn forward_batch_bounded(
+        &self,
+        seqs: &[(Vec<u32>, Vec<usize>, QuestionType)],
+        max_batch: usize,
+        mut progress: Option<PassProgress<'_>>,
+    ) -> Result<Vec<Vec<f64>>> {
+        if seqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_batch = max_batch.max(1);
+        let mut order: Vec<usize> = (0..seqs.len()).collect();
+        order.sort_by_key(|&i| seqs[i].0.len());
+        let mut out: Vec<Option<Vec<f64>>> = (0..seqs.len()).map(|_| None).collect();
+
+        // Queue several passes onto the GPU stream before synchronizing D2H so the GPU stays busy
+        // across back-to-back passes with zero inter-pass sync stalls.
+        const SYNC_WINDOW: usize = 8;
+        let mut pending: Vec<(Tensor, Vec<(usize, usize)>)> = Vec::with_capacity(SYNC_WINDOW);
+        let flush = |pending: &mut Vec<(Tensor, Vec<(usize, usize)>)>,
+                     out: &mut [Option<Vec<f64>>],
+                     progress: &mut Option<PassProgress<'_>>|
+         -> Result<()> {
+            for (tensor, slots) in pending.drain(..) {
+                let logits = tensor.to_vec1::<f32>()?;
+                let mut at = 0;
+                let mut completed = 0usize;
+                for (orig_idx, n_markers) in slots {
+                    let row: Vec<f64> = logits[at..at + n_markers]
+                        .iter()
+                        .map(|&z| f64::from(z))
+                        .collect();
+                    at += n_markers;
+                    if let Some(p) = progress.as_mut() {
+                        let req_idx = p.owner[orig_idx];
+                        p.remaining[req_idx] = p.remaining[req_idx].saturating_sub(1);
+                        if p.remaining[req_idx] == 0 {
+                            let accepted = match p.stage1_filter {
+                                Some((temps, multi_labels, win_counts)) => {
+                                    win_counts[req_idx] == 1
+                                        && !needs_f32_refinement(
+                                            &row,
+                                            temps[req_idx],
+                                            multi_labels[req_idx],
+                                        )
+                                }
+                                None => true,
+                            };
+                            if accepted {
+                                completed += 1;
+                            }
+                        }
+                    }
+                    out[orig_idx] = Some(row);
+                }
+                if completed > 0
+                    && let Some(p) = progress.as_ref()
+                {
+                    (p.cb)(completed);
+                }
+            }
+            Ok(())
+        };
+
+        let mut start = 0;
+        while start < order.len() {
+            let first_len = seqs[order[start]].0.len().max(1);
+            let mut end = start + 1;
+            while end < order.len() {
+                let count = end - start + 1;
+                let seq_len = seqs[order[end]].0.len();
+                if count > max_batch
+                    || count.saturating_mul(seq_len) > MAX_PASS_TOKENS
+                    || count.saturating_mul(seq_len.saturating_mul(seq_len)) > MAX_PASS_ATTN_CELLS
+                    || (count > 4 && seq_len > first_len.saturating_mul(2))
+                {
+                    break;
+                }
+                end += 1;
+            }
+            let pass: Vec<&(Vec<u32>, Vec<usize>, QuestionType)> =
+                order[start..end].iter().map(|&i| &seqs[i]).collect();
+            let slots: Vec<(usize, usize)> = order[start..end]
+                .iter()
+                .map(|&i| (i, seqs[i].1.len()))
+                .collect();
+            pending.push((self.forward_pass_tensor(&pass)?, slots));
+            if pending.len() >= SYNC_WINDOW {
+                flush(&mut pending, &mut out, &mut progress)?;
+            }
+            start = end;
+        }
+        flush(&mut pending, &mut out, &mut progress)?;
+        out.into_iter()
+            .map(|r| r.ok_or_else(|| anyhow!("a forward pass returned fewer rows than sequences")))
+            .collect()
+    }
+
+    fn forward_pass_tensor(
+        &self,
+        seqs: &[&(Vec<u32>, Vec<usize>, QuestionType)],
+    ) -> Result<Tensor> {
         let dev = &self.device;
         let (b, t) = (
             seqs.len(),
             seqs.iter().map(|s| s.0.len()).max().unwrap_or(0),
         );
+        let has_padding = seqs.iter().any(|s| s.0.len() < t);
         let mut ids = Vec::with_capacity(b * t);
-        let mut mask = Vec::with_capacity(b * t);
+        let mut bias = if has_padding {
+            Vec::with_capacity(b * t)
+        } else {
+            Vec::new()
+        };
+        let neg = attention_mask_neg(self.dtype);
         for (seq, _, _) in seqs {
             ids.extend_from_slice(seq);
-            ids.extend(std::iter::repeat_n(self.pad_id, t - seq.len()));
-            mask.extend((0..t).map(|i| if i < seq.len() { 1f32 } else { 0f32 }));
+            let pad = t - seq.len();
+            ids.extend(std::iter::repeat_n(self.pad_id, pad));
+            if has_padding {
+                bias.extend(std::iter::repeat_n(0f32, seq.len()));
+                bias.extend(std::iter::repeat_n(neg, pad));
+            }
         }
         let input = Tensor::from_vec(ids, (b, t), dev)?;
-        let mask = Tensor::from_vec(mask, (b, t), dev)?;
+        let key_bias = if has_padding {
+            Some(Tensor::from_vec(bias, (b, 1, 1, t), dev)?.to_dtype(self.dtype)?)
+        } else {
+            None
+        };
         // Upstream QTYPES order: choice = 0, score = 1, noul = 2.
         let qtypes = Tensor::new(seqs.iter().map(|s| s.2 as u32).collect::<Vec<_>>(), dev)?;
-        let key_bias = ((mask.ones_like()? - &mask)? * -1e9)?.reshape((b, 1, 1, t))?;
-
-        let mut h = self.encoder.forward(&input, &mask)?;
-        h = h.broadcast_add(&self.type_emb.forward(&qtypes)?.unsqueeze(1)?)?;
-        for layer in &self.head {
-            h = layer.forward(&h, &key_bias)?;
-        }
-        // Gather every marker row from the flattened batch, then split per sequence.
         let rows: Vec<u32> = seqs
             .iter()
             .enumerate()
             .flat_map(|(i, s)| s.1.iter().map(move |&m| (i * t + m) as u32))
             .collect();
-        let d = h.dim(2)?;
-        let flat = h.reshape((b * t, d))?;
-        let logits = flat
-            .index_select(&Tensor::new(rows, dev)?, 0)?
+        let marker_rows = Tensor::new(rows, dev)?;
+
+        let mut h = self.encoder.forward_with_bias(&input, key_bias.as_ref())?;
+        h = h.broadcast_add(&self.type_emb.forward(&qtypes)?.unsqueeze(1)?)?;
+        let uniform_markers = seqs
+            .first()
+            .map(|s| s.1.len())
+            .filter(|&m| m > 0 && seqs.iter().all(|s| s.1.len() == m));
+        let marker_h =
+            if let (Some((last, init)), Some(m)) = (self.head.split_last(), uniform_markers) {
+                for layer in init {
+                    h = layer.forward(&h, key_bias.as_ref())?;
+                }
+                last.forward_markers(&h, &marker_rows, m, key_bias.as_ref())?
+            } else {
+                for layer in &self.head {
+                    h = layer.forward(&h, key_bias.as_ref())?;
+                }
+                let d = h.dim(2)?;
+                h.reshape((b * t, d))?.index_select(&marker_rows, 0)?
+            };
+        Ok(marker_h
             .apply(&self.scorer_norm)?
             .apply(&self.scorer_hidden)?
             .gelu_erf()?
             .apply(&self.scorer_out)?
             .squeeze(1)?
-            .to_vec1::<f32>()?;
-        let mut out = Vec::with_capacity(b);
-        let mut at = 0;
-        for (_, markers, _) in seqs {
-            out.push(
-                logits[at..at + markers.len()]
-                    .iter()
-                    .map(|&z| f64::from(z))
-                    .collect(),
-            );
-            at += markers.len();
-        }
-        Ok(out)
+            .to_dtype(DType::F32)?)
     }
 }
 
@@ -1366,7 +2339,7 @@ enum NliBackbone {
     /// `ModernBertForSequenceClassification`, rebuilt here: candle's version returns softmax
     /// output and drops its config when `label2id` holds integers.
     ModernBert {
-        encoder: ModernBert,
+        encoder: FastModernBert,
         dense: Linear,
         norm: LayerNorm,
         classifier: Linear,
@@ -1381,6 +2354,9 @@ enum NliBackbone {
     Bert(Box<BertClassifier>),
 }
 
+type NliHypCacheKey = (u8, String, Vec<String>, Option<String>);
+type CachedHypotheses = Arc<(Vec<Vec<u32>>, bool)>;
+
 /// A zero-shot NLI cross-encoder: scores (text, hypothesis) pairs as entailment.
 pub struct NliModel {
     tokenizer: Tokenizer,
@@ -1391,6 +2367,7 @@ pub struct NliModel {
     vocab: usize,
     max_len: usize,
     max_windows: usize,
+    hyp_cache: Mutex<HashMap<NliHypCacheKey, CachedHypotheses>>,
     device: Device,
 }
 
@@ -1465,16 +2442,21 @@ impl NliModel {
         }
 
         let device = device()?;
-        let (vb, peft) = open_model_vb(dir, adapter_dir, &device)?;
+        let dtype = match model_type {
+            Some("modernbert") => model_dtype(&device),
+            _ => DType::F32,
+        };
+        let (vb, peft) = open_model_vb_dtype(dir, adapter_dir, dtype, &device)?;
         let backbone = match model_type {
             Some("modernbert") => {
                 let enc_cfg = encoder_config(&cfg)?;
                 let d = enc_cfg.hidden_size;
                 let eps = cfg.get("norm_eps").and_then(|v| v.as_f64()).unwrap_or(1e-5);
+                let zero_bias = Tensor::zeros(d, dtype, &device)?;
                 NliBackbone::ModernBert {
-                    encoder: ModernBert::load(vb.clone(), &enc_cfg)?,
+                    encoder: FastModernBert::load(vb.clone(), &enc_cfg)?,
                     dense: candle_nn::linear_no_bias(d, d, vb.pp("head.dense"))?,
-                    norm: candle_nn::layer_norm_no_bias(d, eps, vb.pp("head.norm"))?,
+                    norm: fused_layer_norm_no_bias(d, eps, vb.pp("head.norm"), &zero_bias)?,
                     classifier: candle_nn::linear(d, labels.len(), vb.pp("classifier"))?,
                     mean_pool: cfg.get("classifier_pooling").and_then(|v| v.as_str())
                         == Some("mean"),
@@ -1525,6 +2507,7 @@ impl NliModel {
             vocab: json_usize(&cfg, "vocab_size")?,
             max_len,
             max_windows: trained_max_windows(manifest.as_ref()),
+            hyp_cache: Mutex::default(),
             tokenizer,
             device,
         })
@@ -1580,13 +2563,17 @@ impl NliModel {
 
     /// Mean over tokens of the encoder's final hidden states for one unpadded sequence.
     fn mean_hidden(&self, ids: &[u32]) -> Result<Vec<f32>> {
-        let (input, mask) = padded(&[ids.to_vec()], self.vocab, &self.device)?;
+        let _f32 = cuda_f32_guard();
+        let (input, _mask) = padded(&[ids.to_vec()], self.vocab, &self.device)?;
         let h = match &self.backbone {
-            NliBackbone::ModernBert { encoder, .. } => encoder.forward(&input, &mask)?,
+            NliBackbone::ModernBert { encoder, .. } => encoder.forward_with_bias(&input, None)?,
             NliBackbone::Deberta { encoder, .. } => encoder.forward(&input, None, None)?,
             NliBackbone::Bert(m) => m.encoder.forward(&input, None, None)?,
         };
-        Ok(h.squeeze(0)?.mean(0)?.to_vec1::<f32>()?)
+        Ok(h.squeeze(0)?
+            .mean(0)?
+            .to_dtype(DType::F32)?
+            .to_vec1::<f32>()?)
     }
 
     /// Raw classifier logits for one encoded pair, in `id2label` order.
@@ -1598,10 +2585,15 @@ impl NliModel {
     /// Raw classifier logits for several encoded pairs, in padded passes. The attention mask and
     /// the pooling ignore the padding.
     pub fn forward_batch(&self, seqs: &[Vec<u32>]) -> Result<Vec<Vec<f64>>> {
-        in_passes(seqs, Vec::len, |chunk| self.forward_pass(chunk))
+        self.forward_batch_bounded(seqs, usize::MAX)
+    }
+
+    fn forward_batch_bounded(&self, seqs: &[Vec<u32>], max_batch: usize) -> Result<Vec<Vec<f64>>> {
+        in_passes_bounded(seqs, max_batch, Vec::len, |chunk| self.forward_pass(chunk))
     }
 
     fn forward_pass(&self, seqs: &[Vec<u32>]) -> Result<Vec<Vec<f64>>> {
+        let _f32 = cuda_f32_guard();
         let (input, mask) = padded(seqs, self.vocab, &self.device)?;
         let logits = match &self.backbone {
             NliBackbone::ModernBert {
@@ -1613,7 +2605,7 @@ impl NliModel {
             } => {
                 let h = encoder.forward(&input, &mask)?;
                 let pooled = if *mean_pool {
-                    let m = mask.unsqueeze(2)?;
+                    let m = mask.unsqueeze(2)?.to_dtype(h.dtype())?;
                     h.broadcast_mul(&m)?.sum(1)?.broadcast_div(&m.sum(1)?)?
                 } else {
                     h.get_on_dim(1, 0)?.contiguous()?
@@ -1623,6 +2615,7 @@ impl NliModel {
                     .gelu_erf()?
                     .apply(norm)?
                     .apply(classifier)?
+                    .to_dtype(DType::F32)?
             }
             NliBackbone::Deberta {
                 encoder,
@@ -1644,62 +2637,114 @@ impl NliModel {
             .collect())
     }
 
+    fn cached_hypotheses(&self, req: &ScoreRequest) -> Result<CachedHypotheses> {
+        let q = req.question;
+        let tpl = req
+            .hypothesis_template
+            .or(q.hypothesis_template.as_deref())
+            .map(str::to_string);
+        let key: NliHypCacheKey = (
+            q.qtype as u8,
+            q.instructions.clone(),
+            req.options.to_vec(),
+            tpl,
+        );
+        if let Ok(cache) = self.hyp_cache.lock()
+            && let Some(hit) = cache.get(&key)
+        {
+            return Ok(hit.clone());
+        }
+        let noul_pair = q.qtype == QuestionType::Noul && q.noul_descriptions().is_some();
+        let single = q.qtype == QuestionType::Noul && !noul_pair;
+        let hypotheses: Vec<String> = if single {
+            vec![q.instructions.clone()]
+        } else if noul_pair {
+            req.options
+                .iter()
+                .map(|o| {
+                    let desc = o.split_once(':').map_or(o.as_str(), |(_, d)| d).trim();
+                    format!("{}.", desc.trim_end_matches('.'))
+                })
+                .collect()
+        } else {
+            req.options
+                .iter()
+                .map(|o| hypothesis(q, o, req.hypothesis_template))
+                .collect()
+        };
+        let hyp_ids = hypotheses
+            .iter()
+            .map(|h| self.encode(h))
+            .collect::<Result<Vec<_>>>()?;
+        let entry = Arc::new((hyp_ids, single));
+        if let Ok(mut cache) = self.hyp_cache.lock() {
+            if cache.len() >= 256 {
+                cache.clear();
+            }
+            cache.insert(key, entry.clone());
+        }
+        Ok(entry)
+    }
+
     /// Choice and score options get one hypothesis each, scored by the entailment logit, which
     /// the zero-shot pipeline softmaxes across labels. A `noul` question is one hypothesis (its
     /// statement) scored as [not entailment, entailment]. Multi-label choice uses entailment minus
     /// not-entailment, so a sigmoid gives the pipeline's per-label probability.
     /// Scores several requests. On a GPU every option pair of every window of every request goes
     /// into one batched forward call; on the CPU each window is its own call (see `nli_calls`).
-    fn score_batch(&self, reqs: &[ScoreRequest]) -> Result<Vec<Scored>> {
+    fn score_batch_bounded(&self, reqs: &[ScoreRequest], max_batch: usize) -> Result<Vec<Scored>> {
+        let hyps_per_req: Vec<Arc<(Vec<Vec<u32>>, bool)>> = reqs
+            .iter()
+            .map(|req| self.cached_hypotheses(req))
+            .collect::<Result<Vec<_>>>()?;
+        let rooms: Vec<usize> = hyps_per_req
+            .iter()
+            .map(|entry| self.room(entry.0.iter().map(Vec::len).max().unwrap_or(0)))
+            .collect();
+        let tokenized: Vec<Windows> = if reqs.len() >= 16 {
+            reqs.par_iter()
+                .zip(&rooms)
+                .map(|(req, &room)| {
+                    text_windows(
+                        &self.tokenizer,
+                        req.state,
+                        room,
+                        req.strategy,
+                        self.max_windows,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            reqs.iter()
+                .zip(&rooms)
+                .map(|(req, &room)| {
+                    text_windows(
+                        &self.tokenizer,
+                        req.state,
+                        room,
+                        req.strategy,
+                        self.max_windows,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+
         let mut pairs = Vec::new();
         // Per request: its windows, its hypotheses, and whether it is a single-statement `noul`.
         let mut shapes = Vec::with_capacity(reqs.len());
-        for req in reqs {
-            let q = req.question;
-            // A `noul` question with false/true descriptions scores them as two competing
-            // hypotheses, like a choice. Without descriptions, its statement is the one hypothesis.
-            let noul_pair = q.qtype == QuestionType::Noul && q.noul_descriptions().is_some();
-            let single = q.qtype == QuestionType::Noul && !noul_pair;
-            let hypotheses: Vec<String> = if single {
-                vec![q.instructions.clone()]
-            } else if noul_pair {
-                req.options
-                    .iter()
-                    .map(|o| {
-                        let desc = o.split_once(':').map_or(o.as_str(), |(_, d)| d).trim();
-                        format!("{}.", desc.trim_end_matches('.'))
-                    })
-                    .collect()
-            } else {
-                req.options
-                    .iter()
-                    .map(|o| hypothesis(q, o, req.hypothesis_template))
-                    .collect()
-            };
-            let hyp_ids = hypotheses
-                .iter()
-                .map(|h| self.encode(h))
-                .collect::<Result<Vec<_>>>()?;
-            let longest = hyp_ids.iter().map(Vec::len).max().unwrap_or(0);
-            let room = self.room(longest);
-            let (windows, spans) = text_windows(
-                &self.tokenizer,
-                req.state,
-                room,
-                req.strategy,
-                self.max_windows,
-            )?;
+        for ((req, entry), (windows, spans)) in reqs.iter().zip(&hyps_per_req).zip(tokenized) {
+            let (hyp_ids, single) = (&entry.0, entry.1);
             for window in &windows {
                 pairs.extend(hyp_ids.iter().map(|h| self.join(window, h)));
             }
             // train.py fine-tunes only choice questions as multi-label.
-            let multi_label = req.multi_label && q.qtype == QuestionType::Choice;
+            let multi_label = req.multi_label && req.question.qtype == QuestionType::Choice;
             shapes.push((windows.len(), hyp_ids.len(), single, multi_label, spans));
         }
         let wh: Vec<(usize, usize)> = shapes.iter().map(|&(w, h, ..)| (w, h)).collect();
         let mut rows = Vec::with_capacity(pairs.len());
         for call in nli_calls(&wh, runs_on_gpu()) {
-            rows.extend(self.forward_batch(&pairs[call])?);
+            rows.extend(self.forward_batch_bounded(&pairs[call], max_batch)?);
         }
         let mut rows = rows.into_iter().zip(pairs.iter().map(Vec::len));
         let mut out = Vec::with_capacity(reqs.len());
@@ -1768,6 +2813,17 @@ impl MlmEncoder {
         }
     }
 
+    fn logits_at_batch(
+        &self,
+        seqs: &[Vec<u32>],
+        positions: &[Vec<usize>],
+    ) -> Result<Vec<Vec<Vec<f32>>>> {
+        match self {
+            Self::EuroBert(m) => m.mlm_logits_at_batch(seqs, positions),
+            Self::NeoBert(m) => m.mlm_logits_at_batch(seqs, positions),
+        }
+    }
+
     fn mean_hidden(&self, ids: &[u32]) -> Result<Vec<f32>> {
         match self {
             Self::EuroBert(m) => m.mean_hidden(ids),
@@ -1825,7 +2881,8 @@ impl MlmModel {
             .ok_or_else(|| anyhow!("cannot locate the text inside a special-token encoding"))?;
 
         let device = device()?;
-        let (vb, peft) = open_model_vb(dir, adapter_dir, &device)?;
+        let dtype = model_dtype(&device);
+        let (vb, peft) = open_model_vb_dtype(dir, adapter_dir, dtype, &device)?;
         let encoder = match ckpt {
             Checkpoint::EuroBert => {
                 MlmEncoder::EuroBert(super::eurobert::EuroBertMlm::load_with_vb(dir, vb, device)?)
@@ -2002,6 +3059,170 @@ impl MlmModel {
             per_window.push(lp.iter().zip(&prior).map(|(l, p)| l - p).collect());
         }
         Ok(pooled(&per_window, &spans, input_tokens))
+    }
+
+    /// Score several requests together in padded forward passes on GPU (single-item on CPU).
+    fn score_batch_bounded(&self, reqs: &[ScoreRequest], max_batch: usize) -> Result<Vec<Scored>> {
+        if reqs.len() <= 1 || !runs_on_gpu() {
+            return reqs.iter().map(|r| self.score(r)).collect();
+        }
+        struct PreparedMlm {
+            question: Vec<u32>,
+            end: Vec<u32>,
+            labels: Vec<Vec<u32>>,
+            prior: Vec<f64>,
+            lengths: Vec<usize>,
+            windows: Vec<Vec<u32>>,
+            spans: Vec<[usize; 2]>,
+        }
+        let mut prepared = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            let q = req.question;
+            let words = Self::label_words(q, req.options);
+            let ins = q.instructions.trim();
+            let custom_tpl = req
+                .hypothesis_template
+                .or(q.hypothesis_template.as_deref())
+                .filter(|s| !s.trim().is_empty());
+            let (question_str, end_str) = if let Some(tpl) = custom_tpl {
+                split_mlm_template(tpl, ins)
+            } else if q.qtype == QuestionType::Noul && ins.ends_with('?') {
+                (format!("\nQuestion: {ins}\nAnswer:"), ".".to_string())
+            } else if q.qtype == QuestionType::Noul {
+                (
+                    format!("\nStatement: {ins}\nIs the statement true? Answer:"),
+                    ".".to_string(),
+                )
+            } else {
+                (format!("\nQuestion: {ins}\nAnswer:"), ".".to_string())
+            };
+            let question = self.encode(&question_str)?;
+            let end = self.encode(&end_str)?;
+            let labels = words
+                .iter()
+                .map(|w| {
+                    let mut ids = self.encode(&format!(" {w}"))?;
+                    ids.truncate(MAX_LABEL_TOKENS);
+                    if ids.is_empty() {
+                        bail!("option label '{w}' has no tokens");
+                    }
+                    Ok(ids)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let key = format!("{question:?}{end:?}{labels:?}");
+            let cached = self.priors.lock().ok().and_then(|p| p.get(&key).cloned());
+            let prior = match cached {
+                Some(prior) => prior,
+                None => {
+                    let (prior, _) =
+                        self.label_log_probs(&self.encode("N/A")?, &question, &end, &labels)?;
+                    if let Ok(mut priors) = self.priors.lock() {
+                        priors.insert(key, prior.clone());
+                    }
+                    prior
+                }
+            };
+            let mut lengths: Vec<usize> = labels.iter().map(Vec::len).collect();
+            lengths.sort_unstable();
+            lengths.dedup();
+            let longest = lengths.last().copied().unwrap_or(1);
+            let overhead =
+                self.prefix.len() + question.len() + longest + end.len() + self.suffix.len();
+            let room = self.max_len.saturating_sub(overhead);
+            let (windows, spans) = text_windows(
+                &self.tokenizer,
+                req.state,
+                room,
+                req.strategy,
+                self.max_windows,
+            )?;
+            prepared.push(PreparedMlm {
+                question,
+                end,
+                labels,
+                prior,
+                lengths,
+                windows,
+                spans,
+            });
+        }
+
+        #[derive(Clone)]
+        struct MlmJob {
+            ids: Vec<u32>,
+            positions: Vec<usize>,
+            req_idx: usize,
+            win_idx: usize,
+            mask_len: usize,
+        }
+
+        // Flatten every `(req_idx, win_idx, mask_len)` sequence into one length-sorted GPU batch.
+        let mut jobs: Vec<MlmJob> = Vec::new();
+        let mut per_req: Vec<(Vec<Vec<f64>>, usize)> = prepared
+            .iter()
+            .map(|p| (vec![vec![0.0; p.labels.len()]; p.windows.len()], 0))
+            .collect();
+        for (ri, p) in prepared.iter().enumerate() {
+            for (wi, window) in p.windows.iter().enumerate() {
+                for &n in &p.lengths {
+                    let mut ids = self.prefix.clone();
+                    ids.extend_from_slice(window);
+                    ids.extend_from_slice(&p.question);
+                    let first_mask = ids.len();
+                    ids.extend(std::iter::repeat_n(self.mask_id, n));
+                    ids.extend_from_slice(&p.end);
+                    ids.extend_from_slice(&self.suffix);
+                    per_req[ri].1 += ids.len();
+                    let positions: Vec<usize> = (first_mask..first_mask + n).collect();
+                    jobs.push(MlmJob {
+                        ids,
+                        positions,
+                        req_idx: ri,
+                        win_idx: wi,
+                        mask_len: n,
+                    });
+                }
+            }
+        }
+
+        let results = in_passes_bounded(
+            &jobs,
+            max_batch,
+            |j| j.ids.len(),
+            |chunk| {
+                let seqs: Vec<Vec<u32>> = chunk.iter().map(|j| j.ids.clone()).collect();
+                let pos: Vec<Vec<usize>> = chunk.iter().map(|j| j.positions.clone()).collect();
+                self.encoder.logits_at_batch(&seqs, &pos)
+            },
+        )?;
+
+        for (job, rows) in jobs.into_iter().zip(results) {
+            let log_probs: Vec<Vec<f64>> = rows.iter().map(|row| log_softmax(row)).collect();
+            let p = &prepared[job.req_idx];
+            let scores = &mut per_req[job.req_idx].0[job.win_idx];
+            for (score, label) in scores.iter_mut().zip(&p.labels) {
+                if label.len() == job.mask_len {
+                    *score = label
+                        .iter()
+                        .zip(&log_probs)
+                        .map(|(&t, row)| row[t as usize])
+                        .sum::<f64>();
+                }
+            }
+        }
+
+        Ok(per_req
+            .into_iter()
+            .zip(prepared)
+            .map(|((mut per_window, input_tokens), p)| {
+                for scores in &mut per_window {
+                    for (s, &pr) in scores.iter_mut().zip(&p.prior) {
+                        *s -= pr;
+                    }
+                }
+                pooled(&per_window, &p.spans, input_tokens)
+            })
+            .collect())
     }
 }
 
@@ -2328,5 +3549,68 @@ mod tests {
         let (p2, s2) = split_mlm_template("Category: [MASK]", "Dept");
         assert_eq!(p2, "\nCategory:");
         assert_eq!(s2, ".");
+    }
+
+    #[test]
+    fn in_passes_bounded_respects_caps_outlier_guard_and_order() {
+        // Empty input produces empty output without calling run.
+        let empty: Vec<usize> = in_passes_bounded(
+            &Vec::<usize>::new(),
+            8,
+            |&x| x,
+            |_| panic!("empty input must not invoke run"),
+        )
+        .unwrap();
+        assert!(empty.is_empty());
+
+        // Unsorted lengths including a sudden >2x outlier and a huge single sequence.
+        let seqs: Vec<(usize, usize)> = vec![
+            (0, 500),
+            (1, 20),
+            (2, 22),
+            (3, 21),
+            (4, 24),
+            (5, 25),
+            (6, 90),
+            (7, 23),
+            (8, 2000),
+        ];
+        let mut pass_lens: Vec<Vec<usize>> = Vec::new();
+        let out = in_passes_bounded(
+            &seqs,
+            4,
+            |&(_, l)| l,
+            |chunk| {
+                assert!(chunk.len() <= 4, "max_batch respected");
+                pass_lens.push(chunk.iter().map(|&(_, l)| l).collect());
+                Ok(chunk.iter().map(|&(id, _)| id * 10).collect())
+            },
+        )
+        .unwrap();
+
+        // Output keeps exact input order.
+        let expected: Vec<usize> = (0..seqs.len()).map(|i| i * 10).collect();
+        assert_eq!(out, expected);
+        // Huge sequence (2000 > sqrt(MAX_PASS_ATTN_CELLS)) runs alone in its own pass.
+        assert!(
+            pass_lens.iter().any(|p| p == &[2000]),
+            "huge sequence must run solo; passes={pass_lens:?}"
+        );
+    }
+
+    #[test]
+    fn needs_f32_refinement_flags_uncertain_and_accepts_high_margin() {
+        // High-margin single-label at T=1.0 -> off-peak tail ~ 0.001 < 0.006 -> accepted.
+        assert!(!needs_f32_refinement(&[-3.5, 3.5], 1.0, false));
+        // Same logits at T=2.0 -> off-peak tail ~ 0.030 > 0.006 -> refined in strict F32.
+        assert!(needs_f32_refinement(&[-3.5, 3.5], 2.0, false));
+        // Borderline single-label at T=1.0 -> refined in strict F32.
+        assert!(needs_f32_refinement(&[-1.0, 1.2], 1.0, false));
+        // Non-positive or non-finite temp (probe / cost-weighted) -> always refined in strict F32.
+        assert!(needs_f32_refinement(&[-10.0, 10.0], 0.0, false));
+        assert!(needs_f32_refinement(&[-10.0, 10.0], f64::NAN, false));
+        // Multi-label: every label must be strongly confident to skip refinement.
+        assert!(!needs_f32_refinement(&[-6.0, 6.5], 1.0, true));
+        assert!(needs_f32_refinement(&[-6.0, 1.5], 1.0, true));
     }
 }

@@ -21,7 +21,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use candle_core::{DType, Device, Tensor};
 use candle_nn::{Linear, VarBuilder};
 use candle_transformers::models::debertav2::{Config as DebertaConfig, DebertaV2Model};
-use candle_transformers::models::modernbert::ModernBert;
+use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -32,8 +32,9 @@ use super::bert::{self, Bert};
 use super::chunking::window_evidence;
 use super::eurobert::EuroBert;
 use super::native::{
-    PairFrame, ScoreRequest, Scored, Windows, device, encoder_config, framed, in_passes,
-    json_usize, load_tokenizer, padded, pooled, read_json, state_windows_capped, text_windows,
+    FastModernBert, PairFrame, ScoreRequest, Scored, Windows, device, encoder_config, framed,
+    in_passes, json_usize, load_tokenizer, model_dtype, padded, pooled, read_json,
+    state_windows_capped, text_windows,
 };
 use super::neobert::NeoBert;
 use super::safetensors::{inspect_safetensors, weights_file};
@@ -145,7 +146,7 @@ fn text_key(state: &str, strategy: ChunkStrategy) -> TextKey {
 }
 
 enum Encoder {
-    ModernBert(ModernBert),
+    ModernBert(FastModernBert),
     Deberta(Box<DebertaV2Model>),
     EuroBert(EuroBert),
     NeoBert(NeoBert),
@@ -255,10 +256,14 @@ impl DirectModel {
         let last = special(["sep_token", "eos_token"], |f| f.last)?;
 
         let device = device()?;
-        let (vb, peft) = encoder_weights(base_dir, artifacts_dir, embeddings, &device)?;
+        let dtype = match model_type {
+            "modernbert" | "eurobert" | "neobert" => model_dtype(&device),
+            _ => DType::F32,
+        };
+        let (vb, peft) = encoder_weights(base_dir, artifacts_dir, embeddings, dtype, &device)?;
         let encoder = match model_type {
             // candle names ModernBERT's tensors `model.*`.
-            "modernbert" => Encoder::ModernBert(ModernBert::load(
+            "modernbert" => Encoder::ModernBert(FastModernBert::load(
                 vb.rename_f(|n| n.strip_prefix("model.").unwrap_or(n).to_string()),
                 &encoder_config(&cfg)?,
             )?),
@@ -276,8 +281,7 @@ impl DirectModel {
 
         let weights_path = artifacts_dir.join(HEAD_WEIGHTS);
         // SAFETY: the file is memory-mapped read-only and is not modified while lemmata runs.
-        let hvb =
-            unsafe { VarBuilder::from_mmaped_safetensors(&[&weights_path], DType::F32, &device)? };
+        let hvb = unsafe { VarBuilder::from_mmaped_safetensors(&[&weights_path], dtype, &device)? };
         let mismatch = || format!("{} does not match {HEAD_CONFIG}", weights_path.display());
         // The layers of the pooled heads, then of the token heads.
         let mut layers = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
@@ -363,7 +367,7 @@ impl DirectModel {
     fn read(&self, states: &[(&str, ChunkStrategy)]) -> Result<Vec<(TextKey, Arc<TextLogits>)>> {
         let keys: Vec<TextKey> = states.iter().map(|&(s, c)| text_key(s, c)).collect();
         let mut texts: HashMap<TextKey, Arc<TextLogits>> = HashMap::new();
-        let mut fresh = Vec::new();
+        let mut to_tokenize = Vec::new();
         let mut seen = HashSet::new();
         for (&(state, strategy), &key) in states.iter().zip(&keys) {
             if !seen.insert(key) {
@@ -373,9 +377,24 @@ impl DirectModel {
                 Some(text) => {
                     texts.insert(key, text);
                 }
-                None => fresh.push((key, state, strategy, self.windows(state, strategy)?)),
+                None => to_tokenize.push((key, state, strategy)),
             }
         }
+        let fresh: Vec<_> = if to_tokenize.len() >= 16 {
+            to_tokenize
+                .into_par_iter()
+                .map(|(key, state, strategy)| {
+                    Ok((key, state, strategy, self.windows(state, strategy)?))
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            to_tokenize
+                .into_iter()
+                .map(|(key, state, strategy)| {
+                    Ok((key, state, strategy, self.windows(state, strategy)?))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
         let seqs: Vec<Vec<u32>> = fresh
             .iter()
             .flat_map(|(_, _, _, (w, _))| w.iter().cloned())
@@ -550,6 +569,7 @@ impl DirectModel {
 
     /// The pooled encoder output of each window of `text`, for linear probes.
     pub fn window_embeddings(&self, text: &str, strategy: ChunkStrategy) -> Result<Vec<Vec<f32>>> {
+        let _f32 = super::native::cuda_f32_guard();
         self.windows(text, strategy)?
             .0
             .iter()
@@ -557,6 +577,7 @@ impl DirectModel {
                 Ok(self
                     .pooled(std::slice::from_ref(w))?
                     .squeeze(0)?
+                    .to_dtype(DType::F32)?
                     .to_vec1::<f32>()?)
             })
             .collect()
@@ -634,6 +655,7 @@ impl DirectModel {
 
     /// Every pooled head's logits for each framed window or pair.
     fn forward(&self, seqs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+        let _f32 = super::native::cuda_f32_guard();
         self.passes(seqs, |pass| self.logits(&self.pooled(pass)?))
     }
 
@@ -655,9 +677,13 @@ impl DirectModel {
 
     /// Every head's logits for each window of a text.
     fn text_pass(&self, seqs: &[Vec<u32>]) -> Result<Vec<WindowLogits>> {
+        let _f32 = super::native::cuda_f32_guard();
         let (hidden, mask) = self.hidden(seqs)?;
         let tokens = match &self.token_heads {
-            Some(heads) => hidden.apply(heads)?.to_vec3::<f32>()?,
+            Some(heads) => hidden
+                .apply(heads)?
+                .to_dtype(DType::F32)?
+                .to_vec3::<f32>()?,
             None => vec![Vec::new(); seqs.len()],
         };
         let logits = self.logits(&masked_mean(&hidden, &mask)?)?;
@@ -670,7 +696,10 @@ impl DirectModel {
     /// Every pooled head's logits for each row of `pooled`. A model can have `span` heads only.
     fn logits(&self, pooled: &Tensor) -> Result<Vec<Vec<f32>>> {
         Ok(match &self.heads {
-            Some(heads) => pooled.apply(heads)?.to_vec2::<f32>()?,
+            Some(heads) => pooled
+                .apply(heads)?
+                .to_dtype(DType::F32)?
+                .to_vec2::<f32>()?,
             None => vec![Vec::new(); pooled.dim(0)?],
         })
     }
@@ -715,7 +744,7 @@ fn refuse_nan(id: &str, mut logits: impl Iterator<Item = f32>) -> Result<()> {
 }
 
 fn masked_mean(hidden: &Tensor, mask: &Tensor) -> Result<Tensor> {
-    let m = mask.unsqueeze(2)?;
+    let m = mask.unsqueeze(2)?.to_dtype(hidden.dtype())?;
     let sum = hidden.broadcast_mul(&m)?.sum(1)?;
     Ok(sum.broadcast_div(&m.sum(1)?)?)
 }
@@ -728,13 +757,14 @@ fn encoder_weights(
     base_dir: &Path,
     artifacts_dir: &Path,
     embeddings: &str,
+    dtype: DType,
     device: &Device,
 ) -> Result<(VarBuilder<'static>, Option<Arc<PeftBackend>>)> {
     if artifacts_dir.join("adapter_config.json").exists() {
         let base = weights_file(base_dir)?;
         let prefix = tensor_prefix(&base, embeddings)?;
         let peft = Arc::new(PeftBackend::open_under(&base, artifacts_dir, &prefix)?);
-        return Ok((peft.into_var_builder(DType::F32, device), Some(peft)));
+        return Ok((peft.into_var_builder(dtype, device), Some(peft)));
     }
     let tuned = artifacts_dir.join("model.safetensors");
     let file = if tuned.exists() {
@@ -744,7 +774,7 @@ fn encoder_weights(
     };
     let prefix = tensor_prefix(&file, embeddings)?;
     // SAFETY: the file is memory-mapped read-only and is not modified while lemmata runs.
-    let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[&file], DType::F32, device)? };
+    let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[&file], dtype, device)? };
     Ok((vb.rename_f(move |name| format!("{prefix}{name}")), None))
 }
 
