@@ -735,7 +735,7 @@ fn defer_example_reason(pred: &crate::engine::eval::Prediction) -> String {
     if label.is_empty() {
         format!("{qid}: top confidence {}", nbsp_pct(prob))
     } else {
-        format!("{qid}: {label} {}", nbsp_pct(prob))
+        format!("{qid}: {label} ({})", nbsp_pct(prob))
     }
 }
 
@@ -1416,7 +1416,8 @@ fn build_deferred_examples_section(
                     let mut iter = ex.text.chars();
                     let head: String = iter.by_ref().take(MAX_EXAMPLE_CHARS).collect();
                     if iter.next().is_some() {
-                        format!("{head}…")
+                        let trimmed = head.trim_end().trim_end_matches(['.', '…']);
+                        format!("{trimmed}…")
                     } else {
                         head
                     }

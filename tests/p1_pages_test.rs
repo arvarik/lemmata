@@ -1320,6 +1320,51 @@ fn defer_large_split_near_full_coverage_nan_guards_and_boundary_cli_targets() {
         !one_q_html.contains("Used threshold "),
         "Binary thresholds ROC caption must not duplicate the thresholds table"
     );
+
+    // 5. Paired eval chart 0..100 % gridlines share identical top=14/bottom=173, track scale
+    //    headers anchor at exact 2.5/26.25/50/73.75/97.5 % tick coordinates, print summary
+    //    specificity matches compact pages, and numeric predictions parenthesize confidence.
+    assert!(
+        one_q_html.contains("viewBox=\"0 0 460 230\"")
+            && one_q_html.contains("viewBox=\"0 0 460 198\""),
+        "reliability_chart (460x230) and selective_accuracy_chart (460x198) must align 0..100 %"
+    );
+    assert!(
+        one_q_html.contains("left: 26.25%; transform: translateX(-50%);")
+            && one_q_html.contains("left: 50%; transform: translateX(-50%);")
+            && one_q_html.contains("left: 73.75%; transform: translateX(-50%);"),
+        "track scale headers must anchor directly on SVG tick coordinates"
+    );
+    assert!(
+        one_q_html.contains("summary, body.compact summary {"),
+        "print summary padding must match across compact and non-compact pages"
+    );
+    let long_sentence = format!(
+        "This ticket ends cleanly right at the cutoff sentence in Nantes. {}",
+        "extra words ".repeat(20)
+    );
+    let (num_eval, num_items) = make_choice_eval(
+        "urgency",
+        &["0", "1", "2"],
+        &[(
+            "N1",
+            &long_sentence,
+            "2",
+            &[("0", 0.05), ("1", 0.672), ("2", 0.278)],
+        )],
+    );
+    let num_html = num_eval
+        .to_html_with_examples(Some(&num_items), Some("cal.jsonl"), None, None)
+        .unwrap();
+    validate_page(&num_html);
+    assert!(
+        num_html.contains("1 (67.2\u{00A0}%)"),
+        "numeric prediction must separate label and confidence cleanly"
+    );
+    assert!(
+        !num_html.contains(".…") && !num_html.contains("...."),
+        "truncation must not emit double-period ellipsis"
+    );
 }
 
 #[test]

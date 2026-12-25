@@ -294,7 +294,8 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut iter = s.chars();
     let head: String = iter.by_ref().take(max_chars).collect();
     if iter.next().is_some() {
-        format!("{head}…")
+        let trimmed = head.trim_end().trim_end_matches(['.', '…']);
+        format!("{trimmed}…")
     } else {
         head
     }
@@ -308,7 +309,8 @@ fn truncate_words(s: &str, max_chars: usize) -> String {
     let cut = head
         .rfind(char::is_whitespace)
         .filter(|&pos| pos >= head.len() / 2)
-        .map_or(head.as_str(), |pos| head[..pos].trim_end());
+        .map_or(head.as_str(), |pos| head[..pos].trim_end())
+        .trim_end_matches(['.', '…']);
     format!("{cut}…")
 }
 
@@ -405,7 +407,7 @@ fn collect_wrong_examples(
             let id = w
                 .pair_anchor
                 .filter(|anchor| assigned.insert(anchor.clone()));
-            let pred_with_conf = format!("{} {}", w.pred_label, nbsp_pct(w.confidence));
+            let pred_with_conf = format!("{} ({})", w.pred_label, nbsp_pct(w.confidence));
             let (left_label, meta_segments) = if use_item_in_left {
                 let mut meta = Vec::new();
                 if !single_question {
