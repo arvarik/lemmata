@@ -32,6 +32,7 @@ use commands::{
     probe::{handle_probe_fit, handle_probe_refresh},
     provider::handle_provider,
     schema::handle_schema,
+    serve::handle_serve,
     taxonomy::handle_taxonomy,
     teacher::handle_teacher,
 };
@@ -154,6 +155,7 @@ fn run(cli: Cli) -> Result<()> {
             commands::deprecated("download", new);
             handle_download(args)
         }
+        Commands::Serve(args) => handle_serve(args),
         Commands::Classify(args) => handle_classify(args),
         Commands::Compare(CompareCommand::Arena(args)) => handle_compare(args),
         Commands::Compare(CompareCommand::Paired(args)) => handle_experiment(args),

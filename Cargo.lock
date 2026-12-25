@@ -1245,6 +1245,7 @@ dependencies = [
  "csv",
  "flate2",
  "hmac",
+ "httparse",
  "indicatif",
  "libc",
  "rayon",

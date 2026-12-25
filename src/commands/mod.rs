@@ -22,6 +22,7 @@ pub mod primitives;
 pub mod probe;
 pub mod provider;
 pub mod schema;
+pub mod serve;
 pub mod taxonomy;
 pub mod teacher;
 

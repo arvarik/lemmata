@@ -31,6 +31,8 @@ candle-transformers = "0.11.1"
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 sha2 = "0.11.3"
 hmac = "0.13.0"
+# HTTP/1.1 request parser for `lemmata serve` (zero async runtime; already in Cargo.lock via ureq-proto).
+httparse = "1.10.1"
 # The Hugging Face Hub client (src/model/hub.rs): blocking HTTP, with rustls and Mozilla's root
 # certificates compiled in, so the static musl binary needs neither OpenSSL nor a system CA store.
 ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
