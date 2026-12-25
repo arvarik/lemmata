@@ -779,6 +779,42 @@ fn csv_delimiter_keeps_comma_when_semicolons_are_quoted() {
         items[1].state["text;a;b;c"].as_str(),
         Some("alpha;beta;gamma;delta")
     );
+
+    // Semicolon CSVs with escaped literal quotes (`24"" monitor`) must stay semicolon-delimited,
+    // both with plain semicolon headers and mixed `;`/`,` headers.
+    let semi_escaped = dir.write(
+        "semi_escaped.csv",
+        "id;title;label\n1;\"24\"\" monitor\";tech\n",
+    );
+    let (items2, _) = DatasetImporter::import(
+        &ImportConfig::default(),
+        &ImportSource::File(semi_escaped),
+        None,
+    )
+    .unwrap();
+    assert_eq!(items2.len(), 1);
+    assert_eq!(items2[0].id, "1");
+    assert_eq!(items2[0].state["title"].as_str(), Some("24\" monitor"));
+    assert_eq!(
+        items2[0].ground_truth.as_ref().unwrap()["default"],
+        json!("tech")
+    );
+
+    let mixed_escaped = dir.write(
+        "mixed_escaped.csv",
+        "id;text;team,notes\n1;\"24\"\" monitor\";billing\n2;hello, world;tech\n",
+    );
+    let (items3, _) = DatasetImporter::import(
+        &ImportConfig::default(),
+        &ImportSource::File(mixed_escaped),
+        None,
+    )
+    .unwrap();
+    assert_eq!(items3.len(), 2);
+    assert_eq!(items3[0].state["text"].as_str(), Some("24\" monitor"));
+    assert_eq!(items3[0].state["team,notes"].as_str(), Some("billing"));
+    assert_eq!(items3[1].state["text"].as_str(), Some("hello, world"));
+    assert_eq!(items3[1].state["team,notes"].as_str(), Some("tech"));
 }
 
 /// Regression: atomic output writers must preserve symlinks (writing through them) and allow

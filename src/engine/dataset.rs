@@ -2211,19 +2211,20 @@ pub(crate) fn detect_csv_delimiter(
             .filter(|f| f.iter().filter(|&&b| b == b'"').count() % 2 == 1)
             .count()
     };
-    let probe = |delimiter: u8| -> (usize, usize, usize, usize) {
+    let probe = |delimiter: u8| -> (usize, usize, usize, usize, usize) {
         let mut rdr = csv::ReaderBuilder::new()
             .delimiter(delimiter)
             .flexible(true)
             .from_reader(trimmed);
         let Ok(hdr) = rdr.byte_headers() else {
-            return (0, 0, 0, 0);
+            return (0, 0, 0, 0, 0);
         };
         let header_cols = hdr.len();
         if header_cols <= 1 {
-            return (header_cols, 0, 0, 0);
+            return (header_cols, 0, 0, 0, 0);
         }
-        let mut unbalanced = count_unbalanced(hdr);
+        let hdr_unbalanced = count_unbalanced(hdr);
+        let mut row_unbalanced = 0usize;
         let mut consistent = 0usize;
         let mut total = 0usize;
         for rec in rdr.byte_records().take(20).flatten() {
@@ -2231,32 +2232,55 @@ pub(crate) fn detect_csv_delimiter(
                 continue;
             }
             total += 1;
-            unbalanced += count_unbalanced(&rec);
+            row_unbalanced += count_unbalanced(&rec);
             if rec.len() == header_cols {
                 consistent += 1;
             }
         }
-        (header_cols, consistent, total, unbalanced)
+        (
+            header_cols,
+            consistent,
+            total,
+            hdr_unbalanced,
+            row_unbalanced,
+        )
     };
-    let (comma_cols, comma_ok, comma_total, comma_unbal) = probe(b',');
-    let (semi_cols, semi_ok, semi_total, semi_unbal) = probe(b';');
+    let (comma_cols, comma_ok, comma_total, comma_hdr_unbal, comma_row_unbal) = probe(b',');
+    let (semi_cols, semi_ok, semi_total, semi_hdr_unbal, semi_row_unbal) = probe(b';');
 
-    if comma_cols == 1 && semi_cols > 1 && semi_unbal == 0 {
+    if comma_cols == 1 && semi_cols > 1 {
         return (
             b';',
             Some("the header has `;` and no `,` between its columns, so `;` separates them"),
         );
     }
     if semi_cols > 1 {
-        if comma_cols > 1 && comma_unbal == 0 && semi_unbal > 0 {
+        let comma_unbal = comma_hdr_unbal + comma_row_unbal;
+        let semi_unbal = semi_hdr_unbal + semi_row_unbal;
+        let semi_more_consistent = if semi_total > 0 && comma_total > 0 {
+            semi_ok * comma_total > comma_ok * semi_total
+        } else {
+            semi_ok > comma_ok
+        };
+        let same_consistency = if semi_total > 0 && comma_total > 0 {
+            semi_ok * comma_total == comma_ok * semi_total
+        } else {
+            semi_ok == comma_ok
+        };
+        if comma_cols > 1
+            && comma_ok == comma_total
+            && comma_unbal == 0
+            && (semi_hdr_unbal > 0 || (semi_unbal > 0 && !semi_more_consistent))
+        {
             return (b',', None);
         }
         let pick_semi = if semi_total > 0 || comma_total > 0 {
-            (semi_unbal < comma_unbal && semi_ok >= comma_ok)
+            (semi_hdr_unbal == 0 && semi_more_consistent)
+                || (semi_unbal < comma_unbal && (semi_more_consistent || same_consistency))
                 || (semi_unbal <= comma_unbal
-                    && (semi_ok > comma_ok || (semi_ok == comma_ok && semi_cols > comma_cols)))
+                    && (semi_more_consistent || (same_consistency && semi_cols > comma_cols)))
         } else {
-            semi_unbal <= comma_unbal && semi_cols > comma_cols
+            semi_hdr_unbal <= comma_hdr_unbal && semi_cols > comma_cols
         };
         if pick_semi {
             return (
@@ -8887,6 +8911,22 @@ mod tests {
         // Truncated 64 KiB peek cut mid-row must ignore the incomplete final line.
         let truncated = b"id;text;team,notes\n1;hello;billing\n2;partial_cut_with,commas,only";
         assert_eq!(detect_csv_delimiter(truncated, true).0, b';');
+
+        // Valid semicolon CSVs containing escaped literal quotes (e.g. `24"" monitor`) must stay `;`.
+        let semi_escaped_quote = b"id;title;label\n1;\"24\"\" monitor\";tech\n";
+        assert_eq!(detect_csv_delimiter(semi_escaped_quote, false).0, b';');
+
+        let mixed_escaped_quote =
+            b"id;text;team,notes\n1;\"24\"\" monitor\";billing\n2;hello, world;tech\n";
+        assert_eq!(detect_csv_delimiter(mixed_escaped_quote, false).0, b';');
+
+        // Single-column quoted header with semicolons stays `,`.
+        let single_quoted = b"\"a;b;c\"\n\"1;2;3\"\n";
+        assert_eq!(detect_csv_delimiter(single_quoted, false).0, b',');
+
+        // Comma CSV with unquoted `;` in header and multiline quoted field stays `,`.
+        let multiline_comma = b"id,team;notes\n1,\"line1;\nline2;x\"\n";
+        assert_eq!(detect_csv_delimiter(multiline_comma, false).0, b',');
     }
 
     #[test]
