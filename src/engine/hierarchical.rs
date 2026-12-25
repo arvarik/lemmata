@@ -346,7 +346,7 @@ impl HierarchicalRouter {
             let text = item.state_text();
             self.route_text(&text, Some(item.id.clone()))
         };
-        if self.classifier.config().asks_server() {
+        if self.classifier.config().all_remote() {
             use rayon::prelude::*;
             return items.par_iter().map(route).collect();
         }
@@ -427,7 +427,7 @@ impl HierarchicalRouter {
             };
             Ok((item.id.clone(), result))
         };
-        let results = if self.classifier.config().asks_server() {
+        let results = if self.classifier.config().all_remote() {
             use rayon::prelude::*;
             items
                 .par_iter()

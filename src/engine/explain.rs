@@ -100,7 +100,7 @@ impl<'a> AttributionEngine<'a> {
                 relative_influence_pct: 0.0,
             })
         };
-        let mut attributions: Vec<TokenAttribution> = if self.classifier.config().asks_server() {
+        let mut attributions: Vec<TokenAttribution> = if self.classifier.config().all_remote() {
             use rayon::prelude::*;
             positions.par_iter().map(score_pos).collect::<Result<_>>()?
         } else {

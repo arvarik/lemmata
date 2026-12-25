@@ -1139,34 +1139,18 @@ pub fn estimate_training_preview(req: &PreviewRequest) -> Result<TrainingPreview
     })
 }
 
-/// True when `CUDA_VISIBLE_DEVICES` is explicitly set to empty or a sentinel that hides all GPUs.
-fn cuda_hidden_by_env() -> bool {
-    match std::env::var("CUDA_VISIBLE_DEVICES") {
-        Ok(val) => {
-            let t = val.trim();
-            t.is_empty()
-                || t == "-1"
-                || t.eq_ignore_ascii_case("none")
-                || t.eq_ignore_ascii_case("nodevfiles")
-        }
-        Err(_) => false,
-    }
-}
-
-/// True when local training must stay on CPU (`--cpu`, `--device cpu`, `LEMMATA_DEVICE=cpu`,
-/// `--cuda cpu`, or `CUDA_VISIBLE_DEVICES=""`).
+/// True when local training must stay on CPU (`--cpu`, explicit `--device cpu`, `--cuda cpu`,
+/// or `CUDA_VISIBLE_DEVICES` hiding all GPUs). Leaves inference-only `LEMMATA_DEVICE` alone so
+/// `TRAIN_DEVICE`'s explicit CLI contract stays intact.
 fn force_cpu_training(run: &crate::cli::FinetuneRunArgs) -> bool {
     run.cpu
         || TRAIN_DEVICE.get().copied() == Some(DeviceChoice::Cpu)
-        || std::env::var("LEMMATA_DEVICE")
-            .ok()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("cpu"))
         || run
             .prepare
             .cuda
             .as_deref()
             .is_some_and(|c| c.eq_ignore_ascii_case("cpu"))
-        || cuda_hidden_by_env()
+        || crate::gpu::cuda_hidden_by_env()
 }
 
 /// Read local AWS provider defaults (no subprocess or network calls) for pre-launch previews.

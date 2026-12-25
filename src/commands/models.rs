@@ -342,7 +342,9 @@ fn list_models(json: bool) -> Result<()> {
     let installed_any = installed_recommended.or_else(|| {
         models
             .iter()
-            .find(|m| m["installed"].as_bool() == Some(true))
+            .find(|m| {
+                m["installed"].as_bool() == Some(true) && m["runs_in"].as_str() == Some(NATIVE)
+            })
             .and_then(|m| m["model"].as_str())
     });
     let next_cmds: Vec<String> = match installed_any {

@@ -1055,10 +1055,23 @@ const ABSENT: &str = "<no weights>";
 /// What tells the model that `spec` names now from another one that was, or will be, at its path.
 fn fingerprint(spec: &str, file: &Path) -> Result<String> {
     let (models, ensemble) = models(spec, file)?;
-    let simulated = native::backend() == native::Backend::Mock
-        || models
-            .iter()
-            .any(|m| m.remote.is_none() && !native::uses_native(m.family, &m.base_weights_dir()));
+    let model_uses_native = |m: &ModelSpec| -> bool {
+        if m.remote.is_some() {
+            return true;
+        }
+        match (m.family, &m.model_dir) {
+            (Checkpoint::AutoRoute, None) => {
+                native::uses_native(Checkpoint::English, &Checkpoint::English.local_dir())
+                    && native::uses_native(
+                        Checkpoint::Multilingual,
+                        &Checkpoint::Multilingual.local_dir(),
+                    )
+            }
+            _ => native::uses_native(m.family, &m.base_weights_dir()),
+        }
+    };
+    let simulated =
+        native::backend() == native::Backend::Mock || models.iter().any(|m| !model_uses_native(m));
     let pooled = ensemble.iter().map(|e| format!("{:?}", e.weights()));
     let mut parts: Vec<String> = pooled.collect();
     for m in models {
