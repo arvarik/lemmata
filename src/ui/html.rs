@@ -393,6 +393,7 @@ figcaption strong { color: var(--ink); font-weight: 600; }
   border-bottom: 1px solid var(--rule);
   scroll-margin-top: 16px;
 }
+.example-row:last-child { border-bottom: 0; }
 .example-row:target { background: var(--target-bg); }
 .example-q { font-size: 13px; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
 .example-kind, .example-id { display: block; font-size: 13px; font-weight: 500; margin-top: 2px; }
@@ -2523,10 +2524,19 @@ fn format_axis_tick(v: f64, unit: ChartUnit, step: f64, is_end: bool, suffix: &s
     } else {
         step
     };
-    let decimals = if unit == ChartUnit::Count {
+    let base_decimals = if unit == ChartUnit::Count {
         0
     } else {
         (-shown_step.log10() - 1e-9).ceil().max(0.0) as usize
+    };
+    let step_has_extra_digit = unit != ChartUnit::Count && base_decimals < 6 && {
+        let scaled = shown_step * 10f64.powi(base_decimals as i32);
+        (scaled - scaled.round()).abs() > 1e-4
+    };
+    let decimals = if step_has_extra_digit {
+        base_decimals + 1
+    } else {
+        base_decimals
     };
     let clean_v = if val.abs() < shown_step.abs() * 1e-6 {
         0.0
@@ -2546,7 +2556,13 @@ fn format_axis_tick(v: f64, unit: ChartUnit, step: f64, is_end: bool, suffix: &s
         let sign = if clean_v < 0.0 { "-" } else { "" };
         format!("{sign}{}", fmt_count(clean_v.abs().round() as u64))
     } else {
-        format!("{clean_v:.decimals$}")
+        let mut s = format!("{clean_v:.decimals$}");
+        // Keep quarter-step labels compact (`0.0, 0.25, 0.5, 0.75, 1.0`) while preserving exact
+        // quarter values instead of misrounding 0.25 -> 0.2 and 0.75 -> 0.8.
+        if step_has_extra_digit && s.ends_with('0') && base_decimals >= 1 {
+            s.pop();
+        }
+        s
     };
     if unit == ChartUnit::Percent && is_end {
         format!("{num} %")
@@ -2715,6 +2731,8 @@ pub struct LineChart {
     pub tooltips: Vec<(f64, String)>,
     pub width: f64,
     pub height: f64,
+    /// Optional top plot margin override (defaults to `26.0` for `y_title` / scatter alignment).
+    pub top_pad: Option<f64>,
     pub aria_label: String,
 }
 
@@ -2733,6 +2751,7 @@ impl Default for LineChart {
             tooltips: Vec::new(),
             width: 460.0,
             height: 222.0,
+            top_pad: None,
             aria_label: String::new(),
         }
     }
@@ -2775,7 +2794,10 @@ pub fn line_chart(chart: &LineChart) -> Option<String> {
     } else {
         222.0
     };
-    let top = 26.0;
+    let top = chart
+        .top_pad
+        .filter(|v| v.is_finite())
+        .map_or(26.0, |v| v.clamp(10.0, 40.0));
     let bottom = height - 46.0;
     let max_y_lbl = y_axis
         .ticks
@@ -2852,18 +2874,20 @@ pub fn line_chart(chart: &LineChart) -> Option<String> {
         .last()
         .map(|(_, l)| fit_svg_text(l, (right - left) * 0.45))
         .unwrap_or_default();
-    let last_tick_left = right - text_width_est(&last_lbl);
+    let last_x = (right + 4.0).min(width - 4.0);
+    let last_tick_left = last_x - text_width_est(&last_lbl);
     let mut last_x_end = -1e9_f64;
     for (idx, (v, label)) in x_axis.ticks.iter().enumerate() {
         let px = x_axis.at(*v);
         let fitted = fit_svg_text(label, (right - left) * 0.45);
         let w = text_width_est(&fitted);
-        let (cls, lx, rx) = if idx == 0 {
-            ("", px, px + w)
+        let (tx, cls, lx, rx) = if idx == 0 {
+            (px, "", px, px + w)
         } else if idx + 1 == x_count {
-            ("e", px - w, px)
+            let ex = (px + 4.0).min(width - 4.0);
+            (ex, "e", ex - w, ex)
         } else {
-            ("m", px - w / 2.0, px + w / 2.0)
+            (px, "m", px - w / 2.0, px + w / 2.0)
         };
         let fits = if idx == 0 {
             rx <= right
@@ -2873,7 +2897,7 @@ pub fn line_chart(chart: &LineChart) -> Option<String> {
             lx > last_x_end + 10.0 && rx < last_tick_left - 10.0
         };
         if fits {
-            push_text(&mut out, &mut taken, px, bottom + 18.0, cls, &fitted);
+            push_text(&mut out, &mut taken, tx, bottom + 18.0, cls, &fitted);
             last_x_end = rx;
         }
     }
@@ -3578,6 +3602,20 @@ pub fn selective_accuracy_chart(
     y_min: f64,
     aria_label: &str,
 ) -> String {
+    selective_accuracy_chart_titled(points, promise, y_min, "", aria_label)
+}
+
+/// Renders a selective accuracy-coverage curve with an optional X-axis title.
+///
+/// When `x_title` is non-empty, uses `viewBox="0 0 460 216"` with plot margins `(top=14, bottom=170)`
+/// so it aligns pixel-for-pixel beside a `460×216` [`line_chart`] (`top_pad: Some(14.0)`).
+pub fn selective_accuracy_chart_titled(
+    points: &[CoveragePoint],
+    promise: Option<f64>,
+    y_min: f64,
+    x_title: &str,
+    aria_label: &str,
+) -> String {
     let valid: Vec<&CoveragePoint> = points
         .iter()
         .filter(|p| p.coverage.is_finite() && p.accuracy.is_finite())
@@ -3587,7 +3625,13 @@ pub fn selective_accuracy_chart(
     } else {
         0.0
     };
-    let (left, right, top, bottom) = (48.0, 444.0, 14.0, 173.0);
+    let clean_x_title = clean(x_title);
+    let has_x_title = !clean_x_title.is_empty();
+    let (height, left, right, top, bottom) = if has_x_title {
+        (216.0, 48.0, 444.0, 14.0, 170.0)
+    } else {
+        (198.0, 48.0, 444.0, 14.0, 173.0)
+    };
     let to_x = |cov: f64| left + cov.clamp(0.0, 1.0) * (right - left);
     let to_y = |acc: f64| {
         let t = ((acc.clamp(y_lo, 1.0) - y_lo) / (1.0 - y_lo)).clamp(0.0, 1.0);
@@ -3595,7 +3639,7 @@ pub fn selective_accuracy_chart(
     };
 
     let mut out = format!(
-        "<svg class=\"chart\" viewBox=\"0 0 460 198\" role=\"img\" aria-label=\"{}\">\n",
+        "<svg class=\"chart\" viewBox=\"0 0 460 {height:.0}\" role=\"img\" aria-label=\"{}\">\n",
         escape(aria_label)
     );
     let steps = 4usize;
@@ -3762,6 +3806,7 @@ pub fn selective_accuracy_chart(
         );
     }
 
+    let tick_y = bottom + 18.0;
     for (i, (lbl, anchor)) in [
         ("0 %", "start"),
         ("25", "middle"),
@@ -3772,10 +3817,24 @@ pub fn selective_accuracy_chart(
     .iter()
     .enumerate()
     {
-        let px = to_x(i as f64 * 0.25);
+        let px = if i == 4 {
+            (right + 4.0).min(456.0)
+        } else {
+            to_x(i as f64 * 0.25)
+        };
         let _ = writeln!(
             out,
-            "<text x=\"{px:.1}\" y=\"191\" font-size=\"13\" text-anchor=\"{anchor}\">{lbl}</text>"
+            "<text x=\"{px:.1}\" y=\"{tick_y:.1}\" font-size=\"13\" text-anchor=\"{anchor}\">{lbl}</text>"
+        );
+    }
+    if has_x_title {
+        let mid = (left + right) / 2.0;
+        let fitted = fit_svg_text(&clean_x_title, right - left);
+        let _ = writeln!(
+            out,
+            "<text x=\"{mid:.1}\" y=\"{:.1}\" font-size=\"12\" text-anchor=\"middle\">{}</text>",
+            bottom + 38.0,
+            escape(&fitted)
         );
     }
     out.push_str("</svg>");

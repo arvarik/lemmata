@@ -1249,6 +1249,77 @@ fn defer_large_split_near_full_coverage_nan_guards_and_boundary_cli_targets() {
         suggested > 0.0 && suggested < 0.08,
         "uncertified Next: at target 0.08 must suggest 0 < target < 0.08, got {suggested}"
     );
+
+    // 4. Quarter-tick exact formatting (`0.0, 0.25, 0.5, 0.75, 1.0`), aligned 460x216 charts on
+    //    defer, no complement duplication in partial-coverage certified headline, and 1-question
+    //    `All numbers` deduplication without `Used threshold` caption echo.
+    let partial_samples: Vec<(f64, bool)> = (0..100)
+        .map(|i| {
+            let risk = (i as f64 + 0.5) / 100.0;
+            (risk, i < 85)
+        })
+        .collect();
+    let partial_fit = fit_samples(&partial_samples, 0.70, 0.95, 0.005, "english");
+    assert!(partial_fit.policy.is_some());
+    let partial_html = render_defer_html(&partial_fit, &ctx);
+    validate_page(&partial_html);
+    for tick in [">0.0<", ">0.25<", ">0.5<", ">0.75<", ">1.0<"] {
+        assert!(
+            partial_html.contains(tick),
+            "defer risk-limit axis must emit exact quarter tick {tick}"
+        );
+    }
+    assert!(
+        !partial_html.contains(">0.2<") && !partial_html.contains(">0.8<"),
+        "defer risk-limit axis must not misround 0.25/0.75 to 0.2/0.8"
+    );
+    assert!(
+        partial_html.contains("Share answered alone") && partial_html.contains("Risk limit"),
+        "both paired defer charts must carry X-axis titles"
+    );
+    assert!(
+        partial_html.matches("viewBox=\"0 0 460 216\"").count() == 2,
+        "paired defer charts must share identical 460x216 geometry"
+    );
+    assert!(
+        !partial_html.contains("and defers "),
+        "partial-coverage certified headline must not duplicate the complement"
+    );
+    assert!(
+        partial_html.contains(".example-row:last-child { border-bottom: 0; }"),
+        "stylesheet must collapse the double hairline before <details>"
+    );
+
+    let (one_q_eval, _) = make_choice_eval(
+        "only_question",
+        &["alpha", "beta"],
+        &[
+            (
+                "Q1",
+                "Alpha text",
+                "alpha",
+                &[("alpha", 0.95), ("beta", 0.05)],
+            ),
+            (
+                "Q2",
+                "Beta text",
+                "beta",
+                &[("alpha", 0.08), ("beta", 0.92)],
+            ),
+        ],
+    );
+    let one_q_html = one_q_eval
+        .to_html_with_examples(None, Some("cal.jsonl"), None, None)
+        .unwrap();
+    validate_page(&one_q_html);
+    assert!(
+        !one_q_html.contains(">all<") && !one_q_html.contains("only_question · alpha"),
+        "1-question All numbers must omit duplicate `all` row and repeated question prefix"
+    );
+    assert!(
+        !one_q_html.contains("Used threshold "),
+        "Binary thresholds ROC caption must not duplicate the thresholds table"
+    );
 }
 
 #[test]

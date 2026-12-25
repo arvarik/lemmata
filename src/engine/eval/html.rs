@@ -907,9 +907,13 @@ fn build_all_numbers_details(report: &EvalReport, judged: &[JudgedAnswer<'_>]) -
             let r = TableRow::new(cells);
             if summary { r.summary() } else { r }
         };
-        let mut rows = vec![make_row("all", &report.overall, true)];
+        let single_question = report.questions.len() == 1;
+        let mut rows = Vec::new();
+        if !single_question {
+            rows.push(make_row("all", &report.overall, true));
+        }
         for (qid, q) in &report.questions {
-            rows.push(make_row(qid, &q.metrics, false));
+            rows.push(make_row(qid, &q.metrics, single_question));
         }
         out.push_str("<h3>Per-question metrics</h3>\n");
         out.push_str(&data_table(
@@ -921,11 +925,17 @@ fn build_all_numbers_details(report: &EvalReport, judged: &[JudgedAnswer<'_>]) -
     }
 
     // Per-label precision, recall, F1
+    let single_question = report.questions.len() == 1;
     let mut label_rows = Vec::new();
     for (qid, q) in &report.questions {
         for l in &q.labels {
+            let label_cell = if single_question {
+                l.label.clone()
+            } else {
+                format!("{qid} · {}", l.label)
+            };
             label_rows.push(TableRow::new(vec![
-                format!("{qid} · {}", l.label),
+                label_cell,
                 fmt_count(l.support as u64),
                 fmt_pct_opt(l.precision),
                 fmt_pct_opt(l.recall),
@@ -935,8 +945,13 @@ fn build_all_numbers_details(report: &EvalReport, judged: &[JudgedAnswer<'_>]) -
     }
     if !label_rows.is_empty() {
         out.push_str("<h3>Per-label precision, recall, and F1</h3>\n");
+        let label_head = if single_question {
+            "Label"
+        } else {
+            "Question · label"
+        };
         let cols = [
-            TableCol::text("Question · label"),
+            TableCol::text(label_head),
             TableCol::num("Support"),
             TableCol::num("Precision"),
             TableCol::num("Recall"),
@@ -984,7 +999,7 @@ fn build_all_numbers_details(report: &EvalReport, judged: &[JudgedAnswer<'_>]) -
             continue;
         };
         let _ = writeln!(out, "<h3>Binary thresholds ({})</h3>", ident(qid));
-        out.push_str(&threshold_charts(&curve, thresholds, &q.metrics));
+        out.push_str(&threshold_charts(&curve, &q.metrics));
         out.push_str(&threshold_table(qid, thresholds));
     }
 
@@ -1008,7 +1023,7 @@ fn build_all_numbers_details(report: &EvalReport, judged: &[JudgedAnswer<'_>]) -
     out
 }
 
-fn threshold_charts(curve: &Curve, thresholds: &Thresholds, metrics: &Metrics) -> String {
+fn threshold_charts(curve: &Curve, metrics: &Metrics) -> String {
     let (negatives, positives) = (curve.negatives as f64, curve.positives as f64);
     let mut roc_pts = vec![(0.0, 0.0)];
     let mut pr_pts = Vec::new();
@@ -1083,15 +1098,7 @@ fn threshold_charts(curve: &Curve, thresholds: &Thresholds, metrics: &Metrics) -
     })
     .unwrap_or_default();
 
-    let roc_cap = format!(
-        "The dashed line is chance. Used threshold {}, best F1 {}, lowest cost {}.",
-        fmt_score(thresholds.at_half.threshold),
-        thresholds
-            .best_f1
-            .as_ref()
-            .map_or_else(|| html::DASH.to_string(), |p| fmt_score(p.threshold)),
-        fmt_score(thresholds.lowest_cost.threshold)
-    );
+    let roc_cap = "The dashed line is chance.";
     let pr_cap = format!(
         "The dashed line is the share of true answers ({}).",
         nbsp_pct(share)
@@ -1101,7 +1108,7 @@ fn threshold_charts(curve: &Curve, thresholds: &Thresholds, metrics: &Metrics) -
         figure(
             &roc_svg,
             &format!("ROC curve, area {}.", fmt_score_opt(metrics.roc_auc)),
-            &roc_cap
+            roc_cap
         ),
         figure(
             &pr_svg,

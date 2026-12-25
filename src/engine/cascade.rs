@@ -23,7 +23,7 @@ use crate::ui::html::{
     TableRow, Tone, TrackBaseStyle, TrackLegendItem, data_table, escape, example_list,
     examples_included_note, examples_omitted_note, figure, fmt_cost_usd, fmt_count, fmt_pct,
     fmt_pct_opt, fmt_ratio_of_100, fmt_score, kv_table, line_chart, metric_glossary,
-    selective_accuracy_chart, track_legend, track_svg,
+    selective_accuracy_chart_titled, track_legend, track_svg,
 };
 
 /// Where an item goes.
@@ -867,23 +867,34 @@ pub fn render_defer_html(fit: &DeferFit, ctx: &DeferHtmlContext) -> String {
             (
                 "Certified.".to_string(),
                 format!(
-                    "The model answers {} {scope_word}items alone, abstains on {}, and defers {} to hold above the {target_str} accuracy promise.",
+                    "The model answers {} {scope_word}items alone (abstain rate {}) to hold above the {target_str} accuracy promise.",
                     fmt_ratio_of_100(policy.coverage),
                     nbsp_nonzero_pct(policy.abstain_rate),
-                    nbsp_nonzero_pct(policy.deferral_rate)
                 ),
                 format!(
                     "Fitted at {conf_str} confidence across {} candidate thresholds (abstained items go to System 2 before the risk limit).",
                     fmt_count(fit.points.len() as u64)
                 ),
             )
+        } else if policy.coverage >= 0.995 {
+            (
+                "Certified.".to_string(),
+                format!(
+                    "The model answers {} of {scope_word}items alone (deferring {}) to hold above the {target_str} accuracy promise.",
+                    nbsp_pct(policy.coverage),
+                    nbsp_nonzero_pct(policy.deferral_rate)
+                ),
+                format!(
+                    "Fitted at {conf_str} confidence across {} candidate thresholds.",
+                    fmt_count(fit.points.len() as u64),
+                ),
+            )
         } else {
             (
                 "Certified.".to_string(),
                 format!(
-                    "The model answers {} {scope_word}items alone and defers {} to hold above the {target_str} accuracy promise.",
+                    "The model answers {} {scope_word}items alone to hold above the {target_str} accuracy promise.",
                     fmt_ratio_of_100(policy.coverage),
-                    nbsp_nonzero_pct(policy.deferral_rate)
                 ),
                 format!(
                     "Fitted at {conf_str} confidence across {} candidate thresholds.",
@@ -1064,7 +1075,13 @@ fn build_defer_curve_section(fit: &DeferFit, ctx: &DeferHtmlContext, conf_str: &
         ),
         TrackLegendItem::new(LegendKind::RefLine, "accuracy promise"),
     ]);
-    let svg = selective_accuracy_chart(&curve_points, Some(ctx.target_accuracy), y_min, &aria);
+    let svg = selective_accuracy_chart_titled(
+        &curve_points,
+        Some(ctx.target_accuracy),
+        y_min,
+        "Share answered alone",
+        &aria,
+    );
     let cap_lead = if y_min >= 0.49 {
         "Operating curve (50 to 100\u{00A0}% scale).".to_string()
     } else {
@@ -1080,7 +1097,7 @@ fn build_defer_curve_section(fit: &DeferFit, ctx: &DeferHtmlContext, conf_str: &
     };
     let left_fig = figure(&svg, &cap_lead, &cap_rest);
 
-    // Side-by-side companion chart (460x198, matching eval's `.charts-2` geometry & typography):
+    // Side-by-side companion chart (460x216 with matching top=14, bottom=170):
     // share answered alone across the tested risk limits, with chosen limit marked when certified.
     let cov_pts: Vec<(f64, f64)> = fit
         .points
@@ -1104,7 +1121,8 @@ fn build_defer_curve_section(fit: &DeferFit, ctx: &DeferHtmlContext, conf_str: &
         }],
         v_marker: chosen_threshold.map(|tau| (tau, String::new())),
         width: 460.0,
-        height: 198.0,
+        height: 216.0,
+        top_pad: Some(14.0),
         aria_label: format!(
             "Share of items answered alone across {} tested risk limits from 0.0 to 1.0.",
             fit.points.len()
@@ -1176,7 +1194,7 @@ fn select_key_operating_points<'a>(fit: &'a DeferFit) -> Vec<(&'static str, &'a 
         try_push(
             &mut selected,
             &mut seen_counts,
-            "Zero-error knee",
+            "Widest zero-error point",
             zero_err,
             false,
         );
