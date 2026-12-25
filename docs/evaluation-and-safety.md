@@ -80,7 +80,7 @@ lemmata compare --paired \
   --split-dir splits \
   --schema schema/questions.json \
   --fail-on-regression \
-  --output runs/ft_v1/compare.md
+  --html-out runs/ft_v1/compare.html
 ```
 
 Verdicts: `PROMOTE`, `PROMOTE_WITH_CALIBRATION`, `INCONCLUSIVE`, or `REGRESSED`.

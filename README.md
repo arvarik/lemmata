@@ -80,7 +80,7 @@ Long runs support `--detach` and `lemmata provider aws attach <job-id>`, stream 
 ```bash
 lemmata finetune verify --artifact runs/ft/artifacts --split-dir splits
 lemmata eval -c multilingual --adapter runs/ft/artifacts --file splits/test.jsonl --schema schema.json --html-out eval.html
-lemmata compare --paired --base multilingual --candidate runs/ft/artifacts --split-dir splits --schema schema.json
+lemmata compare --paired --base multilingual --candidate runs/ft/artifacts --split-dir splits --schema schema.json --html-out compare.html
 ```
 
 `finetune verify` runs a 5-layer check (tamper, base model, schema, weights, and `< 1 ms` binary-filter zero-leakage verification). `compare --paired` calibrates both models on `cal.jsonl` before scoring `test.jsonl`, reports paired bootstrap confidence intervals and permutation p-values, and issues a `PROMOTE` or `HOLD` verdict.
@@ -138,7 +138,7 @@ Every major inspection and reporting command writes a single self-contained offl
 | `lemmata finetune run` | `--html-out training.html` | Per-question loss and accuracy curves, GPU load, time by activity, efficiency hints |
 | `lemmata eval` | `--html-out eval.html` | Per-question accuracy intervals, Macro-F1/ECE/NLL/Brier/AURC, mix-ups, calibration |
 | `lemmata defer fit` | `--html-out defer.html` | Certified accuracy-coverage operating curve, risk-limit curve, System 2 cost per 1k |
-| `lemmata compare --paired` | `--json` / `--format md` | Base vs candidate intervals, paired significance tests, calibration, changed answers |
+| `lemmata compare --paired` | `--html-out compare.html` | Base vs candidate intervals, paired significance tests, calibration, changed answers |
 | `lemmata climb board` | `--html-out climb.html` | Accuracy vs latency frontier, seed spread, probe screening, data variants, learning curve |
 | `lemmata serve` | `GET /` | Interactive local try-it page posting directly to `/v1/systemone` |
 

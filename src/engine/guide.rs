@@ -151,7 +151,7 @@ pub fn build_workflow_recipes() -> Vec<WorkflowRecipe> {
                 ),
                 (
                     "Run a paired significance test against the base model on the locked test split",
-                    "lemmata compare --paired --base english --candidate runs/ft_v1/artifacts --split-dir runs/splits --schema schema/system1_benchmark_questions.json --output runs/ft_v1/compare.md",
+                    "lemmata compare --paired --base english --candidate runs/ft_v1/artifacts --split-dir runs/splits --schema schema/system1_benchmark_questions.json --html-out runs/ft_v1/compare.html",
                 ),
             ],
             pro_tip: "Pass `--max-train-rows 20%` or `--max-steps 200` for fast iteration, and `--resume` to continue cleanly after any interruption.",
