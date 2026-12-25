@@ -197,96 +197,107 @@ pub fn paint(text: &str, tone: Tone, color: ColorMode) -> String {
 // Sanitization, ANSI stripping, Unicode display width, and truncation
 // ============================================================================
 
+/// Fast byte check for 7-bit ESC (`0x1b`) or UTF-8 lead byte `0xc2` (which
+/// covers ECMA-48 8-bit C1 controls `U+0080..=U+009F`).
+fn has_escape_introducer(s: &str) -> bool {
+    s.bytes().any(|b| b == 0x1b || b == 0xc2)
+}
+
+/// Consumes an escape string payload until ST (`ESC \` or 8-bit `U+009C`),
+/// plus BEL (`\x07`) when `allow_bel` is set (OSC).
+fn consume_until_st(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, allow_bel: bool) {
+    while let Some(oc) = chars.next() {
+        if (allow_bel && oc == '\x07') || oc == '\u{009c}' {
+            break;
+        }
+        if oc == '\x1b' && chars.peek() == Some(&'\\') {
+            chars.next();
+            break;
+        }
+    }
+}
+
 /// Sanitizes untrusted text to one safe line with zero terminal escape codes,
 /// control characters, or Unicode BiDi override characters.
 ///
-/// Strips OSC/DCS/APC/PM/SOS string sequences (whose payloads would otherwise
-/// remain as stray text) and delegates CSI, 2-byte ESC, control characters, and
-/// BiDi overrides to [`crate::ui::clean`].
+/// Strips 7-bit and 8-bit OSC/DCS/APC/PM/SOS string sequences (including 8-bit
+/// ST `\u{009c}` terminators) and 8-bit CSI sequences, then delegates 7-bit
+/// CSI, 2-byte ESC, control characters, and BiDi overrides to
+/// [`crate::ui::clean`].
 pub fn sanitize(s: &str) -> String {
-    if !s.contains('\x1b') {
+    if !has_escape_introducer(s) {
         return clean(s);
     }
     clean(&strip_escape_strings(s))
 }
 
-/// Removes terminal escape string sequences (`ESC ] ... BEL/ST` for OSC, and
-/// `ESC P/X/^/_ ... ST` for DCS/SOS/PM/APC) while leaving CSI/2-byte ESC for
+/// Removes 7-bit and 8-bit terminal escape string sequences (OSC/DCS/SOS/PM/APC)
+/// and 8-bit CSI (`U+009B`) while leaving 7-bit CSI/2-byte ESC for
 /// [`crate::ui::clean`].
 fn strip_escape_strings(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            match chars.peek().copied() {
-                // OSC: terminated by BEL (\x07) or ST (ESC \)
+        match c {
+            '\x1b' => match chars.peek().copied() {
                 Some(']') => {
                     chars.next();
-                    while let Some(oc) = chars.next() {
-                        if oc == '\x07' {
-                            break;
-                        }
-                        if oc == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
+                    consume_until_st(&mut chars, true);
                     continue;
                 }
-                // DCS, SOS, PM, APC: terminated by ST (ESC \)
                 Some('P' | 'X' | '^' | '_') => {
                     chars.next();
-                    while let Some(oc) = chars.next() {
-                        if oc == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
+                    consume_until_st(&mut chars, false);
                     continue;
                 }
                 _ => {}
+            },
+            // 8-bit C1 OSC
+            '\u{009d}' => {
+                consume_until_st(&mut chars, true);
+                continue;
             }
+            // 8-bit C1 DCS, SOS, PM, APC
+            '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => {
+                consume_until_st(&mut chars, false);
+                continue;
+            }
+            // 8-bit C1 CSI
+            '\u{009b}' => {
+                chars.by_ref().find(|ch| ('@'..='~').contains(ch));
+                continue;
+            }
+            _ => {}
         }
         out.push(c);
     }
     out
 }
 
-/// Strips ANSI CSI, OSC, DCS, and 2-byte ESC sequences while preserving
-/// newlines and printable characters. Useful for measuring or testing rendered
-/// output.
+/// Strips 7-bit and 8-bit ANSI CSI, OSC, DCS, SOS, PM, APC, and 2-byte ESC
+/// sequences while preserving newlines and printable characters. Useful for
+/// measuring or testing rendered output.
 pub fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            match chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
                 Some('[') => {
                     chars.by_ref().find(|ch| ('@'..='~').contains(ch));
                 }
-                Some(']') => {
-                    while let Some(oc) = chars.next() {
-                        if oc == '\x07' {
-                            break;
-                        }
-                        if oc == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some('P' | 'X' | '^' | '_') => {
-                    while let Some(oc) = chars.next() {
-                        if oc == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
+                Some(']') => consume_until_st(&mut chars, true),
+                Some('P' | 'X' | '^' | '_') => consume_until_st(&mut chars, false),
                 Some(_) | None => {}
+            },
+            '\u{009b}' => {
+                chars.by_ref().find(|ch| ('@'..='~').contains(ch));
             }
-        } else {
-            out.push(c);
+            '\u{009d}' => consume_until_st(&mut chars, true),
+            '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => {
+                consume_until_st(&mut chars, false);
+            }
+            _ => out.push(c),
         }
     }
     out
@@ -346,6 +357,7 @@ fn is_zero_width(c: char) -> bool {
         | 0x202A..=0x202E // BiDi embeddings/overrides
         | 0x2060..=0x206F // Word joiner, invisible ops, BiDi isolates
         | 0x20D0..=0x20FF // Combining marks for symbols
+        | 0x3099..=0x309A // Combining Katakana-Hiragana voiced sound marks
         | 0xFE00..=0xFE0F // Variation Selectors
         | 0xFE20..=0xFE2F // Combining Half Marks
         | 0xFEFF          // BOM / ZWNBSP
@@ -413,7 +425,7 @@ fn is_wide_char(c: char) -> bool {
 /// sequences and accounting for zero-width combining marks and wide CJK /
 /// fullwidth characters.
 pub fn display_width(s: &str) -> usize {
-    if !s.contains('\x1b') {
+    if !has_escape_introducer(s) {
         return s.chars().map(char_width).sum();
     }
     strip_ansi(s).chars().map(char_width).sum()
@@ -1082,8 +1094,14 @@ impl Table {
         }
 
         // Data rows.
+        let row_cap = layout
+            .indent
+            .saturating_add(layout.widths.iter().copied().sum::<usize>())
+            .saturating_add(layout.gutter.saturating_mul(kept.saturating_sub(1)))
+            .min(512)
+            .saturating_add(16);
         for row in &self.rows {
-            let mut body = String::with_capacity(self.max_width + 16);
+            let mut body = String::with_capacity(row_cap);
             body.push_str(&indent_str);
             // Track trailing plain spaces so left-aligned final columns never leave trailing whitespace.
             let mut last_non_space_len = 0usize;
@@ -1142,7 +1160,7 @@ impl Table {
             })
             .collect();
 
-        let indent = if self.max_width > self.indent + 2 {
+        let indent = if self.max_width > self.indent.saturating_add(2) {
             self.indent
         } else {
             0
@@ -1160,14 +1178,14 @@ impl Table {
         let nat_sum: usize = natural.iter().sum();
         // Prefer comfortable 3-space gutters when natural widths fit easily,
         // tightening to 2-space gutters before shrinking any column.
-        if nat_sum + 3 * (ncols - 1) <= avail {
+        if nat_sum.saturating_add(3usize.saturating_mul(ncols - 1)) <= avail {
             return TableLayout {
                 indent,
                 gutter: 3,
                 widths: natural,
             };
         }
-        if nat_sum + 2 * (ncols - 1) <= avail {
+        if nat_sum.saturating_add(2usize.saturating_mul(ncols - 1)) <= avail {
             return TableLayout {
                 indent,
                 gutter: 2,
@@ -1209,7 +1227,7 @@ impl Table {
         let kept_nat = &natural[..max_cols];
         let gutter = if max_cols > 1 { 1 } else { 0 };
         let widths = self
-            .fit_slice_with_gutter(kept_nat, avail, gutter, true)
+            .fit_with_gutter(kept_nat, avail, gutter, true)
             .unwrap_or_else(|| vec![1; max_cols]);
         TableLayout {
             indent,
@@ -1219,16 +1237,6 @@ impl Table {
     }
 
     fn fit_with_gutter(
-        &self,
-        natural: &[usize],
-        avail: usize,
-        gutter: usize,
-        allow_shrink_numbers: bool,
-    ) -> Option<Vec<usize>> {
-        self.fit_slice_with_gutter(natural, avail, gutter, allow_shrink_numbers)
-    }
-
-    fn fit_slice_with_gutter(
         &self,
         natural: &[usize],
         avail: usize,
@@ -1428,22 +1436,22 @@ impl WarningBag {
                     rendered.push(format_warning_item(detail, styled, max_width));
                 }
             } else {
-                let count = group.details.len();
+                let count_str = fmt_count(group.details.len() as u64);
                 let summary = match &group.summary_template {
                     Some(tpl) if !tpl.is_empty() => {
                         if tpl.contains("{n}") {
-                            let expanded = tpl.replace("{n}", &fmt_count(count as u64));
+                            let expanded = tpl.replace("{n}", &count_str);
                             if expanded.contains("--verbose") {
                                 expanded
                             } else {
                                 format!("{expanded} Run with --verbose to see each.")
                             }
                         } else {
-                            format!("{tpl} ({count} occurrences; pass --verbose to list each)")
+                            format!("{tpl} ({count_str} occurrences; pass --verbose to list each)")
                         }
                     }
                     _ => format!(
-                        "{} ({count} occurrences; pass --verbose to list each)",
+                        "{} ({count_str} occurrences; pass --verbose to list each)",
                         group.details[0]
                     ),
                 };
@@ -1619,37 +1627,47 @@ fn split_shell_tokens(cmd: &str) -> Vec<String> {
     tokens
 }
 
-/// Groups `--flag value` / `-c value` pairs so line wrapping never splits an
-/// option from its argument.
-fn group_shell_units(tokens: Vec<String>) -> Vec<String> {
+/// Groups `--flag value` / `-c value` pairs when the pair fits within
+/// `max_width` on a continuation line, so line wrapping keeps short option
+/// pairs together without overflowing on long paths or quoted positional args.
+fn group_shell_units(tokens: Vec<String>, max_width: usize) -> Vec<String> {
     let mut units = Vec::with_capacity(tokens.len());
-    let mut iter = tokens.into_iter().peekable();
-    while let Some(tok) = iter.next() {
+    let len = tokens.len();
+    let mut i = 0;
+    while i < len {
+        let tok = &tokens[i];
         let is_opt = tok.starts_with('-') && tok != "-" && tok != "--" && !tok.contains('=');
-        if is_opt
-            && let Some(next) = iter.peek()
-            && !next.starts_with('-')
-        {
-            let val = iter.next().unwrap_or_default();
-            units.push(format!("{tok} {val}"));
-        } else {
-            units.push(tok);
+        if is_opt && i + 1 < len && !tokens[i + 1].starts_with('-') {
+            let next = &tokens[i + 1];
+            let suffix_reserve = if i + 2 == len { 0 } else { 2 };
+            let glued_w = 4usize
+                .saturating_add(display_width(tok))
+                .saturating_add(1)
+                .saturating_add(display_width(next))
+                .saturating_add(suffix_reserve);
+            if glued_w <= max_width {
+                units.push(format!("{tok} {next}"));
+                i += 2;
+                continue;
+            }
         }
+        units.push(tok.clone());
+        i += 1;
     }
     units
 }
 
 /// Wraps a shell command with 2-space initial indent, 4-space continuation
 /// indent, and ` \` line continuations so normal commands stay `<= max_width`
-/// without corrupting individual file paths, `--flag value` pairs, or quoted
-/// arguments.
+/// without corrupting individual file paths, short `--flag value` pairs, or
+/// quoted arguments.
 fn wrap_shell_command(cmd: &str, max_width: usize) -> Vec<String> {
-    let units = group_shell_units(split_shell_tokens(cmd));
+    let units = group_shell_units(split_shell_tokens(cmd), max_width);
     if units.is_empty() {
         return Vec::new();
     }
     let joined = units.join(" ");
-    if 2 + display_width(&joined) <= max_width {
+    if 2usize.saturating_add(display_width(&joined)) <= max_width {
         return vec![format!("  {joined}")];
     }
 
@@ -1663,21 +1681,25 @@ fn wrap_shell_command(cmd: &str, max_width: usize) -> Vec<String> {
         let is_last = idx + 1 == units.len();
         // Reserve 2 columns for trailing " \" if more units follow.
         let suffix_reserve = if is_last { 0 } else { 2 };
-        let needed = if has_unit { 1 + unit_w } else { unit_w };
+        let needed = if has_unit {
+            1usize.saturating_add(unit_w)
+        } else {
+            unit_w
+        };
 
-        if has_unit && cur_w + needed + suffix_reserve > max_width {
+        if has_unit && cur_w.saturating_add(needed).saturating_add(suffix_reserve) > max_width {
             cur.push_str(" \\");
             lines.push(cur);
             cur = format!("    {unit}");
-            cur_w = 4 + unit_w;
+            cur_w = 4usize.saturating_add(unit_w);
             has_unit = true;
         } else {
             if has_unit {
                 cur.push(' ');
-                cur_w += 1;
+                cur_w = cur_w.saturating_add(1);
             }
             cur.push_str(unit);
-            cur_w += unit_w;
+            cur_w = cur_w.saturating_add(unit_w);
             has_unit = true;
         }
     }
@@ -1703,7 +1725,7 @@ fn wrap_hanging(
     if words.is_empty() {
         return first_prefix.trim_end().to_string();
     }
-    let limit = max_width.max(first_prefix_w.max(cont_prefix_w) + 1);
+    let limit = max_width.max(first_prefix_w.max(cont_prefix_w).saturating_add(1));
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::from(first_prefix);
     let mut cur_w = first_prefix_w;
@@ -1730,6 +1752,10 @@ fn wrap_hanging(
             cur = String::from(cont_prefix);
             cur_w = cont_prefix_w;
             line_has_word = false;
+        } else if first_prefix_w > cont_prefix_w && word_w <= limit.saturating_sub(cont_prefix_w) {
+            lines.push(cur.trim_end().to_string());
+            cur = String::from(cont_prefix);
+            cur_w = cont_prefix_w;
         }
 
         let cont_avail = limit.saturating_sub(cur_w);
@@ -1943,14 +1969,66 @@ impl Report {
         self
     }
 
-    fn render_body_styled(&self, styled: bool) -> String {
-        let mut sections = Vec::new();
+    fn render_headline_styled(&self, styled: bool) -> String {
+        let safe_head = sanitize(&self.headline);
+        let trimmed_head = safe_head.trim();
+        let max_w = self.max_width;
+        let sym = self.verdict.symbol();
+        let tone = self.verdict.tone();
 
-        let head = match &self.tag {
-            Some(tag) => verdict_line_styled(self.verdict, tag, &self.headline, styled),
-            None => status_line_styled(self.verdict, &self.headline, styled),
-        };
-        sections.push(head);
+        if let Some(tag) = &self.tag {
+            let safe_tag = sanitize(tag);
+            let trimmed_tag = safe_tag.trim();
+            if !trimmed_tag.is_empty() {
+                let badge_plain = format!("{sym} {trimmed_tag}");
+                let badge_w = display_width(&badge_plain);
+                let badge = if badge_w <= max_w || max_w == 0 {
+                    apply_tone(&badge_plain, tone, styled)
+                } else {
+                    wrap_hanging("", 0, "  ", 2, &badge_plain, max_w)
+                        .lines()
+                        .map(|l| apply_tone(l, tone, styled))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                if trimmed_head.is_empty() {
+                    return badge;
+                }
+                if badge_w
+                    .saturating_add(2)
+                    .saturating_add(display_width(trimmed_head))
+                    <= max_w
+                {
+                    return format!("{badge}  {trimmed_head}");
+                }
+                if badge_w.saturating_add(2) < max_w {
+                    return wrap_hanging(
+                        &format!("{badge}  "),
+                        badge_w + 2,
+                        "  ",
+                        2,
+                        trimmed_head,
+                        max_w,
+                    );
+                }
+                let head_lines = wrap_hanging("  ", 2, "  ", 2, trimmed_head, max_w);
+                return format!("{badge}\n{head_lines}");
+            }
+        }
+
+        let styled_sym = apply_tone(sym, tone, styled);
+        if trimmed_head.is_empty() {
+            return styled_sym;
+        }
+        if 2usize.saturating_add(display_width(trimmed_head)) <= max_w {
+            format!("{styled_sym} {trimmed_head}")
+        } else {
+            wrap_hanging(&format!("{styled_sym} "), 2, "  ", 2, trimmed_head, max_w)
+        }
+    }
+
+    fn render_body_styled(&self, styled: bool) -> String {
+        let mut sections = vec![self.render_headline_styled(styled)];
 
         for table in &self.tables {
             let mut t = table.clone();
@@ -2092,11 +2170,7 @@ pub fn eprint_status(msg: &str) -> io::Result<()> {
     if safe.trim().is_empty() {
         return Ok(());
     }
-    let line = apply_tone(
-        safe.trim(),
-        Tone::Dim,
-        ColorMode::for_stderr().enabled_for_stderr(),
-    );
+    let line = apply_tone(safe.trim(), Tone::Dim, ColorMode::Auto.enabled_for_stderr());
     let mut err = io::stderr().lock();
     writeln!(err, "{line}")
 }

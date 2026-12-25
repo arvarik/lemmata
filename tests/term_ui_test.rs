@@ -8,7 +8,7 @@ use lemmata::ui::term::{
     WARN, WarningBag, display_width, fail, fmt_bytes, fmt_cost_per_1k, fmt_cost_usd, fmt_count,
     fmt_ms, fmt_p_value, fmt_pct, fmt_pct_interval, fmt_pct_opt, fmt_pts_delta, fmt_pts_interval,
     fmt_score, fmt_score_delta, fmt_score_opt, fmt_secs, format_error, paint, pass, render_next,
-    render_warnings, sanitize, status_line, strip_ansi, verdict_line, warn,
+    render_next_width, render_warnings, sanitize, status_line, strip_ansi, verdict_line, warn,
 };
 
 /// Returns `true` if `s` contains any emoji or decorative pictogram outside the
@@ -939,4 +939,156 @@ fn zero_emoji_in_term_output_and_symbols() {
     let split_err = String::from_utf8(err_buf).expect("utf8");
     assert_eq!(split_out, rep.render_stdout(ColorMode::Never));
     assert_eq!(split_err.trim_end(), rep.render_warnings(ColorMode::Never));
+}
+
+// ============================================================================
+// 10. Review regression tests: shell wrapping, Report headlines, overflow, C1
+// ============================================================================
+
+#[test]
+fn render_next_and_error_do_not_overflow_when_flag_plus_value_exceeds_width() {
+    // Long path following --candidate must split between flag and value to stay <= 80 cols.
+    let long_path_cmd = "lemmata compare --paired --base multilingual --candidate /home/user/workspaces/customer-support/runs/ft-2026-12-25/artifacts --schema schema.json";
+    let rendered = render_next(&[long_path_cmd], ColorMode::Never);
+    assert!(
+        rendered.contains("/home/user/workspaces/customer-support/runs/ft-2026-12-25/artifacts"),
+        "path must stay intact:\n{rendered}"
+    );
+    for line in rendered.lines() {
+        assert!(
+            display_width(line) <= MAX_WIDTH,
+            "long-path command line exceeded {MAX_WIDTH} cols (w={}):\n{line}",
+            display_width(line)
+        );
+    }
+
+    // Boolean flag before a long quoted positional arg must not glue past 80 cols.
+    let bool_flag_cmd = "lemmata classify --json \"We run a clinic with 95 staff. Webhooks stopped arriving at 9am today!!\"";
+    let rendered_bool = render_next(&[bool_flag_cmd], ColorMode::Never);
+    assert!(
+        rendered_bool.contains(
+            "\"We run a clinic with 95 staff. Webhooks stopped arriving at 9am today!!\""
+        ),
+        "quoted arg must stay intact:\n{rendered_bool}"
+    );
+    for line in rendered_bool.lines() {
+        assert!(
+            display_width(line) <= MAX_WIDTH,
+            "boolean-flag command line exceeded {MAX_WIDTH} cols (w={}):\n{line}",
+            display_width(line)
+        );
+    }
+
+    // Narrow custom width splits `--file splits/test.jsonl` cleanly <= 24 cols.
+    let narrow = render_next_width(
+        &["lemmata eval --file splits/test.jsonl"],
+        ColorMode::Never,
+        24,
+    );
+    for line in narrow.lines() {
+        assert!(
+            display_width(line) <= 24,
+            "narrow Next line exceeded 24 cols (w={}):\n{line}",
+            display_width(line)
+        );
+    }
+
+    // format_error shares the same safe command wrapper.
+    let err = format_error(
+        "Cannot compare",
+        "Artifacts missing.",
+        &[long_path_cmd],
+        ColorMode::Never,
+    );
+    for line in err.lines() {
+        assert!(
+            display_width(line) <= MAX_WIDTH,
+            "error line exceeded {MAX_WIDTH} cols (w={}):\n{line}",
+            display_width(line)
+        );
+    }
+}
+
+#[test]
+fn report_headlines_respect_max_width_for_status_and_verdict() {
+    let long_headline = "Use the new fine-tuned model across /home/user/workspaces/customer-support/runs/ft-2026-12-25/artifacts (+34.4 pts over base).";
+
+    for (max_w, report) in [
+        (
+            MAX_WIDTH,
+            Report::verdict(Verdict::Pass, "PROMOTE", long_headline),
+        ),
+        (MAX_WIDTH, Report::status(Verdict::Warn, long_headline)),
+        (
+            40,
+            Report::verdict(Verdict::Pass, "PROMOTE", long_headline).max_width(40),
+        ),
+        (
+            18,
+            Report::verdict(Verdict::Fail, "PROMOTE_WITH_CALIBRATION", "Short summary.")
+                .max_width(18),
+        ),
+    ] {
+        for mode in [ColorMode::Never, ColorMode::Always] {
+            let rendered = report.render(mode);
+            for line in rendered.lines() {
+                assert!(
+                    display_width(line) <= max_w,
+                    "report ({mode:?}, max_w={max_w}) line exceeded width (w={}):\n{line}",
+                    display_width(line)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn table_handles_usize_max_width_and_indent_without_overflow_or_panic() {
+    let mut wide = Table::new([Column::left("Model"), Column::right("Acc")])
+        .max_width(usize::MAX)
+        .indent(2);
+    wide.row(["multilingual", "79.4 %"]);
+    let out_wide = wide.render(ColorMode::Never);
+    assert!(out_wide.contains("multilingual"));
+    assert!(out_wide.contains("79.4 %"));
+
+    let mut huge_indent = Table::new([Column::left("Model"), Column::right("Acc")])
+        .max_width(80)
+        .indent(usize::MAX);
+    huge_indent.row(["multilingual", "79.4 %"]);
+    let out_indent = huge_indent.render(ColorMode::Never);
+    assert!(out_indent.contains("multilingual"));
+    for line in out_indent.lines() {
+        assert!(display_width(line) <= 80);
+    }
+}
+
+#[test]
+fn sanitize_and_strip_ansi_handle_8bit_c1_escapes_and_st_terminator() {
+    // 7-bit OSC terminated by 8-bit ST (\u{009c}) preserves trailing legitimate text.
+    let osc_c1_st = "\x1b]0;window-title\u{009c}visible";
+    assert_eq!(sanitize(osc_c1_st), "visible");
+    assert_eq!(strip_ansi(osc_c1_st), "visible");
+    assert_eq!(display_width(osc_c1_st), 7);
+
+    // 8-bit C1 OSC/DCS/SOS/PM/APC/CSI sequences strip payloads completely and preserve text.
+    let c1_all = "\u{009d}0;evil-osc\u{009c}A\u{009d}0;bel-osc\x07B\u{0090}evil-dcs\u{009c}C\u{0098}evil-sos\x1b\\D\u{009e}evil-pm\u{009c}E\u{009f}evil-apc\u{009c}F\u{009b}31mG\u{009b}0m";
+    assert_eq!(sanitize(c1_all), "ABCDEFG");
+    assert_eq!(strip_ansi(c1_all), "ABCDEFG");
+    assert_eq!(display_width(c1_all), 7);
+
+    // NFD Japanese voiced sound marks (U+3099, U+309A) have zero extra width.
+    assert_eq!(display_width("か\u{3099}"), 2);
+    assert_eq!(display_width("は\u{309a}"), 2);
+
+    // Large duplicate warning counts use comma grouping via fmt_count.
+    let mut bag = WarningBag::new();
+    for _ in 0..1_200 {
+        bag.push("Calibration split is small.");
+    }
+    let summary = bag.render(false, ColorMode::Never);
+    assert!(
+        summary.contains("1,200 occurrences"),
+        "expected comma-formatted count in warning summary:\n{summary}"
+    );
 }
