@@ -75,7 +75,8 @@ body.compact header { margin-bottom: 16px; }
   font-size: 13px;
   color: var(--muted);
 }
-.meta .model-name { color: var(--ink); font-weight: 500; overflow-wrap: break-word; }
+.meta > span { min-width: 0; overflow-wrap: anywhere; }
+.meta .model-name { color: var(--ink); font-weight: 500; overflow-wrap: anywhere; }
 h1 {
   margin: 8px 0 0;
   font-size: 30px;
@@ -83,7 +84,7 @@ h1 {
   line-height: 1.24;
   letter-spacing: -0.02em;
   max-width: 72ch;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
 }
 .lead-note, .lead-meta {
   margin: 10px 0 0;
@@ -91,12 +92,14 @@ h1 {
   color: var(--muted);
   max-width: 72ch;
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 .hint-line, .warn-line {
   margin: 10px 0 0;
   font-size: 13px;
   color: var(--warn);
   max-width: 72ch;
+  overflow-wrap: anywhere;
 }
 h2 {
   margin: 0 0 10px;
@@ -104,19 +107,20 @@ h2 {
   font-weight: 600;
   line-height: 1.3;
   letter-spacing: -0.01em;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
 }
 h3 {
   margin: 16px 0 6px;
   font-size: 15px;
   font-weight: 600;
   line-height: 1.35;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
 }
 .matrix-wrap h3, .multiples-3 h3, .q-block h3, .seed-box h3,
 .charts-2 > div > h3, .details-body h3:first-child { margin-top: 0; }
-p { margin: 0 0 10px; max-width: 72ch; }
+p { margin: 0 0 10px; max-width: 72ch; overflow-wrap: anywhere; }
 .note { font-size: 13px; color: var(--muted); line-height: 1.45; }
+.nu { white-space: nowrap; }
 .good { color: var(--good); }
 .bad { color: var(--bad); }
 .warn { color: var(--warn); }
@@ -177,12 +181,14 @@ tr.chosen-row th, tr.chosen-row td { font-weight: 600; }
   font-weight: 400;
   color: var(--muted);
   white-space: normal;
+  overflow-wrap: anywhere;
 }
 .track-col { width: 320px; min-width: 210px; padding-left: 8px; padding-right: 16px; }
 .track-col-compact { width: 190px; min-width: 150px; padding-left: 8px; padding-right: 12px; }
 .scale-head {
   display: flex;
   justify-content: space-between;
+  padding: 0 2.5%;
   font-size: 11px;
   font-weight: 500;
   color: var(--muted);
@@ -198,15 +204,24 @@ tr.chosen-row th, tr.chosen-row td { font-weight: 600; }
   border-bottom: 1px solid var(--rule);
 }
 .track-legend {
-  display: inline-flex;
+  display: flex;
   flex-wrap: wrap;
   gap: 4px 18px;
   font-size: 13px;
   color: var(--muted);
   margin-bottom: 8px;
+  max-width: 100%;
 }
-.leg-item { display: inline-flex; align-items: center; gap: 6px; }
+.leg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .leg-item svg { width: 22px; height: 12px; display: block; flex: none; }
+.leg-item > span { min-width: 0; overflow-wrap: anywhere; }
 svg.track, svg.chart { display: block; width: 100%; height: auto; overflow: visible; }
 svg text { font-family: inherit; fill: var(--muted); font-variant-numeric: tabular-nums; }
 svg text.lbl-ink { fill: var(--ink); font-weight: 600; }
@@ -300,9 +315,10 @@ td.heat.zero { color: var(--muted); }
   gap: 20px 32px;
 }
 .curve-fig { max-width: 680px; }
+.chart-solo { max-width: 520px; }
 .len-fig { max-width: 640px; }
 figure { margin: 0; min-width: 0; }
-figcaption { margin-top: 6px; font-size: 13px; color: var(--muted); line-height: 1.4; }
+figcaption { margin-top: 6px; font-size: 13px; color: var(--muted); line-height: 1.4; overflow-wrap: anywhere; }
 figcaption strong { color: var(--ink); font-weight: 600; }
 .time-row {
   display: grid;
@@ -378,15 +394,16 @@ figcaption strong { color: var(--ink); font-weight: 600; }
   scroll-margin-top: 16px;
 }
 .example-row:target { background: var(--target-bg); }
-.example-q { font-size: 13px; font-weight: 600; color: var(--ink); overflow-wrap: break-word; }
+.example-q { font-size: 13px; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
 .example-kind, .example-id { display: block; font-size: 13px; font-weight: 500; margin-top: 2px; }
 .example-id { color: var(--muted); font-weight: 400; }
-.example-text { margin: 0; font-size: 15px; color: var(--ink); max-width: 72ch; overflow-wrap: break-word; }
+.example-text { margin: 0; font-size: 15px; color: var(--ink); max-width: 72ch; overflow-wrap: anywhere; }
 .example-meta {
   margin-top: 3px;
   font-size: 13px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 .example-meta strong { color: var(--ink); font-weight: 600; }
 .diff-list { list-style: none; margin: 12px 0 0; padding: 0; }
@@ -490,17 +507,18 @@ pre.code-block {
 .folded { margin-top: 32px; }
 body.compact .folded { margin-top: 20px; }
 details { border-top: 1px solid var(--rule); }
+details:last-of-type { border-bottom: 1px solid var(--rule); }
 summary {
-  padding: 11px 0;
+  padding: 11px 4px;
   min-height: 38px;
   cursor: pointer;
   font-size: 13px;
   font-weight: 500;
   color: var(--muted);
-  list-style-position: outside;
-  margin-left: 16px;
+  list-style-position: inside;
+  margin-left: 0;
 }
-body.compact summary { padding: 9px 0; min-height: 36px; }
+body.compact summary { padding: 9px 4px; min-height: 36px; }
 summary:hover { color: var(--ink); }
 .details-body { padding: 8px 0 20px; }
 .kv { width: 100%; }
@@ -517,6 +535,12 @@ footer.next-step {
   border-top: 1px solid var(--rule);
 }
 body.compact footer.next-step { margin-top: 24px; padding-top: 14px; }
+main:has(> .folded:last-child) + footer.next-step,
+body.compact main:has(> .folded:last-child) + footer.next-step {
+  margin-top: 16px;
+  padding-top: 0;
+  border-top: 0;
+}
 .next-label { font-size: 13px; color: var(--muted); margin-bottom: 4px; }
 .cmd {
   display: block;
@@ -538,6 +562,7 @@ body.compact footer.next-step { margin-top: 24px; padding-top: 14px; }
 }
 @media (max-width: 860px) {
   .charts-2, .multiples-3, .results-grid { grid-template-columns: 1fr; }
+  .charts-2 > figure, .charts-2 > .seed-box { max-width: 520px; }
   .matrix-wrap { flex: 1 1 100%; }
   .metric-strip-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
@@ -600,19 +625,23 @@ body.compact footer.next-step { margin-top: 24px; padding-top: 14px; }
   }
   table.stack-table th[scope="row"] {
     flex: 1 0 100%;
+    max-width: 100%;
+    min-width: 0;
     border: 0;
     padding: 0 0 2px;
     font-size: 15px;
     color: var(--ink);
     white-space: normal;
+    overflow-wrap: anywhere;
   }
-  table.stack-table td { border: 0; padding: 0; text-align: left; font-size: 13px; overflow-wrap: break-word; }
+  table.stack-table td { border: 0; padding: 0; text-align: left; font-size: 13px; overflow-wrap: anywhere; }
+  table.stack-table td.num { white-space: nowrap; }
   table.stack-table td.action-col,
   table.stack-table td.track-col { flex: 1 0 100%; width: auto; min-width: 0; }
   table.stack-table td.action-col { color: var(--muted); }
   table.stack-table td.heat { background: transparent; padding: 0; }
   table.stack-table td[data-label]::before { content: attr(data-label) ": "; color: var(--muted); font-weight: 400; }
-  .example-row, .diff-item { grid-template-columns: 1fr; gap: 4px; }
+  .example-row, .diff-item { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .time-row { grid-template-columns: 1fr auto; }
   .time-row > span:first-child { grid-column: 1; grid-row: 1; }
   .time-row .time-num { grid-column: 2; grid-row: 1; }
@@ -640,7 +669,10 @@ body.compact footer.next-step { margin-top: 24px; padding-top: 14px; }
   main > section, body.compact main > section { margin-top: 18px; }
   h1 { font-size: 21px; }
   h2 { font-size: 15px; margin-bottom: 6px; }
-  h2, h3, .section-head, summary { break-after: avoid; }
+  h2, h3, .section-head, summary, .details-body > h3 + p.note {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
   .scroll { overflow: visible; }
   thead { display: table-header-group; }
   table { font-size: 11px; }
@@ -683,6 +715,12 @@ body.compact footer.next-step { margin-top: 24px; padding-top: 14px; }
   .folded details:last-of-type .details-body { padding-bottom: 0; }
   .folded, body.compact .folded { margin-top: 16px; }
   footer.next-step, body.compact footer.next-step { margin-top: 14px; padding-top: 10px; }
+  main:has(> .folded:last-child) + footer.next-step,
+  body.compact main:has(> .folded:last-child) + footer.next-step {
+    margin-top: 12px;
+    padding-top: 0;
+    border-top: 0;
+  }
   a[href^="#"] { text-decoration: none; }
 }
 "##;
@@ -750,6 +788,148 @@ pub fn multiline(s: &str) -> String {
 /// Wraps untrusted inline text in `<bdi>` so mixed LTR/RTL tokens keep natural direction.
 pub fn bdi(s: &str) -> String {
     format!("<bdi>{}</bdi>", escape(s))
+}
+
+/// Returns true if `s` contains any right-to-left script character (Arabic, Hebrew, etc.).
+fn has_rtl(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}'
+        )
+    })
+}
+
+/// Escapes an identifier with `<wbr/>` break hints and isolates any RTL text in `<bdi>` so mixed
+/// RTL names + ASCII `_hash` suffixes and ` · `-separated provenance entries never scramble.
+fn ident_bidi(s: &str) -> String {
+    if !has_rtl(s) {
+        return ident(s);
+    }
+    let format_seg = |seg: &str| -> String {
+        if !has_rtl(seg) {
+            return ident(seg);
+        }
+        // Keep trailing `_<ascii-alnum>` (e.g. `_998877665544` run-ID hash) in outer LTR order
+        // after the isolated RTL name so digits never jump to the visual left of Arabic text.
+        if let Some((head, tail)) = seg.rsplit_once('_')
+            && has_rtl(head)
+            && !tail.is_empty()
+            && tail.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return format!("<bdi>{}</bdi>_<wbr/>{}", ident(head), ident(tail));
+        }
+        format!("<bdi>{}</bdi>", ident(seg))
+    };
+    if s.contains(" · ") {
+        s.split(" · ")
+            .map(format_seg)
+            .collect::<Vec<_>>()
+            .join(" · ")
+    } else {
+        format_seg(s)
+    }
+}
+
+fn insert_long_wbr(tok: &str) -> String {
+    if tok.chars().count() <= 20 {
+        return tok.to_string();
+    }
+    let chars: Vec<char> = tok.chars().collect();
+    let mut out = String::with_capacity(tok.len() + 24);
+    let mut in_entity = false;
+    for (idx, &ch) in chars.iter().enumerate() {
+        out.push(ch);
+        if ch == '&' {
+            in_entity = true;
+            continue;
+        }
+        if in_entity {
+            if ch == ';' {
+                in_entity = false;
+            }
+            continue;
+        }
+        if matches!(ch, '_' | '/' | '-')
+            && idx > 0
+            && idx + 1 < chars.len()
+            && chars[idx - 1].is_alphanumeric()
+            && chars[idx + 1].is_alphanumeric()
+        {
+            out.push_str("<wbr/>");
+        }
+    }
+    out
+}
+
+fn bind_unit_pair(num_tok: &str, unit_tok: &str) -> Option<String> {
+    let unit = ["%", "ms", "¢", "pts"]
+        .into_iter()
+        .find(|u| unit_tok.starts_with(u))?;
+    let unit_tail = &unit_tok[unit.len()..];
+    if !unit_tail
+        .chars()
+        .all(|c| matches!(c, ')' | ']' | ',' | '.' | ';' | ':'))
+    {
+        return None;
+    }
+    let lead_len = num_tok
+        .bytes()
+        .take_while(|b| matches!(b, b'(' | b'['))
+        .count();
+    let (prefix, core) = num_tok.split_at(lead_len);
+    if core.is_empty()
+        || !core.bytes().last().is_some_and(|b| b.is_ascii_digit())
+        || !core
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '+' | '-' | '±'))
+    {
+        return None;
+    }
+    let close_len = unit_tail
+        .bytes()
+        .take_while(|b| matches!(b, b')' | b']'))
+        .count();
+    let (close, after) = unit_tail.split_at(close_len);
+    if !prefix.is_empty() && !close.is_empty() {
+        Some(format!(
+            "<span class=\"nu\">{prefix}{core} {unit}{close}</span>{after}"
+        ))
+    } else {
+        Some(format!(
+            "{prefix}<span class=\"nu\">{core} {unit}{close}</span>{after}"
+        ))
+    }
+}
+
+/// Escapes inline prose via [`escape`], inserts `<wbr/>` after `_`/`/`/`-` inside long tokens
+/// (`> 20` characters) so narrow viewports wrap at word boundaries instead of mid-word, and
+/// binds `<number> %` / `ms` / `¢` / `pts` pairs in `<span class="nu">` so units never detach.
+pub fn prose(s: &str) -> String {
+    let escaped = escape(s);
+    let tokens: Vec<&str> = escaped.split(' ').collect();
+    let mut out = String::with_capacity(escaped.len() + 32);
+    let mut i = 0;
+    while i < tokens.len() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if i + 1 < tokens.len()
+            && let Some(bound) = bind_unit_pair(tokens[i], tokens[i + 1])
+        {
+            out.push_str(&bound);
+            i += 2;
+            continue;
+        }
+        let wrapped = insert_long_wbr(tokens[i]);
+        if has_rtl(tokens[i]) {
+            let _ = write!(out, "<bdi>{wrapped}</bdi>");
+        } else {
+            out.push_str(&wrapped);
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Wraps an LTR token (order ID, API path, code identifier) in `<bdi dir="ltr">`.
@@ -1385,16 +1565,16 @@ impl Page {
                 out,
                 "<span class=\"{}\">{}</span> ",
                 v.tone.class(),
-                escape(&v.word)
+                prose(&v.word)
             );
         }
-        out.push_str(&escape(&self.headline));
+        out.push_str(&prose(&self.headline));
         out.push_str("</h1>\n");
         if let Some(hint) = &self.hint_line {
-            let _ = writeln!(out, "<p class=\"hint-line\">{}</p>", escape(hint));
+            let _ = writeln!(out, "<p class=\"hint-line\">{}</p>", prose(hint));
         }
         if let Some(lead) = &self.lead_note {
-            let _ = writeln!(out, "<p class=\"lead-note\">{}</p>", escape(lead));
+            let _ = writeln!(out, "<p class=\"lead-note\">{}</p>", prose(lead));
         }
         out.push_str("</header>\n<main>\n");
         for section in &self.sections {
@@ -1572,7 +1752,7 @@ pub fn data_table(
                     Some(d) => format!("<span class=\"sub-desc\">{}</span>", escape(d)),
                     None => String::new(),
                 };
-                let _ = write!(out, "<th scope=\"row\">{}{desc}</th>", ident(text));
+                let _ = write!(out, "<th scope=\"row\">{}{desc}</th>", ident_bidi(text));
             } else {
                 let mut cls = String::new();
                 if col.numeric {
@@ -1597,7 +1777,7 @@ pub fn data_table(
                 let content = if col.numeric {
                     escape(text)
                 } else {
-                    ident(text)
+                    ident_bidi(text)
                 };
                 let _ = write!(out, "<td{cls_attr}{label_attr}>{content}</td>");
             }
@@ -1618,11 +1798,11 @@ pub fn kv_table(rows: &[(String, String, bool)]) -> String {
     let mut out = String::from("<table class=\"kv\">\n<tbody>\n");
     for (k, v, as_code) in rows {
         let val = if *as_code {
-            format!("<code>{}</code>", ident(v))
+            format!("<code>{}</code>", ident_bidi(v))
         } else {
-            ident(v)
+            ident_bidi(v)
         };
-        let _ = writeln!(out, "<tr><td>{}</td><td>{val}</td></tr>", ident(k));
+        let _ = writeln!(out, "<tr><td>{}</td><td>{val}</td></tr>", ident_bidi(k));
     }
     out.push_str("</tbody>\n</table>\n");
     out
@@ -1726,8 +1906,8 @@ pub fn track_legend(items: &[TrackLegendItem]) -> String {
         };
         let _ = writeln!(
             out,
-            "<span class=\"leg-item\"><svg viewBox=\"0 0 22 12\">{swatch}</svg>{}</span>",
-            escape(&item.label)
+            "<span class=\"leg-item\"><svg viewBox=\"0 0 22 12\">{swatch}</svg><span>{}</span></span>",
+            ident(&item.label)
         );
     }
     out.push_str("</div>\n");
@@ -1894,13 +2074,10 @@ pub fn track_table(
     let _ = write!(
         out,
         "<th scope=\"col\" class=\"track-col\">\
-         <svg class=\"track\" viewBox=\"0 0 320 14\" aria-hidden=\"true\">\
-         <text x=\"8\" y=\"11\" font-size=\"11\" text-anchor=\"start\">{}</text>\
-         <text x=\"84\" y=\"11\" font-size=\"11\" text-anchor=\"middle\">{}</text>\
-         <text x=\"160\" y=\"11\" font-size=\"11\" text-anchor=\"middle\">{}</text>\
-         <text x=\"236\" y=\"11\" font-size=\"11\" text-anchor=\"middle\">{}</text>\
-         <text x=\"312\" y=\"11\" font-size=\"11\" text-anchor=\"end\">{}</text>\
-         </svg></th>",
+         <div class=\"scale-head\" aria-hidden=\"true\">\
+         <span>{}</span><span class=\"mid-tick\">{}</span><span>{}</span>\
+         <span class=\"mid-tick\">{}</span><span>{}</span>\
+         </div></th>",
         ticks[0], ticks[1], ticks[2], ticks[3], ticks[4]
     );
     if let Some(vh) = value_heading {
@@ -2149,9 +2326,9 @@ pub fn example_list(rows: &[ExampleRow]) -> String {
             if idx > 0 {
                 meta.push_str(" · ");
             }
-            meta.push_str(&escape(prefix));
+            meta.push_str(&prose(prefix));
             if let Some(val) = bold {
-                let _ = write!(meta, "<strong>{}</strong>", bdi(val));
+                let _ = write!(meta, "<strong><bdi>{}</bdi></strong>", prose(val));
             }
         }
         let _ = writeln!(
@@ -2281,6 +2458,7 @@ pub fn thin_points(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
 
 fn char_width_est(c: char) -> f64 {
     match c {
+        '\u{200e}' | '\u{200f}' => 0.0,
         '\u{1100}'.. => 12.5,
         c if c.is_uppercase() => 8.2,
         _ => 6.8,
@@ -2320,6 +2498,11 @@ fn fit_svg_text(s: &str, max_px: f64) -> String {
         return String::new();
     }
     out.push('…');
+    // Append Right-to-Left Mark so the neutral ellipsis stays at the visual left (truncated end)
+    // of RTL SVG `<text>` instead of jumping to the visual start in an LTR SVG context.
+    if has_rtl(&out) {
+        out.push('\u{200f}');
+    }
     out
 }
 
@@ -2388,6 +2571,45 @@ impl NiceAxis {
         suffix: &str,
         target_ticks: usize,
     ) -> Option<Self> {
+        if let Some((a, b)) = bounds
+            && unit == ChartUnit::Count
+            && drawable(a)
+            && drawable(b)
+            && b > a
+        {
+            let span = b - a;
+            let intervals = if span <= 4.0 {
+                (span.round() as u32).clamp(1, 4)
+            } else {
+                4
+            };
+            let mut raw_vals: Vec<f64> = (0..=intervals)
+                .map(|i| {
+                    if i == 0 {
+                        a.round()
+                    } else if i == intervals {
+                        b.round()
+                    } else {
+                        (a + span * (f64::from(i) / f64::from(intervals))).round()
+                    }
+                })
+                .collect();
+            raw_vals.dedup_by(|x, y| (*x - *y).abs() < 0.5);
+            let last_idx = raw_vals.len().saturating_sub(1);
+            let ticks = raw_vals
+                .into_iter()
+                .enumerate()
+                .map(|(idx, v)| {
+                    let is_end = idx == 0 || idx == last_idx;
+                    (v, format_axis_tick(v, unit, 1.0, is_end, suffix))
+                })
+                .collect();
+            return Some(Self {
+                ticks,
+                from: 0.0,
+                to: 0.0,
+            });
+        }
         let (mut lo, mut hi) = if let Some((a, b)) = bounds {
             if !drawable(a) || !drawable(b) || b <= a {
                 return None;
@@ -2768,7 +2990,7 @@ pub fn line_chart(chart: &LineChart) -> Option<String> {
         let ly = ey.max(above + 15.0).min(lowest).max(top + 8.0);
         above = ly;
         let dot_cls = if *highlight { "dot-new" } else { "dot-base" };
-        if (label_x - ex) > 30.0 || (ly - ey).abs() > 4.0 {
+        if (label_x - ex) <= 24.0 && (ly - ey).abs() <= 4.0 {
             let _ = writeln!(
                 out,
                 "<line x1=\"{:.1}\" y1=\"{ey:.1}\" x2=\"{:.1}\" y2=\"{ly:.1}\" class=\"grid-line\"/>",
@@ -2906,8 +3128,7 @@ pub fn scatter_chart(chart: &ScatterChart) -> Option<String> {
     let mut x_axis = NiceAxis::around(&xs, chart.x_unit, None, &suffix, 4)?;
     let mut y_axis = NiceAxis::around(&ys, chart.y_unit, chart.y_bounds, "", 4)?;
 
-    let (width, height, right, bottom) = (460.0, 222.0, 444.0, 176.0);
-    let top = if chart.y_title.is_empty() { 16.0 } else { 26.0 };
+    let (width, height, right, bottom, top) = (400.0, 222.0, 384.0, 176.0, 26.0);
     let max_y_lbl = y_axis
         .ticks
         .iter()
@@ -3033,62 +3254,159 @@ pub fn scatter_chart(chart: &ScatterChart) -> Option<String> {
         .copied()
         .filter(|(x, y)| drawable(*x) && drawable(*y))
         .collect();
-    if frontier.len() >= 2 {
-        let pts: Vec<String> = frontier
+    let frontier_px: Vec<(f64, f64)> = frontier
+        .iter()
+        .map(|(x, y)| (x_axis.at(*x), y_axis.at(*y)))
+        .collect();
+    if frontier_px.len() >= 2 {
+        let pts: Vec<String> = frontier_px
             .iter()
-            .map(|(x, y)| format!("{:.1},{:.1}", x_axis.at(*x), y_axis.at(*y)))
+            .map(|(px, py)| format!("{px:.1},{py:.1}"))
             .collect();
         let _ = writeln!(
             out,
             "<polyline class=\"pareto-line\" points=\"{}\"/>",
             pts.join(" ")
         );
-        let lbl = "Pareto frontier";
-        let lx = left + 6.0;
-        let ly = top + 14.0;
-        let w = text_width_est(lbl);
-        if lx + w <= right
-            && !svg_box_overlaps([lx - 2.0, ly - 10.0, lx + w + 2.0, ly + 2.0], &taken)
-        {
-            push_text(&mut out, &mut taken, lx, ly, "start", "", lbl);
-        }
     }
 
-    // Plot points (full escaped label always preserved in `<title>`; visible label fitted + collision-checked)
-    for p in &valid {
+    // Paint grey/context dots first, then blue selected/winning dots LAST so blue always sits on top.
+    let point_meta = |p: &&ScatterPoint| {
         let (px, py) = (x_axis.at(p.x), y_axis.at(p.y));
         let (cls, r, lbl_cls) = match p.style {
             PointStyle::New => ("dot-new", 5.5, "lbl-ink"),
             PointStyle::BaseDot => ("dot-base", 4.5, ""),
             PointStyle::BaseRing => ("ring-base", 5.0, ""),
         };
+        (px, py, cls, r, lbl_cls)
+    };
+    let mut dot_boxes: Vec<[f64; 4]> = Vec::with_capacity(valid.len());
+    for p in valid
+        .iter()
+        .filter(|p| p.style != PointStyle::New)
+        .chain(valid.iter().filter(|p| p.style == PointStyle::New))
+    {
+        let (px, py, cls, r, _) = point_meta(p);
+        dot_boxes.push([px - r - 2.0, py - r - 2.0, px + r + 2.0, py + r + 2.0]);
         let _ = writeln!(
             out,
             "<circle cx=\"{px:.1}\" cy=\"{py:.1}\" r=\"{r:.1}\" class=\"{cls}\"><title>{}</title></circle>",
             escape(&p.label)
         );
-        let fitted = fit_svg_text(&p.label, ((right - left) * 0.42).min(150.0));
-        if fitted.is_empty() {
-            continue;
-        }
-        let w = text_width_est(&fitted);
-        let candidates = [
-            (px, py - 9.0, "middle", px - w / 2.0, px + w / 2.0),
-            (px, py + 17.0, "middle", px - w / 2.0, px + w / 2.0),
-            (px - 8.0, py + 4.0, "end", px - 8.0 - w, px - 8.0),
-            (px + 8.0, py + 4.0, "start", px + 8.0, px + 8.0 + w),
-            (px - 8.0, py - 9.0, "end", px - 8.0 - w, px - 8.0),
-            (px + 8.0, py - 9.0, "start", px + 8.0, px + 8.0 + w),
-        ];
-        for (tx, ty, anchor, lx, rx) in candidates {
-            if lx < left || rx > width - 2.0 || ty < top + 10.0 || ty > bottom - 2.0 {
-                continue;
+    }
+
+    // Keep dot bounding boxes separate from text-label boxes so labels clear every dot by >=2 px
+    // AND clear every other text label vertically by >=4.5 px (preventing descender/cap collision).
+    let mut text_taken: Vec<[f64; 4]> = taken.clone();
+    let hits_frontier = |area: [f64; 4]| -> bool {
+        frontier_px.windows(2).any(|seg| {
+            let ((x1, y1), (x2, y2)) = (seg[0], seg[1]);
+            (0..=16).any(|k| {
+                let t = f64::from(k) / 16.0;
+                let x = x1 + (x2 - x1) * t;
+                let y = y1 + (y2 - y1) * t;
+                x >= area[0] - 2.0 && x <= area[2] + 2.0 && y >= area[1] - 2.0 && y <= area[3] + 2.0
+            })
+        })
+    };
+
+    // Place labels in priority order: winning blue dot, baseline ring, then context dots.
+    let base_max_px = ((right - left) * 0.44).min(140.0);
+    for p in valid
+        .iter()
+        .filter(|p| p.style == PointStyle::New)
+        .chain(valid.iter().filter(|p| p.style == PointStyle::BaseRing))
+        .chain(valid.iter().filter(|p| p.style == PointStyle::BaseDot))
+    {
+        let (px, py, _, r, lbl_cls) = point_meta(p);
+        let try_place = |max_px: f64| -> Option<(f64, f64, &'static str, [f64; 4], String)> {
+            let fitted = fit_svg_text(&p.label, max_px);
+            if fitted.is_empty() {
+                return None;
             }
-            let area = [lx - 2.0, ty - 10.0, rx + 2.0, ty + 2.0];
-            if !svg_box_overlaps(area, &taken) {
-                push_text(&mut out, &mut taken, tx, ty, anchor, lbl_cls, &fitted);
-                break;
-            }
+            let w = text_width_est(&fitted);
+            let candidates = [
+                (px, py - r - 6.0, "middle", px - w / 2.0, px + w / 2.0),
+                (
+                    px - r - 6.0,
+                    py + 4.0,
+                    "end",
+                    px - r - 6.0 - w,
+                    px - r - 6.0,
+                ),
+                (
+                    px + r + 6.0,
+                    py + 4.0,
+                    "start",
+                    px + r + 6.0,
+                    px + r + 6.0 + w,
+                ),
+                (
+                    px + r + 6.0,
+                    py - 3.5,
+                    "start",
+                    px + r + 6.0,
+                    px + r + 6.0 + w,
+                ),
+                (
+                    px - r - 6.0,
+                    py - 3.5,
+                    "end",
+                    px - r - 6.0 - w,
+                    px - r - 6.0,
+                ),
+                (px, py + r + 15.0, "middle", px - w / 2.0, px + w / 2.0),
+                (
+                    px - r - 6.0,
+                    py - r - 4.0,
+                    "end",
+                    px - r - 6.0 - w,
+                    px - r - 6.0,
+                ),
+                (
+                    px + r + 6.0,
+                    py - r - 4.0,
+                    "start",
+                    px + r + 6.0,
+                    px + r + 6.0 + w,
+                ),
+                (
+                    px - r - 6.0,
+                    py + r + 14.0,
+                    "end",
+                    px - r - 6.0 - w,
+                    px - r - 6.0,
+                ),
+                (
+                    px + r + 6.0,
+                    py + r + 14.0,
+                    "start",
+                    px + r + 6.0,
+                    px + r + 6.0 + w,
+                ),
+            ];
+            let valid_slot = |&(tx, ty, anchor, lx, rx): &(f64, f64, &'static str, f64, f64)| {
+                if lx < left || rx > width - 2.0 || ty < top + 10.0 || ty > bottom - 2.0 {
+                    return None;
+                }
+                let dot_area = [lx - 2.0, ty - 10.0, rx + 2.0, ty + 2.0];
+                let lbl_area = [lx - 3.0, ty - 12.0, rx + 3.0, ty + 4.5];
+                (!svg_box_overlaps(dot_area, &dot_boxes)
+                    && !svg_box_overlaps(lbl_area, &text_taken))
+                .then_some((tx, ty, anchor, dot_area, lbl_area))
+            };
+            candidates
+                .iter()
+                .filter_map(valid_slot)
+                .find(|&(_, _, _, dot_area, _)| !hits_frontier(dot_area))
+                .or_else(|| candidates.iter().filter_map(valid_slot).next())
+                .map(|(tx, ty, anchor, _, lbl_area)| (tx, ty, anchor, lbl_area, fitted))
+        };
+        if let Some((tx, ty, anchor, lbl_area, fitted)) =
+            try_place(base_max_px).or_else(|| try_place(96.0))
+        {
+            push_text(&mut out, &mut taken, tx, ty, anchor, lbl_cls, &fitted);
+            text_taken.push(lbl_area);
         }
     }
     out.push_str("</svg>");
@@ -3302,47 +3620,95 @@ pub fn selective_accuracy_chart(
         );
     }
 
+    let acc_coords: Vec<(f64, f64)> = valid
+        .iter()
+        .map(|p| (to_x(p.coverage), to_y(p.accuracy)))
+        .collect();
+    let bound_coords: Vec<(f64, f64)> = valid
+        .iter()
+        .filter_map(|p| {
+            let b = p.lower_bound.filter(|v| v.is_finite())?;
+            Some((to_x(p.coverage), to_y(b)))
+        })
+        .collect();
+    let ref_hits_data = |area: [f64; 4]| -> bool {
+        let dot_hit = acc_coords.iter().any(|&(cx, cy)| {
+            cx + 6.5 >= area[0] && cx - 6.5 <= area[2] && cy + 6.5 >= area[1] && cy - 6.5 <= area[3]
+        });
+        if dot_hit {
+            return true;
+        }
+        let poly_hit = |pts: &[(f64, f64)]| {
+            pts.windows(2).any(|seg| {
+                let ((x1, y1), (x2, y2)) = (seg[0], seg[1]);
+                (0..=16).any(|k| {
+                    let t = f64::from(k) / 16.0;
+                    let x = x1 + (x2 - x1) * t;
+                    let y = y1 + (y2 - y1) * t;
+                    x >= area[0] - 2.0
+                        && x <= area[2] + 2.0
+                        && y >= area[1] - 2.0
+                        && y <= area[3] + 2.0
+                })
+            })
+        };
+        poly_hit(&acc_coords) || poly_hit(&bound_coords)
+    };
+    let place_ref_label = |out: &mut String, py: f64, label: &str, prefer_right: bool| {
+        let w = text_width_est(label) * (13.0 / 12.0);
+        let right_slots = [
+            (right - 4.0, py - 6.0, "end", right - 4.0 - w, right - 4.0),
+            (right - 4.0, py + 16.0, "end", right - 4.0 - w, right - 4.0),
+        ];
+        let left_slots = [
+            (left + 8.0, py - 6.0, "start", left + 8.0, left + 8.0 + w),
+            (left + 8.0, py + 16.0, "start", left + 8.0, left + 8.0 + w),
+        ];
+        let ordered = if prefer_right {
+            [right_slots[0], right_slots[1], left_slots[0], left_slots[1]]
+        } else {
+            [right_slots[1], right_slots[0], left_slots[1], left_slots[0]]
+        };
+        for (tx, ty, anchor, lx, rx) in ordered {
+            if lx < left + 2.0 || rx > right - 2.0 || ty < top + 11.0 || ty > bottom - 4.0 {
+                continue;
+            }
+            let area = [lx - 2.0, ty - 11.0, rx + 2.0, ty + 2.0];
+            if !ref_hits_data(area) {
+                let anchor_attr = if anchor == "start" {
+                    String::new()
+                } else {
+                    format!(" text-anchor=\"{anchor}\"")
+                };
+                let _ = writeln!(
+                    out,
+                    "<text x=\"{tx:.1}\" y=\"{ty:.1}\" font-size=\"13\"{anchor_attr}>{label}</text>"
+                );
+                return;
+            }
+        }
+    };
+
     if let Some(p) = promise.filter(|v| v.is_finite()) {
         let py = to_y(p);
         let _ = writeln!(
             out,
             "<line x1=\"{left}\" y1=\"{py:.1}\" x2=\"{right}\" y2=\"{py:.1}\" class=\"ref-line\"/>"
         );
-        let ly = if py + 18.0 < bottom - 6.0 {
-            py + 18.0
-        } else {
-            py - 8.0
-        };
-        let _ = writeln!(
-            out,
-            "<text x=\"{:.1}\" y=\"{ly:.1}\" font-size=\"13\">promise</text>",
-            left + 8.0
-        );
+        place_ref_label(&mut out, py, "promise", false);
     } else if let Some(last) = valid.last() {
         let py = to_y(last.accuracy);
         let _ = writeln!(
             out,
             "<line x1=\"{left}\" y1=\"{py:.1}\" x2=\"{right}\" y2=\"{py:.1}\" class=\"ref-line\"/>"
         );
-        let ly = if py + 18.0 < bottom - 6.0 {
-            py + 18.0
-        } else {
-            py - 8.0
-        };
-        let _ = writeln!(
-            out,
-            "<text x=\"{:.1}\" y=\"{ly:.1}\" font-size=\"13\" text-anchor=\"end\">all kept</text>",
-            right - 4.0
-        );
+        place_ref_label(&mut out, py, "all kept", true);
     }
 
     // Optional certified 95 % lower bound curve
-    let bound_pts: Vec<String> = valid
+    let bound_pts: Vec<String> = bound_coords
         .iter()
-        .filter_map(|p| {
-            let b = p.lower_bound.filter(|v| v.is_finite())?;
-            Some(format!("{:.1},{:.1}", to_x(p.coverage), to_y(b)))
-        })
+        .map(|(x, y)| format!("{x:.1},{y:.1}"))
         .collect();
     if bound_pts.len() >= 2 {
         let _ = writeln!(
@@ -3353,9 +3719,9 @@ pub fn selective_accuracy_chart(
     }
 
     // Accuracy polyline
-    let acc_pts: Vec<String> = valid
+    let acc_pts: Vec<String> = acc_coords
         .iter()
-        .map(|p| format!("{:.1},{:.1}", to_x(p.coverage), to_y(p.accuracy)))
+        .map(|(x, y)| format!("{x:.1},{y:.1}"))
         .collect();
     if acc_pts.len() >= 2 {
         let _ = writeln!(
@@ -3591,11 +3957,11 @@ pub fn figure(svg: &str, caption_lead: &str, caption_rest: &str) -> String {
     let rest = if caption_rest.is_empty() {
         String::new()
     } else {
-        format!(" {}", escape(caption_rest))
+        format!(" {}", prose(caption_rest))
     };
     format!(
         "<figure>\n{svg}\n<figcaption><strong>{}</strong>{rest}</figcaption>\n</figure>\n",
-        escape(caption_lead)
+        prose(caption_lead)
     )
 }
 
@@ -3649,6 +4015,32 @@ mod tests {
                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
         );
         assert!(a.as_bytes()[0].is_ascii_alphabetic());
+    }
+
+    #[test]
+    fn prose_binds_units_and_breaks_only_long_tokens() {
+        assert_eq!(
+            prose("Best: lora_r8_lr3e4. Answers at 30 ms."),
+            "Best: lora_r8_lr3e4. Answers at <span class=\"nu\">30 ms</span>."
+        );
+        assert_eq!(
+            prose("billing (78.0 %)"),
+            "billing <span class=\"nu\">(78.0 %)</span>"
+        );
+        let long = prose("lora_multilingual_r16_lr3e4_headtail_4096_classweights_auto_seed42");
+        assert!(long.contains("headtail_<wbr/>4096_<wbr/>classweights"));
+        let hostile = prose("<script>alert('x')</script> 95.0 %");
+        assert!(!hostile.contains("<script"));
+        assert!(hostile.contains("<span class=\"nu\">95.0 %</span>"));
+        assert_eq!(
+            ident_bidi("تصنيف_التذاكر_العربية_لورا_9988aabb5544 · multilingual"),
+            "<bdi>تصنيف_التذاكر_العربية_لورا</bdi>_<wbr/>9988aabb5544 · multilingual"
+        );
+        let rtl_trunc = fit_svg_text("تصنيف_التذاكر_العربية_لورا", 100.0);
+        assert!(
+            rtl_trunc.ends_with("…\u{200f}"),
+            "RTL SVG truncation should append RLM after ellipsis: {rtl_trunc:?}"
+        );
     }
 
     #[test]
