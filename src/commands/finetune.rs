@@ -9,146 +9,180 @@ use lemmata::engine::ledger::{LedgerRecord, Rates, record_run};
 use lemmata::model::ModelSpec;
 use lemmata::ui::clean;
 
-use super::provider::train_on_aws;
+use super::provider::{AwsTrainOutcome, train_on_aws};
 use super::scored_on;
+
+/// Metadata needed to finish a verified training run (recording in the ledger, writing the HTML
+/// report, optional `--auto-eval`, and printing the `Next:` commands). Shared between attached
+/// `finetune run` and `provider aws attach <job-id>`.
+pub(super) struct PostTrain {
+    pub checkpoint: String,
+    pub schema: std::path::PathBuf,
+    pub split_dir: Option<std::path::PathBuf>,
+    pub val: Option<std::path::PathBuf>,
+    pub out: std::path::PathBuf,
+    pub auto_eval: bool,
+    pub smoke_test: bool,
+    pub ledger: lemmata::cli::LedgerArgs,
+}
+
+pub(super) fn finish_trained_run(
+    post: &PostTrain,
+    artifacts: std::path::PathBuf,
+    report: lemmata::finetune::ArtifactVerificationReport,
+    billed_usd: Option<f64>,
+) -> Result<()> {
+    let ckpt = post.checkpoint.trim();
+    let (art, schema) = (artifacts.display(), post.schema.display());
+    let val = post
+        .val
+        .clone()
+        .or_else(|| post.split_dir.as_ref().map(|d| d.join("val.jsonl")));
+    let (mut val_report, mut unreported) = (None, None);
+    if post.auto_eval {
+        match &val {
+            Some(val) => {
+                // Training picked its best step on val, so its rows are in the
+                // trained-inputs filter that `eval` refuses by default.
+                println!(
+                    "\n==> Report on {} (training chose its best step on these rows, so the numbers flatter the model; `lemmata compare --paired` on the test split is the real check)",
+                    val.display()
+                );
+                // The report scores the text the model trained on.
+                let exe = std::env::current_exe().unwrap_or_else(|_| "lemmata".into());
+                let mut report = std::process::Command::new(exe);
+                let t = item_transform();
+                if let Some(f) = t
+                    .format
+                    .and_then(|f| clap::ValueEnum::to_possible_value(&f))
+                {
+                    report.env("LEMMATA_TRAJECTORY_FORMAT", f.get_name());
+                }
+                report.env("LEMMATA_MAX_TOOL_CHARS", t.max_tool_chars.to_string());
+                if let Some(dir) = lemmata::model::home::models_dir() {
+                    report.env("LEMMATA_MODELS_DIR", dir);
+                }
+                if let Some(cmd) = &t.preprocessor {
+                    report.env("LEMMATA_PREPROCESSOR", cmd);
+                }
+                // Its numbers also go into the run ledger.
+                let json = post.out.join("val_report.json");
+                let status = report
+                    .args(["eval", "--iterations", "3", "--warmup", "2"])
+                    .args(["-c", ckpt, "--allow-leakage", "--adapter"])
+                    .arg(&artifacts)
+                    .arg("--file")
+                    .arg(val)
+                    .arg("--schema")
+                    .arg(&post.schema)
+                    .arg("--output")
+                    .arg(&json)
+                    .status();
+                let scored = match status {
+                    Ok(s) if s.success() => timed_report(&json),
+                    Ok(s) => Err(anyhow!("{s}")),
+                    // An upgrade during training replaced the program.
+                    Err(e) => Err(e.into()),
+                };
+                match scored {
+                    Ok(Some(r)) => val_report = Some(r),
+                    Ok(None) => eprintln!(
+                        "⚠️  The run ledger has no metrics for rank, span, and extract questions. They are in {}",
+                        json.display()
+                    ),
+                    // Told after the run is recorded: its GPU time is spent.
+                    Err(e) => {
+                        let val = val.display();
+                        unreported = Some(format!("`lemmata eval` on {val} failed: {e:#}"));
+                    }
+                }
+            }
+            None => eprintln!("⚠️  --auto-eval needs --split-dir or --val"),
+        }
+    }
+    let rates = Rates {
+        gpu_hourly_usd: post.ledger.gpu_hourly_usd,
+        ..Rates::default()
+    };
+    let spec_str = format!("{ckpt}+{art}");
+    let rec = LedgerRecord::from_finetune(&report.run_id, &spec_str, &artifacts, &rates).and_then(
+        |mut rec| {
+            if let Some(r) = &val_report {
+                rec = rec.with_report(r, &rates);
+            }
+            rec.locked_test_verified_clean =
+                report.row_leakage_checked && report.leaked_item_ids.is_empty();
+            if post.smoke_test {
+                rec.config["smoke_test"] = serde_json::json!(true);
+            }
+            // The whole life of the rented machine, not only the training.
+            if let (Some(usd), Some(training)) = (billed_usd, rec.training.as_mut()) {
+                training.estimated_train_cost_usd = usd;
+            }
+            match &val {
+                Some(val) => scored_on(rec, val),
+                None => Ok(rec),
+            }
+        },
+    );
+    let training = rec.as_ref().ok().and_then(|r| r.training.as_ref());
+    let cost = training.map(|t| t.estimated_train_cost_usd);
+    let page = lemmata::ui::report_html::write_training_report(&artifacts, cost);
+    match rec {
+        Ok(rec) => record_run(&post.ledger, &rec),
+        Err(e) => eprintln!(
+            "⚠️  Not recorded in the run ledger: {}",
+            clean(&e.to_string())
+        ),
+    }
+    println!(
+        "\n✅ {}: {art}",
+        lemmata::finetune::verified_summary(&report)
+    );
+    match page {
+        Ok(page) => println!("📈 Training report: {}", page.display()),
+        Err(e) => eprintln!("⚠️  No training report: {}", clean(&format!("{e:#}"))),
+    }
+    if post.out.join("bundle/external.json").exists() {
+        return Ok(()); // lemmata cannot run the models of an external trainer yet
+    }
+    println!("Next:");
+    println!("  lemmata classify -c {ckpt} --adapter {art} --schema {schema} \"<text>\"");
+    // A base encoder without a task head has no baseline to compare against.
+    if let Some(dir) = &post.split_dir
+        && ModelSpec::resolve(ckpt, None).is_ok()
+    {
+        println!(
+            "  lemmata compare --paired --base {ckpt} --candidate {art} --split-dir {} --schema {schema}",
+            dir.display()
+        );
+    }
+    unreported.map_or(Ok(()), |e| bail!(e))
+}
 
 /// `finetune run`: train on this host or on a provider's, then verify, and print what to run next.
 fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>) -> Result<()> {
     let prep = &run.prepare;
     let (outcome, billed_usd) = match run.remote.on.provider {
-        Some(ProviderName::Aws) => {
-            let (outcome, usd) = train_on_aws(&run, max_len)?;
-            (outcome, Some(usd))
-        }
+        Some(ProviderName::Aws) => match train_on_aws(&run, max_len)? {
+            AwsTrainOutcome::Finished(outcome, usd) => (outcome, Some(usd)),
+            AwsTrainOutcome::Detached => return Ok(()),
+        },
         None => (lemmata::finetune::run_from_args(&run, max_len)?, None),
     };
     match outcome {
         lemmata::finetune::RunOutcome::Trained { artifacts, report } => {
-            let ckpt = prep.checkpoint.trim();
-            let (art, schema) = (artifacts.display(), prep.schema.display());
-            let val = prep
-                .val
-                .clone()
-                .or_else(|| prep.split_dir.as_ref().map(|d| d.join("val.jsonl")));
-            let (mut val_report, mut unreported) = (None, None);
-            if run.auto_eval {
-                match &val {
-                    Some(val) => {
-                        // Training picked its best step on val, so its rows are in the
-                        // trained-inputs filter that `eval` refuses by default.
-                        println!(
-                            "\n==> Report on {} (training chose its best step on these rows, so the numbers flatter the model; `lemmata compare --paired` on the test split is the real check)",
-                            val.display()
-                        );
-                        // The report scores the text the model trained on.
-                        let exe = std::env::current_exe().unwrap_or_else(|_| "lemmata".into());
-                        let mut report = std::process::Command::new(exe);
-                        let t = item_transform();
-                        if let Some(f) = t
-                            .format
-                            .and_then(|f| clap::ValueEnum::to_possible_value(&f))
-                        {
-                            report.env("LEMMATA_TRAJECTORY_FORMAT", f.get_name());
-                        }
-                        report.env("LEMMATA_MAX_TOOL_CHARS", t.max_tool_chars.to_string());
-                        if let Some(dir) = lemmata::model::home::models_dir() {
-                            report.env("LEMMATA_MODELS_DIR", dir);
-                        }
-                        if let Some(cmd) = &t.preprocessor {
-                            report.env("LEMMATA_PREPROCESSOR", cmd);
-                        }
-                        // Its numbers also go into the run ledger.
-                        let json = prep.out.join("val_report.json");
-                        let status = report
-                            .args(["eval", "--iterations", "3", "--warmup", "2"])
-                            .args(["-c", ckpt, "--allow-leakage", "--adapter"])
-                            .arg(&artifacts)
-                            .arg("--file")
-                            .arg(val)
-                            .arg("--schema")
-                            .arg(&prep.schema)
-                            .arg("--output")
-                            .arg(&json)
-                            .status();
-                        let scored = match status {
-                            Ok(s) if s.success() => timed_report(&json),
-                            Ok(s) => Err(anyhow!("{s}")),
-                            // An upgrade during training replaced the program.
-                            Err(e) => Err(e.into()),
-                        };
-                        match scored {
-                            Ok(Some(r)) => val_report = Some(r),
-                            Ok(None) => eprintln!(
-                                "⚠️  The run ledger has no metrics for rank, span, and extract questions. They are in {}",
-                                json.display()
-                            ),
-                            // Told after the run is recorded: its GPU time is spent.
-                            Err(e) => {
-                                let val = val.display();
-                                unreported = Some(format!("`lemmata eval` on {val} failed: {e:#}"));
-                            }
-                        }
-                    }
-                    None => eprintln!("⚠️  --auto-eval needs --split-dir or --val"),
-                }
-            }
-            let rates = Rates {
-                gpu_hourly_usd: run.ledger.gpu_hourly_usd,
-                ..Rates::default()
+            let post = PostTrain {
+                checkpoint: prep.checkpoint.clone(),
+                schema: prep.schema.clone(),
+                split_dir: prep.split_dir.clone(),
+                val: prep.val.clone(),
+                out: prep.out.clone(),
+                auto_eval: run.auto_eval,
+                smoke_test: run.smoke_test,
+                ledger: run.ledger.clone(),
             };
-            let spec_str = format!("{ckpt}+{art}");
-            let rec = LedgerRecord::from_finetune(&report.run_id, &spec_str, &artifacts, &rates)
-                .and_then(|mut rec| {
-                    if let Some(r) = &val_report {
-                        rec = rec.with_report(r, &rates);
-                    }
-                    rec.locked_test_verified_clean =
-                        report.row_leakage_checked && report.leaked_item_ids.is_empty();
-                    if run.smoke_test {
-                        rec.config["smoke_test"] = serde_json::json!(true);
-                    }
-                    // The whole life of the rented machine, not only the training.
-                    if let (Some(usd), Some(training)) = (billed_usd, rec.training.as_mut()) {
-                        training.estimated_train_cost_usd = usd;
-                    }
-                    match &val {
-                        Some(val) => scored_on(rec, val),
-                        None => Ok(rec),
-                    }
-                });
-            let training = rec.as_ref().ok().and_then(|r| r.training.as_ref());
-            let cost = training.map(|t| t.estimated_train_cost_usd);
-            let page = lemmata::ui::report_html::write_training_report(&artifacts, cost);
-            match rec {
-                Ok(rec) => record_run(&run.ledger, &rec),
-                Err(e) => eprintln!(
-                    "⚠️  Not recorded in the run ledger: {}",
-                    clean(&e.to_string())
-                ),
-            }
-            println!(
-                "\n✅ {}: {art}",
-                lemmata::finetune::verified_summary(&report)
-            );
-            match page {
-                Ok(page) => println!("📈 Training report: {}", page.display()),
-                Err(e) => eprintln!("⚠️  No training report: {}", clean(&format!("{e:#}"))),
-            }
-            if prep.out.join("bundle/external.json").exists() {
-                return Ok(()); // lemmata cannot run the models of an external trainer yet
-            }
-            println!("Next:");
-            println!("  lemmata classify -c {ckpt} --adapter {art} --schema {schema} \"<text>\"");
-            // A base encoder without a task head has no baseline to compare against.
-            if let Some(dir) = &prep.split_dir
-                && ModelSpec::resolve(ckpt, None).is_ok()
-            {
-                println!(
-                    "  lemmata compare --paired --base {ckpt} --candidate {art} --split-dir {} --schema {schema}",
-                    dir.display()
-                );
-            }
-            unreported.map_or(Ok(()), |e| bail!(e))
+            finish_trained_run(&post, artifacts, *report, billed_usd)
         }
         lemmata::finetune::RunOutcome::Interrupted { .. } if billed_usd.is_some() => {
             println!(

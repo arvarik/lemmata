@@ -3,16 +3,33 @@
 use anyhow::{Context, Result, bail};
 use comfy_table::Table;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use lemmata::cli::{AwsCommands, FinetuneRunArgs, ProviderArgs, ProviderAwsArgs, ProviderCommands};
-use lemmata::finetune::RunOutcome;
-use lemmata::provider::aws::{Attach, AwsConfig, AwsProvider, InitOptions, KillTarget, LogCursor};
+use lemmata::cli::{
+    AwsArgs, AwsCommands, FinetuneRunArgs, LedgerArgs, ProviderArgs, ProviderAwsArgs,
+    ProviderCommands,
+};
+use lemmata::finetune::{RunOutcome, VerifyArtifactOptions};
+use lemmata::provider::aws::{
+    Attach, AwsConfig, AwsOptions, AwsProvider, InitOptions, KillTarget, LogCursor,
+};
 use lemmata::provider::spec::remote_run;
 use lemmata::provider::watch::{Watch, explain};
-use lemmata::provider::{ComputeProvider, DispatchOpts, JobState, run_jobs, worst_case_usd};
-use lemmata::ui::progress::Dashboard;
+use lemmata::provider::{
+    ComputeProvider, DetachedJob, DispatchOpts, JobState, RemoteJobSpec, RunRequest, Secret,
+    launch_detached, load_detached_job, run_jobs, save_detached_job, worst_case_usd,
+};
+use lemmata::ui::progress::{Dashboard, ProgressMode};
+
+use super::finetune::{PostTrain, finish_trained_run};
+
+/// Result of `finetune run --provider aws`.
+pub enum AwsTrainOutcome {
+    Finished(RunOutcome, f64),
+    Detached,
+}
 
 pub fn handle_provider(args: ProviderArgs) -> Result<()> {
     match args.provider {
@@ -116,15 +133,27 @@ fn handle_aws(args: ProviderAwsArgs) -> Result<()> {
             println!("{table}");
         }
         AwsCommands::Logs { job_id, follow } => print_log(&aws, &job_id, follow)?,
-        AwsCommands::Attach { job_id } => match aws.attach(&job_id)? {
-            Attach::Session { argv } => open_session(&argv)?,
-            Attach::LogOnly { reason } => {
-                eprintln!("{reason} This is its log:\n");
-                print_log(&aws, &job_id, true)?;
+        AwsCommands::Attach {
+            job_id,
+            progress,
+            shell,
+        } => {
+            if !shell && let Some(detached) = load_detached_job(&aws.detached_job_path(&job_id)?)? {
+                return attach_detached_job(&args.aws, detached, progress);
             }
-        },
-        AwsCommands::Kill { target, .. } => {
+            match aws.attach(&job_id)? {
+                Attach::Session { argv } => open_session(&argv)?,
+                Attach::LogOnly { reason } => {
+                    eprintln!("{reason} This is its log:\n");
+                    print_log(&aws, &job_id, true)?;
+                }
+            }
+        }
+        AwsCommands::Kill {
+            target, all_owners, ..
+        } => {
             let stopped = aws.kill(match target.as_deref() {
+                None if all_owners => KillTarget::AllOwners,
                 None => KillTarget::All,
                 Some(id) if is_instance_id(id) => KillTarget::Instance(id),
                 Some(id) => KillTarget::Job(id),
@@ -148,9 +177,10 @@ fn handle_aws(args: ProviderAwsArgs) -> Result<()> {
         }
         AwsCommands::Gc {
             older_than,
+            all_owners,
             dry_run,
         } => {
-            let report = aws.collect(older_than, dry_run)?;
+            let report = aws.collect_owners(older_than, dry_run, all_owners)?;
             if args.json {
                 return print_json(&report);
             }
@@ -175,8 +205,12 @@ fn handle_aws(args: ProviderAwsArgs) -> Result<()> {
     Ok(())
 }
 
-/// `finetune run --provider aws`: how it ended, and what it cost.
-pub fn train_on_aws(run: &FinetuneRunArgs, max_len: Option<u32>) -> Result<(RunOutcome, f64)> {
+fn abs_path(p: &Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// `finetune run --provider aws`: how it ended, and what it cost (or detached).
+pub fn train_on_aws(run: &FinetuneRunArgs, max_len: Option<u32>) -> Result<AwsTrainOutcome> {
     let aws = AwsProvider::open(run.remote.on.aws.options())?;
     // Without an account nothing below works, so this is the first question.
     aws.identity()?;
@@ -192,12 +226,76 @@ pub fn train_on_aws(run: &FinetuneRunArgs, max_len: Option<u32>) -> Result<(RunO
         ..DispatchOpts::default()
     };
     let hours = opts.max_hours.unwrap_or(aws.config().max_hours_default);
+    let (_, rationale) = aws.explain_instance(&remote.request.spec.hardware)?;
     let hourly = aws.estimate_hourly_usd(&remote.request.spec.hardware)?;
+    println!("==> Machine: {rationale}");
     println!(
         "==> {name} trains on AWS in {}. The instance powers itself off {hours} h after its boot, and costs at most ${:.2}",
         aws.region(),
         worst_case_usd(hourly, (hours * 3600.0) as u64)
     );
+    if run.remote.detach {
+        let (handle, already_running) = launch_detached(&aws, &remote.request, &opts)?;
+        let prep = remote.prepare_options();
+        let base = prep.model.base_weights_dir();
+        let base_dir = base
+            .join("model.safetensors")
+            .exists()
+            .then(|| abs_path(&base));
+        let detached = DetachedJob {
+            version: 1,
+            handle: handle.clone(),
+            fingerprint: remote.request.fingerprint.clone(),
+            out_dir: abs_path(&remote.request.out_dir),
+            bundle_tar: abs_path(&remote.request.spec.bundle_tar),
+            train_args: remote.request.spec.train_args.clone(),
+            hardware: remote.request.spec.hardware.clone(),
+            budget_scope: opts.budget_scope.clone(),
+            budget_usd: opts.budget_usd,
+            budget_ledger: abs_path(aws.budget().path()),
+            max_hours: opts.max_hours,
+            spot: opts.spot,
+            keep_warm: opts.keep_warm,
+            send_hf_token: run.remote.on.send_hf_token,
+            checkpoint: run.prepare.checkpoint.clone(),
+            split_dir: prep.split_dir.as_deref().map(abs_path),
+            forbid_test_file: prep.forbid_test_file.as_deref().map(abs_path),
+            schema_path: abs_path(&run.prepare.schema),
+            base_dir,
+            val_file: run.prepare.val.as_deref().map(abs_path),
+            auto_eval: run.auto_eval,
+            smoke_test: run.smoke_test,
+            ledger_path: abs_path(&run.ledger.ledger),
+            no_ledger: run.ledger.no_ledger,
+            gpu_hourly_usd: run.ledger.gpu_hourly_usd,
+        };
+        save_detached_job(&aws.detached_job_path(&handle.job_id)?, &detached)?;
+        if already_running {
+            println!(
+                "==> Job {} is already running on {} ({}) in {}.",
+                handle.job_id,
+                handle.instance_type,
+                handle.instance_id,
+                aws.region()
+            );
+        } else {
+            println!(
+                "==> Launched detached job {} on {} ({}) in {}.",
+                handle.job_id,
+                handle.instance_type,
+                handle.instance_id,
+                aws.region()
+            );
+        }
+        println!("Output: {}", detached.out_dir.display());
+        println!("Next: lemmata provider aws attach {}", handle.job_id);
+        println!("Status: lemmata provider aws ls");
+        println!(
+            "Logs:   lemmata provider aws logs {} --follow",
+            handle.job_id
+        );
+        return Ok(AwsTrainOutcome::Detached);
+    }
     let before = aws.budget().committed_usd(&name)?;
     let requests = [remote.request.clone()];
     let mut watch = Watch::new(
@@ -219,7 +317,164 @@ pub fn train_on_aws(run: &FinetuneRunArgs, max_len: Option<u32>) -> Result<(RunO
         "==> {name}: {} on AWS, ${usd:.2} for all launches of this run{why}",
         minutes(end.uptime_secs as i64)
     );
-    Ok((remote.outcome(end)?, usd))
+    Ok(AwsTrainOutcome::Finished(remote.outcome(end)?, usd))
+}
+
+/// Attaches to a detached training job, streaming live progress/events, handling Spot/terminated
+/// recovery, and running full 5-layer verification on completion.
+fn attach_detached_job(
+    aws_args: &AwsArgs,
+    detached: DetachedJob,
+    progress: ProgressMode,
+) -> Result<()> {
+    let aws_opts = AwsOptions {
+        budget_ledger: Some(detached.budget_ledger.clone()),
+        ..aws_args.options()
+    };
+    let aws = AwsProvider::open(aws_opts)?;
+    aws.identity()?;
+    let launched_file = detached.out_dir.join("remote_job.json");
+    if !launched_file.exists() {
+        bail!(
+            "Cannot attach to {}: {} is missing. Check running instances with `lemmata provider aws ls`.",
+            detached.handle.job_id,
+            launched_file.display()
+        );
+    }
+    let hf_token = if detached.send_hf_token {
+        Secret::from_env("HF_TOKEN")
+    } else {
+        None
+    };
+    let request = RunRequest {
+        spec: RemoteJobSpec {
+            name: detached.handle.name.clone(),
+            bundle_tar: detached.bundle_tar.clone(),
+            train_args: detached.train_args.clone(),
+            hardware: detached.hardware.clone(),
+            hf_token,
+            resume_from: Vec::new(),
+        },
+        out_dir: detached.out_dir.clone(),
+        fingerprint: detached.fingerprint.clone(),
+    };
+    let opts = DispatchOpts {
+        max_hours: detached.max_hours,
+        budget_usd: detached.budget_usd,
+        budget_scope: detached.budget_scope.clone(),
+        spot: detached.spot,
+        keep_warm: detached.keep_warm,
+        ..DispatchOpts::default()
+    };
+    let name = detached.handle.name.clone();
+    println!(
+        "==> Attaching to {} (job {}, out {}) in {}",
+        name,
+        detached.handle.job_id,
+        detached.out_dir.display(),
+        aws.region()
+    );
+    let before = aws.budget().committed_usd(&detached.budget_scope)?;
+    let requests = [request];
+    let mut watch = Watch::new(
+        Dashboard::new(progress, &format!("finetune {name}")),
+        &requests,
+        opts.budget_usd,
+        before,
+    );
+    let outcomes = run_jobs(&aws, &requests, &opts, &mut |update| watch.update(update))?;
+    watch.finish(&outcomes);
+    let end = outcomes.first().context("The job has no outcome")?;
+    // If recovery launched a newer job id, save detached metadata under it too so re-attaching
+    // works with either the original or the resumed job id.
+    if let Some(latest_id) = end.job_ids.last()
+        && *latest_id != detached.handle.job_id
+    {
+        let mut updated = detached.clone();
+        updated.handle.job_id = latest_id.clone();
+        let _ = save_detached_job(&aws.detached_job_path(latest_id)?, &updated);
+    }
+    let why = match (end.state, end.error.as_deref()) {
+        (JobState::Interrupted, Some(why)) => format!(" ({})", explain(why).trim_end_matches('.')),
+        _ => String::new(),
+    };
+    let usd = aws.budget().committed_usd(&detached.budget_scope)?;
+    println!(
+        "==> {name}: {} on AWS, ${usd:.2} for all launches of this run{why}",
+        minutes(end.uptime_secs as i64)
+    );
+    let latest_job = end
+        .job_ids
+        .last()
+        .map(String::as_str)
+        .unwrap_or(&detached.handle.job_id);
+    match end.state {
+        JobState::Completed => {
+            if detached.out_dir.join("bundle/external.json").exists() {
+                for warning in lemmata::finetune::external::finish_external(&detached.out_dir)? {
+                    println!("⚠️  {warning}");
+                }
+            }
+            let artifacts = detached.out_dir.join("artifacts");
+            let report = lemmata::finetune::verify_artifact(&VerifyArtifactOptions {
+                artifact_dir: artifacts.clone(),
+                split_dir: detached.split_dir.clone(),
+                test_file: detached.forbid_test_file.clone(),
+                schema_path: Some(detached.out_dir.join("bundle/schema.json")),
+                base_dir: detached
+                    .base_dir
+                    .as_ref()
+                    .filter(|d| d.join("model.safetensors").exists())
+                    .cloned(),
+            })?;
+            print!("{}", lemmata::finetune::format_verification_table(&report));
+            if !report.valid {
+                bail!(
+                    "Fine-tuning artifact verification failed: {}",
+                    report.errors.join("; ")
+                );
+            }
+            let post = PostTrain {
+                checkpoint: detached.checkpoint,
+                schema: detached.schema_path,
+                split_dir: detached.split_dir,
+                val: detached.val_file,
+                out: detached.out_dir,
+                auto_eval: detached.auto_eval,
+                smoke_test: detached.smoke_test,
+                ledger: LedgerArgs {
+                    ledger: detached.ledger_path,
+                    no_ledger: detached.no_ledger,
+                    gpu_hourly_usd: detached.gpu_hourly_usd,
+                },
+            };
+            finish_trained_run(&post, artifacts, report, Some(usd))
+        }
+        JobState::Interrupted => {
+            println!(
+                "\n⏸  The training on the rented machine stopped. Attach again to resume from its last checkpoint:\n  lemmata provider aws attach {latest_job}"
+            );
+            std::process::exit(lemmata::finetune::EXIT_INTERRUPTED)
+        }
+        JobState::Refused => {
+            let reason = end.error.as_deref().map(explain).unwrap_or("over budget");
+            bail!(
+                "{} was stopped, and not launched again. {reason}\nAttach again once budget is raised: lemmata provider aws attach {latest_job}",
+                end.name
+            )
+        }
+        _ => {
+            let reason = end
+                .error
+                .as_deref()
+                .map(explain)
+                .unwrap_or("no reason is known");
+            bail!(
+                "{} has no model: {reason}\nIts log: lemmata provider aws logs {latest_job}",
+                end.name
+            )
+        }
+    }
 }
 
 /// How the workers reach the bucket.

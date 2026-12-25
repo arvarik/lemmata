@@ -14,14 +14,16 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::budget::{
-    BOOT_SECS, BUDGET_LEDGER_FILE, BudgetLedger, Reservation, ReservationState, worst_case,
+    BOOT_SECS, BUDGET_LEDGER_FILE, BudgetLedger, INFRA_OVERHEAD_HOURLY_USD, Reservation,
+    ReservationState, worst_case,
 };
 use super::presign::{Credentials, object_url};
 use super::worker::{self, Access, WorkerJob, check_name};
@@ -61,6 +63,16 @@ const JOBS_TAG: &str = "lemmata-jobs";
 const LAUNCH_TAG: &str = "lemmata-launch";
 const EXPIRES_TAG: &str = "lemmata-expires";
 const HOURLY_TAG: &str = "lemmata-hourly-usd";
+const OWNER_TAG: &str = "LemmataOwner";
+
+/// Hard subprocess timeout for normal `aws` metadata/control calls.
+const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(60);
+/// Hard subprocess timeout for large S3 file uploads and downloads.
+const TRANSFER_CLI_TIMEOUT: Duration = Duration::from_secs(600);
+/// Socket connect timeout passed to the `aws` CLI.
+const CLI_CONNECT_TIMEOUT_SECS: u64 = 15;
+/// Socket read timeout passed to the `aws` CLI.
+const CLI_READ_TIMEOUT_SECS: u64 = 45;
 
 /// Boot and shutdown may take an instance this long past its time limit.
 const GRACE_SECS: u64 = 600;
@@ -99,6 +111,11 @@ pub struct AwsOptions {
     pub aws_program: Option<PathBuf>,
     /// Default: `session-manager-plugin` on `PATH`.
     pub session_plugin: Option<PathBuf>,
+    /// Hard wall-clock timeout for every `aws` subprocess call (default: 60s, 600s for transfers).
+    pub cli_timeout: Option<Duration>,
+    /// Override the random installation-scoped `LemmataOwner` tag (default: persisted in
+    /// `installation_id` beside `providers.toml`).
+    pub owner_id: Option<String>,
 }
 
 /// The `[aws]` table of `providers.toml`.
@@ -314,12 +331,28 @@ struct AwsCli {
     program: PathBuf,
     profile: Option<String>,
     region: Option<String>,
+    /// Overrides both control and transfer timeouts when set (primarily for tests).
+    timeout: Option<Duration>,
 }
 
 impl AwsCli {
-    /// Runs `aws <args>`, with `stdin` for a `-` or `file:///dev/stdin` argument, and returns its
-    /// standard output.
+    /// Runs `aws <args>` with the default control-plane timeout.
     fn run(&self, args: &[&str], stdin: &[u8]) -> Result<Vec<u8>, AwsError> {
+        self.run_with_timeout(args, stdin, DEFAULT_CLI_TIMEOUT)
+    }
+
+    /// Runs `aws <args>` with `stdin` for a `-` or `file:///dev/stdin` argument, enforcing both
+    /// AWS CLI socket timeouts and a hard subprocess deadline that terminates hung `aws` calls.
+    fn run_with_timeout(
+        &self,
+        args: &[&str],
+        stdin: &[u8],
+        default_limit: Duration,
+    ) -> Result<Vec<u8>, AwsError> {
+        let limit = self.timeout.unwrap_or(default_limit);
+        let limit_secs = limit.as_secs().max(1);
+        let connect_timeout = CLI_CONNECT_TIMEOUT_SECS.min(limit_secs).to_string();
+        let read_timeout = CLI_READ_TIMEOUT_SECS.min(limit_secs).to_string();
         // The operation, without the arguments: those can be long.
         let name = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
         let failed = |message: String| AwsError {
@@ -327,12 +360,21 @@ impl AwsCli {
             message: format!("`aws {name}` failed: {message}"),
         };
         let mut cmd = Command::new(&self.program);
-        cmd.args(args).args(["--output", "json"]);
+        cmd.args(args)
+            .args(["--output", "json"])
+            .args(["--cli-connect-timeout", &connect_timeout])
+            .args(["--cli-read-timeout", &read_timeout]);
         if let Some(r) = &self.region {
             cmd.args(["--region", r]);
         }
         if let Some(p) = &self.profile {
             cmd.args(["--profile", p]);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Own process group so a timeout kills both `aws` and any child helper it spawned.
+            cmd.process_group(0);
         }
         let mut child = cmd
             .env("AWS_PAGER", "")
@@ -349,17 +391,76 @@ impl AwsCli {
                     self.program.display()
                 ))
             })?;
-        if let Some(mut pipe) = child.stdin.take() {
-            // A program that fails early does not read its input. Its exit code says so.
-            let _ = pipe.write_all(stdin);
+        // Drain stdout/stderr and write stdin on background threads so large pipes never deadlock
+        // while we poll `try_wait` against the deadline.
+        let stdin_pipe = child.stdin.take();
+        let stdin_buf = stdin.to_vec();
+        let stdin_thread = std::thread::spawn(move || {
+            if let Some(mut pipe) = stdin_pipe
+                && !stdin_buf.is_empty()
+            {
+                let _ = pipe.write_all(&stdin_buf);
+            }
+        });
+        let stdout_pipe = child.stdout.take();
+        let stdout_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stdout_pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let stderr_pipe = child.stderr.take();
+        let stderr_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stderr_pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = Instant::now() + limit;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        kill_child_tree(&mut child);
+                        let _ = child.wait();
+                        let _ = stdin_thread.join();
+                        let _ = stdout_thread.join();
+                        let _ = stderr_thread.join();
+                        let secs = if limit >= Duration::from_secs(1) {
+                            format!("{}s", limit.as_secs())
+                        } else {
+                            format!("{}ms", limit.as_millis())
+                        };
+                        return Err(AwsError {
+                            code: None,
+                            message: format!(
+                                "`aws {name}` timed out after {secs} and was terminated. Check your network connection, AWS credentials, or region and try again."
+                            ),
+                        });
+                    }
+                    let pause =
+                        Duration::from_millis(15).min(deadline.saturating_duration_since(now));
+                    std::thread::sleep(pause);
+                }
+                Err(e) => {
+                    kill_child_tree(&mut child);
+                    let _ = child.wait();
+                    return Err(failed(e.to_string()));
+                }
+            }
+        };
+        let _ = stdin_thread.join();
+        let stdout = stdout_thread.join().unwrap_or_default();
+        let stderr_bytes = stderr_thread.join().unwrap_or_default();
+        if status.success() {
+            return Ok(stdout);
         }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| failed(e.to_string()))?;
-        if out.status.success() {
-            return Ok(out.stdout);
-        }
-        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         let code = stderr
             .split_once("An error occurred (")
             .and_then(|(_, rest)| rest.split_once(')'))
@@ -368,7 +469,7 @@ impl AwsCli {
         Err(AwsError {
             code,
             ..failed(if text.is_empty() {
-                out.status.to_string()
+                status.to_string()
             } else {
                 text
             })
@@ -490,6 +591,12 @@ impl Instance {
         self.tag("ManagedBy") == "lemmata"
     }
 
+    /// The installation-scoped owner id, when tagged.
+    fn owner(&self) -> Option<&str> {
+        let v = self.tag(OWNER_TAG);
+        (!v.is_empty()).then_some(v)
+    }
+
     /// The jobs it was started for. Empty for an instance that only carries the `ManagedBy` tag.
     fn job_ids(&self) -> Vec<String> {
         self.tag(JOBS_TAG)
@@ -556,11 +663,83 @@ fn parse_time(text: &str) -> Option<u64> {
 /// 16 hexadecimal digits that no other call returns. They are not a secret.
 fn unique_id() -> String {
     use std::hash::{BuildHasher, RandomState};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let time = std::time::SystemTime::now();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     format!(
         "{:016x}",
-        RandomState::new().hash_one((time, std::process::id()))
+        RandomState::new().hash_one((time, std::process::id(), seq))
     )
+}
+
+/// 16 random lowercase hex digits for the installation-scoped `LemmataOwner` tag. Never uses a
+/// username, hostname, or AWS account id.
+fn random_owner_id() -> String {
+    #[cfg(unix)]
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let mut bytes = [0u8; 8];
+        if f.read_exact(&mut bytes).is_ok() {
+            let mut out = String::with_capacity(16);
+            for b in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "{b:02x}");
+            }
+            return out;
+        }
+    }
+    unique_id()
+}
+
+fn is_valid_owner_id(s: &str) -> bool {
+    (8..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Loads the installation id beside `config_path`, or atomically generates and persists a new
+/// random 16-hex-char id on first use.
+fn load_or_create_owner_id(config_path: &Path) -> Result<String> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let dir = match config_path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let path = dir.join("installation_id");
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let id = text.trim();
+        if is_valid_owner_id(id) {
+            return Ok(id.to_string());
+        }
+    }
+    std::fs::create_dir_all(dir).with_context(|| format!("Cannot create {}", dir.display()))?;
+    let id = random_owner_id();
+    crate::engine::cache::replace_file(&path, |out| {
+        out.write_all(id.as_bytes())?;
+        out.write_all(b"\n")?;
+        Ok(())
+    })?;
+    Ok(id)
+}
+
+fn kill_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // SAFETY: `child` was spawned with `process_group(0)`, so its pid is its own process
+        // group id; sending SIGKILL to `-pid` terminates the child and any subprocess it spawned.
+        unsafe {
+            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+}
+
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// What the worker last wrote to `live/status.json`.
@@ -628,8 +807,10 @@ pub enum Attach {
 pub enum KillTarget<'a> {
     Job(&'a str),
     Instance(&'a str),
-    /// Every instance that was started for a job.
+    /// Every instance that this installation started for a job.
     All,
+    /// Every instance that any lemmata installation started for a job (`--all --all-owners`).
+    AllOwners,
 }
 
 /// What `kill` stopped.
@@ -698,8 +879,10 @@ pub struct AwsProvider {
     session_plugin: PathBuf,
     hourly_usd: Vec<(String, f64)>,
     ledger: BudgetLedger,
-    /// Events per job that `poll_events` already returned.
-    seen_events: Mutex<HashMap<String, usize>>,
+    /// Installation-scoped random owner id (lazily persisted beside `providers.toml`).
+    owner: OnceLock<String>,
+    /// Byte offsets per job in `events.jsonl` that `poll_events` already returned.
+    event_offsets: Mutex<HashMap<String, u64>>,
     /// Secret objects that this process deleted.
     swept: Mutex<HashSet<String>>,
 }
@@ -734,6 +917,7 @@ impl AwsProvider {
             program: opts.aws_program.unwrap_or_else(|| "aws".into()),
             profile: opts.profile,
             region: None,
+            timeout: opts.cli_timeout,
         };
         let env = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
         let region = config
@@ -754,6 +938,15 @@ impl AwsProvider {
             })?;
         check_region(&region)?;
         cli.region = Some(region.clone());
+        let owner = OnceLock::new();
+        if let Some(id) = opts.owner_id {
+            if !is_valid_owner_id(&id) {
+                bail!(
+                    "Invalid owner id {id:?}: expected 8 to 64 alphanumeric, `-`, or `_` characters."
+                );
+            }
+            let _ = owner.set(id);
+        }
         Ok(Self {
             config,
             config_path: path,
@@ -767,9 +960,37 @@ impl AwsProvider {
                 opts.budget_ledger
                     .unwrap_or_else(|| BUDGET_LEDGER_FILE.into()),
             ),
-            seen_events: Mutex::default(),
+            owner,
+            event_offsets: Mutex::default(),
             swept: Mutex::default(),
         })
+    }
+
+    /// Random installation-scoped owner id used in `LemmataOwner` instance and volume tags.
+    pub fn owner_id(&self) -> Result<String> {
+        if let Some(id) = self.owner.get() {
+            return Ok(id.clone());
+        }
+        let id = load_or_create_owner_id(&self.config_path)?;
+        let _ = self.owner.set(id.clone());
+        Ok(self.owner.get().cloned().unwrap_or(id))
+    }
+
+    /// Path where detached job metadata for `job_id` is stored beside `providers.toml`.
+    pub fn detached_job_path(&self, job_id: &str) -> Result<PathBuf> {
+        check_name("job id", job_id, "_.-", 64)?;
+        let dir = match self.config_path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        Ok(dir.join("jobs").join(format!("{job_id}.json")))
+    }
+
+    /// Chooses the instance type for `spec` and returns `(instance_type, one_line_rationale)`.
+    pub fn explain_instance(&self, spec: &JobHardwareSpec) -> Result<(String, String)> {
+        let (chosen, rationale) = sizing::explain_choice(spec, &self.config.default_instance_type)?;
+        check_instance_type(&chosen)?;
+        Ok((chosen, rationale))
     }
 
     pub fn config(&self) -> &AwsConfig {
@@ -875,8 +1096,11 @@ impl AwsProvider {
 
     fn put_file(&self, key: &str, path: &Path) -> Result<()> {
         let (from, uri) = (path.display().to_string(), self.uri(key)?);
-        self.cli
-            .run(&["s3", "cp", &from, &uri, "--only-show-errors"], &[])?;
+        self.cli.run_with_timeout(
+            &["s3", "cp", &from, &uri, "--only-show-errors"],
+            &[],
+            TRANSFER_CLI_TIMEOUT,
+        )?;
         Ok(())
     }
 
@@ -891,6 +1115,48 @@ impl AwsProvider {
             Err(e) if e.is(&["404", "NoSuchKey"]) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Reads only bytes from `offset` onward using `s3api get-object --range bytes=<offset>-`.
+    /// Returns `Ok(None)` if the object does not exist yet, and `Ok(Some(Vec::new()))` when S3
+    /// returns `416 InvalidRange` (unchanged length or empty object).
+    fn read_object_range(&self, key: &str, offset: u64) -> Result<Option<Vec<u8>>> {
+        let bucket = self.bucket()?;
+        let range = format!("bytes={offset}-");
+        let tmp = TempFile(std::env::temp_dir().join(format!(
+            "lemmata-s3-{}-{}.part",
+            std::process::id(),
+            unique_id()
+        )));
+        let outfile = tmp.0.display().to_string();
+        let meta = match self.cli.json(&[
+            "s3api",
+            "get-object",
+            "--bucket",
+            bucket,
+            "--key",
+            key,
+            "--range",
+            &range,
+            &outfile,
+        ]) {
+            Ok(meta) => meta,
+            Err(e) if e.is(&["404", "NoSuchKey"]) => return Ok(None),
+            Err(e) if e.is(&["416", "InvalidRange"]) => return Ok(Some(Vec::new())),
+            Err(e) => return Err(e.into()),
+        };
+        let bytes = std::fs::read(&tmp.0)
+            .with_context(|| format!("Cannot read downloaded range for {key}"))?;
+        // If a proxy ignored Range and sent from byte 0 while we asked for a later offset, slice
+        // cleanly using ContentRange when present.
+        if offset > 0
+            && let Some(cr) = meta["ContentRange"].as_str()
+            && cr.starts_with("bytes 0-")
+        {
+            let start = (offset as usize).min(bytes.len());
+            return Ok(Some(bytes[start..].to_vec()));
+        }
+        Ok(Some(bytes))
     }
 
     fn remove(&self, key: &str) -> Result<()> {
@@ -1182,12 +1448,7 @@ impl AwsProvider {
     }
 
     fn instance_type(&self, spec: &JobHardwareSpec) -> Result<String> {
-        let t = match (&spec.instance_type, spec.params_billion) {
-            (Some(t), _) => t.clone(),
-            (None, Some(_)) => sizing::advise(spec)?.instance_type.to_string(),
-            (None, None) => self.config.default_instance_type.clone(),
-        };
-        check_instance_type(&t)?;
+        let (t, _) = self.explain_instance(spec)?;
         Ok(t)
     }
 
@@ -1202,9 +1463,24 @@ impl AwsProvider {
             self.put_file(&bundle_key, &job.bundle_tar)?;
             // A job that stopped before its own first checkpoint has none, but the one before may.
             let mut resume_key = None;
-            for key in job.resume_from.iter().map(|id| self.checkpoint_key(id)) {
-                if self.object_exists(&key)? {
-                    resume_key = Some(key);
+            let mut extra_resume_reads = Vec::new();
+            for prev_id in &job.resume_from {
+                let first_part = self.checkpoint_key(prev_id);
+                if self.object_exists(&first_part)? {
+                    resume_key = Some(first_part);
+                    let meta_key = self.checkpoint_parts_key(prev_id);
+                    if let Some(meta) = self.read_object(&meta_key)? {
+                        extra_resume_reads.push(meta_key);
+                        let parts = std::str::from_utf8(&meta)
+                            .ok()
+                            .and_then(|s| s.split_whitespace().next())
+                            .and_then(|n| n.parse::<u32>().ok())
+                            .unwrap_or(1)
+                            .clamp(1, worker::MAX_CHECKPOINT_PARTS);
+                        for part in 1..parts {
+                            extra_resume_reads.push(self.checkpoint_part_key(prev_id, part));
+                        }
+                    }
                     break;
                 }
             }
@@ -1217,10 +1493,20 @@ impl AwsProvider {
                 None => None,
             };
             let reads = [Some(bundle_key), resume_key.clone(), token_key.clone()];
-            objects.extend(reads.into_iter().flatten().map(|k| ("GET", k)));
+            objects.extend(
+                reads
+                    .into_iter()
+                    .flatten()
+                    .chain(extra_resume_reads)
+                    .map(|k| ("GET", k)),
+            );
             let live = ["status.json", "events.jsonl", "train.log"];
             objects.extend(live.map(|name| ("PUT", key(&format!("live/{name}")))));
-            objects.push(("PUT", self.checkpoint_key(job_id)));
+            objects.push(("PUT", self.checkpoint_parts_key(job_id)));
+            objects.extend(
+                (0..worker::MAX_CHECKPOINT_PARTS)
+                    .map(|part| ("PUT", self.checkpoint_part_key(job_id, part))),
+            );
             objects.extend(
                 (0..worker::MAX_ARTIFACT_PARTS)
                     .map(|part| ("PUT", key(&format!("artifacts.tar.{part:02}")))),
@@ -1274,7 +1560,15 @@ impl AwsProvider {
     }
 
     fn checkpoint_key(&self, job_id: &str) -> String {
-        self.key(&format!("checkpoints/{job_id}/last.tar.00"))
+        self.checkpoint_part_key(job_id, 0)
+    }
+
+    fn checkpoint_part_key(&self, job_id: &str, part: u32) -> String {
+        self.key(&format!("checkpoints/{job_id}/last.tar.{part:02}"))
+    }
+
+    fn checkpoint_parts_key(&self, job_id: &str) -> String {
+        self.key(&format!("checkpoints/{job_id}/last.parts"))
     }
 
     /// Whether a deleted object stays in the bucket as an old version. An account may refuse this
@@ -1371,10 +1665,12 @@ impl AwsProvider {
             may_run: false,
         };
         let group = self.security_group().map_err(|e| refused(e.to_string()))?;
+        let owner = self.owner_id().map_err(|e| refused(e.to_string()))?;
         let expires = now_secs() + BOOT_SECS + site.ttl_mins * 60;
         let tags = json!([
             {"Key": "Name", "Value": format!("lemmata {}", l.job_ids[0])},
             {"Key": "ManagedBy", "Value": "lemmata"},
+            {"Key": OWNER_TAG, "Value": owner},
             {"Key": JOBS_TAG, "Value": l.job_ids.join(" ")},
             {"Key": LAUNCH_TAG, "Value": l.id},
             {"Key": EXPIRES_TAG, "Value": expires.to_string()},
@@ -1656,7 +1952,8 @@ impl AwsProvider {
                 let cost_usd = if known.iter().any(|r| r.id == launch) {
                     Some(self.ledger.settle(launch, Some(secs))?)
                 } else {
-                    i.hourly_usd().map(|usd| usd * secs as f64 / 3600.0)
+                    i.hourly_usd()
+                        .map(|usd| (usd + INFRA_OVERHEAD_HOURLY_USD) * secs.max(60) as f64 / 3600.0)
                 };
                 Ok(Stopped {
                     instance_id: Some(i.id.clone()),
@@ -1879,7 +2176,11 @@ impl AwsProvider {
             }
             KillTarget::Instance(_) => {}
             // An instance that only carries the ManagedBy tag may be somebody's own machine.
-            KillTarget::All => chosen.retain(|i| !i.job_ids().is_empty()),
+            KillTarget::All => {
+                let owner = self.owner_id()?;
+                chosen.retain(|i| !i.job_ids().is_empty() && i.owner() == Some(owner.as_str()));
+            }
+            KillTarget::AllOwners => chosen.retain(|i| !i.job_ids().is_empty()),
             KillTarget::Job(job_id) => {
                 chosen.retain(|i| i.job_ids().iter().any(|id| id == job_id));
                 let Some(i) = chosen.first() else {
@@ -1926,8 +2227,21 @@ impl AwsProvider {
     }
 
     /// [`ComputeProvider::gc`], which with `dry_run` only reports what it would terminate.
+    /// Scopes to this installation's `LemmataOwner` tag by default; use [`Self::collect_owners`]
+    /// with `all_owners = true` to include instances from other installations.
     pub fn collect(&self, older_than: Duration, dry_run: bool) -> Result<GcReport> {
+        self.collect_owners(older_than, dry_run, false)
+    }
+
+    /// Garbage-collects expired or silent instances, optionally across all `LemmataOwner` tags.
+    pub fn collect_owners(
+        &self,
+        older_than: Duration,
+        dry_run: bool,
+        all_owners: bool,
+    ) -> Result<GcReport> {
         let now = now_secs();
+        let owner = (!all_owners).then(|| self.owner_id()).transpose()?;
         let mut report = GcReport::default();
         let instances = self.managed()?;
         let mut doomed = Vec::new();
@@ -1936,6 +2250,15 @@ impl AwsProvider {
             let age = now.saturating_sub(i.launched_at);
             let verdict = if jobs.is_empty() {
                 Err("it was not started for a job. To stop it, name it: `kill <instance id>`")
+            } else if let Some(ref my_owner) = owner
+                && i.owner() != Some(my_owner.as_str())
+            {
+                match i.owner() {
+                    Some(_) => {
+                        Err("it belongs to another installation. Pass --all-owners to include it")
+                    }
+                    None => Err("it has no LemmataOwner tag. Pass --all-owners to include it"),
+                }
             } else if i.expires_at().is_some_and(|at| now > at + GRACE_SECS) {
                 Ok("it is past its time limit")
             } else if age <= older_than.as_secs() {
@@ -1989,12 +2312,12 @@ impl AwsProvider {
         })
     }
 
-    /// The update of one job, and how many of its events the caller has seen with it.
+    /// The update of one job, and the new byte offset in its `events.jsonl`.
     fn poll(
         &self,
         h: &JobHandle,
         instance: Option<&Instance>,
-    ) -> Result<(JobTelemetryUpdate, usize)> {
+    ) -> Result<(JobTelemetryUpdate, u64)> {
         // The instance was read before the status: if it had ended by then, no later status comes.
         let status = self.worker_status(&h.job_id)?;
         let now = now_secs();
@@ -2028,25 +2351,30 @@ impl AwsProvider {
             }
         }
         let mut events = Vec::new();
-        let seen = self.seen_events.lock().unwrap().get(&h.job_id).copied();
-        let mut seen = seen.unwrap_or(0);
+        let mut offset = self
+            .event_offsets
+            .lock()
+            .unwrap()
+            .get(&h.job_id)
+            .copied()
+            .unwrap_or(0);
         if status.is_some() {
             // The worker has read its secrets, for all of its jobs. If this fails, `cancel` tries
             // again and says so.
             let _ = self.sweep(&h.launch_id, std::slice::from_ref(&h.job_id));
             let key = self.key(&format!("jobs/{}/live/events.jsonl", h.job_id));
-            let body = self.read_object(&key)?.unwrap_or_default();
-            // A last line without an end is still being written.
-            let lines: Vec<&[u8]> = body
-                .split_inclusive(|b| *b == b'\n')
-                .filter(|l| l.ends_with(b"\n"))
-                .collect();
-            events = lines
+            let chunk = self.read_object_range(&key, offset)?.unwrap_or_default();
+            // Advance only to the last complete `\n`-terminated line so neither a half-written
+            // JSON line nor a split multi-byte UTF-8 sequence is ever consumed prematurely.
+            let complete_len = chunk
                 .iter()
-                .skip(seen)
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |pos| pos + 1);
+            events = chunk[..complete_len]
+                .split_inclusive(|&b| b == b'\n')
                 .map(|l| String::from_utf8_lossy(l).trim_end().to_string())
                 .collect();
-            seen = lines.len().max(seen);
+            offset += complete_len as u64;
         }
         let end = match (instance, &status) {
             (Some(i), _) if i.has_ended() => i.ended_at.unwrap_or(now),
@@ -2057,7 +2385,8 @@ impl AwsProvider {
             (None, _) => h.launched_at + h.max_secs + GRACE_SECS,
         };
         let uptime_secs = end.min(now).saturating_sub(h.launched_at);
-        let hourly_usd = h.hourly_usd / h.jobs_on_instance.max(1) as f64;
+        let hourly_usd =
+            (h.hourly_usd + INFRA_OVERHEAD_HOURLY_USD) / h.jobs_on_instance.max(1) as f64;
         let update = JobTelemetryUpdate {
             name: h.name.clone(),
             job_id: h.job_id.clone(),
@@ -2070,7 +2399,7 @@ impl AwsProvider {
             hourly_usd,
             cost_usd: hourly_usd * uptime_secs as f64 / 3600.0,
         };
-        Ok((update, seen))
+        Ok((update, offset))
     }
 
     /// The instance ended and the job never said how.
@@ -2255,11 +2584,11 @@ impl ComputeProvider for AwsProvider {
                 .collect::<Result<Vec<_>>>()
         })?;
         // Only now: an error above drops every update, so the next poll returns the events again.
-        let mut all_seen = self.seen_events.lock().unwrap();
+        let mut offsets = self.event_offsets.lock().unwrap();
         Ok(polled
             .into_iter()
-            .map(|(update, seen)| {
-                all_seen.insert(update.job_id.clone(), seen);
+            .map(|(update, offset)| {
+                offsets.insert(update.job_id.clone(), offset);
                 update
             })
             .collect())
@@ -2283,8 +2612,11 @@ impl ComputeProvider for AwsProvider {
             let uri = self.uri(&self.key(&format!("jobs/{job_id}/artifacts.tar.{part:02}")))?;
             let file = partial.join("part");
             let to = file.display().to_string();
-            self.cli
-                .run(&["s3", "cp", &uri, &to, "--only-show-errors"], &[])?;
+            self.cli.run_with_timeout(
+                &["s3", "cp", &uri, &to, "--only-show-errors"],
+                &[],
+                TRANSFER_CLI_TIMEOUT,
+            )?;
             std::io::copy(&mut std::fs::File::open(&file)?, &mut whole)?;
             std::fs::remove_file(&file)?;
         }
@@ -2352,7 +2684,9 @@ impl ComputeProvider for AwsProvider {
                     job_ids: i.job_ids(),
                     launched_at: i.launched_at,
                     uptime_secs,
-                    estimated_usd: i.hourly_usd().map(|usd| usd * uptime_secs as f64 / 3600.0),
+                    estimated_usd: i
+                        .hourly_usd()
+                        .map(|usd| (usd + INFRA_OVERHEAD_HOURLY_USD) * uptime_secs as f64 / 3600.0),
                     ttl_remaining_secs: i.expires_at().map(|at| at as i64 - now as i64),
                 }
             })
@@ -2524,6 +2858,7 @@ mod tests {
             program: "aws".into(),
             profile: None,
             region: Some("us-west-2".into()),
+            timeout: None,
         };
         let uri = "s3://my-bucket/runs/jobs/a-1/bundle.tar.gz";
         let theirs = cli.run(&["s3", "presign", uri, "--expires-in", "600"], &[]);

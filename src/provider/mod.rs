@@ -23,9 +23,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub use budget::{
-    BUDGET_LEDGER_FILE, BudgetLedger, OverBudget, Reservation, ReservationState, worst_case_usd,
+    BUDGET_LEDGER_FILE, BudgetLedger, INFRA_OVERHEAD_HOURLY_USD, OverBudget, Reservation,
+    ReservationState, worst_case_usd,
 };
-pub use sizing::{GPUS_PER_BOX, Sizing, advise, pack_jobs};
+pub use sizing::{GPUS_PER_BOX, Sizing, advise, explain_choice, pack_jobs};
 
 /// Where fine-tuning jobs run. Every method blocks.
 pub trait ComputeProvider {
@@ -89,6 +90,15 @@ pub struct JobHardwareSpec {
     /// Replaces the sizing advice.
     #[serde(default)]
     pub instance_type: Option<String>,
+    /// Size of the training split in bytes, when known.
+    #[serde(default)]
+    pub dataset_bytes: Option<u64>,
+    /// Number of training rows, when known.
+    #[serde(default)]
+    pub dataset_rows: Option<usize>,
+    /// Estimated tokens in the training split, when known.
+    #[serde(default)]
+    pub estimated_tokens: Option<u64>,
 }
 
 /// One fine-tuning job for a remote machine.
@@ -381,6 +391,9 @@ pub fn run_jobs(
         .collect();
     let mut refused = false;
     let mut failed_polls = 0;
+    // When attaching to a job that an earlier process launched, poll immediately instead of
+    // waiting a full interval before showing progress or downloading finished artifacts.
+    let mut skip_first_sleep = active.iter().any(|(i, _)| runs[*i].earlier.is_some());
     loop {
         while let Some(group) = queue.front() {
             let full = active.len() + group.len() > width;
@@ -422,11 +435,15 @@ pub fn run_jobs(
             break;
         }
 
-        let poll_at = Instant::now() + opts.poll_every;
         let mut stop = on_update(None) == ControlFlow::Break(Stop::All);
-        while !stop && Instant::now() < poll_at {
-            std::thread::sleep(TICK.min(poll_at.saturating_duration_since(Instant::now())));
-            stop = on_update(None) == ControlFlow::Break(Stop::All);
+        if skip_first_sleep {
+            skip_first_sleep = false;
+        } else {
+            let poll_at = Instant::now() + opts.poll_every;
+            while !stop && Instant::now() < poll_at {
+                std::thread::sleep(TICK.min(poll_at.saturating_duration_since(Instant::now())));
+                stop = on_update(None) == ControlFlow::Break(Stop::All);
+            }
         }
         if stop {
             stop_all(provider, &mut runs, active, queue);
@@ -470,7 +487,15 @@ pub fn run_jobs(
             }
             refused = false;
             // A provider that looks in another region or account does not see the job either.
-            if state == JobState::Lost && earlier.as_ref().is_some_and(Launched::may_run) {
+            // When EC2 explicitly reports that the instance ended (e.g. hardware failure), recover
+            // from its last checkpoint instead of treating it as invisible.
+            let not_found = why
+                .as_deref()
+                .is_none_or(|w| w.starts_with("The instance is gone"));
+            if state == JobState::Lost
+                && not_found
+                && earlier.as_ref().is_some_and(Launched::may_run)
+            {
                 let why = format!(
                     "Job {0} of an earlier process cannot be found ({1}), but it may still run. Look with the region and the account that started it. To train from the start, run `lemmata provider {2} kill {0}` and delete {3}.",
                     h.job_id,
@@ -546,6 +571,122 @@ fn free_artifacts_dir(out_dir: &Path) -> Result<PathBuf> {
         );
     }
     Ok(target)
+}
+
+/// Launches one job in detached mode and writes `<out_dir>/remote_job.json` atomically so
+/// `lemmata provider <name> attach <job-id>` (or re-running the command) can attach later.
+/// Returns `(handle, already_running)`.
+pub fn launch_detached(
+    provider: &dyn ComputeProvider,
+    request: &RunRequest,
+    opts: &DispatchOpts,
+) -> Result<(JobHandle, bool)> {
+    free_artifacts_dir(&request.out_dir)?;
+    let mut spec = request.spec.clone();
+    if let Some(earlier) = earlier_launch(provider, request)? {
+        if earlier.may_run() {
+            return Ok((earlier.handle, true));
+        }
+        let mut from = earlier.resume_from;
+        if from.first() != Some(&earlier.handle.job_id) {
+            from.insert(0, earlier.handle.job_id);
+        }
+        spec.resume_from = from;
+    }
+    let handle = provider
+        .submit(std::slice::from_ref(&spec), opts)?
+        .into_iter()
+        .next()
+        .context("The provider returned no job handle")?;
+    let launched = Launched {
+        handle: handle.clone(),
+        fingerprint: request.fingerprint.clone(),
+        stopped: false,
+        resume_from: spec.resume_from,
+    };
+    write_launched(&request.out_dir, &launched)?;
+    Ok((handle, false))
+}
+
+/// Metadata persisted atomically on `--detach` so `provider aws attach <job-id>` can stream live
+/// progress, recover from interruptions, download artifacts, and run full 5-layer verification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetachedJob {
+    pub version: u32,
+    pub handle: JobHandle,
+    pub fingerprint: String,
+    pub out_dir: PathBuf,
+    pub bundle_tar: PathBuf,
+    pub train_args: Vec<String>,
+    pub hardware: JobHardwareSpec,
+    pub budget_scope: String,
+    pub budget_usd: Option<f64>,
+    pub budget_ledger: PathBuf,
+    pub max_hours: Option<f64>,
+    pub spot: Option<bool>,
+    pub keep_warm: bool,
+    /// Whether the launch requested `--send-hf-token` (the token itself is never persisted).
+    #[serde(default)]
+    pub send_hf_token: bool,
+    pub checkpoint: String,
+    pub split_dir: Option<PathBuf>,
+    pub forbid_test_file: Option<PathBuf>,
+    pub schema_path: PathBuf,
+    pub base_dir: Option<PathBuf>,
+    pub val_file: Option<PathBuf>,
+    pub auto_eval: bool,
+    pub smoke_test: bool,
+    pub ledger_path: PathBuf,
+    pub no_ledger: bool,
+    pub gpu_hourly_usd: f64,
+}
+
+/// Writes detached job metadata atomically via temp file + fsync + rename.
+pub fn save_detached_job(path: &Path, job: &DetachedJob) -> Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(dir).with_context(|| format!("Cannot create {}", dir.display()))?;
+    }
+    let json = serde_json::to_vec_pretty(job)?;
+    crate::engine::cache::replace_file(path, |out| {
+        out.write_all(&json)?;
+        out.write_all(b"\n")?;
+        Ok(())
+    })
+}
+
+/// Reads detached job metadata from `path`, or `None` if it does not exist.
+pub fn load_detached_job(path: &Path) -> Result<Option<DetachedJob>> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("Cannot read {}", path.display())),
+    };
+    let job: DetachedJob = serde_json::from_slice(&bytes)
+        .with_context(|| format!("Detached job metadata {} is not valid", path.display()))?;
+    if job.version != 1 {
+        bail!(
+            "{} has version {}, and this lemmata knows 1.",
+            path.display(),
+            job.version
+        );
+    }
+    Ok(Some(job))
+}
+
+/// Writes `<out_dir>/remote_job.json` atomically via temp file + fsync + rename.
+fn write_launched(out_dir: &Path, launched: &Launched) -> Result<()> {
+    use std::io::Write;
+    let json = serde_json::to_vec_pretty(launched)?;
+    std::fs::create_dir_all(out_dir)
+        .with_context(|| format!("Cannot create {}", out_dir.display()))?;
+    crate::engine::cache::replace_file(&out_dir.join(LAUNCHED_FILE), |out| {
+        out.write_all(&json)?;
+        out.write_all(b"\n")?;
+        Ok(())
+    })
 }
 
 /// Keeps the last launch of a run in its `out_dir`, for a process that has to find it again.
@@ -684,10 +825,7 @@ impl Run {
             stopped,
             resume_from: self.spec.resume_from.clone(),
         };
-        if let Ok(json) = serde_json::to_vec_pretty(&launched) {
-            let _ = std::fs::create_dir_all(&self.out_dir);
-            let _ = std::fs::write(self.out_dir.join(LAUNCHED_FILE), json);
-        }
+        let _ = write_launched(&self.out_dir, &launched);
     }
 
     /// Ends the current launch. A resumed job ends again later.
@@ -743,6 +881,9 @@ mod tests {
                     qlora: false,
                     expected_minutes: None,
                     instance_type: None,
+                    dataset_bytes: None,
+                    dataset_rows: None,
+                    estimated_tokens: None,
                 },
                 hf_token: Some(Secret::new("hf_visible")),
                 resume_from: Vec::new(),

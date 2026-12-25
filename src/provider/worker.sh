@@ -1,7 +1,7 @@
 # The lemmata worker. The user data sources it after it set the time limit and the EXIT trap, so
 # everything here ends in a shutdown. `get KEY FILE`, `put FILE KEY`, and `del KEY` reach S3.
 # $W/jobs has one job per line: ID GPU BUNDLE_SHA256 RESUME_KEY TOKEN_KEY TRAIN_ARGS..., "-" for none.
-: "${W:?}" "${START:?}" "${TTL_SECS:?}" "${BOOT_LOG:?}" "${JOBS_KEY:?}" "${CHECKPOINTS_KEY:?}" "${PART_BYTES:?}" "${MAX_ARTIFACT_PARTS:?}"
+: "${W:?}" "${START:?}" "${TTL_SECS:?}" "${BOOT_LOG:?}" "${JOBS_KEY:?}" "${CHECKPOINTS_KEY:?}" "${PART_BYTES:?}" "${MAX_ARTIFACT_PARTS:?}" "${MAX_CHECKPOINT_PARTS:?}"
 mapfile -t TABLE < "$W/jobs"
 S="$W/scratch"
 
@@ -62,7 +62,7 @@ archive() {
   fi
   parts=("$t"/*)
   if [ "${#parts[@]}" -gt "$max" ]; then
-    echo "$dir takes ${#parts[@]} parts of $PART_BYTES, and at most $max can be stored." >&2
+    echo "ERROR: $dir takes ${#parts[@]} parts of $PART_BYTES, and at most $max can be stored (use an IAM role instead of --no-role for larger uploads)." >&2
     rm -rf "$t"
     return 1
   fi
@@ -117,7 +117,10 @@ run_job() {
   esac
   if [ "$code" != 0 ] && [ "$(date +%s)" -ge "$STOP_AT" ]; then reason=time_limit; fi
   if [ "$code" != 0 ] && [ -d "$d/checkpoints/last" ] && [ ! "$d/checkpoint.ok" -nt "$d/checkpoints/last" ]; then
-    bash "$W/checkpoint.sh" "$job" || echo "The last checkpoint of $job is not stored."
+    if ! bash "$W/checkpoint.sh" "$job" >> "$d/train.log" 2>&1; then
+      echo "WARNING: The last checkpoint of $job could not be uploaded to S3; a resumed run will fall back to an earlier checkpoint or start from scratch." >> "$d/train.log"
+      say "WARNING: checkpoint upload failed for $job."
+    fi
   fi
   if [ "$state" = completed ] && ! archive "$d/artifacts" "$JOBS_KEY/$job/artifacts.tar" "$MAX_ARTIFACT_PARTS" --exclude='*.pt' > "$d/artifacts.parts"; then
     state=failed reason=artifact_upload
@@ -186,19 +189,44 @@ for line in "${TABLE[@]}"; do
   tar -xzf "$S/$job/bundle.tar.gz" --no-same-owner -C "$S/$job"
   if [ "$resume" != - ]; then
     mkdir -p "$S/$job/checkpoints/last"
-    retry get "$resume" "$S/$job/resume.tar"
-    tar -xf "$S/$job/resume.tar" --no-same-owner -C "$S/$job/checkpoints/last"
-    rm "$S/$job/resume.tar"
+    resume_base="${resume%.00}"
+    resume_meta="${resume%last.tar.00}last.parts"
+    resume_parts=1
+    want_sum=''
+    if get "$resume_meta" "$S/$job/resume.parts" 2>/dev/null && [ -s "$S/$job/resume.parts" ]; then
+      read -r resume_parts want_sum < "$S/$job/resume.parts"
+    fi
+    if ! [[ "$resume_parts" =~ ^[1-9][0-9]*$ ]]; then
+      echo "Invalid checkpoint part count for $job: $resume_parts" >&2
+      exit 1
+    fi
+    part_files=()
+    for ((idx = 0; idx < resume_parts; idx++)); do
+      suffix=$(printf '%02d' "$idx")
+      part_file="$S/$job/resume.tar.$suffix"
+      retry get "$resume_base.$suffix" "$part_file"
+      part_files+=("$part_file")
+    done
+    if [ -n "$want_sum" ]; then
+      got_sum=$(cat "${part_files[@]}" | sha256sum | cut -d ' ' -f 1)
+      if [ "$got_sum" != "$want_sum" ]; then
+        echo "Checkpoint checksum mismatch for $job: expected $want_sum, got $got_sum." >&2
+        exit 1
+      fi
+    fi
+    cat "${part_files[@]}" | tar -xf - --no-same-owner -C "$S/$job/checkpoints/last"
+    rm -f "${part_files[@]}" "$S/$job/resume.parts"
   fi
 done
 
 # train.py runs this in a process of its own after each checkpoint.
 {
-  declare -p W S PART_BYTES CHECKPOINTS_KEY
+  declare -p W S PART_BYTES CHECKPOINTS_KEY MAX_CHECKPOINT_PARTS
   declare -f
   cat << 'END_OF_SCRIPT'
 set -euo pipefail
-archive "$S/$1/checkpoints/last" "$CHECKPOINTS_KEY/$1/last.tar" 1 > /dev/null
+archive "$S/$1/checkpoints/last" "$CHECKPOINTS_KEY/$1/last.tar" "$MAX_CHECKPOINT_PARTS" > "$S/$1/checkpoint.parts"
+retry put "$S/$1/checkpoint.parts" "$CHECKPOINTS_KEY/$1/last.parts"
 touch "$S/$1/checkpoint.ok"
 END_OF_SCRIPT
 } > "$W/checkpoint.sh"

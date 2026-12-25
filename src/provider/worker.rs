@@ -16,6 +16,10 @@ const MAX_USER_DATA: usize = 16 * 1024;
 /// How many parts of the artifacts archive the worker may store.
 pub(super) const MAX_ARTIFACT_PARTS: u32 = 8;
 
+/// How many parts of a resumable checkpoint archive the worker may store (up to 40,000 MiB with
+/// `--no-role` signed URLs, or unbounded single-stream multipart via `aws s3 cp` with an IAM role).
+pub(super) const MAX_CHECKPOINT_PARTS: u32 = 8;
+
 /// The longest time limit, which is also the longest life of a signed URL.
 const MAX_HOURS: f64 = 7.0 * 24.0;
 
@@ -159,6 +163,7 @@ pub(super) fn worker_script(
          CHECKPOINTS_KEY='{prefix}/checkpoints'\n\
          PART_BYTES={part_bytes}\n\
          MAX_ARTIFACT_PARTS={MAX_ARTIFACT_PARTS}\n\
+         MAX_CHECKPOINT_PARTS={MAX_CHECKPOINT_PARTS}\n\
          KEEP_WARM_MINS={keep_warm_mins}\n\
          cat > \"$W/jobs\" << 'END_OF_JOBS'\n\
          {table}END_OF_JOBS\n\
