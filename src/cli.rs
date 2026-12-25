@@ -2550,9 +2550,14 @@ pub struct FinetuneRunArgs {
     #[arg(long)]
     pub merge_full: bool,
 
-    /// Validate every N steps (default: train.py's, twice per epoch)
+    /// Validate every N steps (default: ~20 evenly spaced validations across planned steps)
     #[arg(long)]
     pub eval_steps: Option<usize>,
+
+    /// Fixed seeded validation sample size for mid-run validations (default: 2048; 0 = all of val;
+    /// the final evaluation of the best checkpoint always runs on all of val)
+    #[arg(long, value_name = "N")]
+    pub val_sample_rows: Option<usize>,
 
     /// Stop after this many validations without improvement (default: train.py's, 3). New heads
     /// (`--direct-head`) count them from a third of the steps on
@@ -2694,9 +2699,9 @@ pub struct FinetunePrepareArgs {
     #[arg(long)]
     pub unfreeze_laya_head: bool,
 
-    /// Number of training epochs
-    #[arg(long, default_value_t = 4)]
-    pub epochs: usize,
+    /// Number of training epochs (default: automatic by training row count; pass --epochs to override)
+    #[arg(long)]
+    pub epochs: Option<usize>,
 
     /// Explicit encoder learning rate override (defaults to family-tuned 2026 recipe)
     #[arg(long)]
@@ -2707,13 +2712,22 @@ pub struct FinetunePrepareArgs {
     #[arg(long)]
     pub lr_head: Option<f64>,
 
-    /// Per-device micro-batch size
-    #[arg(long, default_value_t = 8)]
-    pub batch_size: usize,
+    /// Per-device micro-batch size (positive integer, or `auto` to auto-fit to GPU; default: `auto`)
+    #[arg(long, value_name = "N|auto")]
+    pub batch_size: Option<String>,
 
-    /// Gradient accumulation steps
-    #[arg(long, default_value_t = 2)]
-    pub grad_accum: usize,
+    /// Gradient accumulation steps (default: automatic with `--batch-size auto`, else `2`)
+    #[arg(long)]
+    pub grad_accum: Option<usize>,
+
+    /// Cap training rows by count (`50000`) or percentage (`10%`); deterministic seeded sample;
+    /// val, cal, and test splits never shrink
+    #[arg(long, value_name = "N|P%")]
+    pub max_train_rows: Option<String>,
+
+    /// Stop training after at most this many optimizer steps (part of run identity for --resume)
+    #[arg(long, value_name = "N")]
+    pub max_steps: Option<usize>,
 
     /// Mild cross-entropy label smoothing (`0.0` to disable; Keep small to avoid post-hoc ECE inflation).
     /// It changes the loss of choice, score, and noul questions only

@@ -89,6 +89,8 @@ pub struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eta_s: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub val_loss: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub val_true_nll: Option<f64>,
@@ -144,6 +146,7 @@ impl Event {
             gpu_util_pct: num("gpu_util_pct"),
             elapsed_s: num("elapsed_s"),
             eta_s: num("eta_s"),
+            eta_source: text("eta_source"),
             val_loss: num("val_loss"),
             val_true_nll: num("val_true_nll"),
             val_acc: num("val_acc"),
@@ -310,6 +313,12 @@ struct Progress {
     best: Option<Event>,
     /// When the newest `step` event came. Its ETA counts down from there.
     step_at: Option<Instant>,
+    /// First `(step, elapsed_s)` observed on a `step` event.
+    first_step_sample: Option<(u64, f64)>,
+    /// First `(step, elapsed_s)` observed once `elapsed_s` passed 30 s of training warmup.
+    post_warmup_sample: Option<(u64, f64)>,
+    /// Latest `(step, elapsed_s)` observed on a `step` event.
+    latest_step_sample: Option<(u64, f64)>,
 }
 
 impl Progress {
@@ -336,6 +345,20 @@ impl Progress {
         self.elapsed_s = amount(ev.elapsed_s).or(self.elapsed_s);
         if ev.kind == EventKind::Step {
             self.step_at = Some(now);
+            if let (Some(step), Some(elapsed)) = (ev.step, amount(ev.elapsed_s)) {
+                if self
+                    .latest_step_sample
+                    .is_some_and(|(sl, tl)| elapsed < tl || step < sl)
+                {
+                    self.first_step_sample = None;
+                    self.post_warmup_sample = None;
+                }
+                let first = *self.first_step_sample.get_or_insert((step, elapsed));
+                if elapsed - first.1 >= 30.0 {
+                    self.post_warmup_sample.get_or_insert((step, elapsed));
+                }
+                self.latest_step_sample = Some((step, elapsed));
+            }
         }
         // `done` repeats the best checkpoint's numbers. A trainer that never says which
         // validation was best is taken at its last one.
@@ -356,15 +379,43 @@ impl Progress {
         }
     }
 
-    /// Seconds to go: what the trainer said, less the time since, or else at the speed so far.
+    /// Seconds to go: after two minutes of training, comes from the real measured speed; before
+    /// then, what the trainer said, less the time since, or else at the speed so far.
     fn eta(&self, now: Instant) -> Option<f64> {
         let ev = self.newest(EventKind::Step)?;
-        let said = amount(ev.eta_s).or_else(|| {
-            let (step, total) = (ev.step.filter(|s| *s > 0)?, self.total?);
-            Some(amount(ev.elapsed_s)? / step as f64 * total.saturating_sub(step) as f64)
-        })?;
+        let measured = self.measured_eta_after_two_mins();
+        let said = match (measured, ev.eta_source.as_deref()) {
+            (Some(_), Some("measured")) => amount(ev.eta_s).or(measured),
+            (Some(est), _) => Some(est),
+            (None, _) => amount(ev.eta_s).or_else(|| {
+                let (step, total) = (ev.step.filter(|s| *s > 0)?, self.total?);
+                Some(amount(ev.elapsed_s)? / step as f64 * total.saturating_sub(step) as f64)
+            }),
+        }?;
         let since = now.saturating_duration_since(self.step_at?).as_secs_f64();
         Some((said - since).max(0.0))
+    }
+
+    /// Measured ETA once at least 120 seconds of training have elapsed, using the post-warmup
+    /// step rate when available so compile/loading spikes do not skew remaining time.
+    fn measured_eta_after_two_mins(&self) -> Option<f64> {
+        let total = self.total?;
+        let (s_first, t_first) = self.first_step_sample?;
+        let (s_now, t_now) = self.latest_step_sample?;
+        if t_now - t_first < 120.0 {
+            return None;
+        }
+        let (s_base, t_base) = self
+            .post_warmup_sample
+            .filter(|&(sb, tb)| s_now > sb && t_now - tb >= 30.0)
+            .unwrap_or((s_first, t_first));
+        let dt = t_now - t_base;
+        let ds = s_now.saturating_sub(s_base);
+        if dt <= 0.0 || ds == 0 {
+            return None;
+        }
+        let steps_per_sec = ds as f64 / dt;
+        Some(total.saturating_sub(s_now) as f64 / steps_per_sec)
     }
 }
 
@@ -528,6 +579,18 @@ pub enum ProgressMode {
     Jsonl,
     /// No progress, only the output of the trainer
     None,
+}
+
+impl ProgressMode {
+    /// True when this mode writes structured JSON lines to stderr (`Jsonl`, or `Auto` when stderr
+    /// is not a live terminal).
+    pub fn emits_jsonl(self) -> bool {
+        match self {
+            Self::Jsonl => true,
+            Self::None => false,
+            Self::Auto => ProgressDrawTarget::stderr().is_hidden(),
+        }
+    }
 }
 
 /// The live display of the jobs a command waits for: bars on a terminal, or JSON lines in a log.
@@ -722,6 +785,13 @@ impl Dashboard {
         let stopped = job.state.ended() || job.state == JobState::Interrupted;
         if stopped && matches!(state, JobState::Queued | JobState::Starting) {
             job.progress = Progress::default();
+        }
+        // Interruption or resume resets speed anchors so the resumed run measures its own post-warmup
+        // speed cleanly even when cumulative `elapsed_s` continues monotonically.
+        if matches!(state, JobState::Interrupted | JobState::Resumed) {
+            job.progress.first_step_sample = None;
+            job.progress.post_warmup_sample = None;
+            job.progress.latest_step_sample = None;
         }
         if matches!(
             state,

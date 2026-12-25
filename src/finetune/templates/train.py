@@ -379,6 +379,241 @@ class ExampleStore:
             array("Q", (self.ex_row_key[i] for i in keep)),
         )
 
+    def subset_rows_mask(self, keep_mask: bytearray) -> ExampleStore:
+        """Filter examples by a compact `bytearray(self.split.n_rows)` row mask."""
+        ex_row_idx = array("I")
+        ex_q_idx = array("H")
+        ex_approx_len = array("I")
+        ex_target = array("i")
+        ex_weight = array("f")
+        ex_has_soft = bytearray()
+        ex_row_key = array("Q")
+        src_row = self.ex_row_idx
+        src_q = self.ex_q_idx
+        src_len = self.ex_approx_len
+        src_tgt = self.ex_target
+        src_w = self.ex_weight
+        src_soft = self.ex_has_soft
+        src_key = self.ex_row_key
+        for i, r in enumerate(src_row):
+            if keep_mask[r]:
+                ex_row_idx.append(r)
+                ex_q_idx.append(src_q[i])
+                ex_approx_len.append(src_len[i])
+                ex_target.append(src_tgt[i])
+                ex_weight.append(src_w[i])
+                ex_has_soft.append(src_soft[i])
+                ex_row_key.append(src_key[i])
+        return ExampleStore(
+            self.split,
+            self.schema_items,
+            ex_row_idx,
+            ex_q_idx,
+            ex_approx_len,
+            ex_target,
+            ex_weight,
+            ex_has_soft,
+            ex_row_key,
+        )
+
+    def subset_rows(self, keep_row_indices: list[int] | bytearray) -> ExampleStore:
+        if isinstance(keep_row_indices, bytearray):
+            return self.subset_rows_mask(keep_row_indices)
+        mask = bytearray(self.split.n_rows)
+        for r in keep_row_indices:
+            mask[r] = 1
+        return self.subset_rows_mask(mask)
+
+
+def parse_max_train_rows(raw: str) -> tuple[str, int | float, str]:
+    """Parse `--max-train-rows` (`50000` or `10%`), matching Rust `MaxTrainRows::parse`."""
+    s = str(raw).strip()
+    if not s:
+        raise SystemExit("--max-train-rows cannot be empty; pass a positive integer or percentage like 10%")
+    if s.endswith("%"):
+        try:
+            pct = float(s[:-1].strip())
+        except ValueError:
+            raise SystemExit(f"--max-train-rows percentage must be in (0, 100], not {raw!r}") from None
+        if not (math.isfinite(pct) and 0.0 < pct <= 100.0):
+            raise SystemExit(f"--max-train-rows percentage must be in (0, 100], not {raw!r}")
+        canon = f"{round(pct)}%" if abs(pct - round(pct)) < 1e-9 else f"{pct}%"
+        return ("percent", pct, canon)
+    try:
+        cnt = int(s)
+    except ValueError:
+        raise SystemExit(
+            f"--max-train-rows must be a positive integer or percentage like 10%, not {raw!r}"
+        ) from None
+    if cnt < 1:
+        raise SystemExit(f"--max-train-rows must be >= 1, not {raw!r}")
+    return ("count", cnt, str(cnt))
+
+
+def resolve_max_train_rows(spec: tuple[str, int | float, str], total_rows: int) -> int:
+    """Resolve a parsed `--max-train-rows` spec against `total_rows` (exact parity with Rust)."""
+    if total_rows <= 0:
+        return 0
+    kind, val, _ = spec
+    if kind == "count":
+        return min(max(int(val), 1), total_rows)
+    target = int(math.floor(total_rows * (float(val) / 100.0) + 0.5))
+    return min(max(target, 1), total_rows)
+
+
+def count_distinct_rows(store: ExampleStore) -> int:
+    """Count distinct rows referenced by `store` using a compact `bytearray(n_rows)` bitset."""
+    seen = bytearray(store.split.n_rows)
+    count = 0
+    for r in store.ex_row_idx:
+        if not seen[r]:
+            seen[r] = 1
+            count += 1
+    return count
+
+
+def sample_row_mask(
+    store: ExampleStore, keep_rows: int, seed: int, stratify: bool = True
+) -> tuple[bytearray, int, int]:
+    """Deterministic seeded sample of `keep_rows` distinct rows from `store`, returned as a
+    compact `(keep_mask, kept_count, total_distinct_rows)` triple (`bytearray(n_rows)` = ~2 MB for
+    2M rows). When `stratify=True` and discrete targets exist, allocates proportionally per class."""
+    n_total_split = store.split.n_rows
+    present = bytearray(n_total_split)
+    first_label = array("i", [-2]) * n_total_split if stratify else None
+    rows = array("I")
+    src_row = store.ex_row_idx
+    src_tgt = store.ex_target
+    for i, r in enumerate(src_row):
+        if not present[r]:
+            present[r] = 1
+            rows.append(r)
+            if first_label is not None:
+                first_label[r] = src_tgt[i]
+    total = len(rows)
+    if keep_rows >= total:
+        return present, total, total
+
+    rng = random.Random(seed)
+    mask = bytearray(n_total_split)
+    if stratify and first_label is not None:
+        by_cls: dict[int, list[int]] = {}
+        for r in rows:
+            by_cls.setdefault(int(first_label[r]), []).append(int(r))
+        if 1 < len(by_cls) <= max(keep_rows // 2, 2):
+            chosen_count = 0
+            remainders: list[tuple[float, int, list[int]]] = []
+            for cls_id in sorted(by_cls):
+                bucket = by_cls[cls_id]
+                rng.shuffle(bucket)
+                exact = keep_rows * len(bucket) / total
+                take = min(int(exact), len(bucket))
+                for r in bucket[:take]:
+                    mask[r] = 1
+                chosen_count += take
+                remainders.append((exact - take, cls_id, bucket[take:]))
+            rem_need = keep_rows - chosen_count
+            remainders.sort(key=lambda t: (-t[0], t[1]))
+            for _, _, leftover in remainders:
+                if rem_need <= 0:
+                    break
+                if leftover:
+                    mask[leftover[0]] = 1
+                    chosen_count += 1
+                    rem_need -= 1
+            if chosen_count < keep_rows:
+                pool = [int(r) for r in rows if not mask[r]]
+                rng.shuffle(pool)
+                for r in pool[: keep_rows - chosen_count]:
+                    mask[r] = 1
+                    chosen_count += 1
+            return mask, chosen_count, total
+
+    # Compact O(keep_rows) Floyd's algorithm directly into `mask` (zero dict/list copies).
+    for j in range(total - keep_rows, total):
+        t = rng.randrange(j + 1)
+        r_t = rows[t]
+        if not mask[r_t]:
+            mask[r_t] = 1
+        else:
+            mask[rows[j]] = 1
+    return mask, keep_rows, total
+
+
+def sample_row_indices(
+    store: ExampleStore, keep_rows: int, seed: int, stratify: bool = True
+) -> list[int]:
+    """Deterministic seeded sample of `keep_rows` distinct rows from `store`, sorted ascending."""
+    mask, _, _ = sample_row_mask(store, keep_rows, seed, stratify=stratify)
+    return [r for r, flag in enumerate(mask) if flag]
+
+
+class RealSpeedEta:
+    """Tracks post-step-1 active training time and eval pauses so ETA switches to real measured
+    post-warmup speed after two minutes (`>= 120 s`) of post-step-1 training, ignoring initial
+    compile/loading spikes."""
+
+    def __init__(self, first_step: int = 0) -> None:
+        self.first_step = first_step
+        self.active_secs = 0.0
+        self.post_first_anchor: tuple[int, float] | None = None
+        self.post_warmup_anchor: tuple[int, float] | None = None
+        self.eval_secs_total = 0.0
+        self.eval_count = 0
+
+    def record_step(self, step: int, dt_step: float) -> None:
+        dt = max(float(dt_step), 0.0)
+        self.active_secs += dt
+        if self.post_first_anchor is None and step >= self.first_step + 1:
+            self.post_first_anchor = (step, self.active_secs)
+            return
+        if self.post_first_anchor is not None and self.post_warmup_anchor is None:
+            if (self.active_secs - self.post_first_anchor[1]) >= 30.0:
+                self.post_warmup_anchor = (step, self.active_secs)
+
+    def record_eval(self, dt_eval: float) -> None:
+        self.eval_secs_total += max(float(dt_eval), 0.0)
+        self.eval_count += 1
+
+    def estimate(self, step: int, total_steps: int, eval_every: int) -> tuple[float, str]:
+        rem_steps = max(total_steps - step, 0)
+        post_first_secs = (
+            self.active_secs - self.post_first_anchor[1]
+            if self.post_first_anchor is not None
+            else 0.0
+        )
+        measured_ready = (
+            self.post_first_anchor is not None
+            and step > self.post_first_anchor[0]
+            and post_first_secs >= 120.0
+        )
+        if rem_steps == 0:
+            return 0.0, ("measured" if measured_ready else "estimate")
+        ev_step = max(eval_every, 1)
+        rem_evals = (total_steps // ev_step) - (step // ev_step)
+        if total_steps % ev_step != 0:
+            rem_evals += 1
+        avg_eval = self.eval_secs_total / self.eval_count if self.eval_count > 0 else 0.0
+
+        # After 2 minutes of post-step-1 training, switch to real measured post-warmup speed.
+        if measured_ready:
+            base = self.post_warmup_anchor
+            if base is None or step <= base[0] or (self.active_secs - base[1]) < 15.0:
+                base = self.post_first_anchor
+            assert base is not None and step > base[0]
+            ds = step - base[0]
+            dt = max(self.active_secs - base[1], 1e-6)
+            return round(rem_steps * (dt / ds) + rem_evals * avg_eval, 1), "measured"
+
+        # Before 2 minutes, skip step 1 (compile warmup) once we have >= 1 step after it.
+        if self.post_first_anchor is not None and step > self.post_first_anchor[0]:
+            ds = step - self.post_first_anchor[0]
+            dt = max(self.active_secs - self.post_first_anchor[1], 1e-6)
+        else:
+            ds = max(step - self.first_step, 1)
+            dt = max(self.active_secs, 1e-6)
+        return round(rem_steps * (dt / ds) + rem_evals * avg_eval, 1), "estimate"
+
 
 def index_split_streaming(
     split_name: str,
@@ -2753,6 +2988,94 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
         cal_store = stores["cal"]
         train_split_info = indexed_splits["train"]
 
+        # Optional `--max-train-rows` cap (count or percentage): deterministic seeded sample of
+        # train rows only; `val` and `cal` never shrink. Part of run identity for `--resume`.
+        def apply_train_row_cap(mtr_spec: tuple[str, int | float, str]) -> None:
+            nonlocal train_store, train_class_counts, train_class_totals
+            keep_n = resolve_max_train_rows(mtr_spec, train_store.split.n_rows)
+            if keep_n < train_store.split.n_rows:
+                keep_mask, kept_rows, total_rows = sample_row_mask(
+                    train_store, keep_n, seed ^ 0x54524149, stratify=False
+                )
+                if kept_rows >= total_rows:
+                    return
+                train_store = train_store.subset_rows_mask(keep_mask)
+                # Rebuild `train_class_counts: dict[str, list[float]]` and `train_class_totals`
+                # matching `index_split_streaming` so `--class-weights auto` sees sampled counts.
+                q_opts_list = [render_options(q) for _, q in train_store.schema_items]
+                q_prim_list = [q["type"].lower() in PRIMITIVES for _, q in train_store.schema_items]
+                num_q = len(train_store.schema_items)
+                train_class_counts = {
+                    qid: [0.0] * len(opts)
+                    for (qid, _), opts, is_p in zip(train_store.schema_items, q_opts_list, q_prim_list)
+                    if not is_p
+                }
+                train_class_totals = {
+                    qid: 0
+                    for (qid, _), is_p in zip(train_store.schema_items, q_prim_list)
+                    if not is_p
+                }
+                row_cache_idx = -1
+                row_cache_obj: dict[str, Any] | None = None
+                for ex_i in range(len(train_store)):
+                    q_idx_i = train_store.ex_q_idx[ex_i]
+                    if q_prim_list[q_idx_i]:
+                        continue
+                    qid_i, q_i = train_store.schema_items[q_idx_i]
+                    c_vec = train_class_counts[qid_i]
+                    train_class_totals[qid_i] += 1
+                    tgt_i = int(train_store.ex_target[ex_i])
+                    if tgt_i >= 0:
+                        c_vec[tgt_i] += 1.0
+                    elif multi_label_flag:
+                        r_idx_i = int(train_store.ex_row_idx[ex_i])
+                        if r_idx_i != row_cache_idx:
+                            row_cache_obj = train_store.split.read_row(r_idx_i)
+                            row_cache_idx = r_idx_i
+                        raw_gt = resolve_ground_truth(row_cache_obj, qid_i, num_q)
+                        parsed = parse_target_for_question(raw_gt, q_i, q_opts_list[q_idx_i], True)
+                        if parsed is not None and parsed[0] == "multi_label":
+                            for ci, cv in enumerate(parsed[1]):
+                                c_vec[ci] += float(cv)
+                print(
+                    f"[info] --max-train-rows {mtr_spec[2]}: using {kept_rows}/{total_rows} "
+                    f"train rows (val={val_store.split.n_rows} and cal={cal_store.split.n_rows} unchanged).",
+                    file=sys.stderr,
+                )
+
+        max_train_rows_id: str | None = None
+        if args.max_train_rows is not None:
+            mtr_spec = parse_max_train_rows(args.max_train_rows)
+            max_train_rows_id = mtr_spec[2]
+            if hp.get("max_train_rows_applied"):
+                bundle_mtr = (
+                    parse_max_train_rows(str(hp["max_train_rows"]))[2]
+                    if hp.get("max_train_rows") is not None
+                    else None
+                )
+                if bundle_mtr != max_train_rows_id:
+                    raise SystemExit(
+                        f"Bundle was already prepared with --max-train-rows {bundle_mtr!r}; "
+                        f"cannot pass --max-train-rows {max_train_rows_id!r} on top of it."
+                    )
+            else:
+                apply_train_row_cap(mtr_spec)
+        elif hp.get("max_train_rows") is not None:
+            mtr_spec = parse_max_train_rows(str(hp["max_train_rows"]))
+            max_train_rows_id = mtr_spec[2]
+            if not hp.get("max_train_rows_applied"):
+                apply_train_row_cap(mtr_spec)
+
+        # Parse `--val-sample-rows` early (fast-fail on negative values); build `val_eval_store`
+        # after primitive validation and `--smoke-test` slicing so it always reflects valid val rows.
+        val_sample_rows = (
+            int(args.val_sample_rows)
+            if args.val_sample_rows is not None
+            else int(hp.get("val_sample_rows", 2048))
+        )
+        if val_sample_rows < 0:
+            raise SystemExit(f"--val-sample-rows must be >= 0, not {val_sample_rows}")
+
         # 2. Resolve base checkpoint directory (local override or HF Hub snapshot)
         bm = bundle["base_model"]
         paradigm = bm["paradigm"]
@@ -3232,6 +3555,24 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
             raise RuntimeError("Zero valid labeled training examples matched schema")
         if len(val_store) == 0:
             raise RuntimeError("Zero valid labeled validation examples matched schema")
+
+        # Fixed deterministic seeded validation sample for mid-run evals (built AFTER primitive
+        # validation and `--smoke-test` slicing so it strictly subsets valid `val_store` rows);
+        # final best-checkpoint evaluation always runs on all of `val_store`.
+        val_total_rows = count_distinct_rows(val_store)
+        if val_sample_rows > 0 and val_total_rows > val_sample_rows:
+            val_sample_mask, val_eval_rows, _ = sample_row_mask(
+                val_store, val_sample_rows, seed ^ 0x56414C53, stratify=True
+            )
+            val_eval_store = val_store.subset_rows_mask(val_sample_mask)
+            print(
+                f"[info] mid-run validation uses fixed sample of {val_eval_rows}/{val_total_rows} "
+                f"val rows (final eval uses all {val_total_rows} val rows).",
+                file=sys.stderr,
+            )
+        else:
+            val_eval_store = val_store
+            val_eval_rows = val_total_rows
 
         # On-the-fly batch collator: reads rows by byte offset, batch-tokenizes with Rust fast
         # tokenizer (serialized via `tok_lock` so prefetch + mid-epoch eval never race on PyO3
@@ -4014,7 +4355,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                     viable = [r for r in fitted_results if r[0] <= 64 and r[1] >= 0.78 * peak_tps]
                     best_cand, best_tps, best_gb = (viable or fitted_results)[-1]
                 batch_size = best_cand
-                if args.grad_accum is None:
+                if args.grad_accum is None and not hp.get("grad_accum_explicit"):
                     grad_accum = 1 if batch_size >= 16 else max(16 // batch_size, 1)
                 coalesce_pass_size = batch_size
                 print(
@@ -4031,7 +4372,15 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
 
         epochs = 1 if args.smoke_test else max(int(hp.get("epochs", 5)), 1)
         steps_per_epoch = max(math.ceil(len(train_store) / (batch_size * grad_accum)), 1)
+        raw_max_steps = args.max_steps if args.max_steps is not None else hp.get("max_steps")
+        max_steps_val: int | None = None
+        if raw_max_steps is not None:
+            max_steps_val = int(raw_max_steps)
+            if max_steps_val < 1:
+                raise SystemExit(f"--max-steps must be >= 1, not {raw_max_steps!r}")
         total_steps = min(3, steps_per_epoch) if args.smoke_test else epochs * steps_per_epoch
+        if max_steps_val is not None:
+            total_steps = min(total_steps, max_steps_val)
         warmup_steps = max(int(total_steps * float(hp.get("warmup_ratio", 0.08))), 1)
 
         def lr_lambda(step: int) -> float:
@@ -4231,13 +4580,23 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                 "wall_time_secs": round(time.monotonic() - events.started, 2),
             }
 
-        eval_every = max(args.eval_steps or max(steps_per_epoch // 2, 1), 1)
+        if args.eval_steps:
+            eval_every = max(args.eval_steps, 1)
+        elif total_steps >= 20:
+            eval_every = max(round(total_steps / 20), 1)
+        else:
+            eval_every = max(steps_per_epoch // 2, 1)
         patience = max(args.patience, 1)
         count_bad_from = total_steps // 3 if paradigm == "direct_classifier" else 0
         flags = {k: settings[k] for k in ("chunking", "class_weights", "focal_gamma", "distill")}
         flags |= {"max_len": max_seq_len, "head_max_len": head_max_len, "lr_head": lr_head}
         flags |= {"eval_every": eval_every, "patience": patience, "smoke_test": args.smoke_test}
         flags |= {"batch_size": batch_size, "grad_accum": grad_accum}
+        flags |= {
+            "val_sample_rows": val_sample_rows,
+            "max_train_rows": max_train_rows_id,
+            "max_steps": max_steps_val,
+        }
         if paradigm == "direct_classifier":
             flags["val_loss"] = "calibrated"
         identity = {
@@ -4421,6 +4780,8 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                 {k: v for k, v in model.state_dict().items() if k in trainable_names or mode == "full"}
             )
 
+        eta_tracker = RealSpeedEta(first_step=progress.global_step)
+
         def eval_if_due() -> bool:
             nonlocal best_state_cpu
             step = progress.global_step
@@ -4428,7 +4789,9 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
             if step % eval_every != 0 and not last_step:
                 return False
             if not (progress.history and progress.history[-1]["step"] == step):
-                val_m, _ = evaluate_examples(val_store)
+                ev_t0 = time.monotonic()
+                val_m, _ = evaluate_examples(val_eval_store)
+                eta_tracker.record_eval(time.monotonic() - ev_t0)
                 rec = {
                     "step": step,
                     "epoch": round(progress.epoch + progress.batch_idx / batches_per_epoch, 4),
@@ -4567,7 +4930,9 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
         def train_to_the_end() -> bool:
             nonlocal best_state_cpu, interval
             if not resumed:
-                progress.val_pre_train, _ = evaluate_examples(val_store)
+                ev_t0 = time.monotonic()
+                progress.val_pre_train, _ = evaluate_examples(val_eval_store)
+                eta_tracker.record_eval(time.monotonic() - ev_t0)
                 has_base = paradigm != "direct_classifier"
                 if has_base:
                     progress.best_val_nll = progress.val_pre_train["nll"]
@@ -4581,7 +4946,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
             # Compile layers ONCE right before training (after initial eager eval!).
             maybe_compile_layers()
 
-            began, first_step = time.monotonic(), progress.global_step
+            eta_tracker.first_step = progress.global_step
             interval = new_interval()
             start_epoch, start_batch = progress.epoch, progress.batch_idx
 
@@ -4675,6 +5040,9 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                         )
 
                     for at, group, pref in step_iter:
+                        if progress.global_step >= total_steps:
+                            return True
+                        step_t0 = time.monotonic()
                         if on_batch is not None:
                             for b_idxs in group:
                                 on_batch(epoch, b_idxs, [train_store.ex_row_idx[i] for i in b_idxs])
@@ -4699,9 +5067,11 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                         progress.global_step = events.step = step = progress.global_step + 1
 
                         now = time.monotonic()
+                        eta_tracker.record_step(step, now - step_t0)
                         eval_due = step % eval_every == 0 or step >= total_steps
                         secs = max(now - interval.at, 1e-6)
                         if eval_due or step % STEP_EVENT_STEPS == 0 or secs >= STEP_EVENT_SECS:
+                            eta_val, eta_src = eta_tracker.estimate(step, total_steps, eval_every)
                             emit(
                                 "step",
                                 total_steps=total_steps,
@@ -4709,7 +5079,8 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                                 train_loss=round(interval.loss / max(interval.batches, 1), 6),
                                 lr=float(scheduler.get_last_lr()[0]),
                                 tok_per_sec=round(interval.tokens / secs),
-                                eta_s=round((now - began) / (step - first_step) * (total_steps - step), 1),
+                                eta_s=eta_val,
+                                eta_source=eta_src,
                                 **gpu_fields(),
                             )
                             interval = new_interval()
@@ -4789,10 +5160,30 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                 f"more memory, and check that no other program uses this one.{resume}\n{e}"
             ) from None
 
-        # 10. Restore best validation checkpoint & fit post-training temperature scaling on `cal`
-        model.load_state_dict(best_state_cpu, strict=False)
+        # 10. Restore best validation checkpoint, run final full-val eval if mid-run validation
+        # used a fixed sample, and fit post-training temperature scaling on all of `cal`.
+        if best_state_cpu is not None:
+            model.load_state_dict(best_state_cpu, strict=False)
 
-        _, cal_buckets = evaluate_examples(cal_store)
+        val_best_sample: dict[str, Any] | None = None
+        full_val_buckets: dict[str, Any] | None = None
+        if val_eval_store is not val_store:
+            val_best_sample = progress.best_val_metrics
+            full_val_m, full_val_buckets = evaluate_examples(val_store)
+            progress.best_val_metrics = full_val_m
+            emit(
+                "eval",
+                **val_fields(full_val_m),
+                is_best=True,
+                bad_evals=progress.bad_evals,
+                patience=patience,
+                val_scope="full",
+            )
+
+        if full_val_buckets is not None and cal_store is val_store:
+            cal_buckets = full_val_buckets
+        else:
+            _, cal_buckets = evaluate_examples(cal_store)
         cal_cfg, cal_summary = fit_temperature_buckets(
             cal_buckets, repo_id, "cal_split" if "cal" in indexed_splits else "val_split", multi_label_flag
         )
@@ -4939,6 +5330,9 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                 "diverged": diverged,
                 "val_pre_train": progress.val_pre_train,
                 "val_best_raw": progress.best_val_metrics,
+                "val_eval_rows": val_eval_rows,
+                "val_total_rows": val_total_rows,
+                **({"val_best_sample": val_best_sample} if val_best_sample is not None else {}),
                 "cal_post_temp": cal_summary,
             },
             "environment": env,
@@ -6331,6 +6725,178 @@ def self_test_streaming() -> int:
     return 0
 
 
+def self_test_control() -> int:
+    """Verify L3 training controls: ~20 validations per run on a fixed val sample with final
+    evaluation on all of val, `--max-train-rows` (count & percentage, never shrinking val/cal),
+    `--max-steps`, run-identity resume refusals, and real-speed ETA after 2 minutes."""
+    import torch
+
+    torch.set_num_threads(1)
+    torch.manual_seed(123)
+
+    # 1. `--max-train-rows` parser & resolver parity
+    assert parse_max_train_rows("50000") == ("count", 50000, "50000")
+    assert parse_max_train_rows("10%") == ("percent", 10.0, "10%")
+    assert parse_max_train_rows("12.5%") == ("percent", 12.5, "12.5%")
+    assert resolve_max_train_rows(parse_max_train_rows("10%"), 200) == 20
+    assert resolve_max_train_rows(parse_max_train_rows("500"), 200) == 200
+    for bad in ("", "0", "-5", "0%", "101%", "abc", "NaN%"):
+        try:
+            parse_max_train_rows(bad)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError(f"accepted invalid --max-train-rows {bad!r}")
+
+    # 2. RealSpeedEta: ignores >=120s step-1 compile spike (never emitting 0.0s "measured"),
+    # switches to "measured" only after 120s of post-step-1 training + eval time.
+    eta = RealSpeedEta(first_step=0)
+    eta.record_step(1, 150.0)  # compile warmup spike exceeding 120s
+    s1_val, s1_src = eta.estimate(1, 1000, 50)
+    assert s1_src == "estimate" and s1_val > 0.0, (s1_val, s1_src)
+
+    for s in range(2, 151):
+        eta.record_step(s, 0.25)
+    # Only 149 * 0.25 = 37.25s post-step-1 (< 120s) -> still "estimate", not skewed by 150s spike!
+    est_val, est_src = eta.estimate(150, 1000, 50)
+    assert est_src == "estimate", (est_val, est_src)
+    # 850 remaining steps * 0.25s = 212.5s
+    assert abs(est_val - 212.5) < 1.0, est_val
+
+    eta.record_eval(5.0)
+    eta.record_eval(5.0)
+    for s in range(151, 551):
+        eta.record_step(s, 0.25)
+    # Post-step-1 active time is 549 * 0.25 = 137.25s >= 120s -> "measured" using post-warmup anchor!
+    # Remaining 450 steps * 0.25s = 112.5s + 9 remaining evals * 5.0s = 45.0s -> 157.5s
+    meas_val, meas_src = eta.estimate(550, 1000, 50)
+    assert meas_src == "measured", (meas_val, meas_src)
+    assert abs(meas_val - 157.5) < 1.0, meas_val
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        write_tiny_base(root / "nli_base", "nli_cross_encoder")
+        b_dir = root / "ctrl_bundle"
+        write_tiny_bundle(b_dir, "nli_cross_encoder", epochs=4, batch_size=3, grad_accum=1)
+        # Write 30 train rows, 30 val rows, 30 cal rows so total_steps = 40 (no --eval-steps -> ~20 evals!)
+        for split_name, pref in (("train", "tr"), ("val", "va"), ("cal", "ca")):
+            p = b_dir / "data" / f"{split_name}.jsonl"
+            rows_data = [
+                {
+                    "id": f"{pref}_{i}",
+                    "state": f"{pref} sample {i} " + ("refund invoice billing" if i % 2 == 0 else "server crash bug"),
+                    "ground_truth": {"team": "billing" if i % 2 == 0 else "support"},
+                }
+                for i in range(30)
+            ]
+            p.write_text("".join(json.dumps(r) + "\n" for r in rows_data), encoding="utf-8")
+        m_obj = json.loads((b_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
+        for split_name in ("train", "val", "cal"):
+            p = b_dir / "data" / f"{split_name}.jsonl"
+            m_obj["splits"][split_name]["rows"] = 30
+            m_obj["splits"][split_name]["file_sha256"] = sha256_file(p)
+        (b_dir / "bundle_manifest.json").write_text(json.dumps(m_obj, indent=2), encoding="utf-8")
+
+        # 3. ~20 validations on fixed 8-row val sample + final eval on ALL 30 val rows
+        out_val = root / "out_val"
+        assert train_tiny(
+            root / "nli_base", b_dir, out_val, "--val-sample-rows", "8", "--patience", "99"
+        ) == 0
+        m_val = read_manifest(out_val)
+        assert m_val["trained_as"]["flags"]["eval_every"] == 2, m_val["trained_as"]["flags"]
+        assert m_val["trained_as"]["flags"]["val_sample_rows"] == 8
+        assert m_val["results"]["val_eval_rows"] == 8
+        assert m_val["results"]["val_total_rows"] == 30
+        assert "val_best_sample" in m_val["results"]
+        evs_val = read_events(out_val)
+        mid_evals = [e for e in evs_val if e["event"] == "eval" and e.get("val_scope") != "full"]
+        full_evals = [e for e in evs_val if e["event"] == "eval" and e.get("val_scope") == "full"]
+        # Step 0 + 20 mid-run evals = 21 sample evals, plus 1 final full-val eval
+        assert len(mid_evals) == 21, len(mid_evals)
+        assert len(full_evals) == 1, full_evals
+        assert full_evals[0]["val_loss"] == m_val["results"]["val_best_raw"]["nll"]
+
+        # 4. `--max-train-rows` (percentage 50% -> 15 rows) shrinks ONLY train, never val/cal,
+        # and `--resume` refuses a changed `--max-train-rows`!
+        out_mtr = root / "out_mtr"
+        seen_rows: set[int] = set()
+        assert train_tiny(
+            root / "nli_base", b_dir, out_mtr,
+            "--max-train-rows", "50%", "--eval-steps", "99", "--patience", "99",
+            stop_at=2, on_batch=lambda ep, ex_i, r_i: seen_rows.update(r_i),
+        ) == EXIT_SPOT_INTERRUPTED
+        for bad_mtr in (("--max-train-rows", "60%"), ("--max-train-rows", "15"), ()):
+            try:
+                train_tiny(
+                    root / "nli_base", b_dir, out_mtr,
+                    "--resume", *bad_mtr, "--eval-steps", "99", "--patience", "99",
+                )
+            except SystemExit as e:
+                assert "Refusing to resume" in str(e) and "max_train_rows" in str(e), e
+            else:
+                raise AssertionError(f"accepted resume with changed --max-train-rows {bad_mtr}")
+        # Resuming with the exact same `--max-train-rows 50%` succeeds and sees exactly 15 train rows!
+        assert train_tiny(
+            root / "nli_base", b_dir, out_mtr,
+            "--resume", "--max-train-rows", "50%", "--eval-steps", "99", "--patience", "99",
+            on_batch=lambda ep, ex_i, r_i: seen_rows.update(r_i),
+        ) == 0
+        assert len(seen_rows) == 15, len(seen_rows)
+        m_mtr = read_manifest(out_mtr)
+        assert m_mtr["trained_as"]["flags"]["max_train_rows"] == "50%"
+        assert m_mtr["results"]["val_total_rows"] == 30
+
+        # 5. `--max-steps 5` stops at step 5 and `--resume` refuses changed `--max-steps`!
+        out_ms = root / "out_ms"
+        assert train_tiny(
+            root / "nli_base", b_dir, out_ms,
+            "--max-steps", "5", "--eval-steps", "99", "--patience", "99", stop_at=2,
+        ) == EXIT_SPOT_INTERRUPTED
+        for bad_ms in (("--max-steps", "8"), ()):
+            try:
+                train_tiny(
+                    root / "nli_base", b_dir, out_ms,
+                    "--resume", *bad_ms, "--eval-steps", "99", "--patience", "99",
+                )
+            except SystemExit as e:
+                assert "Refusing to resume" in str(e), e
+            else:
+                raise AssertionError(f"accepted resume with changed --max-steps {bad_ms}")
+        assert train_tiny(
+            root / "nli_base", b_dir, out_ms,
+            "--resume", "--max-steps", "5", "--eval-steps", "99", "--patience", "99",
+        ) == 0
+        m_ms = read_manifest(out_ms)
+        assert m_ms["results"]["last_step"] == 5, m_ms["results"]
+        assert m_ms["trained_as"]["flags"]["max_steps"] == 5
+
+        # 6. `--max-train-rows` + `class_weights="auto"` computes valid float weights per option,
+        # and `--smoke-test` keeps `val_eval_rows == val_total_rows <= 8` without bogus full re-eval.
+        b_cw = root / "cw_bundle"
+        shutil.copytree(b_dir, b_cw)
+        m_cw_in = json.loads((b_cw / "bundle_manifest.json").read_text(encoding="utf-8"))
+        m_cw_in["hyperparameters"]["class_weights"] = "auto"
+        (b_cw / "bundle_manifest.json").write_text(json.dumps(m_cw_in, indent=2), encoding="utf-8")
+        out_cw = root / "out_cw"
+        assert train_tiny(
+            root / "nli_base", b_cw, out_cw,
+            "--max-train-rows", "50%", "--max-steps", "3", "--eval-steps", "99", "--patience", "99",
+        ) == 0
+        out_smoke = root / "out_smoke"
+        assert train_tiny(
+            root / "nli_base", b_dir, out_smoke, "--smoke-test", "--val-sample-rows", "8"
+        ) == 0
+        m_smoke = read_manifest(out_smoke)
+        assert m_smoke["results"]["val_eval_rows"] == m_smoke["results"]["val_total_rows"] <= 8, m_smoke["results"]
+        assert "val_best_sample" not in m_smoke["results"], m_smoke["results"]
+
+    print(
+        "Control self-test OK: ~20 evals on fixed val sample + full final val, "
+        "--max-train-rows, --max-steps, resume identity refusals, and real-speed ETA"
+    )
+    return 0
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Self-bootstrapping Lemmata System 1 GPU fine-tuning runner"
@@ -6441,8 +7007,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Check that PyTorch can use the first CUDA GPU, then exit",
     )
     p.add_argument("--merge-full", action="store_true", help="Also emit merged model.safetensors")
-    p.add_argument("--eval-steps", type=int, default=0, help="Validation interval in steps")
+    p.add_argument(
+        "--eval-steps",
+        type=int,
+        default=0,
+        help="Validation interval in steps (default: ~20 evenly spaced validations across planned steps)",
+    )
+    p.add_argument(
+        "--val-sample-rows",
+        type=int,
+        default=None,
+        help="Fixed seeded validation sample size for mid-run evals (default: 2048; 0 = all of val; "
+        "final eval of the best checkpoint always runs on all of val)",
+    )
     p.add_argument("--patience", type=int, default=3, help="Early stopping patience on val_nll")
+    p.add_argument(
+        "--max-train-rows",
+        default=None,
+        help="Cap training rows by count (e.g. 50000) or percentage (e.g. 10%%); val and cal never shrink",
+    )
+    p.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Stop training after at most this many optimizer steps",
+    )
     p.add_argument(
         "--lr-head",
         type=float,
@@ -6574,6 +7163,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Check CPU 1e-5 batched-loss parity, streaming index, mid-epoch resume row counts, "
         "out_proj LoRA, val ECE, rank chunking, and --batch-size, then exit",
     )
+    p.add_argument(
+        "--self-test-control",
+        action="store_true",
+        help="Check ~20 fixed-sample validations + full final val, --max-train-rows, --max-steps, "
+        "resume refusals, and real-speed ETA, then exit",
+    )
     return p
 
 
@@ -6643,6 +7238,8 @@ def main() -> int:
         self_tests.append(self_test_foreign_code)
     if args.self_test_streaming:
         self_tests.append(self_test_streaming)
+    if args.self_test_control:
+        self_tests.append(self_test_control)
     if self_tests:
         return max([check() for check in self_tests])
     if args.check_cuda:
