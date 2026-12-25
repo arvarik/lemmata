@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 
 use lemmata::datasource::DataItem;
 use lemmata::engine::{
-    CascadeRouter, ConformalProfile, ExperimentRunner, LayaClassifier, SchemaSynthesizer,
+    CascadeRouter, ConformalProfile, ExperimentParticipant, ExperimentRunner, LayaClassifier,
+    PairedExperimentConfig, PairedExperimentRunner, SchemaSynthesizer,
 };
 use lemmata::model::native::{self, Backend};
 use lemmata::model::{Checkpoint, ModelSpec, Question, QuestionType};
@@ -1346,4 +1347,118 @@ Receipt copy needed,NaN,yes,1,active,none
         .cloned()
         .collect();
     assert_eq!(tone_opts, vec!["mild", "none", "severe"]);
+}
+
+// ============================================================================
+// 5. `compare --paired` post-hoc deferral deduplicates `leakage_group_id`
+// ============================================================================
+
+#[test]
+fn paired_eval_post_hoc_deferral_deduplicates_leakage_groups() {
+    let _guard = lock_mock_backend();
+    let questions = dept_schema();
+
+    let make_cal = |id: String, case_idx: usize, wording_idx: usize| {
+        let (text, label) = if case_idx % 2 == 0 {
+            (
+                format!("Invoice payment billing refund charge cal_{case_idx} v{wording_idx}"),
+                "billing",
+            )
+        } else {
+            (
+                format!("Server crash bug error outage failure cal_{case_idx} v{wording_idx}"),
+                "technical",
+            )
+        };
+        DataItem::new(id, json!({"text": text}), "cal")
+            .with_ground_truth(BTreeMap::from([("dept".to_string(), json!(label))]))
+            .with_metadata(BTreeMap::from([(
+                "leakage_group_id".to_string(),
+                json!(format!("cal_case_{case_idx}")),
+            )]))
+    };
+
+    let cal_unique: Vec<DataItem> = (0..15).map(|i| make_cal(format!("cu_{i}"), i, 0)).collect();
+    // Same 15 cases duplicated across 5 wordings each (75 rows, 15 groups).
+    let cal_dup: Vec<DataItem> = (0..15)
+        .flat_map(|i| (0..5).map(move |w| make_cal(format!("cd_{i}_{w}"), i, w)))
+        .collect();
+    let test_items: Vec<DataItem> = (0..6)
+        .map(|i| {
+            let (text, label) = if i % 2 == 0 {
+                (
+                    format!("Receipt invoice duplicate payment test_{i}"),
+                    "billing",
+                )
+            } else {
+                (format!("Crash stacktrace outage bug test_{i}"), "technical")
+            };
+            DataItem::new(format!("t_{i}"), json!({"text": text}), "test")
+                .with_ground_truth(BTreeMap::from([("dept".to_string(), json!(label))]))
+        })
+        .collect();
+
+    let cfg = PairedExperimentConfig {
+        bootstrap_samples: 50,
+        permutations: 50,
+        target_accuracy: 0.85,
+        confidence: 0.95,
+        warmup_runs: 0,
+        ..PairedExperimentConfig::default()
+    };
+    let base =
+        ExperimentParticipant::new("base", LayaClassifier::with_checkpoint(Checkpoint::English));
+    let cand = ExperimentParticipant::new(
+        "cand",
+        LayaClassifier::with_checkpoint(Checkpoint::Multilingual),
+    );
+
+    let rep_unique = PairedExperimentRunner::run_paired(
+        &cfg,
+        &base,
+        &cand,
+        &test_items,
+        Some(&cal_unique),
+        &questions,
+        None,
+        None,
+    )
+    .unwrap();
+    let rep_dup = PairedExperimentRunner::run_paired(
+        &cfg,
+        &base,
+        &cand,
+        &test_items,
+        Some(&cal_dup),
+        &questions,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let du_unique = rep_unique
+        .primary
+        .selective_risk
+        .as_ref()
+        .expect("selective_risk should be computed with cal split");
+    let du_dup = rep_dup
+        .primary
+        .selective_risk
+        .as_ref()
+        .expect("selective_risk should be computed with cal split");
+
+    assert_eq!(
+        du_unique.base_defer_threshold, None,
+        "15 unique cal cases cannot certify 85% at 95% confidence"
+    );
+    assert_eq!(
+        du_dup.base_defer_threshold, None,
+        "duplicating 15 cal cases 5x must NOT certify a base deferral threshold (got {:?})",
+        du_dup.base_defer_threshold
+    );
+    assert_eq!(
+        du_dup.candidate_defer_threshold, None,
+        "duplicating 15 cal cases 5x must NOT certify a candidate deferral threshold (got {:?})",
+        du_dup.candidate_defer_threshold
+    );
 }

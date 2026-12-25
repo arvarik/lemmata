@@ -24,7 +24,7 @@ use crate::engine::calibrate::{
     MAX_TEMPERATURE, MIN_TEMPERATURE, ValidationSample, compute_bucket_metrics,
     golden_section_search, softmax,
 };
-use crate::engine::cascade::{defer_samples, fit_samples};
+use crate::engine::cascade::{defer_samples, fit_grouped_samples};
 use crate::engine::classifier::{ClassifierConfig, LayaClassifier};
 use crate::engine::conformal::{
     conformal_quantile, mass_before, prediction_set, ranked_options, too_few_groups,
@@ -2386,9 +2386,17 @@ fn fit_on_cal(
         let group = cal.rows[answer.row].cluster.as_str();
         of_question.or_default().push((group, score));
     }
-    let samples = defer_samples(cal, &judged).into_iter().flatten();
-    let deferral = fit_samples(
-        &samples.collect::<Vec<_>>(),
+    let samples: Vec<(&str, f64, bool)> = cal
+        .rows
+        .iter()
+        .zip(defer_samples(cal, &judged))
+        .filter_map(|(row, s)| {
+            let (risk, correct) = s?;
+            Some((row.cluster.as_str(), risk, correct))
+        })
+        .collect();
+    let deferral = fit_grouped_samples(
+        &samples,
         config.target_accuracy,
         config.confidence,
         config.system2_cost,
