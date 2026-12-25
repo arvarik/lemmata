@@ -347,10 +347,10 @@ fn batch_size_auto_max_steps_and_epoch_reason_reach_manifest_and_output() {
 fn preview_prints_rows_tokens_steps_hours_cost_and_warns_when_limits_too_short() {
     let dir = make_split_workspace("preview", 60, 20, 10, 10, "exit 1\n");
 
-    // Local `finetune run` prints preview before launching uv.
-    let (_ok, stdout, stderr) = run_lemmata(
-        &dir,
-        &[
+    // Local `finetune run` with `--progress jsonl` (and non-TTY `auto`) keeps EVERY stderr line
+    // valid JSON and emits a structured `{"event":"preview", ...}` record before launching uv.
+    for extra in [&[][..], &["--progress", "jsonl"][..]] {
+        let mut args = vec![
             "finetune",
             "run",
             "-c",
@@ -362,23 +362,54 @@ fn preview_prints_rows_tokens_steps_hours_cost_and_warns_when_limits_too_short()
             "schema.json",
             "--out",
             "run_prev",
+        ];
+        args.extend_from_slice(extra);
+        let (_ok, _stdout, stderr) = run_lemmata(&dir, &args);
+        let json_lines: Vec<serde_json::Value> = stderr
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter(|l| !l.starts_with("Error:"))
+            .map(|l| {
+                serde_json::from_str(l)
+                    .unwrap_or_else(|e| panic!("non-JSON stderr line in jsonl mode ({e}): {l:?}"))
+            })
+            .collect();
+        let preview_ev = json_lines
+            .iter()
+            .find(|v| v["event"] == "preview")
+            .unwrap_or_else(|| panic!("missing preview event on stderr:\n{stderr}"));
+        assert_eq!(preview_ev["effective_train_rows"], 60);
+        assert!(preview_ev["estimated_tokens"].as_u64().unwrap_or(0) > 0);
+        assert!(preview_ev["planned_steps"].as_u64().unwrap_or(0) > 0);
+        assert!(preview_ev["epochs"].as_u64().unwrap_or(0) >= 1);
+        assert!(preview_ev["epochs_reason"].as_str().is_some());
+        assert!(preview_ev["estimated_hours"].is_number());
+        assert!(preview_ev["estimated_cost_usd"].is_number());
+    }
+
+    // `--progress none` suppresses preview output on stderr.
+    let (_ok_none, _out_none, err_none) = run_lemmata(
+        &dir,
+        &[
+            "finetune",
+            "run",
+            "-c",
+            "eurobert",
+            "--cpu",
+            "--progress",
+            "none",
+            "--split-dir",
+            "splits",
+            "--schema",
+            "schema.json",
+            "--out",
+            "run_prev_none",
         ],
     );
-    let combined = format!("{stdout}\n{stderr}");
-    for needle in [
-        "Training preview",
-        "Rows",
-        "Epochs",
-        "Tokens",
-        "Steps",
-        "Time",
-        "Cost",
-    ] {
-        assert!(
-            combined.contains(needle),
-            "preview missing {needle:?}:\n{combined}"
-        );
-    }
+    assert!(
+        !err_none.contains("Training preview") && !err_none.contains("\"event\":\"preview\""),
+        "expected preview suppressed under --progress none:\n{err_none}"
+    );
 
     // Direct preview calibration check: 1 GB Shape A-like estimate + short max_hours / budget_usd warnings.
     let req = PreviewRequest {
@@ -422,10 +453,23 @@ fn preview_prints_rows_tokens_steps_hours_cost_and_warns_when_limits_too_short()
         preview.warnings
     );
     let rendered = format_training_preview(&preview);
-    assert!(
-        rendered.contains("! ") && rendered.contains("--max-hours"),
-        "{rendered}"
-    );
+    for needle in [
+        "Training preview",
+        "Rows",
+        "Epochs",
+        "Tokens",
+        "Steps",
+        "Time",
+        "Cost",
+        "! ",
+        "--max-hours",
+        "--budget-usd",
+    ] {
+        assert!(
+            rendered.contains(needle),
+            "formatted preview missing {needle:?}:\n{rendered}"
+        );
+    }
 
     // Explicit eval_steps and non-plain-JSONL files (`.json`, `.csv`, `.jsonl.gz`) stream cleanly.
     let json_train = dir.join("train.json");

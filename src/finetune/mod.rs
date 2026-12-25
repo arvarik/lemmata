@@ -1340,6 +1340,36 @@ pub fn format_training_preview(p: &TrainingPreview) -> String {
     out
 }
 
+/// Format a [`TrainingPreview`] as a single-line JSON event for `--progress jsonl` / non-TTY stderr.
+pub fn format_training_preview_jsonl(p: &TrainingPreview) -> String {
+    serde_json::json!({
+        "event": "preview",
+        "checkpoint": p.checkpoint,
+        "method": p.method,
+        "hardware": p.hardware_label,
+        "source_train_rows": p.source_train_rows,
+        "effective_train_rows": p.effective_train_rows,
+        "val_rows": p.val_rows,
+        "val_sample_rows": p.val_sample_rows,
+        "epochs": p.epochs,
+        "epochs_reason": p.epochs_reason,
+        "batch_size": p.batch_size_label,
+        "effective_batch_size": p.effective_batch_size,
+        "steps_per_epoch": p.steps_per_epoch,
+        "planned_steps": p.planned_steps,
+        "eval_every": p.eval_every,
+        "planned_evals": p.planned_evals,
+        "estimated_tokens": p.estimated_tokens,
+        "estimated_tok_per_sec": p.estimated_tok_per_sec.round() as u64,
+        "estimated_secs": (p.estimated_secs * 10.0).round() / 10.0,
+        "estimated_hours": (p.estimated_hours * 100.0).round() / 100.0,
+        "hourly_usd": p.hourly_usd,
+        "estimated_cost_usd": (p.estimated_cost_usd * 100.0).round() / 100.0,
+        "warnings": p.warnings,
+    })
+    .to_string()
+}
+
 fn compute_state_merkle(items: &[DataItem]) -> String {
     let mut digests: Vec<String> = items
         .iter()

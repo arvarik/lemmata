@@ -581,6 +581,18 @@ pub enum ProgressMode {
     None,
 }
 
+impl ProgressMode {
+    /// True when this mode writes structured JSON lines to stderr (`Jsonl`, or `Auto` when stderr
+    /// is not a live terminal).
+    pub fn emits_jsonl(self) -> bool {
+        match self {
+            Self::Jsonl => true,
+            Self::None => false,
+            Self::Auto => ProgressDrawTarget::stderr().is_hidden(),
+        }
+    }
+}
+
 /// The live display of the jobs a command waits for: bars on a terminal, or JSON lines in a log.
 /// It writes to stderr only, because commands print their results on stdout.
 ///
