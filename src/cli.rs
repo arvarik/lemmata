@@ -5,8 +5,10 @@ use crate::benchmark::BenchMode;
 
 mod models;
 mod provider;
+mod serve;
 pub use models::*;
 pub use provider::*;
+pub use serve::*;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -159,6 +161,12 @@ pub enum Commands {
     /// The name of `models download` in 0.1. v0.3 removes it
     #[command(hide = true, alias = "pull")]
     Download(DownloadArgs),
+
+    /// Serve a local or fine-tuned model over HTTP (`POST /v1/systemone`, `GET /healthz`, and interactive `/`)
+    #[command(
+        after_help = "Examples:\n  lemmata serve -c english --schema schema/questions.json --port 8080\n  lemmata serve -c multilingual --adapter runs/ft/artifacts --schema schema.json --port 8080\n  lemmata eval -c 'http://127.0.0.1:8080|english' --file data/customer_support.jsonl --schema schema/questions.json"
+    )]
+    Serve(ServeArgs),
 
     /// Classify data ingested from data/ folder, files, stdin, or inline text
     #[command(

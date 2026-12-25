@@ -6,6 +6,7 @@ pub mod finetune;
 pub mod gpu;
 pub mod model;
 pub mod provider;
+pub mod server;
 pub mod teacher;
 pub mod ui;
 
