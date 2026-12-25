@@ -982,7 +982,7 @@ fn tier2_settings(
         p.max_windows = n;
     }
     if let Some(epochs) = a.epochs {
-        p.epochs = epochs;
+        p.epochs = Some(epochs);
     }
     if let Some(rank) = a.lora_rank {
         p.rank = rank;
@@ -1283,7 +1283,7 @@ mod tests {
             ],
             None,
         );
-        assert_eq!(p.epochs, 3);
+        assert_eq!(p.epochs, Some(3));
         assert_eq!(p.rank, 8);
         assert_eq!(p.lr, Some(5e-5));
         assert_eq!(p.lr_head, Some(2e-4));
