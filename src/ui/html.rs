@@ -170,6 +170,7 @@ tbody th[scope="row"] {
   font-size: 15px;
   font-weight: 500;
 }
+table.track-table tbody th[scope="row"] { overflow-wrap: anywhere; }
 th.num, td.num { text-align: right; white-space: nowrap; }
 td.status-col { white-space: nowrap; font-size: 13px; font-weight: 600; }
 tr.summary-row th, tr.summary-row td,
@@ -204,6 +205,8 @@ tr.chosen-row th, tr.chosen-row td { font-weight: 600; }
 .scale-head > span:nth-child(3), .track-axis-mobile > span:nth-child(3) { left: 50%; transform: translateX(-50%); }
 .scale-head > span:nth-child(4), .track-axis-mobile > span:nth-child(4) { left: 73.75%; transform: translateX(-50%); }
 .scale-head > span:nth-child(5), .track-axis-mobile > span:nth-child(5) { right: 2.5%; }
+.track-col:not(.track-col-compact) .scale-head > span:nth-child(1) { left: 2.5%; transform: translateX(-50%); }
+.track-col:not(.track-col-compact) .scale-head > span:nth-child(5) { left: 97.5%; right: auto; transform: translateX(-50%); }
 .track-axis-mobile {
   display: none;
   height: 22px;
@@ -235,20 +238,20 @@ svg text { font-family: inherit; fill: var(--muted); font-variant-numeric: tabul
 svg text.lbl-ink { fill: var(--ink); font-weight: 600; }
 svg text.e { text-anchor: end; }
 svg text.m { text-anchor: middle; }
-.grid-line { stroke: var(--rule); stroke-width: 1; }
-.axis-line { stroke: var(--axis); stroke-width: 1; }
-.track-connector { stroke: var(--axis); stroke-width: 1.5; }
-.ref-line { stroke: var(--base); stroke-width: 1.5; stroke-dasharray: 5 4; fill: none; }
-.step-dash { stroke: var(--base); stroke-width: 1.5; stroke-dasharray: 2.5 2; fill: none; }
-.pareto-line { stroke: var(--new); stroke-width: 1.5; stroke-dasharray: 4 3; fill: none; }
-.series-new { stroke: var(--new); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; fill: none; }
-.series-base { stroke: var(--base); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; fill: none; }
-.bound-new { stroke: var(--new); stroke-width: 1.5; stroke-dasharray: 3 3; fill: none; }
-.dot-new { fill: var(--new); stroke: var(--page); stroke-width: 1.5; }
-.dot-base { fill: var(--base); stroke: var(--page); stroke-width: 1.5; }
-.ring-base { fill: var(--page); stroke: var(--base); stroke-width: 2; }
-.halo-new { fill: none; stroke: var(--new); stroke-width: 2; }
-.tick-base { stroke: var(--base); stroke-width: 2; }
+.grid-line { stroke: var(--rule); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.axis-line { stroke: var(--axis); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.track-connector { stroke: var(--axis); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.ref-line { stroke: var(--base); stroke-width: 1.5; stroke-dasharray: 5 4; fill: none; vector-effect: non-scaling-stroke; }
+.step-dash { stroke: var(--base); stroke-width: 1.5; stroke-dasharray: 2.5 2; fill: none; vector-effect: non-scaling-stroke; }
+.pareto-line { stroke: var(--new); stroke-width: 1.5; stroke-dasharray: 4 3; fill: none; vector-effect: non-scaling-stroke; }
+.series-new { stroke: var(--new); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; fill: none; vector-effect: non-scaling-stroke; }
+.series-base { stroke: var(--base); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; fill: none; vector-effect: non-scaling-stroke; }
+.bound-new { stroke: var(--new); stroke-width: 1.5; stroke-dasharray: 3 3; fill: none; vector-effect: non-scaling-stroke; }
+.dot-new { fill: var(--new); stroke: var(--page); stroke-width: 1.5; paint-order: stroke; }
+.dot-base { fill: var(--base); stroke: var(--page); stroke-width: 1.5; paint-order: stroke; }
+.ring-base { fill: var(--page); stroke: var(--base); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.halo-new { fill: none; stroke: var(--new); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.tick-base { stroke: var(--base); stroke-width: 2; vector-effect: non-scaling-stroke; }
 .bar-new { fill: var(--new); }
 .bar-base { fill: var(--base); }
 .bar-ctx { fill: var(--base); fill-opacity: 0.45; }
@@ -574,7 +577,7 @@ body.compact main:has(> .folded:last-child) + footer.next-step {
   body.compact th:last-child, body.compact td:last-child { padding-right: 0; }
   th { font-size: 12px; }
   .sub-desc { font-size: 12px; }
-  .track-col { width: 180px; min-width: 150px; padding-left: 6px; padding-right: 10px; }
+  .track-col { width: 220px; min-width: 185px; padding-left: 8px; padding-right: 16px; }
   .track-col-compact { width: 112px; min-width: 108px; padding-left: 4px; padding-right: 8px; }
   .track-col-compact .scale-head { font-size: 10px; }
   .scale-head .mid-tick { display: none; }
@@ -694,7 +697,7 @@ body.compact main:has(> .folded:last-child) + footer.next-step {
   main > section, body.compact main > section { margin-top: 18px; }
   h1 { font-size: 21px; }
   h2 { font-size: 15px; margin-bottom: 6px; }
-  h2, h3, .section-head, summary, .details-body > h3 + p.note, .track-legend {
+  h2, h3, .section-head, summary, .details-body > h3 + p.note, .track-legend, .next-label {
     break-after: avoid;
     page-break-after: avoid;
   }
@@ -706,7 +709,7 @@ body.compact main:has(> .folded:last-child) + footer.next-step {
   th, td, body.compact th, body.compact td { padding: 4px 8px 4px 0; }
   th:last-child, td:last-child,
   body.compact th:last-child, body.compact td:last-child { padding-right: 0; }
-  .track-col { width: 170px; min-width: 140px; padding-left: 4px; padding-right: 6px; }
+  .track-col { width: 205px; min-width: 165px; padding-left: 8px; padding-right: 14px; }
   .track-col-compact { width: 112px; min-width: 108px; padding-left: 4px; padding-right: 10px; }
   .track-col-compact .scale-head { font-size: 10px; }
   .scale-head .mid-tick { display: none; }
@@ -719,7 +722,7 @@ body.compact main:has(> .folded:last-child) + footer.next-step {
   .results-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 20px; }
   .label-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); font-size: 11px; }
   figure, tr, .matrix-wrap, .example-row, .diff-item, .metric-strip,
-  .charts-2 > div, .multiples-3 > div, .training-track { break-inside: avoid; page-break-inside: avoid; }
+  .charts-2 > div, .multiples-3 > div, .training-track, footer.next-step { break-inside: avoid; page-break-inside: avoid; }
   .filter-bar, button[type="submit"] { display: none; }
   .changes .example-row[data-kind="fixed"],
   .changes .example-row[data-kind="broken"] { display: grid !important; }
@@ -948,13 +951,19 @@ pub fn prose(s: &str) -> String {
             i += 2;
             continue;
         }
-        let wrapped = insert_long_wbr(tokens[i]);
         if has_rtl(tokens[i]) {
-            let _ = write!(out, "<bdi>{wrapped}</bdi>");
+            let mut run = insert_long_wbr(tokens[i]);
+            i += 1;
+            while i < tokens.len() && has_rtl(tokens[i]) {
+                run.push(' ');
+                run.push_str(&insert_long_wbr(tokens[i]));
+                i += 1;
+            }
+            let _ = write!(out, "<bdi>{run}</bdi>");
         } else {
-            out.push_str(&wrapped);
+            out.push_str(&insert_long_wbr(tokens[i]));
+            i += 1;
         }
-        i += 1;
     }
     out
 }
@@ -1659,11 +1668,29 @@ pub fn details_block(summary: &str, body_html: &str) -> String {
 pub fn examples_omitted_note(kind: &str, rerun_cmd: Option<&str>) -> String {
     let mut out = format!(
         "<p class=\"note\">Row text is omitted by default so this page is safe to share. \
-         Re-run with <code>--html-examples</code> to include {}.</p>\n",
+         Re-run with <code class=\"nw\">--html-examples</code> to include {}.</p>\n",
         escape(kind)
     );
     if let Some(cmd) = rerun_cmd {
         let _ = writeln!(out, "<code class=\"cmd\">{}</code>", escape(cmd));
+    }
+    out
+}
+
+/// Like [`examples_omitted_note`], wrapping CLI flags in `<span class="nw">` so narrow widths
+/// never break mid-flag (e.g. `--` / `html-examples`).
+pub fn examples_omitted_note_nowrap(kind: &str, rerun_cmd: Option<&str>) -> String {
+    let mut out = format!(
+        "<p class=\"note\">Row text is omitted by default so this page is safe to share. \
+         Re-run with <code class=\"nw\">--html-examples</code> to include {}.</p>\n",
+        escape(kind)
+    );
+    if let Some(cmd) = rerun_cmd {
+        let _ = writeln!(
+            out,
+            "<code class=\"cmd\">{}</code>",
+            format_cmd_nowrap_flags(cmd)
+        );
     }
     out
 }
@@ -1682,8 +1709,8 @@ pub fn examples_included_note(source_file: &str, shown: usize, total: usize, kin
         String::new()
     };
     format!(
-        "<p class=\"note\">Includes row text from {} (<code>--html-examples</code>). \
-         Omit <code>--html-examples</code> to share without user data.{truncation}</p>\n",
+        "<p class=\"note\">Includes row text from {} (<code class=\"nw\">--html-examples</code>). \
+         Omit <code class=\"nw\">--html-examples</code> to share without user data.{truncation}</p>\n",
         ident(source_file)
     )
 }
@@ -2327,8 +2354,9 @@ pub struct ExampleRow {
     pub text: String,
     /// Raw (unescaped) metadata pairs `(prefix, bold_value)` rendered beneath the text.
     ///
-    /// [`example_list`] automatically escapes `prefix` via [`escape`] and wraps `bold_value`
-    /// with [`bdi`], so callers must pass plain text (do not pre-escape).
+    /// [`example_list`] automatically escapes `prefix` and `bold_value` via [`prose`] (which
+    /// isolates any RTL tokens/runs inside `<bdi>` while keeping trailing numeric suffixes like
+    /// `(100.0 %)` in natural LTR order), so callers must pass plain text (do not pre-escape).
     pub meta_segments: Vec<(String, Option<String>)>,
 }
 
@@ -2368,7 +2396,7 @@ pub fn example_list(rows: &[ExampleRow]) -> String {
             }
             meta.push_str(&prose(prefix));
             if let Some(val) = bold {
-                let _ = write!(meta, "<strong><bdi>{}</bdi></strong>", prose(val));
+                let _ = write!(meta, "<strong>{}</strong>", prose(val));
             }
         }
         let _ = writeln!(
@@ -2868,7 +2896,7 @@ pub fn line_chart(chart: &LineChart) -> Option<String> {
         .map(|s| text_width_est(&clean(&s.name)))
         .fold(0.0, f64::max);
     let right_pad = if max_name > 0.0 {
-        (max_name + 28.0).min(width * 0.40)
+        (max_name + 38.0).min(width * 0.40)
     } else {
         16.0
     };
@@ -3008,7 +3036,7 @@ pub fn line_chart(chart: &LineChart) -> Option<String> {
     }
 
     // Plot series (base grey first, then blue highlight on top)
-    let mut ends: Vec<(f64, f64, &str, bool)> = Vec::new();
+    let mut ends: Vec<(f64, f64, &str, bool, &'static str)> = Vec::new();
     let ordered: Vec<&LineSeries> = chart
         .series
         .iter()
@@ -3056,32 +3084,25 @@ pub fn line_chart(chart: &LineChart) -> Option<String> {
         if let Some((ex, ey)) = last_valid
             && !s.name.is_empty()
         {
-            ends.push((ex, ey, &s.name, s.highlight));
+            ends.push((ex, ey, &s.name, s.highlight, line_cls));
         }
     }
 
-    // Right-margin non-overlapping series labels (bounded strictly within viewBox; full name in <title>)
+    // Right-margin non-overlapping series labels with matching line swatches (dashed for dashed
+    // reference series, solid for curves) spaced cleanly past x = right so plotted dots never collide.
     ends.sort_by(|a, b| a.1.total_cmp(&b.1));
     let mut above = top - 6.0;
-    let label_x = right + 16.0;
+    let label_x = right + 28.0;
+    let swatch_x0 = right + 12.0;
+    let swatch_x1 = right + 24.0;
     let max_label_w = (width - label_x - 2.0).max(0.0);
-    for (i, (ex, ey, name, highlight)) in ends.iter().enumerate() {
+    for (i, (_ex, ey, name, highlight, line_cls)) in ends.iter().enumerate() {
         let lowest = bottom - 15.0 * (ends.len() - 1 - i) as f64;
         let ly = ey.max(above + 15.0).min(lowest).max(top + 8.0);
         above = ly;
-        let dot_cls = if *highlight { "dot-new" } else { "dot-base" };
-        if (label_x - ex) <= 24.0 && (ly - ey).abs() <= 4.0 {
-            let _ = writeln!(
-                out,
-                "<line x1=\"{:.1}\" y1=\"{ey:.1}\" x2=\"{:.1}\" y2=\"{ly:.1}\" class=\"grid-line\"/>",
-                ex + 4.0,
-                label_x - 8.0
-            );
-        }
         let _ = writeln!(
             out,
-            "<circle cx=\"{:.1}\" cy=\"{ly:.1}\" r=\"3.5\" class=\"{dot_cls}\"><title>{}</title></circle>",
-            label_x - 8.0,
+            "<line x1=\"{swatch_x0:.1}\" y1=\"{ly:.1}\" x2=\"{swatch_x1:.1}\" y2=\"{ly:.1}\" class=\"{line_cls}\"><title>{}</title></line>",
             escape(name)
         );
         let text_cls = if *highlight { "lbl-ink" } else { "" };

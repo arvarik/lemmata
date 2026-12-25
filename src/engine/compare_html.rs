@@ -10,16 +10,18 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use crate::engine::ConsensusEngine;
 use crate::engine::experiment::{ModelArenaEntry, ModelArenaReport};
-use crate::engine::metrics::label_warning;
+use crate::engine::metrics::{format_utc_iso8601, label_warning};
 use crate::engine::paired_eval::{
-    CalibrationMode, ChangedAnswer, ExperimentVerdict, FlipKind, LabelDeltaRow, MetricDeltaCi,
-    PairedComparisonSummary, PairedExperimentReport, PairedLatencyStats, SelectiveRiskSummary,
+    CalibrationMode, ChangedAnswer, ExperimentVerdict, FlipKind, LabelDeltaRow,
+    MAX_HTML_CHANGED_ANSWERS, MetricDeltaCi, PairedComparisonSummary, PairedExperimentReport,
+    PairedLatencyStats, SelectiveRiskSummary,
 };
 use crate::ui::html::{
     ChartUnit, DASH, ExampleRow, FilterOption, LegendKind, LineChart, LineSeries, Page, TableCol,
     TableRow, Tone, TrackBaseStyle, TrackCell, TrackLegendItem, TrackRow, TrackScale, anchor_id,
-    data_table, escape, example_list, examples_included_note, examples_omitted_note, figure,
+    data_table, escape, example_list, examples_included_note, examples_omitted_note_nowrap, figure,
     filter_bar, fmt_cost_per_1k, fmt_count, fmt_ms, fmt_p_value, fmt_pct, fmt_pct_opt,
     fmt_pts_delta, fmt_pts_interval, fmt_ratio_of_100, fmt_score, fmt_score_delta,
     fmt_score_interval, fmt_score_opt, ident, kv_table, line_chart, metric_glossary, prose,
@@ -46,6 +48,8 @@ pub struct CompareHtmlOptions {
     pub base_arg: Option<String>,
     /// Candidate CLI argument(s) as passed (for `Next:` and rerun commands).
     pub candidate_args: Vec<String>,
+    /// Pre-resolved serving/eval CLI flags per candidate (e.g. `-c multilingual --adapter dir` or `--ensemble ens.json`).
+    pub candidate_serve_flags: Vec<String>,
     /// `--split-dir` argument if passed.
     pub split_dir: Option<PathBuf>,
     /// Paired experiment settings recorded in `Settings and fingerprints`.
@@ -67,6 +71,12 @@ pub struct CompareHtmlOptions {
 pub struct ArenaHtmlOptions {
     /// Display path or name of the evaluated dataset.
     pub source_label: Option<String>,
+    /// Explicit `--file` dataset path when passed (omitted when scoring `--data-dir`).
+    pub file_path: Option<PathBuf>,
+    /// Explicit `--data-dir` path when `--file` was not passed.
+    pub data_dir: Option<PathBuf>,
+    /// Original `--checkpoints` CLI argument (for exact `--html-examples` rerun commands).
+    pub checkpoints_arg: Option<String>,
     /// Display path of the schema file.
     pub schema_path: Option<PathBuf>,
     /// Whether `--html-examples` was enabled.
@@ -127,8 +137,9 @@ fn render_paired_with_row_cap(
     let title = format!("Compare: {cand_short} vs {base_short} | lemmata");
 
     let (tone, verdict_word, headline) = build_headline(report, opts);
-    let mut page =
-        Page::new(title, kicker_left, kicker_right, headline).verdict(tone, verdict_word);
+    let mut page = Page::new(title, kicker_left, kicker_right, headline)
+        .verdict(tone, verdict_word)
+        .nowrap_next_flags(true);
 
     if report.provenance.leakage_overridden {
         page = page.hint(
@@ -152,13 +163,12 @@ fn render_paired_with_row_cap(
     }
 
     // Section 3: Base (grey) vs New (blue) calibration & selective accuracy charts
-    let charts_html = build_calibration_charts_section(p);
-    if !charts_html.is_empty() {
-        page = page.section("calibration", "Confidence and deferral", charts_html);
+    if let Some((chart_heading, charts_html)) = build_calibration_charts_section(p) {
+        page = page.section("calibration", chart_heading, charts_html);
     }
 
     // Section 4: Changed answers with pure-CSS `:has()` radio filter (`Broken` / `Fixed` / `All`)
-    let changes_html = build_changes_section(report, opts, "chg", row_cap);
+    let changes_html = build_changes_section(report, opts, "Changed answers", "chg", row_cap);
     page = page.raw_section(changes_html);
 
     // Folded `<details>`: All numbers + Settings and fingerprints
@@ -183,6 +193,29 @@ fn render_multi_candidate_html(
     reports: &[PairedExperimentReport],
     opts: &CompareHtmlOptions,
 ) -> String {
+    let best_idx = best_candidate_index(reports);
+    let max_rows = reports[best_idx].primary.changed_answers.len();
+    let html = render_multi_candidate_with_row_cap(reports, opts, best_idx, max_rows);
+    if html.len() <= MAX_PAGE_BYTES || !opts.include_examples || max_rows == 0 {
+        return html;
+    }
+    let mut cap = max_rows / 2;
+    while cap > 0 {
+        let shrunk = render_multi_candidate_with_row_cap(reports, opts, best_idx, cap);
+        if shrunk.len() <= MAX_PAGE_BYTES {
+            return shrunk;
+        }
+        cap /= 2;
+    }
+    render_multi_candidate_with_row_cap(reports, opts, best_idx, 0)
+}
+
+fn render_multi_candidate_with_row_cap(
+    reports: &[PairedExperimentReport],
+    opts: &CompareHtmlOptions,
+    best_idx: usize,
+    row_cap: usize,
+) -> String {
     let base_label = &reports[0].base_label;
     let base_short = short_model_name(base_label);
     let promoted_count = reports
@@ -194,7 +227,6 @@ fn render_multi_candidate_html(
             )
         })
         .count();
-    let best_idx = best_candidate_index(reports);
     let best = &reports[best_idx];
     let best_short = short_model_name(&best.candidate_label);
 
@@ -245,12 +277,22 @@ fn render_multi_candidate_html(
         "Compare: {} candidates vs {base_short} | lemmata",
         reports.len()
     );
-    let mut page =
-        Page::new(title, kicker_left, kicker_right, headline).verdict(tone, verdict_word);
-    page = page.lead_note(format!(
-        "All {} candidates were evaluated on the same split with Holm-Bonferroni adjustment across candidates.",
+    let mut page = Page::new(title, kicker_left, kicker_right, headline)
+        .verdict(tone, verdict_word)
+        .nowrap_next_flags(true);
+
+    if reports.iter().any(|r| r.provenance.leakage_overridden) {
+        page = page.hint(
+            "! Train/test leakage was overridden with --allow-leakage; results are not valid for promotion.",
+        );
+    }
+
+    let base_context = build_lead_note_core(best, opts, false);
+    let multi_note = format!(
+        "{base_context} All {} candidates were evaluated on the same split with Holm-Bonferroni adjustment across candidates.",
         reports.len()
-    ));
+    );
+    page = page.lead_note(multi_note);
 
     // Lead unified track table across all candidates (uses exact 4 compare columns so 390px grid stacks cleanly)
     let ci_lbl = ci_percent_label(best.confidence);
@@ -305,6 +347,15 @@ fn render_multi_candidate_html(
         ],
         &rows,
     ));
+    let mut seen_warnings = Vec::new();
+    for r in reports {
+        for w in group_warnings(r, opts) {
+            if !seen_warnings.contains(&w) {
+                let _ = writeln!(lead, "<p class=\"warn-line\">! {}</p>", prose(&w));
+                seen_warnings.push(w);
+            }
+        }
+    }
     page = page.section_sr_heading("candidates", "Accuracy by candidate", lead);
 
     // Detailed section for the leading candidate
@@ -316,16 +367,20 @@ fn render_multi_candidate_html(
             quality,
         );
     }
-    let charts = build_calibration_charts_section(&best.primary);
-    if !charts.is_empty() {
+    if let Some((chart_heading, charts)) = build_calibration_charts_section(&best.primary) {
         page = page.section(
             "lead-calibration",
-            format!("Confidence and deferral ({best_short})"),
+            format!("{chart_heading} ({best_short})"),
             charts,
         );
     }
-    let row_cap = best.primary.changed_answers.len();
-    page = page.raw_section(build_changes_section(best, opts, "chg", row_cap));
+    page = page.raw_section(build_changes_section(
+        best,
+        opts,
+        &format!("Changed answers ({best_short})"),
+        "chg",
+        row_cap,
+    ));
 
     // Folded per-candidate details
     let mut all_numbers = String::new();
@@ -357,6 +412,11 @@ fn render_multi_candidate_html(
     if let Some(arg) = opts.candidate_args.get(best_idx) {
         best_opts.candidate_args = vec![arg.clone()];
     }
+    if let Some(flags) = opts.candidate_serve_flags.get(best_idx) {
+        best_opts.candidate_serve_flags = vec![flags.clone()];
+    } else {
+        best_opts.candidate_serve_flags.clear();
+    }
     for cmd in build_next_commands(best, &best_opts) {
         page = page.next_cmd(cmd);
     }
@@ -365,6 +425,27 @@ fn render_multi_candidate_html(
 
 /// Renders a non-paired `lemmata compare` Model Arena report as a standalone offline HTML page.
 pub fn render_arena_html(report: &ModelArenaReport, opts: &ArenaHtmlOptions) -> String {
+    let max_rows = report.top_disagreements.len().min(MAX_HTML_CHANGED_ANSWERS);
+    let html = render_arena_with_row_cap(report, opts, max_rows);
+    if html.len() <= MAX_PAGE_BYTES || !opts.include_examples || max_rows == 0 {
+        return html;
+    }
+    let mut cap = max_rows / 2;
+    while cap > 0 {
+        let shrunk = render_arena_with_row_cap(report, opts, cap);
+        if shrunk.len() <= MAX_PAGE_BYTES {
+            return shrunk;
+        }
+        cap /= 2;
+    }
+    render_arena_with_row_cap(report, opts, 0)
+}
+
+fn render_arena_with_row_cap(
+    report: &ModelArenaReport,
+    opts: &ArenaHtmlOptions,
+    disagreement_cap: usize,
+) -> String {
     let n_models = report.models.len();
     let best_idx = report
         .models
@@ -384,9 +465,23 @@ pub fn render_arena_html(report: &ModelArenaReport, opts: &ArenaHtmlOptions) -> 
     let ref_short = short_model_name(&report.reference_model);
     let item_noun = plural(report.sample_count, "item", "items");
     let kicker_left = format!("Model arena ({})", plural(n_models, "model", "models"));
-    let kicker_right = match opts.source_label.as_deref().filter(|s| !s.is_empty()) {
-        Some(src) => format!("compare · {} ({item_noun})", basename(src)),
-        None => format!("compare · {item_noun}"),
+    let source_display = opts
+        .file_path
+        .as_deref()
+        .map(display_rel_path)
+        .or_else(|| {
+            opts.source_label
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|s| display_rel_path(Path::new(s)))
+        })
+        .or_else(|| opts.data_dir.as_deref().map(display_rel_path));
+    let date = format_iso_date(&format_utc_iso8601());
+    let kicker_right = match (source_display.as_deref(), date.is_empty()) {
+        (Some(src), false) => format!("compare · {src} ({item_noun}) · {date}"),
+        (Some(src), true) => format!("compare · {src} ({item_noun})"),
+        (None, false) => format!("compare · {item_noun} · {date}"),
+        (None, true) => format!("compare · {item_noun}"),
     };
 
     let (title, headline) = if let Some(idx) = best_idx {
@@ -431,7 +526,7 @@ pub fn render_arena_html(report: &ModelArenaReport, opts: &ArenaHtmlOptions) -> 
         )
     };
 
-    let mut page = Page::new(title, kicker_left, kicker_right, headline);
+    let mut page = Page::new(title, kicker_left, kicker_right, headline).nowrap_next_flags(true);
     page = page.lead_note(format!(
         "Reference model: {ref_short}. McNemar p-values are Holm-adjusted across models against the reference."
     ));
@@ -477,11 +572,18 @@ pub fn render_arena_html(report: &ModelArenaReport, opts: &ArenaHtmlOptions) -> 
                 let name = short_model_name(&m.checkpoint);
                 let acc = m.accuracy.filter(|v| v.is_finite());
                 let is_best = best_idx == Some(idx);
+                // Render the reference model row with the legend's hollow grey ring (`base`)
+                // instead of a solid grey dot (`value`) when it is not the top model.
+                let (row_val, row_base) = if idx == 0 && !is_best {
+                    (None, acc)
+                } else {
+                    (acc, (idx > 0).then_some(ref_acc).flatten())
+                };
                 TrackRow {
                     label: name.clone(),
-                    value: acc,
+                    value: row_val,
                     interval: None,
-                    base: (idx > 0).then_some(ref_acc).flatten(),
+                    base: row_base,
                     is_summary: is_best,
                     selected: is_best,
                     value_text: fmt_pct_opt(acc),
@@ -490,7 +592,7 @@ pub fn render_arena_html(report: &ModelArenaReport, opts: &ArenaHtmlOptions) -> 
                         "{name}: accuracy {}, reference model accuracy {}, latency {}.",
                         fmt_pct_opt(acc),
                         fmt_pct_opt(ref_acc),
-                        fmt_ms(m.avg_latency_ms)
+                        nbsp_ms(m.avg_latency_ms)
                     ),
                 }
             })
@@ -544,7 +646,7 @@ pub fn render_arena_html(report: &ModelArenaReport, opts: &ArenaHtmlOptions) -> 
                 fmt_pct_opt(m.agreement_with_ref),
                 fmt_score_opt(m.cohens_kappa),
                 p_str,
-                fmt_ms(m.avg_latency_ms),
+                nbsp_ms(m.avg_latency_ms),
             ])
             .with_description(&m.backbone);
             if best_idx == Some(i) {
@@ -559,7 +661,8 @@ pub fn render_arena_html(report: &ModelArenaReport, opts: &ArenaHtmlOptions) -> 
         "<p class=\"lead-note\">ECE: how far confidence is from truth (0 is perfect). \
          Brier: mean squared probability error (0 is perfect). \
          Kappa: agreement beyond chance with the reference (1 is identical). \
-         p (Holm): Holm-adjusted McNemar test against the reference.</p>\n",
+         p (Holm): chance of seeing a difference this large vs the reference by luck alone, \
+         adjusted across models (lower is stronger evidence).</p>\n",
     );
     page = page.section(
         "arena-metrics",
@@ -596,9 +699,11 @@ pub fn render_arena_html(report: &ModelArenaReport, opts: &ArenaHtmlOptions) -> 
         );
     }
 
-    // Section 4: Top model disagreements
+    // Section 4: Top model disagreements (capped <= 500 and < 2 MB)
     if !report.top_disagreements.is_empty() {
+        let total_disagreements = report.top_disagreements.len();
         let body = if opts.include_examples {
+            let shown = disagreement_cap.min(total_disagreements);
             let d_cols = [
                 TableCol::text("Item : question"),
                 TableCol::num("Spread"),
@@ -607,11 +712,12 @@ pub fn render_arena_html(report: &ModelArenaReport, opts: &ArenaHtmlOptions) -> 
             let d_rows: Vec<TableRow> = report
                 .top_disagreements
                 .iter()
+                .take(shown)
                 .map(|d| {
                     let preds = d
                         .predictions
                         .iter()
-                        .map(|(k, v)| format!("{} = {v}", short_model_name(k)))
+                        .map(|(k, v)| format!("{} = {}", short_model_name(k), display_label(v)))
                         .collect::<Vec<_>>()
                         .join(" · ");
                     TableRow::new(vec![
@@ -622,29 +728,35 @@ pub fn render_arena_html(report: &ModelArenaReport, opts: &ArenaHtmlOptions) -> 
                 })
                 .collect();
             let mut html = examples_included_note(
-                opts.source_label.as_deref().unwrap_or("input items"),
-                d_rows.len(),
-                d_rows.len(),
+                source_display.as_deref().unwrap_or("input items"),
+                shown,
+                total_disagreements,
                 "disagreements",
             );
-            html.push_str(&data_table(
-                "Top model disagreements",
-                &d_cols,
-                &d_rows,
-                true,
-            ));
+            if !d_rows.is_empty() {
+                html.push_str(&data_table(
+                    "Top model disagreements",
+                    &d_cols,
+                    &d_rows,
+                    true,
+                ));
+            }
             html
         } else {
             let mut html = format!(
                 "<p class=\"note\">Found {} top model {} across evaluated items.</p>\n",
-                fmt_count(report.top_disagreements.len() as u64),
-                if report.top_disagreements.len() == 1 {
+                fmt_count(total_disagreements as u64),
+                if total_disagreements == 1 {
                     "disagreement"
                 } else {
                     "disagreements"
                 }
             );
-            html.push_str(&examples_omitted_note("item disagreements", None));
+            let rerun = build_arena_rerun_with_examples_cmd(report, opts);
+            html.push_str(&examples_omitted_note_nowrap(
+                "item disagreements",
+                rerun.as_deref(),
+            ));
             html
         };
         page = page.section("disagreements", "Top model disagreements", body);
@@ -667,8 +779,8 @@ pub fn render_arena_html(report: &ModelArenaReport, opts: &ArenaHtmlOptions) -> 
             TableRow::new(vec![
                 short_model_name(&m.checkpoint),
                 m.params.clone(),
-                fmt_ms(m.cold_load_ms),
-                fmt_ms(m.avg_latency_ms),
+                nbsp_ms(m.cold_load_ms),
+                nbsp_ms(m.avg_latency_ms),
                 fmt_score(m.mcnemar_chi2),
                 m.mcnemar_p.map_or_else(|| DASH.to_string(), fmt_p_value),
                 m.mcnemar_p_holm
@@ -712,8 +824,8 @@ pub fn render_arena_html(report: &ModelArenaReport, opts: &ArenaHtmlOptions) -> 
             shell_arg(checkpoint_cli_arg(&report.reference_model)),
             shell_arg(checkpoint_cli_arg(&best.checkpoint)),
         );
-        if let Some(src) = opts.source_label.as_deref().filter(|s| !s.is_empty()) {
-            let _ = write!(cmd, " --file {}", shell_arg(src));
+        if let Some(fp) = &opts.file_path {
+            let _ = write!(cmd, " --file {}", shell_arg(&fp.display().to_string()));
         }
         if let Some(schema) = &opts.schema_path {
             let _ = write!(
@@ -727,6 +839,46 @@ pub fn render_arena_html(report: &ModelArenaReport, opts: &ArenaHtmlOptions) -> 
     }
 
     page.render()
+}
+
+fn build_arena_rerun_with_examples_cmd(
+    report: &ModelArenaReport,
+    opts: &ArenaHtmlOptions,
+) -> Option<String> {
+    let html_path = opts.html_out_path.as_deref()?;
+    let mut parts = vec!["lemmata".to_string(), "compare".to_string()];
+    let checkpoints = opts
+        .checkpoints_arg
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            report
+                .models
+                .iter()
+                .map(|m| checkpoint_cli_arg(&m.checkpoint))
+                .collect::<Vec<_>>()
+                .join(",")
+        });
+    if !checkpoints.is_empty() {
+        parts.push("--checkpoints".to_string());
+        parts.push(shell_arg(&checkpoints));
+    }
+    if let Some(fp) = &opts.file_path {
+        parts.push("--file".to_string());
+        parts.push(shell_arg(&fp.display().to_string()));
+    } else if let Some(dd) = &opts.data_dir {
+        parts.push("--data-dir".to_string());
+        parts.push(shell_arg(&dd.display().to_string()));
+    }
+    if let Some(sp) = &opts.schema_path {
+        parts.push("--schema".to_string());
+        parts.push(shell_arg(&sp.display().to_string()));
+    }
+    parts.push("--html-out".to_string());
+    parts.push(shell_arg(&html_path.display().to_string()));
+    parts.push("--html-examples".to_string());
+    Some(parts.join(" "))
 }
 
 // ============================================================================
@@ -856,6 +1008,14 @@ fn build_headline(
 }
 
 fn build_lead_note(report: &PairedExperimentReport, opts: &CompareHtmlOptions) -> String {
+    build_lead_note_core(report, opts, true)
+}
+
+fn build_lead_note_core(
+    report: &PairedExperimentReport,
+    opts: &CompareHtmlOptions,
+    include_multi_clause: bool,
+) -> String {
     let mut parts = Vec::new();
     let test_disp = opts
         .test_path
@@ -887,7 +1047,7 @@ fn build_lead_note(report: &PairedExperimentReport, opts: &CompareHtmlOptions) -
     if report.provenance.verified && !report.provenance.leakage_detected {
         parts.push("Provenance verified: 0 test rows appeared in training data.".to_string());
     }
-    if report.candidates_compared > 1 {
+    if include_multi_clause && report.candidates_compared > 1 {
         parts.push(format!(
             "One of {} candidates (promotion p-values are Holm-adjusted across all {}).",
             report.candidates_compared, report.candidates_compared
@@ -1068,10 +1228,18 @@ fn metric_track_interval(m: &MetricDeltaCi) -> Option<[f64; 2]> {
     }
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ConformalFloorWarning {
+    count: String,
+    unit: &'static str,
+    needed: String,
+    alpha: String,
+}
+
 /// Collapses repeated conformal-group floor warnings into one clean line while keeping distinct
 /// warnings intact.
 fn group_warnings(report: &PairedExperimentReport, opts: &CompareHtmlOptions) -> Vec<String> {
-    let mut conformal_groups: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    let mut conformal_groups: BTreeMap<ConformalFloorWarning, usize> = BTreeMap::new();
     let mut others: Vec<String> = Vec::new();
     let cal_name = opts
         .cal_path
@@ -1092,23 +1260,32 @@ fn group_warnings(report: &PairedExperimentReport, opts: &CompareHtmlOptions) ->
     }
 
     let mut out = Vec::new();
-    for ((groups, needed, alpha_str), count) in conformal_groups {
+    for (
+        ConformalFloorWarning {
+            count: cal_count,
+            unit,
+            needed,
+            alpha: alpha_str,
+        },
+        q_count,
+    ) in conformal_groups
+    {
         let cov = alpha_str
             .parse::<f64>()
             .ok()
             .filter(|a| a.is_finite() && *a > 0.0 && *a < 1.0)
             .map(|a| format!("{:.0}\u{00A0}%", (1.0 - a) * 100.0))
             .unwrap_or_else(|| "target".to_string());
-        let subject = if count == 1 {
+        let subject = if q_count == 1 {
             "Prediction sets of 1 question are".to_string()
         } else {
             format!(
                 "Prediction sets of {} questions are",
-                fmt_count(count as u64)
+                fmt_count(q_count as u64)
             )
         };
         out.push(format!(
-            "{subject} not reliable: {cal_name} has {groups} groups, and {needed} are needed for {cov} coverage."
+            "{subject} not reliable: {cal_name} has {cal_count} {unit}, and {needed} are needed for {cov} coverage."
         ));
     }
     if let Some(lbl_warn) = label_warning(&report.primary.invalid_labels) {
@@ -1118,21 +1295,28 @@ fn group_warnings(report: &PairedExperimentReport, opts: &CompareHtmlOptions) ->
     out
 }
 
-/// Parses `"Conformal sets: in the calibration data, '<q>' has <N> labelled items in <G> groups (...), and alpha <A> takes at least <M>."`
-fn parse_conformal_warning(w: &str) -> Option<(String, String, String)> {
+/// Parses grouped and ungrouped conformal floor warnings emitted by `conformal::too_few_groups`:
+/// - `"Conformal sets: in the calibration data, '<q>' has <N> labelled items in <G> groups (`leakage_group_id`), and alpha <A> takes at least <M>."`
+/// - `"Conformal sets: in the calibration data, '<q>' has <N> labelled items, and alpha <A> takes at least <M>."`
+fn parse_conformal_warning(w: &str) -> Option<ConformalFloorWarning> {
     if !w.starts_with("Conformal sets:") {
         return None;
     }
-    let after_in = w.split_once(" in ")?.1;
-    let groups_part = after_in.split(" groups").next()?.trim();
-    // Handle nested "in the calibration data, ... in 16 groups" by finding the token right before " groups"
-    let groups = groups_part.rsplit_once(' ').map_or(groups_part, |(_, g)| g);
-    if !groups.chars().all(|c| c.is_ascii_digit()) || groups.is_empty() {
+    let after_has = w.rsplit_once("' has ")?.1;
+    let (before_alpha, after_alpha) = after_has.split_once(", and alpha ")?;
+    let (count, unit) = if let Some((_, after_in)) = before_alpha.split_once(" labelled items in ")
+    {
+        let groups = after_in.split(" groups").next()?.trim();
+        (groups, "groups")
+    } else {
+        let items = before_alpha.strip_suffix(" labelled items")?;
+        (items.trim(), "labelled items")
+    };
+    if count.is_empty() || !count.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    let after_alpha = w.split_once("alpha ")?.1;
     let alpha = after_alpha.split_whitespace().next()?;
-    let after_least = w.split_once("at least ")?.1;
+    let after_least = after_alpha.split_once("takes at least ")?.1;
     let needed: String = after_least
         .chars()
         .take_while(|c| c.is_ascii_digit())
@@ -1140,7 +1324,12 @@ fn parse_conformal_warning(w: &str) -> Option<(String, String, String)> {
     if needed.is_empty() {
         return None;
     }
-    Some((groups.to_string(), needed, alpha.to_string()))
+    Some(ConformalFloorWarning {
+        count: count.to_string(),
+        unit,
+        needed,
+        alpha: alpha.to_string(),
+    })
 }
 
 // ============================================================================
@@ -1248,8 +1437,10 @@ fn build_quality_metrics_section(report: &PairedExperimentReport) -> String {
 // Section 3: Base (Grey) vs New (Blue) Calibration & Selective Accuracy Charts
 // ============================================================================
 
-fn build_calibration_charts_section(p: &PairedComparisonSummary) -> String {
+fn build_calibration_charts_section(p: &PairedComparisonSummary) -> Option<(&'static str, String)> {
     let mut figs = Vec::new();
+    let mut has_cal = false;
+    let mut has_defer = false;
 
     // Chart 1: Base (grey) vs New (blue) reliability curve against perfect diagonal
     let base_rel: Vec<(f64, f64)> = p
@@ -1311,10 +1502,11 @@ fn build_calibration_charts_section(p: &PairedComparisonSummary) -> String {
             aria_label: aria,
             ..LineChart::default()
         }) {
+            has_cal = true;
             figs.push(figure(
                 &svg,
                 "Confidence against truth.",
-                "Closer to the dashed diagonal means predicted probabilities match true accuracy (grey: base, blue: new).",
+                "Closer to the dashed diagonal means predicted probabilities match true accuracy.",
             ));
         }
     }
@@ -1373,19 +1565,27 @@ fn build_calibration_charts_section(p: &PairedComparisonSummary) -> String {
             aria_label: aria,
             ..LineChart::default()
         }) {
+            has_defer = true;
             figs.push(figure(
                 &svg,
                 "Accuracy when answering alone.",
-                "Higher curves keep more answers right when deferring the least confident predictions (grey: base, blue: new).",
+                "Higher curves keep more answers right when deferring the least confident predictions.",
             ));
         }
     }
 
-    match figs.len() {
-        0 => String::new(),
+    let heading = match (has_cal, has_defer) {
+        (true, true) => "Confidence and deferral",
+        (true, false) => "Confidence",
+        (false, true) => "Deferral",
+        (false, false) => return None,
+    };
+    let html = match figs.len() {
+        0 => return None,
         1 => format!("<div class=\"chart-solo\">\n{}</div>\n", figs[0]),
         _ => format!("<div class=\"charts-2\">\n{}{}</div>\n", figs[0], figs[1]),
-    }
+    };
+    Some((heading, html))
 }
 
 // ============================================================================
@@ -1395,6 +1595,7 @@ fn build_calibration_charts_section(p: &PairedComparisonSummary) -> String {
 fn build_changes_section(
     report: &PairedExperimentReport,
     opts: &CompareHtmlOptions,
+    heading: &str,
     radio_group: &str,
     row_cap: usize,
 ) -> String {
@@ -1408,33 +1609,19 @@ fn build_changes_section(
     let mut out = format!("<section class=\"changes\" aria-labelledby=\"{sid}\">\n");
 
     if changed_total == 0 {
-        let _ = writeln!(out, "<h2 id=\"{sid}\">Changed answers</h2>");
-        let _ = writeln!(
-            out,
-            "<p>No answers changed between the base and new models ({} right in both, {} wrong in both).</p>",
-            fmt_count(mc.n11_both_correct as u64),
-            fmt_count(mc.n00_both_wrong as u64),
-        );
+        let _ = writeln!(out, "<h2 id=\"{sid}\">{}</h2>", escape(heading));
+        out.push_str("<p>No answers changed between the base and new models.</p>\n");
         out.push_str("</section>\n");
         return out;
     }
 
     if !opts.include_examples {
-        let _ = writeln!(out, "<h2 id=\"{sid}\">Changed answers</h2>");
-        let _ = writeln!(
-            out,
-            "<p class=\"note\">{} changed {}: {} broken (base right, new wrong) and {} fixed (base wrong, new right).</p>",
-            fmt_count(changed_total as u64),
-            if changed_total == 1 {
-                "answer"
-            } else {
-                "answers"
-            },
-            fmt_count(broken_total as u64),
-            fmt_count(fixed_total as u64),
-        );
+        let _ = writeln!(out, "<h2 id=\"{sid}\">{}</h2>", escape(heading));
         let rerun = build_rerun_with_examples_cmd(report, opts);
-        out.push_str(&examples_omitted_note("changed answers", rerun.as_deref()));
+        out.push_str(&examples_omitted_note_nowrap(
+            "changed answers",
+            rerun.as_deref(),
+        ));
         out.push_str("</section>\n");
         return out;
     }
@@ -1446,7 +1633,7 @@ fn build_changes_section(
 
     // Header row with pure-CSS `:has()` filter bar when both Broken and Fixed exist
     out.push_str("<div class=\"section-head\">\n");
-    let _ = writeln!(out, "<h2 id=\"{sid}\">Changed answers</h2>");
+    let _ = writeln!(out, "<h2 id=\"{sid}\">{}</h2>", escape(heading));
     if broken_total > 0 && fixed_total > 0 && broken_shown > 0 && fixed_shown > 0 {
         let options = [
             FilterOption {
@@ -1482,28 +1669,6 @@ fn build_changes_section(
         "changed answers",
     ));
 
-    if broken_total == 0 {
-        let msg = if fixed_total == 1 {
-            "The 1 changed answer was fixed (0 broken).".to_string()
-        } else {
-            format!(
-                "All {} changed answers were fixed (0 broken).",
-                fmt_count(fixed_total as u64)
-            )
-        };
-        let _ = writeln!(out, "<p class=\"note\">{msg}</p>");
-    } else if fixed_total == 0 {
-        let msg = if broken_total == 1 {
-            "The 1 changed answer was broken (0 fixed).".to_string()
-        } else {
-            format!(
-                "All {} changed answers were broken (0 fixed).",
-                fmt_count(broken_total as u64)
-            )
-        };
-        let _ = writeln!(out, "<p class=\"note\">{msg}</p>");
-    }
-
     if kept.is_empty() {
         out.push_str(
             "<p class=\"note\">Row texts were not retained in this serialized report; re-run with \
@@ -1513,9 +1678,6 @@ fn build_changes_section(
         return out;
     }
 
-    let single_question = p.questions.len() == 1;
-    let use_item_in_left =
-        single_question || kept.iter().any(|r| r.question_id.chars().count() > 24);
     let example_rows: Vec<ExampleRow> = kept
         .iter()
         .map(|row| {
@@ -1524,38 +1686,20 @@ fn build_changes_section(
             } else {
                 ("fixed", Tone::Good, "fixed")
             };
-            let base_str = format!("base: {} ({})", row.base_pred, nbsp_pct(row.base_prob));
-            let mut meta = Vec::new();
-            if use_item_in_left && !single_question {
-                meta.push(("question: ".to_string(), Some(row.question_id.clone())));
-            }
-            meta.push(("right: ".to_string(), Some(row.truth.clone())));
-            meta.push((base_str, None));
-            if contains_rtl(&row.candidate_pred) {
-                meta.push(("new: ".to_string(), Some(row.candidate_pred.clone())));
-                meta.push((
-                    format!("new confidence: {}", nbsp_pct(row.candidate_prob)),
-                    None,
-                ));
-            } else {
-                meta.push((
-                    "new: ".to_string(),
-                    Some(format!(
-                        "{} ({})",
-                        row.candidate_pred,
-                        nbsp_pct(row.candidate_prob)
-                    )),
-                ));
-            }
-            let left_label = if use_item_in_left {
-                format!("item {}", row.item_id)
-            } else {
-                meta.push((format!("item {}", row.item_id), None));
-                row.question_id.clone()
-            };
+            let truth_lbl = display_label(&row.truth);
+            let base_lbl = display_label(&row.base_pred);
+            let cand_lbl = display_label(&row.candidate_pred);
+            let base_str = format!("base: {base_lbl} ({})", fmt_pct(row.base_prob));
+            let new_str = format!("{cand_lbl} ({})", fmt_pct(row.candidate_prob));
+            let meta = vec![
+                ("right: ".to_string(), Some(truth_lbl.to_string())),
+                (base_str, None),
+                ("new: ".to_string(), Some(new_str)),
+                (format!("item {}", row.item_id), None),
+            ];
             ExampleRow {
                 id: None,
-                question: left_label,
+                question: row.question_id.clone(),
                 badge: Some((kind_str.to_string(), Some(kind_tone))),
                 data_kind: Some(kind_attr.to_string()),
                 text: row.text.clone(),
@@ -1575,9 +1719,14 @@ fn build_changes_section(
         );
     }
     if fixed_shown < fixed_total {
+        let limit_reason = if shown_total >= MAX_HTML_CHANGED_ANSWERS {
+            "to stay within the 500-row limit"
+        } else {
+            "to stay within the 2 MB page limit"
+        };
         let _ = writeln!(
             out,
-            "<p class=\"note fixed-tail-note\">Showing {} of {} fixed answers ({} omitted to stay within the 500-row limit).</p>",
+            "<p class=\"note fixed-tail-note\">Showing {} of {} fixed answers ({} omitted {limit_reason}).</p>",
             fmt_count(fixed_shown as u64),
             fmt_count(fixed_total as u64),
             fmt_count((fixed_total - fixed_shown) as u64),
@@ -1598,12 +1747,17 @@ fn select_capped_rows(rows: &[ChangedAnswer], cap: usize) -> Vec<&ChangedAnswer>
     }
     let broken: Vec<&ChangedAnswer> = rows.iter().filter(|r| r.broken).collect();
     let fixed: Vec<&ChangedAnswer> = rows.iter().filter(|r| !r.broken).collect();
-    let keep_fixed = if fixed.is_empty() {
+    let max_fixed = if broken.is_empty() {
+        cap
+    } else {
+        cap.saturating_sub(1)
+    };
+    let keep_fixed = if fixed.is_empty() || max_fixed == 0 {
         0
     } else if broken.len() <= cap.saturating_sub(cap / 5) {
-        (cap - broken.len()).min(fixed.len())
+        (cap - broken.len()).min(fixed.len()).min(max_fixed)
     } else {
-        fixed.len().min((cap / 5).max(1))
+        fixed.len().min((cap / 5).max(1)).min(max_fixed)
     };
     let keep_broken = (cap - keep_fixed).min(broken.len());
     broken
@@ -1728,9 +1882,9 @@ fn build_all_numbers_details(report: &PairedExperimentReport, opts: &CompareHtml
             };
             trans_rows.push(TableRow::new(vec![
                 qid.clone(),
-                t.truth.clone(),
-                t.base_pred.clone(),
-                t.candidate_pred.clone(),
+                display_label(&t.truth).to_string(),
+                display_label(&t.base_pred).to_string(),
+                display_label(&t.candidate_pred).to_string(),
                 kind.to_string(),
                 fmt_count(t.count as u64),
             ]));
@@ -2144,6 +2298,21 @@ fn build_settings_details(report: &PairedExperimentReport, opts: &CompareHtmlOpt
         false,
     ));
 
+    let mut defer_parts = Vec::new();
+    if let Some(target) = opts.target_accuracy.filter(|v| v.is_finite()) {
+        defer_parts.push(format!("target accuracy {}", nbsp_pct(target)));
+    }
+    if let Some(cost) = opts.system2_cost.filter(|v| v.is_finite()) {
+        defer_parts.push(format!("System 2 cost ${cost:.4}/item"));
+    }
+    if !defer_parts.is_empty() {
+        rows.push((
+            "Deferral settings".to_string(),
+            defer_parts.join(", "),
+            false,
+        ));
+    }
+
     if !report.verdict_reasons.is_empty() {
         rows.push((
             "Verdict gate".to_string(),
@@ -2206,6 +2375,22 @@ fn build_rerun_with_examples_cmd(
         parts.push("--schema".to_string());
         parts.push(shell_arg(&sp.display().to_string()));
     }
+    if let Some(mode) = opts.calibration_mode {
+        match mode {
+            CalibrationMode::Raw => {
+                parts.push("--calibration-mode".to_string());
+                parts.push("raw".to_string());
+            }
+            CalibrationMode::Calibrated => {
+                parts.push("--calibration-mode".to_string());
+                parts.push("calibrated".to_string());
+            }
+            CalibrationMode::Both => {}
+        }
+    }
+    if report.provenance.leakage_overridden {
+        parts.push("--allow-leakage".to_string());
+    }
     parts.push("--html-out".to_string());
     parts.push(shell_arg(&html_path.display().to_string()));
     parts.push("--html-examples".to_string());
@@ -2213,18 +2398,51 @@ fn build_rerun_with_examples_cmd(
 }
 
 fn candidate_model_flags(report: &PairedExperimentReport, opts: &CompareHtmlOptions) -> String {
-    let base_arg = opts
-        .base_arg
-        .as_deref()
-        .unwrap_or_else(|| checkpoint_cli_arg(&report.base_label));
-    if let Some(cand) = opts.candidate_args.first() {
+    if let Some(resolved) = opts.candidate_serve_flags.first()
+        && !resolved.is_empty()
+    {
+        return resolved.clone();
+    }
+    if let Some(cand_raw) = opts.candidate_args.first() {
+        let cand = cand_raw.trim();
         let p = Path::new(cand);
-        let looks_like_adapter = cand.contains('/')
-            || cand.contains('\\')
-            || p.exists()
-            || report.candidate_label.contains("+ft:");
-        if looks_like_adapter {
-            return format!("-c {} --adapter {}", shell_arg(base_arg), shell_arg(cand));
+        if ConsensusEngine::is_ensemble_file(p)
+            || report.candidate_label.starts_with("ensemble:")
+            || cand.ends_with(".ensemble.json")
+        {
+            return format!("--ensemble {}", shell_arg(cand));
+        }
+        if cand.starts_with("http://")
+            || cand.starts_with("https://")
+            || cand.starts_with("hf:")
+            || cand.contains('+')
+        {
+            return format!("-c {}", shell_arg(cand));
+        }
+        let nested = p.join("artifacts");
+        let is_adapter_dir = (p.join("adapter_config.json").exists()
+            && !p.join("model.safetensors").exists())
+            || (nested.join("adapter_config.json").exists()
+                && !nested.join("model.safetensors").exists());
+        let is_full_model_dir =
+            p.join("model.safetensors").exists() || nested.join("model.safetensors").exists();
+        if is_full_model_dir {
+            return format!("-c {}", shell_arg(cand));
+        }
+        if is_adapter_dir || report.candidate_label.contains("+ft:") {
+            let cand_base = checkpoint_cli_arg(&report.candidate_label);
+            let adapter_arg = if nested.join("adapter_config.json").exists()
+                && !p.join("adapter_config.json").exists()
+            {
+                nested.display().to_string()
+            } else {
+                cand.to_string()
+            };
+            return format!(
+                "-c {} --adapter {}",
+                shell_arg(cand_base),
+                shell_arg(&adapter_arg)
+            );
         }
         return format!("-c {}", shell_arg(cand));
     }
@@ -2264,7 +2482,9 @@ fn build_next_commands(report: &PairedExperimentReport, opts: &CompareHtmlOption
     match report.verdict {
         ExperimentVerdict::Promote => {
             cmds.push(format!("lemmata serve {model_flags}{schema_flag}"));
-            if let Some(cal) = cal_path {
+            if opts.schema_path.is_some()
+                && let Some(cal) = cal_path
+            {
                 cmds.push(format!(
                     "lemmata defer fit {model_flags} --val-data {}{schema_flag} --html-out defer.html",
                     shell_arg(&cal)
@@ -2396,13 +2616,12 @@ fn best_candidate_index(reports: &[PairedExperimentReport]) -> usize {
         .map_or(0, |(i, _)| i)
 }
 
-fn contains_rtl(s: &str) -> bool {
-    s.chars().any(|c| {
-        matches!(
-            c,
-            '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}'
-        )
-    })
+fn display_label(label: &str) -> &str {
+    if label.trim().is_empty() {
+        "(none)"
+    } else {
+        label
+    }
 }
 
 fn fmt_p_clause(label: &str, p: f64) -> String {
@@ -2450,19 +2669,21 @@ fn pair_display_name(base_label: &str, candidate_label: &str) -> String {
 }
 
 fn checkpoint_cli_arg(model: &str) -> &str {
-    let raw = model
-        .split_once("+ft:")
-        .map_or(model, |(b, _)| b)
-        .split_once('@')
-        .map_or(model, |(b, _)| b);
+    let stripped = model.strip_prefix("mock:").unwrap_or(model);
+    let base = stripped.split_once("+ft:").map_or(stripped, |(b, _)| b);
+    let raw = base.split_once('@').map_or(base, |(b, _)| b);
     match raw {
         "convaiinnovations/laya" => "english",
         "convaiinnovations/laya-multilingual" => "multilingual",
         "convaiinnovations/laya-typed-decisions" => "typed-decisions",
+        "convaiinnovations/laya-router" => "route",
         "cross-encoder/nli-MiniLM2-L6-H768" => "minilm-nli",
         "MoritzLaurer/ModernBERT-large-zeroshot-v2.0" => "modernbert-zeroshot",
-        "tasksource/ModernBERT-large-nli" => "modernbert-nli",
+        "MoritzLaurer/deberta-v3-large-zeroshot-v2.0" => "deberta-v3",
         "MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli" => "deberta-v3",
+        "EuroBERT/EuroBERT-210m" => "eurobert",
+        "chandar-lab/NeoBERT" => "neobert",
+        "tasksource/ModernBERT-large-nli" => "modernbert-nli",
         other => other,
     }
 }
@@ -2509,8 +2730,9 @@ fn plural(n: usize, singular: &str, plural: &str) -> String {
 
 fn shell_arg(s: &str) -> String {
     if !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':' | '='))
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':' | '=' | ',')
+        })
     {
         s.to_string()
     } else {
@@ -2547,5 +2769,50 @@ fn format_iso_date(iso: &str) -> String {
         format!("{day} {month} {y}")
     } else {
         String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_change(id: &str, broken: bool) -> ChangedAnswer {
+        ChangedAnswer {
+            item_id: id.to_string(),
+            question_id: "q".to_string(),
+            text: "t".to_string(),
+            truth: "a".to_string(),
+            base_pred: "a".to_string(),
+            base_prob: 0.6,
+            candidate_pred: "b".to_string(),
+            candidate_prob: 0.8,
+            broken,
+        }
+    }
+
+    #[test]
+    fn select_capped_rows_at_cap_one_keeps_regression_first() {
+        let rows = vec![mk_change("b1", true), mk_change("f1", false)];
+        let kept = select_capped_rows(&rows, 1);
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].broken, "cap == 1 must retain a broken regression");
+        assert!(select_capped_rows(&rows, 0).is_empty());
+    }
+
+    #[test]
+    fn checkpoint_cli_arg_strips_mock_ft_and_fingerprint() {
+        assert_eq!(
+            checkpoint_cli_arg("convaiinnovations/laya-multilingual+ft:ft_run_42"),
+            "multilingual"
+        );
+        assert_eq!(
+            checkpoint_cli_arg("convaiinnovations/laya-multilingual+ft:ft_run_42@v2:deadbeef"),
+            "multilingual"
+        );
+        assert_eq!(checkpoint_cli_arg("mock:convaiinnovations/laya"), "english");
+        assert_eq!(
+            checkpoint_cli_arg("EuroBERT/EuroBERT-210m@v2:abc"),
+            "eurobert"
+        );
     }
 }

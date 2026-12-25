@@ -517,8 +517,9 @@ fn every_html_kit_component_handles_hostile_text_and_non_finite_floats() {
         ..LineChart::default()
     })
     .unwrap();
-    // Dashed reference line with show_dots=false emits no endpoint circles (only the right-margin legend dot).
-    assert_eq!(line_nan_dims.matches("<circle ").count(), 1);
+    // Dashed reference line with show_dots=false emits no circles and uses a matching dashed line swatch.
+    assert_eq!(line_nan_dims.matches("<circle ").count(), 0);
+    assert!(line_nan_dims.contains("class=\"ref-line\"><title>Chance</title></line>"));
     assert!(line_nan_dims.contains("viewBox=\"0 0 460 222\""));
 
     let scatter = scatter_chart(&ScatterChart {
