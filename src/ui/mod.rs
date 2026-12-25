@@ -3,6 +3,7 @@
 
 pub mod progress;
 pub mod report_html;
+pub mod term;
 
 /// `s` as one line of plain text: terminal escape sequences go, and every other control character
 /// becomes a space, also those that turn the text after them around. Names and messages come from
