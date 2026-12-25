@@ -39,7 +39,7 @@ Every command prints the answer first, then warnings, then the exact `Next:` com
 ### 1. Infer a schema and import your CSV
 
 ```bash
-lemmata schema infer --file tickets.csv --output schema.json
+lemmata schema infer --data tickets.csv --output schema.json
 lemmata dataset import --file tickets.csv --schema schema.json --output imported.jsonl
 ```
 
