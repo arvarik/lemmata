@@ -18,9 +18,11 @@ use clap::error::{ContextKind, ContextValue, ErrorKind};
 use lemmata::cli::Cli;
 use lemmata::model::Checkpoint;
 use lemmata::model::downloader::{
-    can_prompt_download, checkpoint_approx_bytes, checkpoint_cli_name, missing_model_error,
-    parse_download_confirmation, prompt_for_download,
+    argv_disables_prompt_for, can_prompt_download, checkpoint_approx_bytes, checkpoint_cli_name,
+    interactive_download_allowed_for, missing_model_error, parse_download_confirmation,
+    prompt_for_download,
 };
+use lemmata::model::native::Backend;
 use lemmata::ui::progress::{Cost, Dashboard, Event, JobState, ProgressMode};
 use lemmata::ui::term;
 use serde_json::Value;
@@ -342,7 +344,6 @@ fn missing_model_non_tty_reports_exact_download_command_cleanly() {
         ])
         .output()
         .unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -359,6 +360,68 @@ fn missing_model_non_tty_reports_exact_download_command_cleanly() {
         stderr.contains("Next:"),
         "expected actionable Next: section in error:\n{stderr}"
     );
+
+    // Passing a PEFT `--adapter` when the built-in base weights are missing must also report
+    // the exact download command instead of falling back to raw load_error.
+    let adapter_dir = dir.join("peft_adapter");
+    std::fs::create_dir_all(&adapter_dir).unwrap();
+    std::fs::write(
+        adapter_dir.join("adapter_config.json"),
+        r#"{"peft_type":"LORA","r":8,"lora_alpha":16}"#,
+    )
+    .unwrap();
+    let mut empty_st = Vec::with_capacity(10);
+    empty_st.extend_from_slice(&2u64.to_le_bytes());
+    empty_st.extend_from_slice(b"{}");
+    std::fs::write(adapter_dir.join("adapter_model.safetensors"), &empty_st).unwrap();
+
+    let adapter_out = Command::new(bin)
+        .env("NO_COLOR", "1")
+        .env("LEMMATA_MODELS_DIR", &dir)
+        .args([
+            "--backend",
+            "native",
+            "classify",
+            "I was charged twice",
+            "-c",
+            "multilingual",
+            "--adapter",
+        ])
+        .arg(&adapter_dir)
+        .args(["--labels", "billing,technical"])
+        .output()
+        .unwrap();
+    assert_eq!(adapter_out.status.code(), Some(1));
+    let adapter_stderr = String::from_utf8_lossy(&adapter_out.stderr);
+    assert_no_emoji("missing base model with --adapter error", &adapter_stderr);
+    assert!(
+        adapter_stderr.contains("lemmata models download multilingual"),
+        "expected exact download command for missing base with --adapter:\n{adapter_stderr}"
+    );
+    assert!(
+        adapter_stderr.contains("Next:"),
+        "expected Next: section for missing base with --adapter:\n{adapter_stderr}"
+    );
+
+    // Read-only `models inspect` on an uninstalled `hf:` repo fails cleanly with the download
+    // hint without prompting.
+    let inspect_out = Command::new(bin)
+        .env("NO_COLOR", "1")
+        .env("LEMMATA_MODELS_DIR", &dir)
+        .args(["models", "inspect", "hf:example/missing-repo"])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!inspect_out.status.success());
+    let inspect_stderr = String::from_utf8_lossy(&inspect_out.stderr);
+    assert!(
+        inspect_stderr.contains("lemmata models download hf:example/missing-repo"),
+        "expected download hint from models inspect:\n{inspect_stderr}"
+    );
+    assert!(
+        !inspect_stderr.contains("Download now?"),
+        "read-only models inspect must never prompt to download:\n{inspect_stderr}"
+    );
 }
 
 #[test]
@@ -370,6 +433,63 @@ fn interactive_download_prompt_guards_and_parser_work_cleanly() {
     assert!(!can_prompt_download(true, true, true, false));
     assert!(!can_prompt_download(true, true, false, true));
 
+    // `--backend mock`, `--progress jsonl`, and case-insensitive `--format=JSON` disable prompts.
+    assert!(!interactive_download_allowed_for(
+        true,
+        true,
+        false,
+        &["classify", "-c", "english"],
+        Backend::Mock
+    ));
+    assert!(interactive_download_allowed_for(
+        true,
+        true,
+        false,
+        &["classify", "-c", "english"],
+        Backend::Native
+    ));
+    assert!(interactive_download_allowed_for(
+        true,
+        true,
+        false,
+        &["classify", "-c", "english"],
+        Backend::Auto
+    ));
+    for suppressed in [
+        &["--json"][..],
+        &["--quiet"][..],
+        &["-q"][..],
+        &["--format", "json"][..],
+        &["--format", "JSONL"][..],
+        &["--format=JSON"][..],
+        &["--format=jsonl"][..],
+        &["--progress", "jsonl"][..],
+        &["--progress=jsonl"][..],
+        &["--progress=JSONL"][..],
+        &["--backend", "mock"][..],
+        &["--backend=MOCK"][..],
+    ] {
+        assert!(
+            argv_disables_prompt_for(suppressed),
+            "expected prompt suppression for {suppressed:?}"
+        );
+        assert!(
+            !interactive_download_allowed_for(true, true, false, suppressed, Backend::Native),
+            "expected interactive_download_allowed_for=false for {suppressed:?}"
+        );
+    }
+    for allowed in [
+        &["classify", "-c", "english"][..],
+        &["finetune", "run", "--progress", "plain"][..],
+        &["eval", "--format=text"][..],
+        &["--backend=native", "classify", "hi"][..],
+    ] {
+        assert!(
+            !argv_disables_prompt_for(allowed),
+            "unexpected prompt suppression for {allowed:?}"
+        );
+    }
+
     // Parser defaults safely to No.
     for yes in ["y", "Y", "yes", "YES", "  yes \n"] {
         assert!(parse_download_confirmation(yes), "expected yes for {yes:?}");
@@ -378,7 +498,7 @@ fn interactive_download_prompt_guards_and_parser_work_cleanly() {
         assert!(!parse_download_confirmation(no), "expected no for {no:?}");
     }
 
-    // Prompt text includes friendly slug and approximate size.
+    // Prompt text includes friendly slug and approximate size, and strips terminal escapes.
     let size = term::fmt_bytes(checkpoint_approx_bytes(Checkpoint::English).unwrap());
     let mut out = Vec::new();
     let mut yes_in = Cursor::new(b"y\n".as_slice());
@@ -392,6 +512,19 @@ fn interactive_download_prompt_guards_and_parser_work_cleanly() {
     assert_eq!(
         prompt_str,
         format!("Model 'english' (~{size}) is not downloaded yet. Download now? [y/N] ")
+    );
+
+    let mut out_sanitized = Vec::new();
+    let mut no_in = Cursor::new(b"n\n".as_slice());
+    assert!(!prompt_for_download(
+        &mut no_in,
+        &mut out_sanitized,
+        "hf:org/\x1b[31mrepo",
+        Some("10\x1b[2J MB")
+    ));
+    assert_eq!(
+        String::from_utf8(out_sanitized).unwrap(),
+        "Model 'hf:org/repo' (~10 MB) is not downloaded yet. Download now? [y/N] "
     );
 
     let mut out_no = Vec::new();

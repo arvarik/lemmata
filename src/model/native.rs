@@ -492,8 +492,7 @@ pub fn shared_with_adapter(
     }
     // Before locking the model cache, check if a built-in checkpoint is missing locally:
     // offer an interactive download in a TTY, or fail cleanly with `lemmata models download <name>`.
-    if adapter_dir.is_none()
-        && dir == ckpt.local_dir()
+    if dir == ckpt.local_dir()
         && !matches!(ckpt, Checkpoint::Remote | Checkpoint::AutoRoute)
         && !dir.join("model.safetensors").exists()
     {

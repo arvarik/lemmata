@@ -69,13 +69,15 @@ pub fn prompt_for_download(
     name: &str,
     size_hint: Option<&str>,
 ) -> bool {
+    let safe_name = term::sanitize(name);
     let size_part = size_hint
+        .map(term::sanitize)
         .filter(|s| !s.is_empty())
         .map(|s| format!(" (~{s})"))
         .unwrap_or_default();
     if write!(
         writer,
-        "Model '{name}'{size_part} is not downloaded yet. Download now? [y/N] "
+        "Model '{safe_name}'{size_part} is not downloaded yet. Download now? [y/N] "
     )
     .is_err()
         || writer.flush().is_err()
@@ -98,39 +100,102 @@ fn truthy_env(var: &str) -> bool {
     })
 }
 
-fn argv_disables_prompt() -> bool {
-    let mut prev_format = false;
-    for arg in std::env::args_os().skip(1) {
-        let s = arg.to_string_lossy();
-        if prev_format {
-            if s.eq_ignore_ascii_case("json") || s.eq_ignore_ascii_case("jsonl") {
-                return true;
+/// Returns `true` when CLI arguments ask for machine-readable, quiet, or mock-backend output
+/// where writing an interactive download prompt to stderr would corrupt the stream or be wrong.
+pub fn argv_disables_prompt_for(args: &[&str]) -> bool {
+    #[derive(Clone, Copy)]
+    enum NextArg {
+        None,
+        Format,
+        Progress,
+        Backend,
+    }
+    let mut pending = NextArg::None;
+    for &arg in args {
+        match pending {
+            NextArg::Format => {
+                if arg.eq_ignore_ascii_case("json") || arg.eq_ignore_ascii_case("jsonl") {
+                    return true;
+                }
+                pending = NextArg::None;
+                continue;
             }
-            prev_format = false;
-            continue;
+            NextArg::Progress => {
+                if arg.eq_ignore_ascii_case("jsonl") {
+                    return true;
+                }
+                pending = NextArg::None;
+                continue;
+            }
+            NextArg::Backend => {
+                if arg.eq_ignore_ascii_case("mock") {
+                    return true;
+                }
+                pending = NextArg::None;
+                continue;
+            }
+            NextArg::None => {}
         }
-        if matches!(
-            s.as_ref(),
-            "--json" | "--quiet" | "-q" | "--format=json" | "--format=jsonl"
-        ) {
+        if matches!(arg, "--json" | "--quiet" | "-q") {
             return true;
         }
-        if s == "--format" {
-            prev_format = true;
+        if arg == "--format" {
+            pending = NextArg::Format;
+        } else if arg == "--progress" {
+            pending = NextArg::Progress;
+        } else if arg == "--backend" {
+            pending = NextArg::Backend;
+        } else if let Some((flag, value)) = arg.split_once('=') {
+            if flag == "--format"
+                && (value.eq_ignore_ascii_case("json") || value.eq_ignore_ascii_case("jsonl"))
+            {
+                return true;
+            }
+            if flag == "--progress" && value.eq_ignore_ascii_case("jsonl") {
+                return true;
+            }
+            if flag == "--backend" && value.eq_ignore_ascii_case("mock") {
+                return true;
+            }
         }
     }
     false
+}
+
+/// Pure check combining terminal state, environment, CLI flags, and active backend.
+pub fn interactive_download_allowed_for(
+    stdin_is_tty: bool,
+    stderr_is_tty: bool,
+    non_interactive_env: bool,
+    args: &[&str],
+    backend: super::native::Backend,
+) -> bool {
+    if backend == super::native::Backend::Mock {
+        return false;
+    }
+    can_prompt_download(
+        stdin_is_tty,
+        stderr_is_tty,
+        non_interactive_env,
+        argv_disables_prompt_for(args),
+    )
 }
 
 fn is_interactive_download_allowed() -> bool {
     let non_interactive = truthy_env("CI")
         || truthy_env("LEMMATA_NON_INTERACTIVE")
         || std::env::var_os("TERM").is_some_and(|t| t == "dumb");
-    can_prompt_download(
+    let raw_args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
+    interactive_download_allowed_for(
         io::stdin().is_terminal(),
         io::stderr().is_terminal(),
         non_interactive,
-        argv_disables_prompt(),
+        &arg_refs,
+        super::native::backend(),
     )
 }
 

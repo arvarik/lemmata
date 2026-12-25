@@ -1081,7 +1081,18 @@ fn inspect_model(model: &str, json: bool) -> Result<()> {
     if named == Ok(Checkpoint::AutoRoute) {
         bail!("`route` picks between two models: inspect `english` or `multilingual`");
     }
-    let spec = ModelSpec::locate(model, None);
+    // `models inspect` is read-only: verify `hf:` downloads strictly so it never offers an
+    // interactive download prompt in a terminal.
+    let spec = match &is_hf {
+        Some(hf) => {
+            let dir = hf.local_dir();
+            match hf.verify_download_strict(&dir) {
+                Ok(()) => ModelSpec::locate(model, None),
+                Err(e) => Err(e),
+            }
+        }
+        None => ModelSpec::locate(model, None),
+    };
     // A model that lemmata cannot run is still a folder to look at.
     let (base, adapter) = match (&spec, &is_hf) {
         (Ok(spec), _) => (spec.base_weights_dir(), spec.adapter_dir.clone()),

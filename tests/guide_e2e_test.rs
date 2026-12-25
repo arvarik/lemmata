@@ -184,27 +184,37 @@ fn every_recipe_command_runs_on_the_sample_files() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 
     // Verify the `serve` recipe end-to-end against a real ephemeral `lemmata serve` process.
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     let probe_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = probe_listener.local_addr().unwrap().port();
     drop(probe_listener);
     let addr = format!("127.0.0.1:{port}");
-    let mut server = Command::new(env!("CARGO_BIN_EXE_lemmata"))
-        .current_dir(&dir)
-        .env("LEMMATA_BACKEND", "mock")
-        .env("LEMMATA_MODELS_DIR", dir.join("models"))
-        .args([
-            "serve",
-            "-c",
-            "english",
-            "--schema",
-            "schema/questions.json",
-            "--port",
-            &port.to_string(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn lemmata serve");
+    let _server = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_lemmata"))
+            .current_dir(&dir)
+            .env("LEMMATA_BACKEND", "mock")
+            .env("LEMMATA_MODELS_DIR", dir.join("models"))
+            .args([
+                "serve",
+                "-c",
+                "english",
+                "--schema",
+                "schema/questions.json",
+                "--port",
+                &port.to_string(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn lemmata serve"),
+    );
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut health = None;
@@ -233,8 +243,7 @@ fn every_recipe_command_runs_on_the_sample_files() {
         "lemmata eval -c 'http://{addr}|english' --file data/customer_support.jsonl --schema schema/questions.json"
     );
     let eval_out = shell(&dir, &eval_cmd);
-    let _ = server.kill();
-    let _ = server.wait();
+    drop(_server);
     assert!(
         eval_out.status.success(),
         "`{eval_cmd}` failed: {}",
