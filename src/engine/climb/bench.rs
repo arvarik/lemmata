@@ -225,16 +225,44 @@ impl Bench {
     /// does.
     pub fn leaks_of_fine_tunes(&self, allow: bool) -> Result<Option<Value>> {
         let mut trained = TrainedInputsFilter::default();
-        let mut sources: Vec<PathBuf> = ["train", "cal"]
-            .iter()
-            .filter_map(|s| self.plan.split(s))
-            .collect();
-        sources.extend(self.plan.variant_train_files().cloned());
-        for path in sources {
-            let items = read_dataset_items(&path, &self.questions)?;
-            trained.extend_from(&TrainedInputsFilter::from_items(&items));
+        for split in ["train", "cal"] {
+            if let Some(path) = self.plan.split(split) {
+                let items = read_dataset_items(&path, &self.questions)?;
+                trained.extend_from(&TrainedInputsFilter::from_items(&items));
+            }
         }
         let mut leaks = Map::new();
+        let mut cal_leaks = Vec::new();
+        for (variant, path) in self.plan.variant_train_entries() {
+            let items = read_dataset_items(path, &self.questions)?;
+            let filter = TrainedInputsFilter::from_items(&items);
+            if let Some((cal_items, _)) = &self.cal {
+                let seen = filter.check_overlap(cal_items);
+                let mut ids = seen
+                    .exact_overlap_ids
+                    .iter()
+                    .chain(&seen.normalized_overlap_ids);
+                if let Some(id) = ids.next() {
+                    let why = format!(
+                        "{} rows of cal.jsonl are also in data_variant `{variant}` ({}, e.g. {id}), which contaminates calibration",
+                        seen.total_overlapping_items(),
+                        path.display()
+                    );
+                    ensure!(
+                        allow,
+                        "{why}. Split the data again with `lemmata dataset split`, or pass --allow-leakage to go on and to record it"
+                    );
+                    cal_leaks.push(why);
+                }
+            }
+            trained.extend_from(&filter);
+        }
+        if !cal_leaks.is_empty() {
+            for w in &cal_leaks {
+                crate::ui::warn(&format!("LEAKAGE OVERRIDDEN: {w}"));
+            }
+            leaks.insert("cal".into(), json!(cal_leaks));
+        }
         for rows in self.judges() {
             let seen = trained.check_overlap(&rows.items);
             let mut ids = seen
@@ -277,7 +305,7 @@ impl Bench {
             }
             return Ok(LayaClassifier::new(ensemble.into_config()));
         }
-        if r.kind == "probe" {
+        if is_probe_record(r) {
             let bundle_path = probe_bundle_path(r, &self.plan.ledger).with_context(|| {
                 format!(
                     "Probe run {} has no probe_bundle.json to score with",
@@ -633,16 +661,16 @@ impl Bench {
                     );
                     let id = ledger::content_id("confirm", &(&run.run_id, &rows.sha));
                     let mut rec = LedgerRecord::new("climb_confirm", id, run.model_spec.as_str());
-                    for key in [SETTINGS, LEAKS] {
+                    for key in [SETTINGS, LEAKS, "probe_bundle"] {
                         if let Some(v) = run.config.get(key) {
                             rec.config[key] = v.clone();
                         }
                     }
+                    rec.artifact_dir = run.artifact_dir.clone();
                     let questions = self.questions_of(&run)?;
                     let mut rec = self.scored(rec, &run.run_id, &questions, rows)?;
                     rec.parent_run_id = Some(run.run_id.clone());
                     rec.search_trials_count = Some(self.trials(records).count());
-                    rec.artifact_dir = run.artifact_dir.clone();
                     ledger::append(&self.plan.ledger, &rec)?;
                     native::release_models();
                     rec
@@ -982,9 +1010,16 @@ fn probe_bundle_path(r: &LedgerRecord, ledger: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// Fingerprint of a ledger record's model (and probe bundle, for `kind == "probe"`).
+/// Whether `r` scores a fitted probe bundle (either a `"probe"` run or a `"climb_confirm"`
+/// confirmation of one).
+fn is_probe_record(r: &LedgerRecord) -> bool {
+    r.kind == "probe" || r.config["probe_bundle"].is_string()
+}
+
+/// Fingerprint of a ledger record's model (and probe bundle, for probe runs and their
+/// confirmations).
 fn fingerprint_record(r: &LedgerRecord, ledger: &Path) -> Result<String> {
-    if r.kind == "probe" {
+    if is_probe_record(r) {
         let m = ModelSpec::locate(&r.model_spec, None)?;
         let sha = weights_sha256(&m.base_weights_dir()).unwrap_or_else(|| ABSENT.into());
         let bundle_sha = probe_bundle_path(r, ledger)

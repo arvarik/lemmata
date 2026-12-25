@@ -389,9 +389,9 @@ impl ClimbPlan {
         };
         for stage in &mut plan.stages {
             for c in &mut stage.candidates {
-                if c.id.is_empty() || !c.id.chars().all(id_char) {
+                if !is_safe_id(&c.id) {
                     bail!(
-                        "Candidate id `{}` may use only letters, digits, `_`, `.`, and `-`: it names the run's directory",
+                        "Candidate id `{}` may use only letters, digits, `_`, `.`, and `-` (and may not start with `.` or contain `..`): it names the run's directory",
                         c.id
                     );
                 }
@@ -490,8 +490,8 @@ impl ClimbPlan {
         }
         for (name, path) in &self.data_variants {
             ensure!(
-                !name.is_empty() && name.chars().all(id_char),
-                "Data variant name `{name}` may use only letters, digits, `_`, `.`, and `-`"
+                is_safe_id(name),
+                "Data variant name `{name}` may use only letters, digits, `_`, `.`, and `-` (and may not start with `.` or contain `..`)"
             );
             let train_file = if path.is_dir() {
                 let tr = path.join("train.jsonl");
@@ -559,9 +559,9 @@ impl ClimbPlan {
         }
     }
 
-    /// Iterator over all resolved variant training files (used by leakage checks).
-    pub(super) fn variant_train_files(&self) -> impl Iterator<Item = &PathBuf> {
-        self.variant_train_files.values()
+    /// Iterator over all resolved `(variant_name, train_path)` entries (used by leakage checks).
+    pub(super) fn variant_train_entries(&self) -> impl Iterator<Item = (&String, &PathBuf)> {
+        self.variant_train_files.iter()
     }
 
     /// Refuse a fine-tune that cannot be trained or scored now, not at its turn. A recipe is
@@ -596,7 +596,7 @@ impl ClimbPlan {
                 .filter(|(c, _)| c.finetune.is_some())
                 .map(|(c, _)| c.clone())
                 .collect();
-            let cur_probes: Vec<Candidate> = listed
+            let mut cur_probes: Vec<Candidate> = listed
                 .iter()
                 .filter(|(c, _)| c.probe.is_some())
                 .map(|(c, _)| c.clone())
@@ -626,13 +626,23 @@ impl ClimbPlan {
                     );
                 } else if !prev_probes.is_empty() {
                     count_combos(prev_probes.len())?;
-                    for p in &prev_probes {
-                        if let Some(probe) = &p.probe {
-                            all.extend(
-                                promoted_from_probe(p, probe.checkpoint(), stage)
+                    if is_probe_learning_curve(stage) {
+                        for p in &prev_probes {
+                            cur_probes.extend(
+                                probe_learning_curve_from(p, stage)
                                     .into_iter()
                                     .map(|(c, _)| c),
                             );
+                        }
+                    } else {
+                        for p in &prev_probes {
+                            if let Some(probe) = &p.probe {
+                                all.extend(
+                                    promoted_from_probe(p, probe.checkpoint(), stage)
+                                        .into_iter()
+                                        .map(|(c, _)| c),
+                                );
+                            }
                         }
                     }
                 }
@@ -654,9 +664,14 @@ impl ClimbPlan {
     }
 }
 
-/// A character a candidate id may use, since it names the run's directory.
+/// A character a candidate id or data variant name may use, since it names a run's directory.
 fn id_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "_.-".contains(c)
+}
+
+/// Safe single path-component identifier (no empty string, no leading `.`, no `..`, no separators).
+pub fn is_safe_id(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('.') && !s.contains("..") && s.chars().all(id_char)
 }
 
 /// Refuse a plan that names the test split, or whose train, val, or cal file is the test split or
@@ -1284,33 +1299,25 @@ pub enum ClimbOutcome {
 pub fn run(opts: &RunOptions) -> Result<ClimbOutcome> {
     let mut b = Bench::load(&opts.plan)?;
     if opts.learning_curve && b.plan.stages.iter().all(|s| s.learning_curve.is_empty()) {
-        let has_trainable = b.plan.stages.iter().any(|s| {
+        let last_trainable = b.plan.stages.iter().rposition(|s| {
             s.candidates
                 .iter()
                 .any(|c| c.finetune.is_some() || c.probe.is_some())
+                || s.top_k_from_previous.is_some_and(|k| k > 0)
         });
-        ensure!(
-            has_trainable,
-            "--learning-curve needs at least one `finetune` or `probe` candidate in {}",
-            opts.plan.display()
-        );
+        let Some(last_trainable) = last_trainable else {
+            bail!(
+                "--learning-curve needs at least one `finetune` or `probe` candidate in {}",
+                opts.plan.display()
+            );
+        };
         let lc_stage = Stage {
             name: "learning_curve".into(),
             top_k_from_previous: Some(1),
             learning_curve: vec![10.0, 30.0, 100.0],
             ..Stage::default()
         };
-        let insert_at = b
-            .plan
-            .stages
-            .iter()
-            .position(|s| {
-                s.candidates.is_empty()
-                    && s.top_k_from_previous.is_none()
-                    && (s.ensemble_top_k.is_some() || !s.defer_targets.is_empty())
-            })
-            .unwrap_or(b.plan.stages.len());
-        b.plan.stages.insert(insert_at, lc_stage);
+        b.plan.stages.insert(last_trainable + 1, lc_stage);
     }
     if let Some(remote) = &opts.remote {
         remote.check(b.plan.objective)?;
@@ -1767,12 +1774,16 @@ fn refinements(
     for p in parents {
         if let Ok(parent) = serde_json::from_value::<Candidate>(p.config["candidate"].clone()) {
             let children = if p.kind == "probe" {
-                let cp = parent
-                    .probe
-                    .as_ref()
-                    .map(ProbeSpec::checkpoint)
-                    .unwrap_or(p.model_spec.as_str());
-                promoted_from_probe(&parent, cp, stage)
+                if is_probe_learning_curve(stage) {
+                    probe_learning_curve_from(&parent, stage)
+                } else {
+                    let cp = parent
+                        .probe
+                        .as_ref()
+                        .map(ProbeSpec::checkpoint)
+                        .unwrap_or(p.model_spec.as_str());
+                    promoted_from_probe(&parent, cp, stage)
+                }
             } else {
                 varied(&parent, stage)
             };
@@ -1903,6 +1914,30 @@ fn apply_learning_curve(c: &Candidate, curve: &[f64]) -> Vec<(Candidate, Option<
             (next, Some(pct))
         })
         .collect()
+}
+
+/// True when a `top_k_from_previous` stage specifies only a learning curve on a `probe` parent
+/// (no `finetune_defaults` and no fine-tune `vary`), so it should run a probe learning curve
+/// instead of unexpectedly converting the probe into GPU fine-tunes.
+fn is_probe_learning_curve(stage: &Stage) -> bool {
+    !stage.learning_curve.is_empty() && stage.finetune_defaults.is_empty() && stage.vary.is_empty()
+}
+
+/// Expands a `probe` parent across `schemas`, `data_variants`, and `learning_curve` while keeping
+/// it a frozen-embedding probe (skipping points identical to `parent`, e.g. already-fit 100%).
+fn probe_learning_curve_from(parent: &Candidate, stage: &Stage) -> Vec<(Candidate, Option<f64>)> {
+    let mut out = Vec::new();
+    for w in worded(parent, &stage.schemas) {
+        for v in varianted(&w, &stage.data_variants) {
+            out.extend(apply_learning_curve(&v, &stage.learning_curve));
+        }
+    }
+    out.retain(|(c, _)| {
+        c.probe != parent.probe
+            || c.schema != parent.schema
+            || c.data_variant != parent.data_variant
+    });
+    out
 }
 
 /// Promotes a winning `probe` parent into fine-tune candidate(s) for `stage`, merging
@@ -2265,7 +2300,7 @@ fn run_probe_candidate(
 
     let mut rec = LedgerRecord::new("probe", run_id, checkpoint);
     rec.artifact_dir = Some(dir);
-    rec.locked_test_verified_clean = true;
+    rec.locked_test_verified_clean = b.plan.split("test").is_some();
     rec.config = json!({
         "probe_bundle": bundle_path,
         "probe": {

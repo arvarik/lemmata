@@ -1462,13 +1462,44 @@ fn climb_board_html_renders_probe_variants_learning_curve_with_json_parity() {
     // Headline picks best overall (`eb_teacher`)
     assert!(main_part.contains("Best: eb_teacher."), "{main_part}");
 
-    // Probe screening section present with frozen-embedding comparison
+    // Probe screening section present with frozen-embedding comparison, Mode before track,
+    // plain-English glossary, and no duplicate accuracy in subtitle prose.
     assert!(
-        main_part.contains("Frozen-embedding probe") || main_part.contains("Probe screening"),
+        main_part.contains("Frozen-embedding probe"),
         "missing probe screening section in HTML"
     );
     assert!(main_part.contains("probe_eurobert") && main_part.contains("72.5 %"));
     assert!(main_part.contains("probe_english") && main_part.contains("65.0 %"));
+    assert!(
+        main_part.contains("Mode: plain fits a linear head on frozen embeddings alone"),
+        "missing plain-English Mode glossary"
+    );
+    assert!(
+        main_part.contains("Fit: CPU wall time to fit the probe."),
+        "missing plain-English Fit glossary"
+    );
+    let probe_sec = main_part
+        .split("<h2 id=\"sec-probes\">")
+        .nth(1)
+        .and_then(|s| s.split("</section>").next())
+        .expect("probe section");
+    let mode_th = probe_sec.find("<th scope=\"col\">Mode</th>").unwrap();
+    let track_th = probe_sec
+        .find("<th scope=\"col\" class=\"track-col\">")
+        .unwrap();
+    assert!(
+        mode_th < track_th,
+        "Mode column should appear before track-col so numeric vs stock does not abut text Mode"
+    );
+    let probe_note = probe_sec
+        .split("<p class=\"note\">")
+        .nth(1)
+        .and_then(|s| s.split("</p>").next())
+        .expect("probe note");
+    assert!(
+        !probe_note.contains("72.5"),
+        "probe subtitle should not repeat Row 1 accuracy (72.5 %): {probe_note}"
+    );
 
     // Named data variants section present with all 3 variants + shared-split note
     assert!(
@@ -1483,7 +1514,7 @@ fn climb_board_html_renders_probe_variants_learning_curve_with_json_parity() {
         "missing shared split assurance note"
     );
 
-    // Learning curve chart present with 10%, 30%, 100% row counts (32, 96, 320)
+    // Learning curve chart present with 10%, 30%, 100% row counts (32, 96, 320) and hollow stock ring
     assert!(main_part.contains("Learning curve"));
     assert!(
         main_part.contains("32 rows")
@@ -1494,6 +1525,15 @@ fn climb_board_html_renders_probe_variants_learning_curve_with_json_parity() {
     assert!(
         main_part.contains("10 %") && main_part.contains("30 %") && main_part.contains("100 %"),
         "learning curve missing 10% / 30% / 100% labels"
+    );
+    let lc_sec = main_part
+        .split("Learning curve over row counts.")
+        .next()
+        .and_then(|s| s.rsplit("<figure>").next())
+        .expect("learning curve figure");
+    assert!(
+        lc_sec.contains("class=\"ring-base\""),
+        "learning curve 0-row stock origin should be a hollow grey ring: {lc_sec}"
     );
 
     // Zero 4-decimal numbers or raw hashes in main view!
@@ -1548,4 +1588,549 @@ fn climb_board_html_renders_probe_variants_learning_curve_with_json_parity() {
         include_examples: false,
     });
     check_html_security_and_svg(&hostile_html);
+}
+
+#[test]
+fn probe_winner_survives_confirm_fraction_and_finalize() {
+    if !native_available(Checkpoint::MiniLmNli) {
+        return;
+    }
+    let dir = synthetic_workdir("probe_confirm");
+    let splits = dir.join("splits");
+    let schema = dir.join("schema.json");
+    let plan_path = dir.join("confirm_probe.json");
+    let ledger_path = dir.join("runs/confirm_probe.jsonl");
+    let plan = json!({
+        "version": 1,
+        "split_dir": splits,
+        "schema": schema,
+        "ledger": "runs/confirm_probe.jsonl",
+        "objective": "accuracy",
+        "confirm_fraction": 0.3,
+        "stages": [
+            {
+                "name": "probe_only",
+                "candidates": [
+                    {"id": "stock_minilm", "eval": "minilm-nli"},
+                    {"id": "probe_minilm", "probe": "minilm-nli"}
+                ]
+            }
+        ]
+    });
+    std::fs::write(&plan_path, serde_json::to_string_pretty(&plan).unwrap()).unwrap();
+
+    let (stdout, stderr) = ok(&run_bin_native(
+        &dir,
+        &["climb", "run", "--plan", plan_path.to_str().unwrap()],
+    ));
+    assert!(
+        stdout.contains("Every stage ran"),
+        "confirm_fraction probe run failed:\nstdout={stdout}\nstderr={stderr}"
+    );
+    let records = ledger::read(&ledger_path).unwrap();
+    let probe_rec = records
+        .iter()
+        .find(|r| r.kind == "probe")
+        .expect("probe record");
+    let stock_rec = records
+        .iter()
+        .find(|r| r.kind == "climb")
+        .expect("stock baseline record");
+    assert!(
+        probe_rec.locked_test_verified_clean,
+        "locked_test_verified_clean should be true when split_dir/test.jsonl exists"
+    );
+    let confirm_rec = records
+        .iter()
+        .find(|r| {
+            r.kind == "climb_confirm" && r.parent_run_id.as_deref() == Some(&probe_rec.run_id)
+        })
+        .expect("confirm_fraction must produce a climb_confirm record for the probe");
+    assert!(
+        confirm_rec.config["probe_bundle"].is_string(),
+        "climb_confirm must preserve probe_bundle so fingerprint/scoring uses the probe"
+    );
+
+    let (fin_out, fin_err) = ok(&run_bin_native(
+        &dir,
+        &[
+            "climb",
+            "finalize",
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--test",
+            splits.join("test.jsonl").to_str().unwrap(),
+            "--run",
+            &probe_rec.run_id,
+            "--baseline",
+            &stock_rec.run_id,
+            "--format",
+            "json",
+        ],
+    ));
+    let fin_json: Value = serde_json::from_str(&fin_out)
+        .unwrap_or_else(|e| panic!("finalize JSON invalid: {e}\n{fin_out}\n{fin_err}"));
+    assert!(fin_json["search_trials_count"].as_u64().unwrap_or(0) >= 1);
+
+    // Also verify locked_test_verified_clean is false when split_dir has no test.jsonl.
+    let d2 = synthetic_workdir("probe_notest");
+    let sp2 = d2.join("splits");
+    std::fs::remove_file(sp2.join("test.jsonl")).unwrap();
+    let p2 = d2.join("no_test.json");
+    let l2 = d2.join("runs/no_test.jsonl");
+    std::fs::write(
+        &p2,
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "split_dir": sp2,
+            "schema": d2.join("schema.json"),
+            "ledger": "runs/no_test.jsonl",
+            "objective": "accuracy",
+            "stages": [{"name": "p", "candidates": [{"id": "probe_minilm", "probe": "minilm-nli"}]}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    ok(&run_bin_native(
+        &d2,
+        &["climb", "run", "--plan", p2.to_str().unwrap()],
+    ));
+    let recs2 = ledger::read(&l2).unwrap();
+    let p_rec2 = recs2
+        .iter()
+        .find(|r| r.kind == "probe")
+        .expect("probe record");
+    assert!(
+        !p_rec2.locked_test_verified_clean,
+        "locked_test_verified_clean must be false when test.jsonl is absent"
+    );
+}
+
+#[test]
+fn data_variants_enforce_cal_val_leakage_and_reject_unsafe_names() {
+    let dir = synthetic_workdir("var_sec");
+    let splits = dir.join("splits");
+    let schema = dir.join("schema.json");
+
+    // 1. Unsafe variant names (`.`, `..`, `.hidden`, `a..b`, `../x`) rejected by ClimbPlan::load
+    let ok_variant = dir.join("ok_train.jsonl");
+    std::fs::copy(splits.join("train.jsonl"), &ok_variant).unwrap();
+    for bad in [".", "..", ".hidden", "a..b", "../escape"] {
+        let bad_plan = dir.join(format!("bad_var_{}.json", bad.replace(['.', '/'], "_")));
+        std::fs::write(
+            &bad_plan,
+            serde_json::to_string_pretty(&json!({
+                "version": 1,
+                "split_dir": splits,
+                "schema": schema,
+                "ledger": "runs/l.jsonl",
+                "data_variants": { bad: ok_variant },
+                "stages": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err = ClimbPlan::load(&bad_plan).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Data variant name"),
+            "expected unsafe variant name error for `{bad}`, got: {err:#}"
+        );
+    }
+
+    // 2. Unsafe candidate id `..` / `.bad` rejected by ClimbPlan::load
+    for bad_id in [".", "..", ".lead", "a..b"] {
+        let bad_plan = dir.join(format!("bad_cid_{}.json", bad_id.replace('.', "_")));
+        std::fs::write(
+            &bad_plan,
+            serde_json::to_string_pretty(&json!({
+                "version": 1,
+                "split_dir": splits,
+                "schema": schema,
+                "ledger": "runs/l.jsonl",
+                "stages": [{"name": "s", "candidates": [{"id": bad_id, "eval": "english"}]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err = ClimbPlan::load(&bad_plan).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Candidate id"),
+            "expected unsafe candidate id error for `{bad_id}`, got: {err:#}"
+        );
+    }
+
+    // 3. CLI `--data-variant` rejects malformed, empty, duplicate, and traversal names
+    let ok_path = ok_variant.to_str().unwrap();
+    let bad_flags = [
+        "noequals".to_string(),
+        "=path.jsonl".to_string(),
+        "raw=".to_string(),
+        format!("..={ok_path}"),
+        format!("../x={ok_path}"),
+    ];
+    for bad_flag in &bad_flags {
+        let out = run_bin(
+            &dir,
+            &[
+                "climb",
+                "init",
+                "--split-dir",
+                splits.to_str().unwrap(),
+                "--schema",
+                schema.to_str().unwrap(),
+                "--out",
+                dir.join("cli_bad.json").to_str().unwrap(),
+                "--data-variant",
+                bad_flag,
+            ],
+        );
+        assert!(
+            !out.status.success(),
+            "expected CLI failure for --data-variant `{bad_flag}`"
+        );
+    }
+    let dup_out = run_bin(
+        &dir,
+        &[
+            "climb",
+            "init",
+            "--split-dir",
+            splits.to_str().unwrap(),
+            "--schema",
+            schema.to_str().unwrap(),
+            "--out",
+            dir.join("cli_dup.json").to_str().unwrap(),
+            "--data-variant",
+            &format!("raw={ok_path}"),
+            "--data-variant",
+            &format!("raw={ok_path}"),
+        ],
+    );
+    assert!(
+        !dup_out.status.success(),
+        "expected CLI failure for duplicate --data-variant name"
+    );
+
+    // 4. Variant leaking 1 row from cal.jsonl is refused without --allow-leakage
+    let cal_leak = dir.join("cal_leak.jsonl");
+    let train_txt = std::fs::read_to_string(splits.join("train.jsonl")).unwrap();
+    let cal_first = std::fs::read_to_string(splits.join("cal.jsonl"))
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    std::fs::write(&cal_leak, format!("{train_txt}{cal_first}\n")).unwrap();
+    let cal_plan = dir.join("cal_leak_plan.json");
+    std::fs::write(
+        &cal_plan,
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "split_dir": splits,
+            "schema": schema,
+            "ledger": "runs/cal_leak_ledger.jsonl",
+            "data_variants": { "cal_dirty": cal_leak },
+            "stages": [
+                {"name": "p", "candidates": [{"id": "probe_dirty", "probe": "minilm-nli", "data_variant": "cal_dirty"}]}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cal_res = run_bin(
+        &dir,
+        &["climb", "run", "--plan", cal_plan.to_str().unwrap()],
+    );
+    assert!(
+        !cal_res.status.success(),
+        "cal.jsonl row leakage in data_variant must be refused"
+    );
+    let cal_err = String::from_utf8_lossy(&cal_res.stderr);
+    assert!(
+        cal_err.contains("cal.jsonl") && cal_err.contains("cal_dirty"),
+        "expected cal.jsonl leakage diagnostic, got: {cal_err}"
+    );
+
+    // 5. Variant leaking 1 row from val.jsonl is refused without --allow-leakage
+    let val_leak = dir.join("val_leak.jsonl");
+    let val_first = std::fs::read_to_string(splits.join("val.jsonl"))
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    std::fs::write(&val_leak, format!("{train_txt}{val_first}\n")).unwrap();
+    let val_plan = dir.join("val_leak_plan.json");
+    std::fs::write(
+        &val_plan,
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "split_dir": splits,
+            "schema": schema,
+            "ledger": "runs/val_leak_ledger.jsonl",
+            "data_variants": { "val_dirty": val_leak },
+            "stages": [
+                {"name": "p", "candidates": [{"id": "probe_val_dirty", "probe": "minilm-nli", "data_variant": "val_dirty"}]}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let val_res = run_bin(
+        &dir,
+        &["climb", "run", "--plan", val_plan.to_str().unwrap()],
+    );
+    assert!(
+        !val_res.status.success(),
+        "val.jsonl row leakage in data_variant must be refused"
+    );
+    let val_err = String::from_utf8_lossy(&val_res.stderr);
+    assert!(
+        val_err.contains("val.jsonl"),
+        "expected val.jsonl leakage diagnostic, got: {val_err}"
+    );
+}
+
+#[test]
+fn probe_only_learning_curve_and_tiny_split_graceful_failure() {
+    if !native_available(Checkpoint::MiniLmNli) {
+        return;
+    }
+    let dir = synthetic_workdir("probe_lc_tiny");
+    // 20 train rows: 10% -> 2 rows (< 10 minimum for probe fit -> fails gracefully per candidate),
+    // 30% -> 6 rows (< 10 minimum -> fails gracefully), while 100% (parent) already succeeded!
+    // Also place a trailing eval-only stage to verify `--learning-curve` inserts right after the
+    // trainable probe stage (not after the trailing eval-only stage).
+    let splits = dir.join("splits");
+    let schema = dir.join("schema.json");
+    let plan_path = dir.join("probe_lc_tiny.json");
+    let ledger_path = dir.join("runs/probe_lc_tiny.jsonl");
+    let html_path = dir.join("probe_lc_tiny.html");
+    std::fs::write(
+        &plan_path,
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "split_dir": splits,
+            "schema": schema,
+            "ledger": "runs/probe_lc_tiny.jsonl",
+            "objective": "accuracy",
+            "stages": [
+                {
+                    "name": "probe_screen",
+                    "candidates": [{"id": "probe_minilm", "probe": "minilm-nli"}]
+                },
+                {
+                    "name": "trailing_eval",
+                    "candidates": [{"id": "stock_minilm", "eval": "minilm-nli"}]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Run with --learning-curve: 10% and 30% fail gracefully (tiny split < 10 probe rows),
+    // zero GPU fine-tunes are spawned, and the 100% probe + trailing eval succeed cleanly.
+    let out = run_bin_native(
+        &dir,
+        &[
+            "climb",
+            "run",
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--learning-curve",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "tiny 10%/30% probe failures should be reported at end of run"
+    );
+    assert!(
+        stderr.contains("rows-10pct"),
+        "expected per-candidate failure for tiny 10% probe: {stderr}"
+    );
+    let records = ledger::read(&ledger_path).unwrap();
+    assert!(
+        records.iter().all(|r| r.kind != "finetune"),
+        "probe-only --learning-curve must NOT promote into GPU fine-tunes: {records:?}"
+    );
+    assert!(
+        records.iter().any(|r| r.kind == "probe"),
+        "100% parent probe should still be recorded"
+    );
+    assert!(
+        records.iter().any(|r| r.kind == "climb"),
+        "trailing eval stage should still complete after per-candidate curve failures"
+    );
+
+    // `climb board` and `--html-out` render cleanly without crashing!
+    let (board_out, _) = ok(&run_bin(
+        &dir,
+        &[
+            "climb",
+            "board",
+            "--ledger",
+            ledger_path.to_str().unwrap(),
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--html-out",
+            html_path.to_str().unwrap(),
+        ],
+    ));
+    assert!(board_out.contains("Probe screening"));
+    let html = std::fs::read_to_string(&html_path).unwrap();
+    check_html_security_and_svg(&html);
+}
+
+#[test]
+fn board_no_fake_learning_curve_and_variant_edge_cases() {
+    let dir = synthetic_workdir("board_edge");
+    let ledger_path = dir.join("runs/variants_only.jsonl");
+    let html_path = dir.join("variants_only.html");
+
+    // 1. Three named data variants with 1 run each and DIFFERENT row counts (20, 16, 12):
+    //    must NOT blend them into a bogus learning curve in HTML or terminal!
+    let mut r_raw = make_record(
+        "finetune",
+        "eb_raw_b1c2d3e4f501",
+        "eb_raw",
+        "eurobert+a",
+        [0.860, 0.855, 0.310, 0.040, 12.5, 0.0033],
+        Some(0.006),
+    );
+    r_raw.config["data_variant"] = json!("raw");
+    r_raw.config["train_rows"] = json!(20);
+    r_raw.config["train_fraction"] = json!(1.0);
+
+    let mut r_clean = make_record(
+        "finetune",
+        "eb_clean_b1c2d3e4f502",
+        "eb_cleaned",
+        "eurobert+b",
+        [0.810, 0.802, 0.390, 0.055, 12.6, 0.0035],
+        Some(0.006),
+    );
+    r_clean.config["data_variant"] = json!("cleaned");
+    r_clean.config["train_rows"] = json!(16);
+    r_clean.config["train_fraction"] = json!(1.0);
+
+    let mut r_rtl = make_record(
+        "finetune",
+        "eb_rtl_b1c2d3e4f503",
+        "توجيه_الفواتير_العاجلة_run",
+        "eurobert+c",
+        [0.790, 0.785, 0.420, 0.060, 12.7, 0.0036],
+        Some(0.006),
+    );
+    r_rtl.config["data_variant"] = json!("البيانات_المنقحة");
+    r_rtl.config["train_rows"] = json!(12);
+    r_rtl.config["train_fraction"] = json!(1.0);
+
+    for r in [&r_raw, &r_clean, &r_rtl] {
+        ledger::append(&ledger_path, r).unwrap();
+    }
+
+    let (term_out, _) = ok(&run_bin(
+        &dir,
+        &[
+            "climb",
+            "board",
+            "--ledger",
+            ledger_path.to_str().unwrap(),
+            "--html-out",
+            html_path.to_str().unwrap(),
+        ],
+    ));
+    assert!(
+        !term_out.contains("Learning curve"),
+        "single-point variants must not blend into a fake terminal Learning curve:\n{term_out}"
+    );
+    let html = std::fs::read_to_string(&html_path).unwrap();
+    check_html_security_and_svg(&html);
+    assert!(
+        !html.contains("Learning curve over row counts"),
+        "single-point variants must not blend into a fake HTML Learning curve"
+    );
+    // When `raw` itself wins, its row must render a blue dot (`class="dot-new"`)!
+    let dv_sec = html
+        .split("Named data variants")
+        .nth(1)
+        .and_then(|s| s.split("</section>").next())
+        .expect("Data variants section");
+    assert!(
+        dv_sec.contains("class=\"dot-new\""),
+        "when `raw` wins, Data variants table must still render a blue winning dot:\n{dv_sec}"
+    );
+    // RTL variant & run names wrapped in `<bdi>`
+    assert!(
+        dv_sec.contains("<bdi>البيانات_المنقحة</bdi>"),
+        "RTL data variant should be isolated with <bdi>: {dv_sec}"
+    );
+    assert!(
+        dv_sec.contains("<bdi>توجيه_الفواتير_العاجلة</bdi>_<wbr/>run"),
+        "mixed RTL+ASCII run name should isolate RTL segment in <bdi>: {dv_sec}"
+    );
+
+    // 2. Variant literally named `"stock"` + NaN sort metric on another variant:
+    let stock_base = make_record(
+        "climb",
+        "stock_b1c2d3e4f510",
+        "stock",
+        "multilingual",
+        [0.500, 0.480, 0.900, 0.180, 25.0, 0.010],
+        None,
+    );
+    let mut var_stock = make_record(
+        "finetune",
+        "ft_stock_var_b1c2d3e4f511",
+        "ft_stock_var",
+        "eurobert+s",
+        [0.750, 0.740, 0.450, 0.060, 12.5, 0.004],
+        Some(0.005),
+    );
+    var_stock.config["data_variant"] = json!("stock");
+
+    let mut var_nan = make_record(
+        "finetune",
+        "ft_nan_b1c2d3e4f512",
+        "ft_nan",
+        "eurobert+n",
+        [0.600, 0.590, 0.650, 0.090, 12.8, 0.005],
+        Some(0.005),
+    );
+    var_nan.config["data_variant"] = json!("nan_variant");
+    var_nan.metrics.accuracy = Some(0.600);
+    var_nan.metrics.macro_f1 = Some(f64::NAN);
+
+    let rows = vec![var_stock.clone(), var_nan.clone(), stock_base.clone()];
+    let rendered = render_board_html(&ClimbBoardHtmlOptions {
+        all_records: &rows,
+        board_rows: &rows,
+        sort: Metric::MacroF1,
+        constraints: &[],
+        pareto_only: false,
+        ledger_path: &ledger_path,
+        plan_path: None,
+        plan: None,
+        champion_slices: None,
+        include_examples: false,
+    });
+    check_html_security_and_svg(&rendered);
+    let dv2 = rendered
+        .split("Named data variants")
+        .nth(1)
+        .and_then(|s| s.split("</section>").next())
+        .expect("Data variants section 2");
+    // `stock` variant should rank BEFORE `nan_variant` and show `+25.0 pts` vs baseline (NOT `–`).
+    let pos_stock = dv2.find(">stock<").expect("stock variant row");
+    let pos_nan = dv2.find("nan_<wbr/>variant").expect("nan variant row");
+    assert!(
+        pos_stock < pos_nan,
+        "NaN sort metric must not sort above finite variant:\n{dv2}"
+    );
+    assert!(
+        dv2.contains("+25.0 pts"),
+        "variant named `stock` compared with stock baseline must show +25.0 pts delta:\n{dv2}"
+    );
 }

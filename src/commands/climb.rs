@@ -24,6 +24,11 @@ fn parse_data_variant(raw: &str) -> Result<(String, PathBuf)> {
     if name.is_empty() || path.is_empty() {
         bail!("--data-variant expects non-empty NAME=PATH, got `{raw}`");
     }
+    if !lemmata::engine::climb::is_safe_id(name) {
+        bail!(
+            "--data-variant name `{name}` may use only letters, digits, `_`, `.`, and `-` (and may not start with `.` or contain `..`)"
+        );
+    }
     Ok((name.to_string(), PathBuf::from(path)))
 }
 
@@ -69,9 +74,9 @@ fn board_extra_sections(records: &[LedgerRecord], sort: Metric, markdown: bool) 
                 out += "| Run | Accuracy | Macro-F1 | ECE | p95 ms |\n| --- | --- | --- | --- | --- |\n";
             }
             for r in &probes {
-                let mut cells = vec![short_run_label(r)];
+                let mut cells = vec![clean(&short_run_label(r))];
                 if has_var {
-                    cells.push(r.config["data_variant"].as_str().unwrap_or("-").to_string());
+                    cells.push(clean(r.config["data_variant"].as_str().unwrap_or("-")));
                 }
                 cells.extend([
                     term::fmt_pct_opt(Metric::Accuracy.of(r)),
@@ -112,14 +117,21 @@ fn board_extra_sections(records: &[LedgerRecord], sort: Metric, markdown: bool) 
                 tbl.row(cells);
             }
             out += &tbl.render(color);
-            if let (Some(p_acc), Some(ft)) = (Metric::Accuracy.of(probes[0]), best_ft)
-                && let Some(ft_acc) = Metric::Accuracy.of(ft)
+            let best_probe = probes
+                .iter()
+                .copied()
+                .find(|r| r.breaks.is_empty())
+                .unwrap_or(probes[0]);
+            if let (Some(p_acc), Some(ft)) = (
+                Metric::Accuracy.of(best_probe).filter(|v| v.is_finite()),
+                best_ft,
+            ) && let Some(ft_acc) = Metric::Accuracy.of(ft).filter(|v| v.is_finite())
             {
                 let gap = (ft_acc - p_acc) * 100.0;
                 out += &format!(
                     "\n  Best probe {} vs best fine-tune {}: {:+.1} pts.\n",
-                    short_run_label(probes[0]),
-                    short_run_label(ft),
+                    clean(&short_run_label(best_probe)),
+                    clean(&short_run_label(ft)),
                     -gap
                 );
             } else {
@@ -152,8 +164,14 @@ fn board_extra_sections(records: &[LedgerRecord], sort: Metric, markdown: bool) 
             .collect();
         groups.sort_by(|a, b| {
             let gain = |v: f64| if sort.higher_is_better() { v } else { -v };
-            let ga = sort.of(a.1).map_or(f64::NEG_INFINITY, gain);
-            let gb = sort.of(b.1).map_or(f64::NEG_INFINITY, gain);
+            let ga = sort
+                .of(a.1)
+                .filter(|v| v.is_finite())
+                .map_or(f64::NEG_INFINITY, gain);
+            let gb = sort
+                .of(b.1)
+                .filter(|v| v.is_finite())
+                .map_or(f64::NEG_INFINITY, gain);
             gb.total_cmp(&ga).then_with(|| a.0.cmp(b.0))
         });
         if markdown {
@@ -161,8 +179,9 @@ fn board_extra_sections(records: &[LedgerRecord], sort: Metric, markdown: bool) 
             out += "| Variant | Best run | Runs | Accuracy | Macro-F1 | NLL | ECE |\n| --- | --- | --- | --- | --- | --- | --- |\n";
             for (v, best, n) in &groups {
                 out += &format!(
-                    "| {v} | {} | {n} | {} | {} | {} | {} |\n",
-                    short_run_label(best),
+                    "| {} | {} | {n} | {} | {} | {} | {} |\n",
+                    clean(v),
+                    clean(&short_run_label(best)),
                     term::fmt_pct_opt(Metric::Accuracy.of(best)),
                     term::fmt_score_opt(Metric::MacroF1.of(best)),
                     term::fmt_score_opt(Metric::Nll.of(best)),
@@ -196,11 +215,11 @@ fn board_extra_sections(records: &[LedgerRecord], sort: Metric, markdown: bool) 
         }
     }
 
-    // 3. Learning curve summary (2+ distinct training row counts; grouped per data variant
-    //    when a variant has multiple row counts so single-point variants are not mixed in).
+    // 3. Learning curve summary (2+ distinct training row counts within the same data variant,
+    //    including `""` for runs without a named data_variant). Never blend single-point runs
+    //    from distinct data variants into a fake learning curve.
     type LcMap<'a> = BTreeMap<u64, (&'a LedgerRecord, Option<f64>)>;
     let mut lc_by_variant: BTreeMap<&str, LcMap<'_>> = BTreeMap::new();
-    let mut lc_flat: LcMap<'_> = BTreeMap::new();
     for r in records
         .iter()
         .filter(|r| r.split_eval == "val" && matches!(r.kind.as_str(), "finetune" | "probe"))
@@ -215,30 +234,30 @@ fn board_extra_sections(records: &[LedgerRecord], sort: Metric, markdown: bool) 
                 let src = r.config["source_train_rows"].as_u64().filter(|&n| n > 0)?;
                 Some(rows as f64 / src as f64)
             });
-        let acc = Metric::Accuracy.of(r).unwrap_or(f64::NEG_INFINITY);
+        let acc = Metric::Accuracy
+            .of(r)
+            .filter(|v| v.is_finite())
+            .unwrap_or(f64::NEG_INFINITY);
         let variant = r.config["data_variant"].as_str().unwrap_or("");
-        for map in [lc_by_variant.entry(variant).or_default(), &mut lc_flat] {
-            map.entry(rows)
-                .and_modify(|prev| {
-                    let prev_acc = Metric::Accuracy.of(prev.0).unwrap_or(f64::NEG_INFINITY);
-                    if acc > prev_acc {
-                        *prev = (r, frac);
-                    }
-                })
-                .or_insert((r, frac));
-        }
+        lc_by_variant
+            .entry(variant)
+            .or_default()
+            .entry(rows)
+            .and_modify(|prev| {
+                let prev_acc = Metric::Accuracy
+                    .of(prev.0)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(f64::NEG_INFINITY);
+                if acc > prev_acc {
+                    *prev = (r, frac);
+                }
+            })
+            .or_insert((r, frac));
     }
-    let multi_variants: Vec<(&str, LcMap<'_>)> = lc_by_variant
+    let lc_groups: Vec<(&str, LcMap<'_>)> = lc_by_variant
         .into_iter()
         .filter(|(_, m)| m.len() >= 2)
         .collect();
-    let lc_groups: Vec<(&str, LcMap<'_>)> = if !multi_variants.is_empty() {
-        multi_variants
-    } else if lc_flat.len() >= 2 {
-        vec![("", lc_flat)]
-    } else {
-        Vec::new()
-    };
     let share_label = |frac: Option<f64>| match frac {
         Some(f) => format!("{:.0}%", (f * 100.0).round()),
         None => "-".to_string(),
@@ -247,7 +266,7 @@ fn board_extra_sections(records: &[LedgerRecord], sort: Metric, markdown: bool) 
         let heading = if variant.is_empty() {
             "Learning curve".to_string()
         } else {
-            format!("Learning curve ({variant})")
+            format!("Learning curve ({})", clean(variant))
         };
         if markdown {
             out += &format!("\n**{heading}**\n\n");
@@ -256,7 +275,7 @@ fn board_extra_sections(records: &[LedgerRecord], sort: Metric, markdown: bool) 
                 out += &format!(
                     "| {} | {rows} | {} | {} | {} | {} |\n",
                     share_label(*frac),
-                    short_run_label(r),
+                    clean(&short_run_label(r)),
                     term::fmt_pct_opt(Metric::Accuracy.of(r)),
                     term::fmt_score_opt(Metric::MacroF1.of(r)),
                     term::fmt_score_opt(Metric::Nll.of(r)),

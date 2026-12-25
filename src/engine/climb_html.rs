@@ -16,12 +16,13 @@ use serde_json::Value;
 use crate::engine::climb::{ChampionSlices, ClimbPlan};
 use crate::engine::dataset::file_sha256_hex;
 use crate::engine::ledger::{self, Constraint, LedgerRecord, Metric, Rates};
+use crate::ui::clean;
 use crate::ui::html::{
-    self, ChartUnit, ExampleRow, LegendKind, LineChart, LineSeries, Page, PointStyle, ScatterChart,
-    ScatterPoint, TableCol, TableRow, Tone, TrackBaseStyle, TrackLegendItem, data_table, escape,
-    example_list, examples_included_note, figure, fmt_cost_per_1k, fmt_cost_usd, fmt_count, fmt_ms,
-    fmt_pct, fmt_pct_opt, fmt_pts_delta, fmt_ratio_of_100, fmt_score, fmt_score_opt, fmt_secs,
-    ident, kv_table, line_chart, metric_glossary, prose, scatter_chart, track_legend, track_svg,
+    self, ChartUnit, ExampleRow, LegendKind, LineChart, LineSeries, Page, TableCol, TableRow, Tone,
+    TrackBaseStyle, TrackLegendItem, data_table, escape, example_list, examples_included_note,
+    figure, fmt_cost_per_1k, fmt_cost_usd, fmt_count, fmt_ms, fmt_pct, fmt_pct_opt, fmt_pts_delta,
+    fmt_ratio_of_100, fmt_score, fmt_score_opt, fmt_secs, ident, kv_table, line_chart,
+    metric_glossary, prose, track_legend, track_svg,
 };
 use crate::ui::progress::{Event, EventKind};
 
@@ -799,8 +800,113 @@ fn billed_spend(records: &[LedgerRecord]) -> (usize, f64) {
 }
 
 // ============================================================================
-// Pareto scatter chart (`html::scatter_chart`)
+// Pareto scatter chart (collision-free two-colour SVG using `ui::html` classes)
 // ============================================================================
+
+fn has_rtl(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}'
+        )
+    })
+}
+
+/// Escapes an identifier with `<wbr/>` break hints via [`html::ident`] and isolates RTL segments
+/// in `<bdi>` so mixed RTL+ASCII names never scramble.
+fn ident_bidi(s: &str) -> String {
+    if !has_rtl(s) {
+        return ident(s);
+    }
+    if let Some((head, tail)) = s.rsplit_once('_')
+        && has_rtl(head)
+        && !tail.is_empty()
+        && tail.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return format!("<bdi>{}</bdi>_<wbr/>{}", ident(head), ident(tail));
+    }
+    format!("<bdi>{}</bdi>", ident(s))
+}
+
+fn svg_char_w(c: char) -> f64 {
+    match c {
+        '\u{200e}' | '\u{200f}' => 0.0,
+        '\u{1100}'.. => 12.5,
+        c if c.is_uppercase() => 8.2,
+        _ => 6.8,
+    }
+}
+
+fn svg_text_w(s: &str) -> f64 {
+    s.chars().map(svg_char_w).sum()
+}
+
+fn fit_svg_label(s: &str, max_px: f64) -> String {
+    let cleaned = clean(s);
+    if max_px <= 14.0 || cleaned.is_empty() {
+        return String::new();
+    }
+    if svg_text_w(&cleaned) <= max_px {
+        return cleaned;
+    }
+    let budget = (max_px - svg_char_w('…')).max(0.0);
+    let mut out = String::new();
+    let mut used = 0.0;
+    for ch in cleaned.chars() {
+        let cw = svg_char_w(ch);
+        if used + cw > budget {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    if out.is_empty() {
+        return String::new();
+    }
+    out.push('…');
+    if has_rtl(&out) {
+        out.push('\u{200f}');
+    }
+    out
+}
+
+fn boxes_overlap(a: [f64; 4], list: &[[f64; 4]]) -> bool {
+    list.iter()
+        .any(|b| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3])
+}
+
+/// Computes nice ascending tick values from `0.0` covering `max_val` for a non-negative axis.
+fn nice_ticks_from_zero(max_val: f64, target_intervals: usize) -> (Vec<f64>, f64) {
+    let hi = if max_val.is_finite() && max_val > 0.0 {
+        max_val
+    } else {
+        1.0
+    };
+    let rough = hi / (target_intervals.max(2) as f64);
+    let power = 10f64.powf(rough.log10().floor());
+    let step = [1.0, 2.0, 2.5, 5.0]
+        .into_iter()
+        .map(|m| m * power)
+        .find(|s| *s >= rough * 0.999)
+        .unwrap_or(10.0 * power);
+    let count = ((hi / step - 1e-6).ceil().max(1.0) as u32).min(8);
+    let ticks: Vec<f64> = (0..=count).map(|i| f64::from(i) * step).collect();
+    let top = *ticks.last().unwrap_or(&hi);
+    (ticks, top)
+}
+
+fn format_ms_tick(v: f64, step: f64, is_end: bool) -> String {
+    let decimals = (-step.log10() - 1e-9).ceil().max(0.0) as usize;
+    let num = if decimals == 0 {
+        fmt_count(v.round().max(0.0) as u64)
+    } else {
+        format!("{v:.decimals$}")
+    };
+    if is_end { format!("{num} ms") } else { num }
+}
 
 fn build_pareto_scatter(
     rows: &[LedgerRecord],
@@ -867,8 +973,10 @@ fn build_pareto_scatter(
     }
 
     let frontier_set: BTreeSet<usize> = frontier_indices.iter().copied().collect();
-    // Order priority: best run first, then Pareto frontier, then baseline, then remaining runs.
-    // `scatter_chart` paints blue LAST (on top of grey) while placing labels in this priority order.
+    let is_lc_subrun = |i: usize| rows[i].config["learning_curve"].as_bool().unwrap_or(false);
+
+    // Label priority order: winning blue dot, baseline ring, other Pareto points, other
+    // non-learning-curve points, then isolated learning-curve sub-runs last.
     let mut ordered: Vec<(usize, f64, f64)> = Vec::with_capacity(plotted.len());
     let mut take_matching = |pred: &dyn Fn(usize) -> bool| {
         let mut rest = Vec::with_capacity(plotted.len());
@@ -882,28 +990,25 @@ fn build_pareto_scatter(
         plotted = rest;
     };
     take_matching(&|i| Some(i) == best_idx);
-    take_matching(&|i| frontier_set.contains(&i));
     take_matching(&|i| Some(i) == baseline_idx);
+    take_matching(&|i| frontier_set.contains(&i));
+    take_matching(&|i| !is_lc_subrun(i));
     ordered.extend(plotted);
 
-    let points: Vec<ScatterPoint> = ordered
+    let (width, height, left, right, top, bottom) = (400.0_f64, 222.0, 52.0, 384.0, 26.0, 176.0);
+    let max_x = ordered
         .iter()
-        .map(|&(i, x, y)| {
-            let style = if Some(i) == best_idx {
-                PointStyle::New
-            } else if Some(i) == baseline_idx {
-                PointStyle::BaseRing
-            } else {
-                PointStyle::BaseDot
-            };
-            ScatterPoint {
-                label: short_names[i].clone(),
-                x,
-                y,
-                style,
-            }
-        })
-        .collect();
+        .map(|&(_, x, _)| x)
+        .fold(0.0_f64, f64::max)
+        .max(1.0);
+    let (x_ticks, x_hi) = nice_ticks_from_zero(max_x, 3);
+    let x_step = if x_ticks.len() >= 2 {
+        x_ticks[1] - x_ticks[0]
+    } else {
+        1.0
+    };
+    let to_x = |x: f64| left + (x / x_hi).clamp(0.0, 1.0) * (right - left);
+    let to_y = |y: f64| bottom - y.clamp(0.0, 1.0) * (bottom - top);
 
     let aria_parts: Vec<String> = ordered
         .iter()
@@ -916,17 +1021,311 @@ fn build_pareto_scatter(
         aria_parts.join("; ")
     );
 
-    let svg = scatter_chart(&ScatterChart {
-        x_title: "p95 latency per row".to_string(),
-        y_title: String::new(),
-        x_unit: ChartUnit::Number,
-        y_unit: ChartUnit::Percent,
-        x_suffix: "ms".to_string(),
-        y_bounds: Some((0.0, 1.0)),
-        points,
-        pareto_frontier: frontier_pts,
-        aria_label,
-    })?;
+    let mut svg = format!(
+        "<svg class=\"chart\" viewBox=\"0 0 {width:.0} {height:.0}\" role=\"img\" aria-label=\"{}\">\n",
+        escape(&aria_label)
+    );
+    let mut grid_ys: Vec<f64> = Vec::with_capacity(5);
+    for (idx, lbl) in ["0 %", "25", "50", "75", "100 %"].iter().enumerate() {
+        let py = to_y(idx as f64 * 0.25);
+        grid_ys.push(py);
+        let cls = if idx == 0 { "axis-line" } else { "grid-line" };
+        let _ = writeln!(
+            svg,
+            "<line x1=\"{left:.1}\" y1=\"{py:.1}\" x2=\"{right:.1}\" y2=\"{py:.1}\" class=\"{cls}\"/>"
+        );
+        let _ = writeln!(
+            svg,
+            "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"12\" text-anchor=\"end\">{lbl}</text>",
+            left - 8.0,
+            py + 4.0
+        );
+    }
+
+    let xn = x_ticks.len();
+    let last_lbl = x_ticks
+        .last()
+        .map(|&v| format_ms_tick(v, x_step, true))
+        .unwrap_or_default();
+    let last_tick_left = right - svg_text_w(&last_lbl);
+    let mut last_x_end = -1e9_f64;
+    for (idx, &v) in x_ticks.iter().enumerate() {
+        let px = to_x(v);
+        let lbl = format_ms_tick(v, x_step, idx == 0 || idx + 1 == xn);
+        let w = svg_text_w(&lbl);
+        let (anchor, lx, rx) = if idx == 0 {
+            ("start", px, px + w)
+        } else if idx + 1 == xn {
+            ("end", px - w, px)
+        } else {
+            ("middle", px - w / 2.0, px + w / 2.0)
+        };
+        let fits = if idx == 0 {
+            rx <= right
+        } else if idx + 1 == xn {
+            lx >= left && lx > last_x_end + 8.0
+        } else {
+            lx > last_x_end + 10.0 && rx < last_tick_left - 10.0
+        };
+        if fits {
+            let _ = writeln!(
+                svg,
+                "<text x=\"{px:.1}\" y=\"{:.1}\" font-size=\"12\" text-anchor=\"{anchor}\">{}</text>",
+                bottom + 20.0,
+                escape(&lbl)
+            );
+            last_x_end = rx;
+        }
+    }
+    let _ = writeln!(
+        svg,
+        "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"12\" text-anchor=\"middle\">p95 latency per row</text>",
+        (left + right) / 2.0,
+        height - 6.0
+    );
+
+    let frontier_px: Vec<(f64, f64)> = frontier_pts
+        .iter()
+        .map(|&(x, y)| (to_x(x), to_y(y)))
+        .collect();
+    if frontier_px.len() >= 2 {
+        let pts: Vec<String> = frontier_px
+            .iter()
+            .map(|(px, py)| format!("{px:.1},{py:.1}"))
+            .collect();
+        let _ = writeln!(
+            svg,
+            "<polyline class=\"pareto-line\" points=\"{}\"/>",
+            pts.join(" ")
+        );
+    }
+
+    // Paint grey dots and baseline ring first, then winning blue dot LAST so blue always sits on top.
+    let mut dot_coords: Vec<(usize, f64, f64, f64)> = Vec::with_capacity(ordered.len());
+    let mut dot_boxes: Vec<[f64; 4]> = Vec::with_capacity(ordered.len());
+    for &(i, x, y) in ordered
+        .iter()
+        .filter(|&&(i, _, _)| Some(i) != best_idx)
+        .chain(ordered.iter().filter(|&&(i, _, _)| Some(i) == best_idx))
+    {
+        let (px, py) = (to_x(x), to_y(y));
+        let (cls, r) = if Some(i) == best_idx {
+            ("dot-new", 5.5_f64)
+        } else if Some(i) == baseline_idx {
+            ("ring-base", 5.0_f64)
+        } else {
+            ("dot-base", 4.5_f64)
+        };
+        let tip = format!("{}: {} at {}", short_names[i], fmt_pct(y), fmt_ms(x));
+        let _ = writeln!(
+            svg,
+            "<circle cx=\"{px:.1}\" cy=\"{py:.1}\" r=\"{r:.1}\" class=\"{cls}\"><title>{}</title></circle>",
+            escape(&tip)
+        );
+        dot_coords.push((i, px, py, r));
+        dot_boxes.push([px - r - 2.5, py - r - 2.5, px + r + 2.5, py + r + 2.5]);
+    }
+
+    let hits_frontier = |area: [f64; 4]| -> bool {
+        frontier_px.windows(2).any(|seg| {
+            let ((x1, y1), (x2, y2)) = (seg[0], seg[1]);
+            (0..=32).any(|k| {
+                let t = f64::from(k) / 32.0;
+                let x = x1 + (x2 - x1) * t;
+                let y = y1 + (y2 - y1) * t;
+                x >= area[0] - 3.0 && x <= area[2] + 3.0 && y >= area[1] - 3.0 && y <= area[3] + 3.0
+            })
+        })
+    };
+
+    // Place clean, strictly adjacent labels in priority order. Never cross the Pareto line and
+    // never let a label drift away from its own dot to sit beside a neighbor.
+    let mut text_taken: Vec<[f64; 4]> = Vec::new();
+    for &(i, x, y) in &ordered {
+        let is_key = Some(i) == best_idx || Some(i) == baseline_idx || frontier_set.contains(&i);
+        let (px, py) = (to_x(x), to_y(y));
+        let r = if Some(i) == best_idx {
+            5.5_f64
+        } else if Some(i) == baseline_idx {
+            5.0_f64
+        } else {
+            4.5_f64
+        };
+        // Skip dominated learning-curve sub-runs unless widely isolated from all other dots
+        // (they remain visible as dots with hover tooltips and have their own Learning Curve chart).
+        if !is_key && is_lc_subrun(i) {
+            let min_dist = dot_coords
+                .iter()
+                .filter(|&&(j, _, _, _)| j != i)
+                .map(|&(_, ox, oy, _)| (px - ox).hypot(py - oy))
+                .fold(f64::INFINITY, f64::min);
+            if min_dist < 28.0 {
+                continue;
+            }
+        }
+
+        let lbl_cls = if Some(i) == best_idx {
+            " class=\"lbl-ink\""
+        } else {
+            ""
+        };
+        let widths: &[f64] = if is_key {
+            &[138.0, 108.0, 84.0]
+        } else {
+            &[124.0, 96.0]
+        };
+        let mut chosen: Option<(f64, f64, &'static str, [f64; 4], String)> = None;
+        for &max_px in widths {
+            let fitted = fit_svg_label(&short_names[i], max_px);
+            if fitted.is_empty() {
+                continue;
+            }
+            let w = svg_text_w(&fitted);
+            // Strictly adjacent positions around `(px, py)` so every label belongs unambiguously
+            // to its own dot. Keep right-aligned above/below fallbacks for points near edges.
+            let mut candidates: Vec<(f64, f64, &'static str, f64, f64)> = vec![
+                // Directly above (centered, right-anchored for right-edge points, left-anchored for left-edge)
+                (px, py - r - 6.0, "middle", px - w / 2.0, px + w / 2.0),
+                (
+                    (px + r).min(right - 2.0),
+                    py - r - 6.0,
+                    "end",
+                    (px + r).min(right - 2.0) - w,
+                    (px + r).min(right - 2.0),
+                ),
+                (
+                    (px - r).max(left + 2.0),
+                    py - r - 6.0,
+                    "start",
+                    (px - r).max(left + 2.0),
+                    (px - r).max(left + 2.0) + w,
+                ),
+                // Upper-left / upper-right (clears incoming lower-left Pareto segments cleanly)
+                (
+                    px - r - 6.0,
+                    py - 2.0,
+                    "end",
+                    px - r - 6.0 - w,
+                    px - r - 6.0,
+                ),
+                (
+                    px + r + 6.0,
+                    py - 2.0,
+                    "start",
+                    px + r + 6.0,
+                    px + r + 6.0 + w,
+                ),
+                // Direct left / right
+                (
+                    px - r - 6.0,
+                    py + 4.0,
+                    "end",
+                    px - r - 6.0 - w,
+                    px - r - 6.0,
+                ),
+                (
+                    px + r + 6.0,
+                    py + 4.0,
+                    "start",
+                    px + r + 6.0,
+                    px + r + 6.0 + w,
+                ),
+                // Directly below (centered, left/right edge variants)
+                (px, py + r + 14.0, "middle", px - w / 2.0, px + w / 2.0),
+                (
+                    (px - r).max(left + 2.0),
+                    py + r + 14.0,
+                    "start",
+                    (px - r).max(left + 2.0),
+                    (px - r).max(left + 2.0) + w,
+                ),
+                (
+                    (px + r).min(right - 2.0),
+                    py + r + 14.0,
+                    "end",
+                    (px + r).min(right - 2.0) - w,
+                    (px + r).min(right - 2.0),
+                ),
+            ];
+            if is_key {
+                // Slightly wider diagonal offsets for key/Pareto points when stacked tightly.
+                candidates.extend([
+                    (
+                        px - r - 8.0,
+                        py - r - 2.0,
+                        "end",
+                        px - r - 8.0 - w,
+                        px - r - 8.0,
+                    ),
+                    (
+                        px + r + 8.0,
+                        py - r - 2.0,
+                        "start",
+                        px + r + 8.0,
+                        px + r + 8.0 + w,
+                    ),
+                    (
+                        px + r + 8.0,
+                        py + r + 10.0,
+                        "start",
+                        px + r + 8.0,
+                        px + r + 8.0 + w,
+                    ),
+                ]);
+            }
+
+            let mut best_slot: Option<(i32, f64, f64, &'static str, [f64; 4])> = None;
+            for (rank_idx, &(tx, ty, anchor, lx, rx)) in candidates.iter().enumerate() {
+                if lx < left + 2.0 || rx > right - 2.0 || ty < top + 9.0 || ty > bottom - 3.0 {
+                    continue;
+                }
+                let raw_box = [lx, ty - 10.0, rx, ty + 2.0];
+                let lbl_box = [lx - 3.5, ty - 12.0, rx + 3.5, ty + 4.5];
+                if boxes_overlap(raw_box, &dot_boxes)
+                    || boxes_overlap(lbl_box, &text_taken)
+                    || hits_frontier(raw_box)
+                {
+                    continue;
+                }
+                // For dominated non-key dots, ensure the label is closer to its own dot than to
+                // any other dot so it is never visually misattributed to a neighbor.
+                if !is_key {
+                    let cx = (lx + rx) * 0.5;
+                    let cy = ty - 4.0;
+                    let own_d = (cx - px).hypot(cy - py);
+                    let nearer_other = dot_coords
+                        .iter()
+                        .any(|&(j, ox, oy, _)| j != i && (cx - ox).hypot(cy - oy) + 2.0 < own_d);
+                    if nearer_other {
+                        continue;
+                    }
+                }
+                // Mild preference against sitting squarely on an interior horizontal gridline.
+                let on_grid = grid_ys
+                    .iter()
+                    .skip(1)
+                    .take(3)
+                    .any(|&gy| gy >= ty - 9.0 && gy <= ty + 1.0);
+                let score = (rank_idx as i32) + if on_grid { 4 } else { 0 };
+                if best_slot.as_ref().is_none_or(|b| score < b.0) {
+                    best_slot = Some((score, tx, ty, anchor, lbl_box));
+                }
+            }
+            if let Some((_, tx, ty, anchor, lbl_box)) = best_slot {
+                chosen = Some((tx, ty, anchor, lbl_box, fitted));
+                break;
+            }
+        }
+        if let Some((tx, ty, anchor, lbl_box, fitted)) = chosen {
+            let _ = writeln!(
+                svg,
+                "<text x=\"{tx:.1}\" y=\"{ty:.1}\" font-size=\"12\" text-anchor=\"{anchor}\"{lbl_cls}>{}</text>",
+                escape(&fitted)
+            );
+            text_taken.push(lbl_box);
+        }
+    }
+    svg.push_str("</svg>");
 
     let has_broken = ordered.iter().any(|(i, _, _)| !rows[*i].breaks.is_empty());
     let mut cap_rest = if frontier_indices.len() >= 2 {
@@ -1374,7 +1773,7 @@ fn build_seed_spread(
         out,
         "<h3>{} seeds for {}</h3>",
         fmt_count(n as u64),
-        ident(short)
+        ident_bidi(short)
     );
     let _ = writeln!(
         out,
@@ -1529,37 +1928,9 @@ fn build_learning_curve(
             by_variant
         };
 
-    let collect_flat = |feasible_only: bool| -> RowMap {
-        let mut by_rows: RowMap = BTreeMap::new();
-        for &i in ranked_indices {
-            let r = &opts.board_rows[i];
-            if feasible_only && !r.breaks.is_empty() {
-                continue;
-            }
-            let Some(rows) = extract_train_rows(r, opts.ledger_path, opts.plan_path) else {
-                continue;
-            };
-            let Some(acc) = Metric::Accuracy
-                .of(r)
-                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
-            else {
-                continue;
-            };
-            let frac = extract_train_fraction(r, Some(rows));
-            by_rows
-                .entry(rows)
-                .and_modify(|prev| {
-                    if acc > prev.0 {
-                        *prev = (acc, frac);
-                    }
-                })
-                .or_insert((acc, frac));
-        }
-        by_rows
-    };
-
-    // First look for variants that genuinely have >= 2 row counts so we never blend single-point
-    // runs from different data variants into one zigzag curve.
+    // Only build a learning curve when at least one variant group (including `""` for runs without
+    // a named data_variant) has >= 2 distinct training row counts. Never blend single-point runs
+    // from unrelated data variants into a fake learning curve.
     let pick_multi = |feasible: bool, ft_only: bool| -> Vec<(String, RowMap)> {
         collect_by_variant(feasible, ft_only)
             .into_iter()
@@ -1574,14 +1945,7 @@ fn build_learning_curve(
         curves = pick_multi(false, false);
     }
     if curves.is_empty() {
-        let flat = {
-            let f = collect_flat(true);
-            if f.len() >= 2 { f } else { collect_flat(false) }
-        };
-        if flat.len() < 2 {
-            return None;
-        }
-        curves.push((String::new(), flat));
+        return None;
     }
 
     // Order so the curve with highest peak accuracy is last (highlighted in blue).
@@ -1607,45 +1971,6 @@ fn build_learning_curve(
         .max()
         .unwrap_or(1);
 
-    let mut series: Vec<LineSeries> = Vec::with_capacity(curves.len());
-    let mut tooltips: Vec<(f64, String)> = Vec::new();
-    for (idx, (variant, by_rows)) in curves.iter().enumerate() {
-        let highlight = idx == best_curve_idx;
-        let mut points: Vec<(f64, f64)> = Vec::with_capacity(by_rows.len() + 1);
-        if let Some(ba) = base_acc {
-            points.push((0.0, ba));
-            if highlight {
-                tooltips.push((0.0, format!("0 rows (base): {}", fmt_pct(ba))));
-            }
-        }
-        for (&rows, &(acc, frac)) in by_rows {
-            points.push((rows as f64, acc));
-            if highlight {
-                let lbl = match frac {
-                    Some(f) => format!(
-                        "{} rows ({}): {}",
-                        fmt_count(rows),
-                        fmt_share_pct(f),
-                        fmt_pct(acc)
-                    ),
-                    None => format!("{} rows: {}", fmt_count(rows), fmt_pct(acc)),
-                };
-                tooltips.push((rows as f64, lbl));
-            }
-        }
-        series.push(LineSeries {
-            name: if curves.len() > 1 {
-                variant.clone()
-            } else {
-                String::new()
-            },
-            points,
-            highlight,
-            dashed: false,
-            show_dots: true,
-        });
-    }
-
     let (best_variant, best_by_rows) = &curves[best_curve_idx];
     let aria_steps: Vec<String> = best_by_rows
         .iter()
@@ -1668,23 +1993,237 @@ fn build_learning_curve(
         },
         aria_steps.join("; ")
     );
-    let base_lbl = fit_short_label(baseline_name.unwrap_or("base"), 16);
 
-    let svg = line_chart(&LineChart {
-        x_title: "Training rows".to_string(),
-        y_title: String::new(),
-        x_unit: ChartUnit::Count,
-        y_unit: ChartUnit::Percent,
-        x_bounds: Some((0.0, max_rows as f64)),
-        y_bounds: Some((0.0, 1.0)),
-        series,
-        h_marker: base_acc.map(|ba| (ba, base_lbl)),
-        tooltips,
-        width: 400.0,
-        height: 204.0,
-        aria_label,
-        ..LineChart::default()
-    })?;
+    let (width, height, left, right, top, bottom) = (400.0_f64, 204.0, 50.0, 384.0, 26.0, 158.0);
+    let to_x =
+        |rows: f64| left + (rows / (max_rows as f64).max(1.0)).clamp(0.0, 1.0) * (right - left);
+    let to_y = |acc: f64| bottom - acc.clamp(0.0, 1.0) * (bottom - top);
+
+    let mut svg = format!(
+        "<svg class=\"chart\" viewBox=\"0 0 {width:.0} {height:.0}\" role=\"img\" aria-label=\"{}\">\n",
+        escape(&aria_label)
+    );
+    let mut taken: Vec<[f64; 4]> = Vec::new();
+    for (idx, lbl) in ["0 %", "25", "50", "75", "100 %"].iter().enumerate() {
+        let py = to_y(idx as f64 * 0.25);
+        let cls = if idx == 0 { "axis-line" } else { "grid-line" };
+        let _ = writeln!(
+            svg,
+            "<line x1=\"{left:.1}\" y1=\"{py:.1}\" x2=\"{right:.1}\" y2=\"{py:.1}\" class=\"{cls}\"/>"
+        );
+        let _ = writeln!(
+            svg,
+            "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"12\" class=\"e\">{lbl}</text>",
+            left - 8.0,
+            py + 4.0
+        );
+    }
+
+    let intervals = max_rows.clamp(1, 4) as u32;
+    let mut x_vals: Vec<u64> = (0..=intervals)
+        .map(|i| {
+            if i == 0 {
+                0
+            } else if i == intervals {
+                max_rows
+            } else {
+                ((max_rows as f64) * (f64::from(i) / f64::from(intervals))).round() as u64
+            }
+        })
+        .collect();
+    x_vals.dedup();
+    let xn = x_vals.len();
+    let last_x_lbl = fmt_count(*x_vals.last().unwrap_or(&max_rows));
+    let last_x_left = right - svg_text_w(&last_x_lbl);
+    let mut last_end = -1e9_f64;
+    for (idx, &v) in x_vals.iter().enumerate() {
+        let px = to_x(v as f64);
+        let lbl = fmt_count(v);
+        let w = svg_text_w(&lbl);
+        let (tx, cls, lx, rx) = if idx == 0 {
+            (px, "", px, px + w)
+        } else if idx + 1 == xn {
+            (right, " class=\"e\"", right - w, right)
+        } else {
+            (px, " class=\"m\"", px - w / 2.0, px + w / 2.0)
+        };
+        let fits = if idx == 0 {
+            rx <= right
+        } else if idx + 1 == xn {
+            lx >= left && lx > last_end + 8.0
+        } else {
+            lx > last_end + 10.0 && rx < last_x_left - 10.0
+        };
+        if fits {
+            let _ = writeln!(
+                svg,
+                "<text x=\"{tx:.1}\" y=\"{:.1}\" font-size=\"12\"{cls}>{}</text>",
+                bottom + 18.0,
+                escape(&lbl)
+            );
+            last_end = rx;
+        }
+    }
+    let _ = writeln!(
+        svg,
+        "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"12\" class=\"m\">Training rows</text>",
+        (left + right) / 2.0,
+        bottom + 38.0
+    );
+
+    if let Some(ba) = base_acc {
+        let py = to_y(ba);
+        let _ = writeln!(
+            svg,
+            "<line x1=\"{left:.1}\" y1=\"{py:.1}\" x2=\"{right:.1}\" y2=\"{py:.1}\" class=\"ref-line\"/>"
+        );
+        let base_lbl = fit_svg_label(baseline_name.unwrap_or("base"), 120.0);
+        if !base_lbl.is_empty() {
+            let w = svg_text_w(&base_lbl);
+            let ly = if py - 6.0 >= top + 12.0 {
+                py - 6.0
+            } else {
+                py + 14.0
+            };
+            let _ = writeln!(
+                svg,
+                "<text x=\"{:.1}\" y=\"{ly:.1}\" font-size=\"12\" class=\"e\">{}</text>",
+                right - 4.0,
+                escape(&base_lbl)
+            );
+            taken.push([right - 6.0 - w, ly - 11.0, right - 2.0, ly + 3.0]);
+        }
+    }
+
+    // Draw grey curves first, then highlighted blue curve on top.
+    let mut dot_boxes: Vec<[f64; 4]> = Vec::new();
+    let mut best_dots: Vec<(f64, f64, Option<f64>)> = Vec::new();
+    let mut tooltips: Vec<(f64, String)> = Vec::new();
+    for (idx, (_variant, by_rows)) in curves.iter().enumerate() {
+        let highlight = idx == best_curve_idx;
+        let line_cls = if highlight {
+            "series-new"
+        } else {
+            "series-base"
+        };
+        let dot_cls = if highlight { "dot-new" } else { "dot-base" };
+        let mut pts: Vec<(f64, f64, bool, Option<f64>)> = Vec::with_capacity(by_rows.len() + 1);
+        if let Some(ba) = base_acc {
+            pts.push((to_x(0.0), to_y(ba), true, None));
+            if highlight {
+                tooltips.push((to_x(0.0), format!("0 rows (base): {}", fmt_pct(ba))));
+            }
+        }
+        for (&rows, &(acc, frac)) in by_rows {
+            let (px, py) = (to_x(rows as f64), to_y(acc));
+            pts.push((px, py, false, frac));
+            if highlight {
+                best_dots.push((px, py, frac));
+                let lbl = match frac {
+                    Some(f) => format!(
+                        "{} rows ({}): {}",
+                        fmt_count(rows),
+                        fmt_share_pct(f),
+                        fmt_pct(acc)
+                    ),
+                    None => format!("{} rows: {}", fmt_count(rows), fmt_pct(acc)),
+                };
+                tooltips.push((px, lbl));
+            }
+        }
+        let mut d = String::new();
+        for (i, &(px, py, _, _)) in pts.iter().enumerate() {
+            let cmd = if i == 0 { 'M' } else { 'L' };
+            let _ = write!(d, "{cmd}{px:.1} {py:.1}");
+        }
+        if !d.is_empty() {
+            let _ = writeln!(svg, "<path class=\"{line_cls}\" d=\"{d}\"/>");
+        }
+        for &(px, py, is_origin, _) in &pts {
+            if is_origin {
+                continue;
+            }
+            let _ = writeln!(
+                svg,
+                "<circle cx=\"{px:.1}\" cy=\"{py:.1}\" r=\"3.5\" class=\"{dot_cls}\"/>"
+            );
+            dot_boxes.push([px - 5.5, py - 5.5, px + 5.5, py + 5.5]);
+        }
+    }
+    // Paint the 0-row stock origin point as a hollow grey ring matching `stock` everywhere else.
+    if let Some(ba) = base_acc {
+        let (ox, oy) = (to_x(0.0), to_y(ba));
+        let _ = writeln!(
+            svg,
+            "<circle cx=\"{ox:.1}\" cy=\"{oy:.1}\" r=\"4.5\" class=\"ring-base\"/>"
+        );
+        dot_boxes.push([ox - 6.5, oy - 6.5, ox + 6.5, oy + 6.5]);
+    }
+
+    // Annotate share labels (e.g. `10 %`, `30 %`, `100 %`) near the best curve dots when clear.
+    for &(px, py, frac) in &best_dots {
+        let Some(f) = frac else { continue };
+        let lbl = fmt_share_pct(f);
+        let w = svg_text_w(&lbl);
+        let candidates = [
+            (px, py - 9.0, "m", px - w / 2.0, px + w / 2.0),
+            (
+                px.min(right - 2.0),
+                py - 9.0,
+                "e",
+                px.min(right - 2.0) - w,
+                px.min(right - 2.0),
+            ),
+            (px + 7.0, py + 4.0, "", px + 7.0, px + 7.0 + w),
+            (px, py + 17.0, "m", px - w / 2.0, px + w / 2.0),
+            (
+                px.min(right - 2.0),
+                py + 17.0,
+                "e",
+                px.min(right - 2.0) - w,
+                px.min(right - 2.0),
+            ),
+        ];
+        for (tx, ty, cls, lx, rx) in candidates {
+            if lx < left + 2.0 || rx > right - 2.0 || ty < top + 10.0 || ty > bottom - 3.0 {
+                continue;
+            }
+            let b = [lx - 2.5, ty - 11.0, rx + 2.5, ty + 3.0];
+            if !boxes_overlap(b, &dot_boxes) && !boxes_overlap(b, &taken) {
+                let cls_attr = if cls.is_empty() {
+                    String::new()
+                } else {
+                    format!(" class=\"{cls}\"")
+                };
+                let _ = writeln!(
+                    svg,
+                    "<text x=\"{tx:.1}\" y=\"{ty:.1}\" font-size=\"11\"{cls_attr}>{}</text>",
+                    escape(&lbl)
+                );
+                taken.push(b);
+                break;
+            }
+        }
+    }
+
+    if !tooltips.is_empty() {
+        let mut edges = vec![left];
+        edges.extend(tooltips.windows(2).map(|w| (w[0].0 + w[1].0) / 2.0));
+        edges.push(right);
+        for ((_, tip), edge) in tooltips.iter().zip(edges.windows(2)) {
+            let w = edge[1] - edge[0];
+            if w > 0.5 {
+                let _ = writeln!(
+                    svg,
+                    "<rect class=\"hover-band\" x=\"{:.1}\" y=\"{top:.1}\" width=\"{w:.1}\" height=\"{:.1}\"><title>{}</title></rect>",
+                    edge[0],
+                    bottom - top,
+                    escape(tip)
+                );
+            }
+        }
+    }
+    svg.push_str("</svg>");
 
     let legend_html = if curves.len() > 1 {
         let best_lbl = if best_variant.is_empty() {
@@ -1705,35 +2244,53 @@ fn build_learning_curve(
         String::new()
     };
 
+    // Concise caption: states row counts, shares, and marginal slope without duplicating the exact
+    // accuracies already printed in `Runs` and `Seed spread`.
     let entries: Vec<(u64, f64, Option<f64>)> =
         best_by_rows.iter().map(|(&r, &(a, f))| (r, a, f)).collect();
-    let (_, prev_acc, _) = entries[entries.len() - 2];
+    let (prev_rows, prev_acc, _) = entries[entries.len() - 2];
     let (end_rows, max_acc, _) = entries[entries.len() - 1];
     let gain = max_acc - prev_acc;
-    let step_summary: Vec<String> = entries
-        .iter()
-        .map(|&(r, a, f)| match f {
-            Some(fr) => format!(
-                "{} rows ({}) {}",
-                fmt_count(r),
-                fmt_share_pct(fr),
-                fmt_pct(a)
-            ),
-            None => format!("{} rows {}", fmt_count(r), fmt_pct(a)),
-        })
-        .collect();
+    let shares_known = entries.iter().all(|(_, _, f)| f.is_some());
+    let scope_desc = if shares_known {
+        let shares: Vec<String> = entries
+            .iter()
+            .filter_map(|(_, _, f)| f.map(fmt_share_pct))
+            .collect();
+        let counts: Vec<String> = entries.iter().map(|(r, _, _)| fmt_count(*r)).collect();
+        if best_variant.is_empty() {
+            format!(
+                "Trained at {} of training rows ({} rows).",
+                shares.join(", "),
+                counts.join(", ")
+            )
+        } else {
+            format!(
+                "Trained at {} of {best_variant} rows ({} rows).",
+                shares.join(", "),
+                counts.join(", ")
+            )
+        }
+    } else {
+        let counts: Vec<String> = entries.iter().map(|(r, _, _)| fmt_count(*r)).collect();
+        format!("Evaluated at {} training rows.", counts.join(", "))
+    };
     let trend = if gain >= 0.03 {
         format!(
-            "Still rising at {} rows, so more labelled rows are likely to help.",
+            "Still rising ({} from {} to {} rows), so more labelled rows are likely to help.",
+            fmt_pts_delta(gain),
+            fmt_count(prev_rows),
             fmt_count(end_rows)
         )
     } else {
         format!(
-            "Flattening near {} rows, suggesting diminishing returns from more rows alone.",
+            "Flattening ({} from {} to {} rows), suggesting diminishing returns from more rows alone.",
+            fmt_pts_delta(gain),
+            fmt_count(prev_rows),
             fmt_count(end_rows)
         )
     };
-    let cap_rest = format!("{} — {trend}", step_summary.join(" → "));
+    let cap_rest = format!("{scope_desc} {trend}");
     Some(format!(
         "<figure>\n{svg}\n{legend_html}<figcaption><strong>Learning curve over row counts.</strong> {}</figcaption>\n</figure>\n",
         prose(&cap_rest)
@@ -1774,41 +2331,41 @@ fn build_probe_screening_section(
         .find(|&i| opts.board_rows[i].kind == "finetune" && opts.board_rows[i].breaks.is_empty());
 
     let mut out = String::new();
+    let wrap_keep = probes.len() <= 8;
+    if wrap_keep {
+        out.push_str("<div class=\"matrix-wrap\">\n");
+    }
     if let Some(p_acc) = Metric::Accuracy
         .of(&opts.board_rows[best_probe_idx])
         .filter(|v| v.is_finite())
     {
-        let p_name = &short_names[best_probe_idx];
-        let summary = match best_ft_idx.and_then(|fi| {
+        let p_html = ident_bidi(&short_names[best_probe_idx]);
+        let summary_html = match best_ft_idx.and_then(|fi| {
             Some((
-                &short_names[fi],
+                ident_bidi(&short_names[fi]),
                 Metric::Accuracy
                     .of(&opts.board_rows[fi])
                     .filter(|v| v.is_finite())?,
             ))
         }) {
-            Some((ft_name, ft_acc)) => {
+            Some((ft_html, ft_acc)) => {
                 let delta = p_acc - ft_acc;
                 if delta >= -1e-4 {
                     format!(
-                        "Best frozen-embedding probe ({p_name}) reaches {} with $0 GPU training spend, matching or beating the best fine-tune ({ft_name}).",
-                        fmt_pct(p_acc)
+                        "Linear probes fit on frozen embeddings with $0 GPU training spend; {p_html} matches or beats the best fine-tune ({ft_html})."
                     )
                 } else {
                     format!(
-                        "Best frozen-embedding probe ({p_name}) reaches {} with $0 GPU training spend ({} vs best fine-tune {ft_name}).",
-                        fmt_pct(p_acc),
-                        fmt_pts_delta(delta)
+                        "Linear probes fit on frozen embeddings with $0 GPU training spend; best probe ({p_html}) is {} vs best fine-tune ({ft_html}).",
+                        prose(&fmt_pts_delta(delta))
                     )
                 }
             }
             None => format!(
-                "Linear probes fit on frozen embeddings with $0 GPU training spend; {} leads at {}.",
-                p_name,
-                fmt_pct(p_acc)
+                "Linear probes fit on frozen embeddings with $0 GPU training spend; {p_html} leads on validation data."
             ),
         };
-        let _ = writeln!(out, "<p class=\"note\">{}</p>", prose(&summary));
+        let _ = writeln!(out, "<p class=\"note\">{summary_html}</p>");
     }
 
     let mut legend_items = Vec::new();
@@ -1840,6 +2397,9 @@ fn build_probe_screening_section(
     out.push_str("<div class=\"scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Frozen-embedding probe screening\">\n");
     out.push_str("<table class=\"stack-table\">\n<thead>\n<tr>");
     out.push_str("<th scope=\"col\">Probe</th>");
+    if show_mode {
+        out.push_str("<th scope=\"col\">Mode</th>");
+    }
     out.push_str(
         "<th scope=\"col\" class=\"track-col\">\
          <div class=\"scale-head\" aria-hidden=\"true\">\
@@ -1849,9 +2409,6 @@ fn build_probe_screening_section(
     out.push_str("<th scope=\"col\" class=\"num\">Accuracy</th>");
     if show_delta {
         out.push_str("<th scope=\"col\" class=\"num\">vs stock</th>");
-    }
-    if show_mode {
-        out.push_str("<th scope=\"col\">Mode</th>");
     }
     if show_fit {
         out.push_str("<th scope=\"col\" class=\"num\">Fit</th>");
@@ -1890,8 +2447,15 @@ fn build_probe_screening_section(
         let _ = write!(
             out,
             "<tr{tr_cls}><th scope=\"row\">{}</th>",
-            ident(&short_names[i])
+            ident_bidi(&short_names[i])
         );
+        if show_mode {
+            let mode = r.config["probe"]["mode"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(html::DASH);
+            let _ = write!(out, "<td data-label=\"Mode\">{}</td>", escape(mode));
+        }
         let _ = write!(out, "<td class=\"track-col\">{track}</td>");
         let _ = write!(
             out,
@@ -1909,13 +2473,6 @@ fn build_probe_screening_section(
                 escape(&delta)
             );
         }
-        if show_mode {
-            let mode = r.config["probe"]["mode"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(html::DASH);
-            let _ = write!(out, "<td data-label=\"Mode\">{}</td>", escape(mode));
-        }
         if show_fit {
             let fit = r.config["probe"]["fit_secs"]
                 .as_f64()
@@ -1930,6 +2487,25 @@ fn build_probe_screening_section(
         out.push_str("</tr>\n");
     }
     out.push_str("</tbody>\n</table>\n</div>\n");
+    let mut glossary_parts = Vec::new();
+    if show_mode {
+        glossary_parts.push(
+            "Mode: plain fits a linear head on frozen embeddings alone; residual adds a linear correction on top of zero-shot scores; stacked combines embeddings with zero-shot scores.",
+        );
+    }
+    if show_fit {
+        glossary_parts.push("Fit: CPU wall time to fit the probe.");
+    }
+    if !glossary_parts.is_empty() {
+        let _ = writeln!(
+            out,
+            "<p class=\"note\">{}</p>",
+            prose(&glossary_parts.join(" "))
+        );
+    }
+    if wrap_keep {
+        out.push_str("</div>\n");
+    }
     out
 }
 
@@ -1966,27 +2542,32 @@ fn build_data_variants_section(
         let gain = |i: usize| {
             opts.sort
                 .of(&opts.board_rows[i])
+                .filter(|v| v.is_finite())
                 .map_or(f64::NEG_INFINITY, |v| opts.sort.gain(v))
         };
         gain(b.1).total_cmp(&gain(a.1)).then_with(|| a.0.cmp(b.0))
     });
 
     // Prefer `"raw"` variant as the reference ring when >= 2 variants exist, else stock baseline.
-    let (ref_acc, ref_label) = if groups.len() >= 2
+    let (ref_acc, ref_label, ref_is_variant) = if groups.len() >= 2
         && let Some((_, raw_idx, _)) = groups.iter().find(|(v, _, _)| *v == "raw")
         && let Some(acc) = Metric::Accuracy
             .of(&opts.board_rows[*raw_idx])
             .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
     {
-        (Some(acc), "raw")
+        (Some(acc), "raw", true)
     } else {
         let acc = baseline
             .and_then(|b| Metric::Accuracy.of(b))
             .filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
-        (acc, baseline_name.unwrap_or("stock"))
+        (acc, baseline_name.unwrap_or("stock"), false)
     };
 
     let mut out = String::new();
+    let wrap_keep = groups.len() <= 8;
+    if wrap_keep {
+        out.push_str("<div class=\"matrix-wrap\">\n");
+    }
     out.push_str(
         "<p class=\"note\">All named data variants share identical val, cal, and test splits so scores compare training data cleanly.</p>\n",
     );
@@ -2049,9 +2630,13 @@ fn build_data_variants_section(
             ),
             _ => format!("Data variant {variant}: {} run(s).", count),
         };
-        let is_ref_row = variant == ref_label && ref_acc.is_some();
-        let (track_val, track_base, base_style) = if is_ref_row {
-            // Draw the reference variant as the clean hollow ring matching the legend.
+        let is_ref_row = ref_is_variant && variant == ref_label && ref_acc.is_some();
+        let (track_val, track_base, base_style) = if is_ref_row && selected {
+            // When the reference variant itself wins, show the blue winning dot so the legend
+            // (`● best variant`) is visibly represented.
+            (acc, None, TrackBaseStyle::None)
+        } else if is_ref_row {
+            // Draw an unselected reference variant as the clean hollow ring matching the legend.
             (None, acc, TrackBaseStyle::Ring)
         } else if ref_acc.is_some() {
             (acc, ref_acc, TrackBaseStyle::Ring)
@@ -2059,11 +2644,15 @@ fn build_data_variants_section(
             (acc, None, TrackBaseStyle::None)
         };
         let track = track_svg(base_style, track_val, None, track_base, selected, &aria);
-        let _ = write!(out, "<tr{tr_cls}><th scope=\"row\">{}</th>", ident(variant));
+        let _ = write!(
+            out,
+            "<tr{tr_cls}><th scope=\"row\">{}</th>",
+            ident_bidi(variant)
+        );
         let _ = write!(
             out,
             "<td data-label=\"Best run\">{}</td>",
-            ident(&short_names[best_i])
+            ident_bidi(&short_names[best_i])
         );
         let _ = write!(out, "<td class=\"track-col\">{track}</td>");
         let _ = write!(
@@ -2074,7 +2663,7 @@ fn build_data_variants_section(
         if show_delta {
             let delta = match (acc, ref_acc) {
                 (Some(a), Some(b)) => {
-                    if variant == ref_label {
+                    if is_ref_row {
                         html::DASH.to_string()
                     } else {
                         fmt_pts_delta(a - b)
@@ -2097,6 +2686,9 @@ fn build_data_variants_section(
         out.push_str("</tr>\n");
     }
     out.push_str("</tbody>\n</table>\n</div>\n");
+    if wrap_keep {
+        out.push_str("</div>\n");
+    }
     out
 }
 
