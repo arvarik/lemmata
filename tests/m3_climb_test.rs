@@ -1857,6 +1857,7 @@ mod rented {
             smoke_test: false,
             gpu_hourly_usd: None,
             allow_leakage: false,
+            learning_curve: false,
             remote: None,
         }
     }
