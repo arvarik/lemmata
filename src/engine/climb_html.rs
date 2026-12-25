@@ -7,7 +7,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
@@ -15,12 +17,11 @@ use crate::engine::climb::{ChampionSlices, ClimbPlan};
 use crate::engine::dataset::file_sha256_hex;
 use crate::engine::ledger::{self, Constraint, LedgerRecord, Metric, Rates};
 use crate::ui::html::{
-    self, ChartUnit, ExampleRow, LineChart, LineSeries, Page, PointStyle, ScatterChart,
-    ScatterPoint, TableCol, TableRow, Tone, TrackBaseStyle, TrackCell, TrackRow, TrackScale,
-    data_table, escape, example_list, examples_included_note, figure, fmt_cost_per_1k,
-    fmt_cost_usd, fmt_count, fmt_ms, fmt_pct, fmt_pct_opt, fmt_pts_delta, fmt_ratio_of_100,
-    fmt_score, fmt_score_opt, fmt_secs, ident, kv_table, line_chart, metric_glossary,
-    scatter_chart, track_table,
+    self, ChartUnit, ExampleRow, LegendKind, LineChart, LineSeries, Page, PointStyle, ScatterChart,
+    ScatterPoint, TableCol, TableRow, Tone, TrackLegendItem, data_table, escape, example_list,
+    examples_included_note, figure, fmt_cost_per_1k, fmt_cost_usd, fmt_count, fmt_ms, fmt_pct,
+    fmt_pct_opt, fmt_pts_delta, fmt_ratio_of_100, fmt_score, fmt_score_opt, fmt_secs, ident,
+    kv_table, line_chart, metric_glossary, scatter_chart, track_legend,
 };
 use crate::ui::progress::{Event, EventKind};
 
@@ -79,6 +80,7 @@ pub fn render_board_html(opts: &ClimbBoardHtmlOptions<'_>) -> String {
     let best = best_idx.map(|i| &opts.board_rows[i]);
     let baseline_idx = find_baseline(opts.board_rows, &ranked_indices, best_idx);
     let baseline = baseline_idx.map(|i| &opts.board_rows[i]);
+    let baseline_name = baseline_idx.map(|i| short_names[i].as_str());
 
     let title = match best_idx {
         Some(i) => format!("Climb board: {} | lemmata", short_names[i]),
@@ -101,7 +103,7 @@ pub fn render_board_html(opts: &ClimbBoardHtmlOptions<'_>) -> String {
     let mut page =
         Page::new(title, kicker_left, kicker_right, headline).verdict(verdict_tone, verdict_word);
 
-    // Multi-val-file warning or constraint hint
+    // Multi-val-file warning hint
     let val_files = ledger::val_files(opts.board_rows);
     if val_files > 1 {
         page = page.hint(format!(
@@ -141,22 +143,24 @@ pub fn render_board_html(opts: &ClimbBoardHtmlOptions<'_>) -> String {
             page = page.section(
                 "pareto",
                 "Accuracy against speed",
-                format!("<div class=\"curve-fig\">\n{p}</div>\n"),
+                format!("<div class=\"chart-solo\">\n{p}</div>\n"),
             );
         }
         (None, Some(v)) => {
             page = page.section(
                 "curves",
                 "Validation curves",
-                format!("<div class=\"curve-fig\">\n{v}</div>\n"),
+                format!("<div class=\"chart-solo\">\n{v}</div>\n"),
             );
         }
         (None, None) => {}
     }
 
     // Section 2: Seed spread strip & Learning curve over training rows
-    let seed_block = build_seed_spread(opts, &short_names, baseline);
-    let lc_fig = build_learning_curve(opts, &ranked_indices, baseline);
+    let seed_spread = build_seed_spread(opts, &short_names, baseline, baseline_name);
+    let seed_shown_idx = seed_spread.as_ref().map(|(i, _)| *i);
+    let seed_block = seed_spread.map(|(_, html)| html);
+    let lc_fig = build_learning_curve(opts, &ranked_indices, baseline, baseline_name);
     match (seed_block, lc_fig) {
         (Some(s), Some(lc)) => {
             page = page.section(
@@ -169,21 +173,21 @@ pub fn render_board_html(opts: &ClimbBoardHtmlOptions<'_>) -> String {
             page = page.section(
                 "seeds",
                 "Seed spread",
-                format!("<div class=\"curve-fig\">\n{s}</div>\n"),
+                format!("<div class=\"chart-solo\">\n{s}</div>\n"),
             );
         }
         (None, Some(lc)) => {
             page = page.section(
                 "learning-curve",
                 "Learning curve",
-                format!("<div class=\"curve-fig\">\n{lc}</div>\n"),
+                format!("<div class=\"chart-solo\">\n{lc}</div>\n"),
             );
         }
         (None, None) => {}
     }
 
     // Section 3: Frameless runs table (+ separate defer policies table if present)
-    let runs_html = build_runs_section(opts, &short_names, best_idx);
+    let runs_html = build_runs_section(opts, &short_names, best_idx, seed_shown_idx);
     if !runs_html.is_empty() {
         page = page.section("runs", "Runs", runs_html);
     }
@@ -226,8 +230,19 @@ pub fn render_board_html(opts: &ClimbBoardHtmlOptions<'_>) -> String {
 }
 
 // ============================================================================
-// Classification & short readable names
+// Classification, path guards, and human-readable names
 // ============================================================================
+
+/// Returns true only if `s` is a single safe normal path component with no separators or `..`.
+fn is_safe_path_component(s: &str) -> bool {
+    if s.is_empty() || s == "." || s == ".." || s.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    matches!(
+        Path::new(s).components().collect::<Vec<_>>().as_slice(),
+        [Component::Normal(_)]
+    )
+}
 
 fn is_cascade(r: &LedgerRecord) -> bool {
     r.kind == "defer"
@@ -252,8 +267,10 @@ fn is_failed_attempt(r: &LedgerRecord) -> bool {
     )
 }
 
+/// Only scored `val` model runs (matching `ledger::board_rows`'s constraint-check scope) can win.
 fn is_ranked_model(r: &LedgerRecord, sort: Metric) -> bool {
-    !is_cascade(r)
+    r.split_eval == "val"
+        && !is_cascade(r)
         && !is_held_out(r)
         && !is_in_sample(r)
         && !is_failed_attempt(r)
@@ -299,7 +316,6 @@ fn find_baseline(
     let on_same_split =
         |i: usize| best_sha.is_none_or(|sha| sha.is_empty() || rows[i].split_sha256 == sha);
 
-    // 1. Prefer a stock run on the same split whose model matches the champion's base checkpoint.
     if let Some(base_hint) = &best_base
         && let Some(found) = ranked.iter().copied().find(|&i| {
             is_candidate(i)
@@ -309,7 +325,6 @@ fn find_baseline(
     {
         return Some(found);
     }
-    // 2. Otherwise prefer a stock run on the same split explicitly named `stock` or `base`.
     if let Some(found) = ranked.iter().copied().find(|&i| {
         is_candidate(i)
             && on_same_split(i)
@@ -320,7 +335,6 @@ fn find_baseline(
     }) {
         return Some(found);
     }
-    // 3. Otherwise the highest-ranked stock run on the same split, then any stock run.
     ranked
         .iter()
         .copied()
@@ -399,6 +413,63 @@ fn short_display_names(rows: &[LedgerRecord]) -> Vec<String> {
     first_pass
 }
 
+/// Human-readable kind label for the main Runs table (raw `r.kind` stays in folded `All numbers`).
+fn display_kind(r: &LedgerRecord) -> String {
+    match r.kind.as_str() {
+        "climb" if is_stock_baseline(r) => "stock".to_string(),
+        "climb" => "eval".to_string(),
+        "climb_final" => "test eval".to_string(),
+        "climb_confirm" => "confirm".to_string(),
+        "teacher_refresh" => "refresh".to_string(),
+        "teacher_round" => "teacher".to_string(),
+        "teacher_label" => "label".to_string(),
+        other => other.replace('_', " "),
+    }
+}
+
+/// Formats a constraint string (`p95_ms<=45`) cleanly with spaces and units (`p95 <= 45 ms`).
+fn format_constraint_human(raw: &str) -> String {
+    let (op, parts) = if let Some(p) = raw.split_once("<=") {
+        ("<=", p)
+    } else if let Some(p) = raw.split_once(">=") {
+        (">=", p)
+    } else {
+        return raw.to_string();
+    };
+    let (name, bound_str) = (parts.0.trim(), parts.1.trim());
+    let Ok(bound) = bound_str.parse::<f64>() else {
+        return raw.to_string();
+    };
+    if !bound.is_finite() {
+        return raw.to_string();
+    }
+    let fmt_clean = |v: f64| {
+        if (v - v.round()).abs() < 1e-6 {
+            format!("{:.0}", v.round())
+        } else {
+            format!("{v:.3}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_string()
+        }
+    };
+    match name {
+        "p95_ms" | "p95-ms" => format!("p95 {op} {} ms", fmt_clean(bound)),
+        "p50_ms" | "p50-ms" => format!("p50 {op} {} ms", fmt_clean(bound)),
+        "accuracy" => format!("accuracy {op} {}", fmt_pct(bound)),
+        "worst_slice_acc" | "worst-slice-acc" => format!("worst slice acc {op} {}", fmt_pct(bound)),
+        "macro_f1" | "macro-f1" => format!("Macro-F1 {op} {}", fmt_clean(bound)),
+        "worst_slice_f1" | "worst-slice-f1" => format!("worst slice F1 {op} {}", fmt_clean(bound)),
+        "ece" => format!("ECE {op} {}", fmt_clean(bound)),
+        "nll" => format!("NLL {op} {}", fmt_clean(bound)),
+        "aurc" => format!("AURC {op} {}", fmt_clean(bound)),
+        "cost_per_1k_correct" | "cost-per-1k-correct" => {
+            format!("Cost / 1k {op} {}", fmt_cost_per_1k(bound))
+        }
+        _ => format!("{} {op} {}", name.replace('_', " "), fmt_clean(bound)),
+    }
+}
+
 fn display_path(path: &Path) -> String {
     let s = path.to_string_lossy();
     if s.is_empty() {
@@ -438,11 +509,20 @@ fn build_kicker_right(opts: &ClimbBoardHtmlOptions<'_>, best: Option<&LedgerReco
         ));
     } else if !opts.board_rows.is_empty() {
         let n = opts.board_rows.len();
-        parts.push(format!(
-            "{} run{}",
-            fmt_count(n as u64),
-            if n == 1 { "" } else { "s" }
-        ));
+        let all_val = opts.board_rows.iter().all(|r| r.split_eval == "val");
+        if all_val {
+            parts.push(format!(
+                "val split ({} run{})",
+                fmt_count(n as u64),
+                if n == 1 { "" } else { "s" }
+            ));
+        } else {
+            parts.push(format!(
+                "{} run{}",
+                fmt_count(n as u64),
+                if n == 1 { "" } else { "s" }
+            ));
+        }
     }
     if let Some(date) =
         format_date_short(opts.board_rows).or_else(|| format_date_short(opts.all_records))
@@ -463,14 +543,20 @@ fn build_headline(
         let best = &opts.board_rows[i];
         let name = &short_names[i];
         let verdict = format!("Best: {name}.");
-        let acc = Metric::Accuracy.of(best).filter(|v| v.is_finite());
-        let p95 = Metric::P95Ms.of(best).filter(|v| v.is_finite());
+        let acc = Metric::Accuracy
+            .of(best)
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
+        let p95 = Metric::P95Ms
+            .of(best)
+            .filter(|v| v.is_finite() && *v >= 0.0);
         let train_usd = best
             .training
             .as_ref()
             .map(|t| t.estimated_train_cost_usd)
             .filter(|v| v.is_finite() && *v > 0.0);
-        let cost_1k = Metric::CostPer1kCorrect.of(best).filter(|v| v.is_finite());
+        let cost_1k = Metric::CostPer1kCorrect
+            .of(best)
+            .filter(|v| v.is_finite() && *v >= 0.0);
         let seed_note = best
             .seeds
             .as_ref()
@@ -510,47 +596,67 @@ fn build_headline(
             }
         };
 
+        // Use rounded whole-ms summary in the headline so the exact decimal appears once in Runs.
         if let Some(ms) = p95 {
-            let _ = write!(sentence, " at {} per row", fmt_ms(ms));
+            if ms < 1.0 {
+                sentence.push_str(" at under 1 ms per row");
+            } else {
+                let _ = write!(sentence, " at {:.0} ms per row", ms.round());
+            }
         }
         if let Some(usd) = train_usd {
             if usd < 0.01 {
                 sentence.push_str(", for less than a cent of training");
-            } else {
-                let _ = write!(sentence, ", for {} of training", fmt_cost_usd(usd));
             }
-        } else if let Some(c1k) = cost_1k {
-            let _ = write!(
-                sentence,
-                ", at {} per 1,000 right answers",
-                fmt_cost_per_1k(c1k)
-            );
+        } else if let Some(c1k) = cost_1k
+            && c1k < 0.01
+        {
+            sentence.push_str(", for less than a cent per 1,000 right answers");
         }
         sentence.push('.');
         return (Tone::Good, verdict, sentence);
     }
 
-    if !ranked_indices.is_empty() && !opts.constraints.is_empty() {
-        let c_list: Vec<String> = opts.constraints.iter().map(Constraint::to_string).collect();
-        let n = ranked_indices.len();
-        let sentence = match best_unconstrained_idx {
-            Some(i) => format!(
-                "All {n} scored run{} broke the plan constraints ({}). Highest unconstrained: {}.",
-                if n == 1 { "" } else { "s" },
-                c_list.join(", "),
-                short_names[i]
-            ),
-            None => format!(
-                "All {n} scored run{} broke the plan constraints ({}).",
-                if n == 1 { "" } else { "s" },
-                c_list.join(", ")
-            ),
+    // Handle both normal and `--pareto` boards where every scored val run broke constraints.
+    if !opts.constraints.is_empty() {
+        let broken_n = if !ranked_indices.is_empty() {
+            ranked_indices.len()
+        } else if opts.pareto_only {
+            opts.all_records
+                .iter()
+                .filter(|r| is_ranked_model(r, opts.sort))
+                .count()
+        } else {
+            0
         };
-        return (
-            Tone::Warn,
-            "No run meets constraints.".to_string(),
-            sentence,
-        );
+        if broken_n > 0 {
+            let c_list: Vec<String> = opts
+                .constraints
+                .iter()
+                .map(|c| format_constraint_human(&c.to_string()))
+                .collect();
+            let subject = if broken_n == 1 {
+                "The 1 scored run".to_string()
+            } else {
+                format!("All {broken_n} scored runs")
+            };
+            let sentence = match best_unconstrained_idx {
+                Some(i) => format!(
+                    "{subject} broke the plan constraints ({}). Highest unconstrained: {}.",
+                    c_list.join(", "),
+                    short_names[i]
+                ),
+                None => format!(
+                    "{subject} broke the plan constraints ({}).",
+                    c_list.join(", ")
+                ),
+            };
+            return (
+                Tone::Warn,
+                "No run meets constraints.".to_string(),
+                sentence,
+            );
+        }
     }
 
     (
@@ -594,18 +700,31 @@ fn build_lead_note(
             if broken_count == 1 { "" } else { "s" }
         ));
     } else if best_idx.is_none()
+        && broken_count > 1
         && let Some(i) = best_unconstrained_idx
     {
         let r = &opts.board_rows[i];
         if !r.breaks.is_empty() {
-            parts.push(format!("{} broke {}.", short_names[i], r.breaks.join(", ")));
+            let formatted: Vec<String> = r
+                .breaks
+                .iter()
+                .map(|b| format_constraint_human(b))
+                .collect();
+            parts.push(format!(
+                "{} broke {}.",
+                short_names[i],
+                formatted.join(", ")
+            ));
         }
     }
 
-    // Locked test result for the champion if present
+    // Locked test result: avoid repeating exact test accuracy when the test row is in Runs below.
     if let Some(i) = best_idx {
         let best = &opts.board_rows[i];
         let best_name = &short_names[i];
+        let in_board = opts.board_rows.iter().any(|r| {
+            r.kind == "climb_final" && r.parent_run_id.as_deref() == Some(best.run_id.as_str())
+        });
         let final_rec = opts
             .board_rows
             .iter()
@@ -614,33 +733,39 @@ fn build_lead_note(
             .find(|r| {
                 r.kind == "climb_final" && r.parent_run_id.as_deref() == Some(best.run_id.as_str())
             });
-        if let Some(fin) = final_rec
-            && let Some(test_acc) = fin.metrics.accuracy.filter(|v| v.is_finite())
-        {
-            let delta_part = fin.config["accuracy_delta"]
-                .as_f64()
-                .filter(|v| v.is_finite())
-                .map(|d| {
-                    let base_lbl = fin.config["base"]
-                        .as_str()
-                        .map(|rid| {
-                            opts.board_rows
-                                .iter()
-                                .position(|r| r.run_id == rid)
-                                .map_or_else(
-                                    || strip_run_hash(rid).to_string(),
-                                    |pos| short_names[pos].clone(),
-                                )
-                        })
-                        .or_else(|| baseline_idx.map(|bi| short_names[bi].clone()))
-                        .unwrap_or_else(|| "baseline".to_string());
-                    format!(" ({} over {base_lbl})", fmt_pts_delta(d))
+        if let Some(fin) = final_rec {
+            let base_lbl = fin.config["base"]
+                .as_str()
+                .map(|rid| {
+                    opts.board_rows
+                        .iter()
+                        .position(|r| r.run_id == rid)
+                        .map_or_else(
+                            || strip_run_hash(rid).to_string(),
+                            |pos| short_names[pos].clone(),
+                        )
                 })
-                .unwrap_or_default();
-            parts.push(format!(
-                "On the locked test split, {best_name} reaches {}{delta_part}.",
-                fmt_pct(test_acc)
-            ));
+                .or_else(|| baseline_idx.map(|bi| short_names[bi].clone()))
+                .unwrap_or_else(|| "baseline".to_string());
+            let delta = fin.config["accuracy_delta"]
+                .as_f64()
+                .filter(|v| v.is_finite());
+            match (in_board, delta, fin.metrics.accuracy.filter(|v| v.is_finite())) {
+                (true, Some(d), _) => parts.push(format!(
+                    "On the locked test split, {best_name} improves by {} over {base_lbl} (test row below).",
+                    fmt_pts_delta(d)
+                )),
+                (false, Some(d), Some(acc)) => parts.push(format!(
+                    "On the locked test split, {best_name} reaches {} ({} over {base_lbl}).",
+                    fmt_pct(acc),
+                    fmt_pts_delta(d)
+                )),
+                (false, None, Some(acc)) => parts.push(format!(
+                    "On the locked test split, {best_name} reaches {}.",
+                    fmt_pct(acc)
+                )),
+                _ => {}
+            }
         }
     }
 
@@ -705,8 +830,6 @@ fn build_pareto_scatter(
         }
     }
 
-    // Keep best run first so it always claims the clearest non-overlapping text label slot;
-    // cap plotted runs on huge ledgers while always keeping best, baseline, and frontier.
     if plotted.len() > MAX_SCATTER_POINTS {
         let must_keep: BTreeSet<usize> = best_idx
             .into_iter()
@@ -729,10 +852,9 @@ fn build_pareto_scatter(
         plotted = kept;
     }
 
-    let x_max = plotted.iter().map(|&(_, x, _)| x).fold(1.0_f64, f64::max);
     let frontier_set: BTreeSet<usize> = frontier_indices.iter().copied().collect();
-
     // Order priority: best run first, then Pareto frontier, then baseline, then remaining runs.
+    // `scatter_chart` paints blue LAST (on top of grey) while placing labels in this priority order.
     let mut ordered: Vec<(usize, f64, f64)> = Vec::with_capacity(plotted.len());
     let mut take_matching = |pred: &dyn Fn(usize) -> bool| {
         let mut rest = Vec::with_capacity(plotted.len());
@@ -750,28 +872,9 @@ fn build_pareto_scatter(
     take_matching(&|i| Some(i) == baseline_idx);
     ordered.extend(plotted);
 
-    // Keep text labels clear on crowded stacks of dominated grey runs at the same latency:
-    // best, frontier, and baseline runs are always labelled; an interior dominated dot sandwiched
-    // directly under another labelled non-best dot skips its visible text so labels stay ordered.
-    let mut labelled_non_best: Vec<(f64, f64)> = Vec::new();
     let points: Vec<ScatterPoint> = ordered
         .iter()
         .map(|&(i, x, y)| {
-            let is_special =
-                Some(i) == best_idx || Some(i) == baseline_idx || frontier_set.contains(&i);
-            let crowded = !is_special
-                && ordered.len() > 5
-                && labelled_non_best
-                    .iter()
-                    .any(|&(lx, ly)| (x - lx).abs() < x_max * 0.12 && (y - ly).abs() < 0.085);
-            let label = if crowded {
-                String::new()
-            } else {
-                if Some(i) != best_idx {
-                    labelled_non_best.push((x, y));
-                }
-                short_names[i].clone()
-            };
             let style = if Some(i) == best_idx {
                 PointStyle::New
             } else if Some(i) == baseline_idx {
@@ -779,7 +882,12 @@ fn build_pareto_scatter(
             } else {
                 PointStyle::BaseDot
             };
-            ScatterPoint { label, x, y, style }
+            ScatterPoint {
+                label: short_names[i].clone(),
+                x,
+                y,
+                style,
+            }
         })
         .collect();
 
@@ -802,7 +910,7 @@ fn build_pareto_scatter(
         x_suffix: "ms".to_string(),
         y_bounds: Some((0.0, 1.0)),
         points,
-        pareto_frontier: frontier_pts.clone(),
+        pareto_frontier: frontier_pts,
         aria_label,
     })?;
 
@@ -811,11 +919,8 @@ fn build_pareto_scatter(
         let fastest = frontier_indices[0];
         let accurate = *frontier_indices.last().unwrap();
         format!(
-            "Dashed blue line marks the Pareto frontier: {} ({}) when low latency matters, {} ({}) for highest accuracy.",
-            short_names[fastest],
-            fmt_ms(frontier_pts[0].0),
-            short_names[accurate],
-            fmt_pct(frontier_pts.last().unwrap().1)
+            "Dashed blue line marks the Pareto frontier: {} when low latency matters, {} for highest accuracy.",
+            short_names[fastest], short_names[accurate]
         )
     } else if let Some(&only) = frontier_indices.first() {
         format!(
@@ -850,20 +955,25 @@ fn resolve_artifact_dir(
 
     let mut candidates = Vec::new();
     if let Some(art) = &r.artifact_dir {
-        candidates.push(art.clone());
-        if art.is_relative() {
-            if let Some(d) = plan_dir {
-                candidates.push(d.join(art));
-            }
-            if let Some(d) = ledger_dir {
-                candidates.push(d.join(art));
-            }
-            if let Some(d) = ledger_root {
-                candidates.push(d.join(art));
+        let has_parent_dir = art.components().any(|c| matches!(c, Component::ParentDir));
+        if !has_parent_dir {
+            candidates.push(art.clone());
+            if art.is_relative() {
+                if let Some(d) = plan_dir {
+                    candidates.push(d.join(art));
+                }
+                if let Some(d) = ledger_dir {
+                    candidates.push(d.join(art));
+                }
+                if let Some(d) = ledger_root {
+                    candidates.push(d.join(art));
+                }
             }
         }
     }
-    if let Some(d) = ledger_dir {
+    if let Some(d) = ledger_dir
+        && is_safe_path_component(&r.run_id)
+    {
         candidates.push(d.join("climb").join(&r.run_id).join("artifacts"));
     }
     candidates.into_iter().find(|p| p.is_dir())
@@ -872,7 +982,6 @@ fn resolve_artifact_dir(
 fn read_validation_curve(artifact_dir: &Path) -> Option<Vec<(f64, f64)>> {
     let mut by_step: BTreeMap<u64, f64> = BTreeMap::new();
 
-    // Optional step 0 from `training_manifest.json` (`results.val_pre_train.accuracy`)
     if let Ok(text) = std::fs::read_to_string(artifact_dir.join("training_manifest.json"))
         && let Ok(v) = serde_json::from_str::<Value>(&text)
         && let Some(acc) = v["results"]["val_pre_train"]["accuracy"].as_f64()
@@ -882,7 +991,6 @@ fn read_validation_curve(artifact_dir: &Path) -> Option<Vec<(f64, f64)>> {
         by_step.insert(0, acc);
     }
 
-    // Primary: `metrics_history.jsonl`
     if let Ok(text) = std::fs::read_to_string(artifact_dir.join("metrics_history.jsonl")) {
         for line in text.lines() {
             let Ok(v) = serde_json::from_str::<Value>(line) else {
@@ -902,7 +1010,6 @@ fn read_validation_curve(artifact_dir: &Path) -> Option<Vec<(f64, f64)>> {
         }
     }
 
-    // Fallback / step-0 fill: `events.jsonl`
     if let Ok(text) = std::fs::read_to_string(artifact_dir.join("events.jsonl")) {
         for line in text.lines() {
             let Some(ev) = Event::parse(line) else {
@@ -944,7 +1051,6 @@ fn build_validation_curves(
         return None;
     }
 
-    // Keep the winning run (highlighted in blue) + up to MAX_GREY_CURVES other fine-tunes.
     let mut grey_curves: Vec<(usize, Vec<(f64, f64)>)> = Vec::new();
     let mut best_curve: Option<(usize, Vec<(f64, f64)>)> = None;
     for item in curves {
@@ -956,30 +1062,27 @@ fn build_validation_curves(
     }
 
     let total_curves = grey_curves.len() + usize::from(best_curve.is_some());
-    let label_all = total_curves <= 4;
-    let mut series: Vec<LineSeries> = Vec::with_capacity(total_curves);
+    let max_step = grey_curves
+        .iter()
+        .chain(best_curve.iter())
+        .flat_map(|(_, pts)| pts.iter().map(|p| p.0))
+        .fold(1.0_f64, f64::max);
 
-    // Label either every grey run (when <= 4 total) or a single "other runs" label so the
-    // right-margin never crowds.
-    for (pos, (i, pts)) in grey_curves.iter().enumerate() {
-        let name = if label_all {
-            short_names[*i].clone()
-        } else if pos == 0 {
-            "other runs".to_string()
-        } else {
-            String::new()
-        };
+    // Put the legend cleanly in the caption/legend rather than right-margin SVG labels so the
+    // plot fills the exact same `400 x 222` frame as the Pareto scatter with zero leader lines.
+    let mut series: Vec<LineSeries> = Vec::with_capacity(total_curves);
+    for (_, pts) in &grey_curves {
         series.push(LineSeries {
-            name,
+            name: String::new(),
             points: pts.clone(),
             highlight: false,
             dashed: false,
             show_dots: false,
         });
     }
-    if let Some((i, pts)) = &best_curve {
+    if let Some((_, pts)) = &best_curve {
         series.push(LineSeries {
-            name: short_names[*i].clone(),
+            name: String::new(),
             points: pts.clone(),
             highlight: true,
             dashed: false,
@@ -1012,14 +1115,31 @@ fn build_validation_curves(
         y_title: String::new(),
         x_unit: ChartUnit::Count,
         y_unit: ChartUnit::Percent,
-        x_bounds: None,
+        x_bounds: Some((0.0, max_step)),
         y_bounds: Some((0.0, 1.0)),
         series,
-        width: 460.0,
+        width: 400.0,
         height: 222.0,
         aria_label,
         ..LineChart::default()
     })?;
+
+    let mut legend_items = Vec::new();
+    if let Some((i, _)) = &best_curve {
+        legend_items.push(TrackLegendItem::new(
+            LegendKind::ValLine,
+            short_names[*i].clone(),
+        ));
+    }
+    if !grey_curves.is_empty() {
+        let lbl = if grey_curves.len() == 1 {
+            short_names[grey_curves[0].0].clone()
+        } else {
+            format!("other runs ({})", grey_curves.len())
+        };
+        legend_items.push(TrackLegendItem::new(LegendKind::TrainLine, lbl));
+    }
+    let legend_html = track_legend(&legend_items);
 
     let caption_rest = match (&best_curve, grey_curves.len()) {
         (Some((i, _)), 0) => format!(
@@ -1037,7 +1157,10 @@ fn build_validation_curves(
             if g == 1 { "" } else { "s" }
         ),
     };
-    Some(figure(&svg, "Validation curves.", &caption_rest))
+    Some(format!(
+        "<figure>\n{svg}\n{legend_html}<figcaption><strong>Validation curves.</strong> {}</figcaption>\n</figure>\n",
+        escape(&caption_rest)
+    ))
 }
 
 // ============================================================================
@@ -1048,8 +1171,8 @@ fn build_seed_spread(
     opts: &ClimbBoardHtmlOptions<'_>,
     short_names: &[String],
     baseline: Option<&LedgerRecord>,
-) -> Option<String> {
-    // Pick the highest-ranked multi-seed folded row (preferring a feasible one).
+    baseline_name: Option<&str>,
+) -> Option<(usize, String)> {
     let (idx, row) = opts
         .board_rows
         .iter()
@@ -1070,10 +1193,16 @@ fn build_seed_spread(
         return None;
     }
 
-    // Collect individual seed scores from `all_records` (latest record per run_id).
+    // Match individual seed records on `(run_id, split_sha256)` first, then fallback to `run_id`.
     let mut dots: Vec<(String, f64)> = Vec::new();
     for rid in &seeds.run_ids {
-        if let Some(rec) = opts.all_records.iter().rev().find(|r| r.run_id == *rid)
+        let rec = opts
+            .all_records
+            .iter()
+            .rev()
+            .find(|r| r.run_id == *rid && r.split_sha256 == row.split_sha256)
+            .or_else(|| opts.all_records.iter().rev().find(|r| r.run_id == *rid));
+        if let Some(rec) = rec
             && let Some(acc) = Metric::Accuracy.of_run(rec).filter(|v| v.is_finite())
         {
             let label = rec.config["seed"]
@@ -1094,7 +1223,8 @@ fn build_seed_spread(
     let n = seeds.run_ids.len();
     let short = &short_names[idx];
 
-    let to_x = |v: f64| 16.0 + v.clamp(0.0, 1.0) * 428.0;
+    // Use `400 x 98` viewBox with `12 px` text so mobile 390 px stays >= 10.7 px and dots read cleanly.
+    let to_x = |v: f64| 16.0 + v.clamp(0.0, 1.0) * 368.0;
     let mean_x = to_x(mean);
     let (span_lo, span_hi) = if !dots.is_empty() {
         (dots[0].1, dots[dots.len() - 1].1)
@@ -1122,35 +1252,35 @@ fn build_seed_spread(
     );
 
     let mut svg = format!(
-        "<svg class=\"chart\" viewBox=\"0 0 460 98\" role=\"img\" aria-label=\"{}\">\n",
+        "<svg class=\"chart\" viewBox=\"0 0 400 98\" role=\"img\" aria-label=\"{}\">\n",
         escape(&aria_label)
     );
-    for gx in [16, 123, 230, 337, 444] {
+    for gx in [16, 108, 200, 292, 384] {
         let _ = writeln!(
             svg,
             "<line x1=\"{gx}\" y1=\"24\" x2=\"{gx}\" y2=\"66\" class=\"grid-line\"/>"
         );
     }
-    svg.push_str("<line x1=\"16\" y1=\"45\" x2=\"444\" y2=\"45\" class=\"axis-line\"/>\n");
+    svg.push_str("<line x1=\"16\" y1=\"45\" x2=\"384\" y2=\"45\" class=\"axis-line\"/>\n");
 
-    // Place mean label strictly inside [16, 444]
     let mean_lbl = format!("mean {}", fmt_pct(mean));
     let (mx, m_anchor, m_box) = place_strip_label(mean_x, &mean_lbl);
 
     if let Some(ba) = base_acc {
         let bx = to_x(ba);
+        let base_lbl = fit_short_label(baseline_name.unwrap_or("base"), 16);
         let _ = writeln!(
             svg,
-            "<circle cx=\"{bx:.1}\" cy=\"45\" r=\"5\" class=\"ring-base\"><title>base: {}</title></circle>",
+            "<circle cx=\"{bx:.1}\" cy=\"45\" r=\"4.5\" class=\"ring-base\"><title>{}: {}</title></circle>",
+            escape(&base_lbl),
             escape(&fmt_pct(ba))
         );
-        let base_lbl = format!("base {}", fmt_pct(ba));
         let (blx, b_anchor, b_box) = place_strip_label(bx, &base_lbl);
         let collides = b_box[0] < m_box[1] + 8.0 && m_box[0] < b_box[1] + 8.0;
         let by = if collides { 70.0 } else { 17.0 };
         let _ = writeln!(
             svg,
-            "<text x=\"{blx:.1}\" y=\"{by:.0}\" font-size=\"13\" text-anchor=\"{b_anchor}\">{}</text>",
+            "<text x=\"{blx:.1}\" y=\"{by:.0}\" font-size=\"12\" text-anchor=\"{b_anchor}\">{}</text>",
             escape(&base_lbl)
         );
     }
@@ -1170,50 +1300,46 @@ fn build_seed_spread(
         let tip = format!("{lbl}: {}", fmt_pct(*v));
         let _ = writeln!(
             svg,
-            "<circle cx=\"{cx:.1}\" cy=\"45\" r=\"4.5\" class=\"dot-new\"><title>{}</title></circle>",
+            "<circle cx=\"{cx:.1}\" cy=\"45\" r=\"4\" class=\"dot-new\"><title>{}</title></circle>",
             escape(&tip)
         );
     }
     if dots.is_empty() {
         let _ = writeln!(
             svg,
-            "<circle cx=\"{mean_x:.1}\" cy=\"45\" r=\"4.5\" class=\"dot-new\"><title>{}</title></circle>",
+            "<circle cx=\"{mean_x:.1}\" cy=\"45\" r=\"4\" class=\"dot-new\"><title>{}</title></circle>",
             escape(&mean_lbl)
         );
     }
     let _ = writeln!(
         svg,
-        "<text x=\"{mx:.1}\" y=\"17\" font-size=\"13\" class=\"lbl-ink\" text-anchor=\"{m_anchor}\">{}</text>",
+        "<text x=\"{mx:.1}\" y=\"17\" font-size=\"12\" class=\"lbl-ink\" text-anchor=\"{m_anchor}\">{}</text>",
         escape(&mean_lbl)
     );
     for (gx, anchor, lbl) in [
         (16, "start", "0 %"),
-        (123, "middle", "25"),
-        (230, "middle", "50"),
-        (337, "middle", "75"),
-        (444, "end", "100 %"),
+        (108, "middle", "25"),
+        (200, "middle", "50"),
+        (292, "middle", "75"),
+        (384, "end", "100 %"),
     ] {
         let _ = writeln!(
             svg,
-            "<text x=\"{gx}\" y=\"86\" font-size=\"13\" text-anchor=\"{anchor}\">{lbl}</text>"
+            "<text x=\"{gx}\" y=\"86\" font-size=\"12\" text-anchor=\"{anchor}\">{lbl}</text>"
         );
     }
     svg.push_str("</svg>");
 
+    // Do not repeat `mean XX.X %` here — the chart header right below displays it.
     let range_text = if dots.len() >= 2 {
         format!(
-            "Seeds range from {} to {} (mean {}, sd {:.1} pts).",
+            "Range across {n} seeds: {} to {} (sd {:.1} pts).",
             fmt_pct(dots[0].1),
             fmt_pct(dots[dots.len() - 1].1),
-            fmt_pct(mean),
             sd_pts
         )
     } else {
-        format!(
-            "Mean {} with sd {:.1} pts across {n} seeds.",
-            fmt_pct(mean),
-            sd_pts
-        )
+        format!("Spread across {n} seeds: sd {:.1} pts.", sd_pts)
     };
     let cap_rest = if !dots.is_empty() {
         let order: Vec<&str> = dots.iter().map(|(l, _)| l.as_str()).collect();
@@ -1239,17 +1365,27 @@ fn build_seed_spread(
     );
     out.push_str(&figure(&svg, "One dot per seed.", &cap_rest));
     out.push_str("</div>\n");
-    Some(out)
+    Some((idx, out))
 }
 
-/// Computes `(x, text-anchor, [left, right])` inside `[16, 444]` for a seed-strip top/bottom label.
+fn fit_short_label(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
+}
+
+/// Computes `(x, text-anchor, [left, right])` inside `[16, 384]` for a seed-strip top/bottom label.
 fn place_strip_label(cx: f64, text: &str) -> (f64, &'static str, [f64; 2]) {
-    let w = (text.chars().count() as f64) * 7.8;
+    let w = (text.chars().count() as f64) * 7.5;
     let half = w * 0.5;
     if cx - half < 16.0 {
         (16.0, "start", [16.0, 16.0 + w])
-    } else if cx + half > 444.0 {
-        (444.0, "end", [444.0 - w, 444.0])
+    } else if cx + half > 384.0 {
+        (384.0, "end", [384.0 - w, 384.0])
     } else {
         (cx, "middle", [cx - half, cx + half])
     }
@@ -1295,28 +1431,43 @@ fn build_learning_curve(
     opts: &ClimbBoardHtmlOptions<'_>,
     ranked_indices: &[usize],
     baseline: Option<&LedgerRecord>,
+    baseline_name: Option<&str>,
 ) -> Option<String> {
-    let mut best_by_rows: BTreeMap<u64, f64> = BTreeMap::new();
-    for &i in ranked_indices {
-        let r = &opts.board_rows[i];
-        let Some(rows) = extract_train_rows(r, opts.ledger_path, opts.plan_path) else {
-            continue;
-        };
-        let Some(acc) = Metric::Accuracy
-            .of(r)
-            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
-        else {
-            continue;
-        };
-        best_by_rows
-            .entry(rows)
-            .and_modify(|prev| {
-                if acc > *prev {
-                    *prev = acc;
-                }
-            })
-            .or_insert(acc);
-    }
+    let collect = |feasible_only: bool| {
+        let mut by_rows: BTreeMap<u64, f64> = BTreeMap::new();
+        for &i in ranked_indices {
+            let r = &opts.board_rows[i];
+            if feasible_only && !r.breaks.is_empty() {
+                continue;
+            }
+            let Some(rows) = extract_train_rows(r, opts.ledger_path, opts.plan_path) else {
+                continue;
+            };
+            let Some(acc) = Metric::Accuracy
+                .of(r)
+                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            else {
+                continue;
+            };
+            by_rows
+                .entry(rows)
+                .and_modify(|prev| {
+                    if acc > *prev {
+                        *prev = acc;
+                    }
+                })
+                .or_insert(acc);
+        }
+        by_rows
+    };
+
+    // Prefer feasible runs so constraint-breaking models don't distort the shippable curve.
+    let feasible = collect(true);
+    let best_by_rows = if feasible.len() >= 2 {
+        feasible
+    } else {
+        collect(false)
+    };
     if best_by_rows.len() < 2 {
         return None;
     }
@@ -1347,47 +1498,43 @@ fn build_learning_curve(
         "Learning curve over training rows: {}.",
         aria_steps.join("; ")
     );
+    let max_rows = *best_by_rows.keys().last().unwrap();
+    let base_lbl = fit_short_label(baseline_name.unwrap_or("base"), 16);
 
     let svg = line_chart(&LineChart {
         x_title: "Training rows".to_string(),
         y_title: String::new(),
         x_unit: ChartUnit::Count,
         y_unit: ChartUnit::Percent,
-        x_bounds: None,
+        x_bounds: Some((0.0, max_rows as f64)),
         y_bounds: Some((0.0, 1.0)),
         series: vec![LineSeries {
-            name: "best".to_string(),
+            name: String::new(),
             points,
             highlight: true,
             dashed: false,
             show_dots: true,
         }],
-        h_marker: base_acc.map(|ba| (ba, format!("base {}", fmt_pct(ba)))),
+        h_marker: base_acc.map(|ba| (ba, base_lbl)),
         tooltips,
-        width: 460.0,
+        width: 400.0,
         height: 204.0,
         aria_label,
         ..LineChart::default()
     })?;
 
     let entries: Vec<(u64, f64)> = best_by_rows.into_iter().collect();
-    let (prev_rows, prev_acc) = entries[entries.len() - 2];
+    let (_, prev_acc) = entries[entries.len() - 2];
     let (max_rows, max_acc) = entries[entries.len() - 1];
     let gain = max_acc - prev_acc;
     let cap_rest = if gain >= 0.03 {
         format!(
-            "Rising from {} at {} rows to {} at {} rows, so more labelled rows are still likely to help.",
-            fmt_pct(prev_acc),
-            fmt_count(prev_rows),
-            fmt_pct(max_acc),
+            "Still rising at {} rows, so more labelled rows are likely to help.",
             fmt_count(max_rows)
         )
     } else {
         format!(
-            "Best accuracy moves from {} at {} rows to {} at {} rows.",
-            fmt_pct(prev_acc),
-            fmt_count(prev_rows),
-            fmt_pct(max_acc),
+            "Flattening near {} rows, suggesting diminishing returns from more rows alone.",
             fmt_count(max_rows)
         )
     };
@@ -1451,10 +1598,31 @@ fn format_metric_full(m: Metric, v: f64) -> String {
     }
 }
 
+fn format_metric_full_with_sd(r: &LedgerRecord, m: Metric) -> String {
+    let Some(val) = m.of(r).filter(|v| v.is_finite()) else {
+        return html::DASH.to_string();
+    };
+    let Some(ms) = r.seeds.as_ref().and_then(|s| s.metrics.get(&m)) else {
+        return format_metric_full(m, val);
+    };
+    if !ms.std.is_finite() {
+        return format_metric_full(m, val);
+    }
+    match m {
+        Metric::Accuracy | Metric::WorstSliceAcc => {
+            format!("{:.2} ± {:.2} %", val * 100.0, ms.std * 100.0)
+        }
+        Metric::P50Ms | Metric::P95Ms => format!("{val:.2} ± {:.2} ms", ms.std),
+        Metric::CostPer1kCorrect => format!("${val:.4} ± ${:.4}", ms.std),
+        _ => format!("{val:.4} ± {:.4}", ms.std),
+    }
+}
+
 fn build_runs_section(
     opts: &ClimbBoardHtmlOptions<'_>,
     short_names: &[String],
     best_idx: Option<usize>,
+    seed_shown_idx: Option<usize>,
 ) -> String {
     if opts.board_rows.is_empty() {
         return String::new();
@@ -1470,13 +1638,25 @@ fn build_runs_section(
     }
 
     let mut out = String::new();
+
     if !model_indices.is_empty() {
         let extra = extra_sort_metric(opts.sort);
-        let mut cols = vec![
-            TableCol::text("Run"),
-            TableCol::text("Kind"),
-            TableCol::text("Split"),
-        ];
+        // Drop redundant `Split` column when every model row is on `val` (already in the header).
+        let show_split = model_indices
+            .iter()
+            .any(|&i| opts.board_rows[i].split_eval != "val" || is_in_sample(&opts.board_rows[i]));
+        // Drop all-`100.0 %` `Coverage` column from the models table; keep it when partial coverage exists.
+        let show_main_coverage = model_indices.iter().any(|&i| {
+            opts.board_rows[i]
+                .cascade
+                .as_ref()
+                .is_some_and(|c| c.coverage_s1.is_finite() && c.coverage_s1 < 1.0 - 1e-9)
+        });
+
+        let mut cols = vec![TableCol::text("Run"), TableCol::text("Kind")];
+        if show_split {
+            cols.push(TableCol::text("Split"));
+        }
         if let Some(m) = extra {
             cols.push(TableCol::num(metric_display_name(m)));
         }
@@ -1487,20 +1667,25 @@ fn build_runs_section(
             TableCol::num("ECE"),
             TableCol::num("p95"),
             TableCol::num("Cost / 1k"),
-            TableCol::num("Coverage"),
-            TableCol::num("Train"),
         ]);
+        if show_main_coverage {
+            cols.push(TableCol::num("Coverage"));
+        }
+        cols.push(TableCol::num("Train"));
 
         let rows: Vec<TableRow> = model_indices
             .iter()
             .map(|&i| {
                 let r = &opts.board_rows[i];
-                let split = if is_in_sample(r) {
-                    format!("{} (in-sample)", r.split_eval)
-                } else {
-                    r.split_eval.clone()
-                };
-                let mut cells = vec![short_names[i].clone(), r.kind.clone(), split];
+                let mut cells = vec![short_names[i].clone(), display_kind(r)];
+                if show_split {
+                    let split = if is_in_sample(r) {
+                        format!("{} (in-sample)", r.split_eval)
+                    } else {
+                        r.split_eval.clone()
+                    };
+                    cells.push(split);
+                }
                 if let Some(m) = extra {
                     cells.push(
                         m.of(r)
@@ -1519,15 +1704,21 @@ fn build_runs_section(
                     Metric::CostPer1kCorrect
                         .of(r)
                         .map_or_else(|| html::DASH.to_string(), fmt_cost_per_1k),
-                    r.cascade
-                        .as_ref()
-                        .map(|c| c.coverage_s1)
-                        .map_or_else(|| html::DASH.to_string(), fmt_pct),
+                ]);
+                if show_main_coverage {
+                    cells.push(
+                        r.cascade
+                            .as_ref()
+                            .map(|c| c.coverage_s1)
+                            .map_or_else(|| html::DASH.to_string(), fmt_pct),
+                    );
+                }
+                cells.push(
                     r.training
                         .as_ref()
                         .map(|t| t.estimated_train_cost_usd)
                         .map_or_else(|| html::DASH.to_string(), fmt_cost_usd),
-                ]);
+                );
 
                 let mut desc_parts = Vec::new();
                 let trained = r.seeds.as_ref().map_or(1, |s| s.run_ids.len());
@@ -1536,19 +1727,29 @@ fn build_runs_section(
                         desc_parts.push(format!("{trained} of {planned} seeds"));
                     }
                     _ if trained > 1 => {
-                        let sd = r
-                            .seeds
-                            .as_ref()
-                            .and_then(|s| s.metrics.get(&Metric::Accuracy))
-                            .filter(|ms| ms.std.is_finite())
-                            .map(|ms| format!(" · sd {:.1} pts", ms.std * 100.0))
-                            .unwrap_or_default();
-                        desc_parts.push(format!("{trained} seeds{sd}"));
+                        // Avoid duplicating `sd` when already displayed in the Seed spread section.
+                        if seed_shown_idx == Some(i) {
+                            desc_parts.push(format!("{trained} seeds"));
+                        } else {
+                            let sd = r
+                                .seeds
+                                .as_ref()
+                                .and_then(|s| s.metrics.get(&Metric::Accuracy))
+                                .filter(|ms| ms.std.is_finite())
+                                .map(|ms| format!(" · sd {:.1} pts", ms.std * 100.0))
+                                .unwrap_or_default();
+                            desc_parts.push(format!("{trained} seeds{sd}"));
+                        }
                     }
                     _ => {}
                 }
                 if !r.breaks.is_empty() {
-                    desc_parts.push(format!("breaks {}", r.breaks.join(", ")));
+                    let formatted: Vec<String> = r
+                        .breaks
+                        .iter()
+                        .map(|b| format_constraint_human(b))
+                        .collect();
+                    desc_parts.push(format!("breaks {}", formatted.join(", ")));
                 }
                 let mut tr = TableRow::new(cells);
                 if !desc_parts.is_empty() {
@@ -1562,6 +1763,20 @@ fn build_runs_section(
             .collect();
 
         out.push_str(&data_table("Climb runs", &cols, &rows, true));
+
+        let mut glossary = format!(
+            "Macro-F1: {} NLL: {} ECE: {} Cost / 1k: {}",
+            metric_glossary("Macro-F1")
+                .unwrap_or("Equal-weight precision-recall score across labels. 1 is perfect."),
+            metric_glossary("NLL")
+                .unwrap_or("Log loss on predicted probabilities. Lower is better."),
+            metric_glossary("ECE").unwrap_or("How far confidence is from truth. 0 is perfect."),
+            metric_glossary("Cost / 1k").unwrap_or("Serving cost per 1,000 right answers."),
+        );
+        if show_main_coverage {
+            glossary.push_str(" Coverage: share of items answered without abstaining.");
+        }
+        let _ = writeln!(out, "<p class=\"lead-note\">{}</p>", escape(&glossary));
     }
 
     if !cascade_indices.is_empty() {
@@ -1572,8 +1787,6 @@ fn build_runs_section(
             TableCol::num("Target"),
             TableCol::num("Coverage"),
             TableCol::num("With S2"),
-            TableCol::num("S1 Acc"),
-            TableCol::num("p95"),
             TableCol::num("Cost / 1k"),
         ];
         let rows: Vec<TableRow> = cascade_indices
@@ -1591,10 +1804,6 @@ fn build_runs_section(
                 let eff = c
                     .and_then(|c| c.effective_accuracy)
                     .map_or_else(|| html::DASH.to_string(), fmt_pct);
-                let s1_acc = fmt_pct_opt(Metric::Accuracy.of(r));
-                let p95 = Metric::P95Ms
-                    .of(r)
-                    .map_or_else(|| html::DASH.to_string(), fmt_ms);
                 let cost = Metric::CostPer1kCorrect
                     .of(r)
                     .map_or_else(|| html::DASH.to_string(), fmt_cost_per_1k);
@@ -1604,12 +1813,15 @@ fn build_runs_section(
                     target,
                     cov,
                     eff,
-                    s1_acc,
-                    p95,
                     cost,
                 ]);
                 if !r.breaks.is_empty() {
-                    tr = tr.with_description(format!("breaks {}", r.breaks.join(", ")));
+                    let formatted: Vec<String> = r
+                        .breaks
+                        .iter()
+                        .map(|b| format_constraint_human(b))
+                        .collect();
+                    tr = tr.with_description(format!("breaks {}", formatted.join(", ")));
                 }
                 tr
             })
@@ -1620,17 +1832,24 @@ fn build_runs_section(
             &rows,
             true,
         ));
+        let s2_acc = opts
+            .plan
+            .map(|p| p.rates.system2_accuracy)
+            .or_else(|| {
+                opts.board_rows
+                    .iter()
+                    .find_map(|r| serde_json::from_value::<Rates>(r.config["rates"].clone()).ok())
+                    .map(|r| r.system2_accuracy)
+            })
+            .unwrap_or_else(|| Rates::default().system2_accuracy);
+        let defer_note = format!(
+            "System 1 is the fast local model; System 2 is the fallback model for unsure items. \
+             Coverage: share answered by System 1 alone. With S2: combined accuracy assuming System 2 reaches {} on deferred items.",
+            fmt_pct(s2_acc)
+        );
+        let _ = writeln!(out, "<p class=\"lead-note\">{}</p>", escape(&defer_note));
     }
 
-    let glossary = format!(
-        "Macro-F1: {} NLL: {} ECE: {} Cost / 1k: {} Coverage: share of items answered by System 1 alone.",
-        metric_glossary("Macro-F1")
-            .unwrap_or("Equal-weight precision-recall score across labels. 1 is perfect."),
-        metric_glossary("NLL").unwrap_or("Log loss on predicted probabilities. Lower is better."),
-        metric_glossary("ECE").unwrap_or("How far confidence is from truth. 0 is perfect."),
-        metric_glossary("Cost / 1k").unwrap_or("Serving cost per 1,000 right answers."),
-    );
-    let _ = writeln!(out, "<p class=\"lead-note\">{}</p>", escape(&glossary));
     out
 }
 
@@ -1642,30 +1861,24 @@ fn build_slices_section(slices: &ChampionSlices) -> String {
     if slices.slices.is_empty() {
         return String::new();
     }
-    let rows: Vec<TrackRow> = slices
+    let cols = [
+        TableCol::text("Slice"),
+        TableCol::num("Accuracy"),
+        TableCol::num("Answers"),
+        TableCol::num("ECE"),
+        TableCol::num("Confidence"),
+    ];
+    let rows: Vec<TableRow> = slices
         .slices
         .iter()
         .map(|s| {
-            let acc_str = fmt_pct(s.accuracy);
-            let ece_str = fmt_score_opt(s.ece);
-            let n_str = fmt_count(s.sample_count as u64);
-            TrackRow {
-                label: s.slice.clone(),
-                value: Some(s.accuracy),
-                interval: None,
-                base: None,
-                is_summary: false,
-                selected: true,
-                value_text: acc_str.clone(),
-                extra_cells: vec![
-                    TrackCell::num(n_str.clone(), "support-cell"),
-                    TrackCell::num(ece_str.clone(), "ci-cell"),
-                ],
-                aria_label: format!(
-                    "Slice {}: accuracy {acc_str} across {n_str} judged answers, ECE {ece_str}.",
-                    s.slice
-                ),
-            }
+            TableRow::new(vec![
+                s.slice.clone(),
+                fmt_pct(s.accuracy),
+                fmt_count(s.sample_count as u64),
+                fmt_score_opt(s.ece),
+                fmt_pct(s.avg_confidence),
+            ])
         })
         .collect();
     let mut out = format!(
@@ -1673,14 +1886,7 @@ fn build_slices_section(slices: &ChampionSlices) -> String {
         ident(strip_run_hash(&slices.run_id)),
         escape(slices.split)
     );
-    out.push_str(&track_table(
-        "Slice",
-        TrackScale::Percent,
-        TrackBaseStyle::None,
-        Some("Accuracy"),
-        &[("Answers", true), ("ECE", true)],
-        &rows,
-    ));
+    out.push_str(&data_table("Champion by slice", &cols, &rows, true));
     out
 }
 
@@ -1689,10 +1895,13 @@ fn build_slices_section(slices: &ChampionSlices) -> String {
 // ============================================================================
 
 fn preds_file_for(opts: &ClimbBoardHtmlOptions<'_>, champ: &LedgerRecord) -> Option<PathBuf> {
-    if champ.split_sha256.len() < 12 {
+    if !is_safe_path_component(&champ.run_id) || !is_safe_path_component(&champ.split_eval) {
         return None;
     }
-    let sha12 = &champ.split_sha256[..12];
+    let sha12 = champ
+        .split_sha256
+        .get(..12)
+        .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))?;
     let file = format!("{}.{}.{sha12}.jsonl", champ.run_id, champ.split_eval);
     let ledger_dir = opts
         .ledger_path
@@ -1708,9 +1917,12 @@ fn val_split_counts(
     champ: &LedgerRecord,
 ) -> Option<(usize, usize)> {
     let path = preds_file_for(opts, champ)?;
-    let text = std::fs::read_to_string(path).ok()?;
-    let first = text.lines().next()?;
-    let v: Value = serde_json::from_str(first).ok()?;
+    let mut reader = BufReader::new(File::open(path).ok()?);
+    let mut first = String::new();
+    if reader.read_line(&mut first).ok()? == 0 {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&first).ok()?;
     let items = v["items"].as_u64()? as usize;
     let questions = v["questions"].as_object()?.len();
     (items > 0 && questions > 0).then_some((items, items * questions))
@@ -1768,7 +1980,8 @@ fn build_examples_section(
             .to_string();
     };
 
-    // Load `id -> text` from val.jsonl.
+    // Load `id -> text` from val.jsonl, supporting top-level `text`, string `state`,
+    // and canonical `dataset split` `state.text` before falling back to object JSON.
     let mut texts: BTreeMap<String, String> = BTreeMap::new();
     if let Ok(raw) = std::fs::read_to_string(&val_path) {
         for line in raw.lines() {
@@ -1781,6 +1994,7 @@ fn build_examples_section(
             let body = v["text"]
                 .as_str()
                 .or_else(|| v["state"].as_str())
+                .or_else(|| v["state"]["text"].as_str())
                 .map(str::to_string)
                 .or_else(|| {
                     v.get("state")
@@ -1793,7 +2007,6 @@ fn build_examples_section(
         }
     }
 
-    // Collect every wrong answer from the champion's predictions JSONL.
     struct Mistake {
         confidence: f64,
         item_id: String,
@@ -1896,7 +2109,6 @@ fn build_all_numbers_details(opts: &ClimbBoardHtmlOptions<'_>, short_names: &[St
     let mut out = String::new();
 
     if !opts.board_rows.is_empty() {
-        // Table 1: Full-precision quality metrics (compact column count for clean print)
         let has_score_mae = opts
             .board_rows
             .iter()
@@ -1908,6 +2120,7 @@ fn build_all_numbers_details(opts: &ClimbBoardHtmlOptions<'_>, short_names: &[St
 
         let mut q_cols = vec![
             TableCol::text("Run ID"),
+            TableCol::text("Kind"),
             TableCol::text("Split"),
             TableCol::num("Accuracy"),
             TableCol::num("Macro-F1"),
@@ -1922,42 +2135,25 @@ fn build_all_numbers_details(opts: &ClimbBoardHtmlOptions<'_>, short_names: &[St
             q_cols.push(TableCol::num("Worst slice"));
         }
 
-        let fmt_with_seed_sd = |r: &LedgerRecord, m: Metric| -> String {
-            let Some(val) = m.of(r).filter(|v| v.is_finite()) else {
-                return html::DASH.to_string();
-            };
-            let base = format_metric_full(m, val);
-            if let Some(ms) = r.seeds.as_ref().and_then(|s| s.metrics.get(&m))
-                && ms.std.is_finite()
-            {
-                let sd = match m {
-                    Metric::Accuracy | Metric::WorstSliceAcc => format!("{:.2}", ms.std * 100.0),
-                    _ => format!("{:.4}", ms.std),
-                };
-                format!("{base} ± {sd}")
-            } else {
-                base
-            }
-        };
-
         let q_rows: Vec<TableRow> = opts
             .board_rows
             .iter()
             .map(|r| {
                 let mut cells = vec![
                     r.run_id.clone(),
+                    r.kind.clone(),
                     r.split_eval.clone(),
-                    fmt_with_seed_sd(r, Metric::Accuracy),
-                    fmt_with_seed_sd(r, Metric::MacroF1),
-                    fmt_with_seed_sd(r, Metric::Nll),
-                    fmt_with_seed_sd(r, Metric::Ece),
-                    fmt_with_seed_sd(r, Metric::Aurc),
+                    format_metric_full_with_sd(r, Metric::Accuracy),
+                    format_metric_full_with_sd(r, Metric::MacroF1),
+                    format_metric_full_with_sd(r, Metric::Nll),
+                    format_metric_full_with_sd(r, Metric::Ece),
+                    format_metric_full_with_sd(r, Metric::Aurc),
                 ];
                 if has_score_mae {
-                    cells.push(fmt_with_seed_sd(r, Metric::ScoreMae));
+                    cells.push(format_metric_full_with_sd(r, Metric::ScoreMae));
                 }
                 if has_worst_slice {
-                    cells.push(fmt_with_seed_sd(r, Metric::WorstSliceAcc));
+                    cells.push(format_metric_full_with_sd(r, Metric::WorstSliceAcc));
                 }
                 TableRow::new(cells)
             })
@@ -1970,7 +2166,6 @@ fn build_all_numbers_details(opts: &ClimbBoardHtmlOptions<'_>, short_names: &[St
             false,
         ));
 
-        // Table 2: Latency, cost, coverage, and training duration
         let c_cols = [
             TableCol::text("Run ID"),
             TableCol::num("p50"),
@@ -1986,24 +2181,15 @@ fn build_all_numbers_details(opts: &ClimbBoardHtmlOptions<'_>, short_names: &[St
             .board_rows
             .iter()
             .map(|r| {
-                let p50 = Metric::P50Ms.of(r).map_or_else(
-                    || html::DASH.to_string(),
-                    |v| format_metric_full(Metric::P50Ms, v),
-                );
-                let p95 = Metric::P95Ms.of(r).map_or_else(
-                    || html::DASH.to_string(),
-                    |v| format_metric_full(Metric::P95Ms, v),
-                );
+                let p50 = format_metric_full_with_sd(r, Metric::P50Ms);
+                let p95 = format_metric_full_with_sd(r, Metric::P95Ms);
                 let s1 = r
                     .cascade
                     .as_ref()
                     .map(|c| c.system1_cost_per_1k_usd)
                     .filter(|v| v.is_finite())
                     .map_or_else(|| html::DASH.to_string(), |v| format!("${v:.4}"));
-                let c1k = Metric::CostPer1kCorrect.of(r).map_or_else(
-                    || html::DASH.to_string(),
-                    |v| format_metric_full(Metric::CostPer1kCorrect, v),
-                );
+                let c1k = format_metric_full_with_sd(r, Metric::CostPer1kCorrect);
                 let cov = r
                     .cascade
                     .as_ref()
@@ -2054,11 +2240,17 @@ fn build_all_numbers_details(opts: &ClimbBoardHtmlOptions<'_>, short_names: &[St
         .board_rows
         .iter()
         .enumerate()
-        .filter_map(|(idx, r)| Some((idx, r.seeds.as_ref()?)))
-        .flat_map(|(idx, seeds)| {
+        .filter_map(|(idx, r)| Some((idx, r, r.seeds.as_ref()?)))
+        .flat_map(|(idx, parent, seeds)| {
             let recipe = short_names[idx].clone();
+            let split_sha = parent.split_sha256.clone();
             seeds.run_ids.iter().filter_map(move |rid| {
-                let rec = opts.all_records.iter().rev().find(|x| x.run_id == *rid)?;
+                let rec = opts
+                    .all_records
+                    .iter()
+                    .rev()
+                    .find(|x| x.run_id == *rid && x.split_sha256 == split_sha)
+                    .or_else(|| opts.all_records.iter().rev().find(|x| x.run_id == *rid))?;
                 let seed_str = rec.config["seed"]
                     .as_u64()
                     .map(|s| s.to_string())
@@ -2142,14 +2334,20 @@ fn build_all_numbers_details(opts: &ClimbBoardHtmlOptions<'_>, short_names: &[St
             && !is_held_out(r)
             && r.config["recipe"].is_null()
         {
-            let broken: Vec<String> = opts
-                .constraints
-                .iter()
-                .filter(|c| !c.holds(r))
-                .map(Constraint::to_string)
-                .collect();
-            let reason = if !broken.is_empty() {
-                format!("breaks {}", broken.join(", "))
+            let reason = if is_in_sample(r) {
+                "in-sample (excluded by --pareto)".to_string()
+            } else if r.split_eval == "val" && !is_cascade(r) {
+                let broken: Vec<String> = opts
+                    .constraints
+                    .iter()
+                    .filter(|c| !c.holds(r))
+                    .map(Constraint::to_string)
+                    .collect();
+                if !broken.is_empty() {
+                    format!("breaks {}", broken.join(", "))
+                } else {
+                    "dominated on Pareto frontier".to_string()
+                }
             } else {
                 "dominated on Pareto frontier".to_string()
             };
@@ -2223,7 +2421,6 @@ fn build_settings_details(opts: &ClimbBoardHtmlOptions<'_>, short_names: &[Strin
         ));
     }
 
-    // Cost rates from plan, or first record's config.rates, or defaults.
     let rates = opts
         .plan
         .map(|p| p.rates)
@@ -2259,7 +2456,6 @@ fn build_settings_details(opts: &ClimbBoardHtmlOptions<'_>, short_names: &[Strin
         kv.push(("Ledger SHA-256".to_string(), sha, true));
     }
 
-    // Unique split & schema SHA-256 hashes
     let mut split_shas: BTreeSet<(&str, &str)> = BTreeSet::new();
     let mut schema_shas: BTreeSet<&str> = BTreeSet::new();
     for r in opts.board_rows {
@@ -2282,7 +2478,6 @@ fn build_settings_details(opts: &ClimbBoardHtmlOptions<'_>, short_names: &[Strin
         kv.push((key, sha.to_string(), true));
     }
 
-    // Per-run full IDs, model specs, and hyperparameters (capped cleanly on massive ledgers)
     for (i, r) in opts
         .board_rows
         .iter()
@@ -2379,7 +2574,6 @@ fn build_next_commands(
                 ));
             }
         } else {
-            // Standalone ledger without a climb plan: suggest `compare --paired` with real paths.
             let split_arg = opts
                 .plan
                 .map(|p| shell_quote(&display_path(&p.split_dir)))
@@ -2403,7 +2597,7 @@ fn build_next_commands(
             }
             cmds.push(cmd);
         }
-    } else if opts.board_rows.is_empty() {
+    } else if opts.board_rows.is_empty() && !(opts.pareto_only && !opts.constraints.is_empty()) {
         if let Some(plan_q) = &plan_arg
             && opts.plan.is_some()
         {
@@ -2420,9 +2614,7 @@ fn build_next_commands(
             "lemmata climb run --plan {plan_q} --resume --budget-usd 10"
         ));
     } else {
-        cmds.push(format!(
-            "lemmata climb board --ledger {ledger_arg} --pareto"
-        ));
+        cmds.push(format!("lemmata climb board --ledger {ledger_arg}"));
     }
 
     cmds

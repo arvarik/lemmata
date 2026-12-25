@@ -75,7 +75,8 @@ body.compact header { margin-bottom: 16px; }
   font-size: 13px;
   color: var(--muted);
 }
-.meta .model-name { color: var(--ink); font-weight: 500; overflow-wrap: break-word; }
+.meta > span { min-width: 0; overflow-wrap: anywhere; }
+.meta .model-name { color: var(--ink); font-weight: 500; overflow-wrap: anywhere; }
 h1 {
   margin: 8px 0 0;
   font-size: 30px;
@@ -83,7 +84,7 @@ h1 {
   line-height: 1.24;
   letter-spacing: -0.02em;
   max-width: 72ch;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
 }
 .lead-note, .lead-meta {
   margin: 10px 0 0;
@@ -91,12 +92,14 @@ h1 {
   color: var(--muted);
   max-width: 72ch;
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 .hint-line, .warn-line {
   margin: 10px 0 0;
   font-size: 13px;
   color: var(--warn);
   max-width: 72ch;
+  overflow-wrap: anywhere;
 }
 h2 {
   margin: 0 0 10px;
@@ -104,18 +107,18 @@ h2 {
   font-weight: 600;
   line-height: 1.3;
   letter-spacing: -0.01em;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
 }
 h3 {
   margin: 16px 0 6px;
   font-size: 15px;
   font-weight: 600;
   line-height: 1.35;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
 }
 .matrix-wrap h3, .multiples-3 h3, .q-block h3, .seed-box h3,
 .charts-2 > div > h3, .details-body h3:first-child { margin-top: 0; }
-p { margin: 0 0 10px; max-width: 72ch; }
+p { margin: 0 0 10px; max-width: 72ch; overflow-wrap: anywhere; }
 .note { font-size: 13px; color: var(--muted); line-height: 1.45; }
 .good { color: var(--good); }
 .bad { color: var(--bad); }
@@ -177,6 +180,7 @@ tr.chosen-row th, tr.chosen-row td { font-weight: 600; }
   font-weight: 400;
   color: var(--muted);
   white-space: normal;
+  overflow-wrap: anywhere;
 }
 .track-col { width: 320px; min-width: 210px; padding-left: 8px; padding-right: 16px; }
 .track-col-compact { width: 190px; min-width: 150px; padding-left: 8px; padding-right: 12px; }
@@ -198,15 +202,24 @@ tr.chosen-row th, tr.chosen-row td { font-weight: 600; }
   border-bottom: 1px solid var(--rule);
 }
 .track-legend {
-  display: inline-flex;
+  display: flex;
   flex-wrap: wrap;
   gap: 4px 18px;
   font-size: 13px;
   color: var(--muted);
   margin-bottom: 8px;
+  max-width: 100%;
 }
-.leg-item { display: inline-flex; align-items: center; gap: 6px; }
+.leg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .leg-item svg { width: 22px; height: 12px; display: block; flex: none; }
+.leg-item > span { min-width: 0; overflow-wrap: anywhere; }
 svg.track, svg.chart { display: block; width: 100%; height: auto; overflow: visible; }
 svg text { font-family: inherit; fill: var(--muted); font-variant-numeric: tabular-nums; }
 svg text.lbl-ink { fill: var(--ink); font-weight: 600; }
@@ -300,9 +313,10 @@ td.heat.zero { color: var(--muted); }
   gap: 20px 32px;
 }
 .curve-fig { max-width: 680px; }
+.chart-solo { max-width: 520px; }
 .len-fig { max-width: 640px; }
 figure { margin: 0; min-width: 0; }
-figcaption { margin-top: 6px; font-size: 13px; color: var(--muted); line-height: 1.4; }
+figcaption { margin-top: 6px; font-size: 13px; color: var(--muted); line-height: 1.4; overflow-wrap: anywhere; }
 figcaption strong { color: var(--ink); font-weight: 600; }
 .time-row {
   display: grid;
@@ -378,15 +392,16 @@ figcaption strong { color: var(--ink); font-weight: 600; }
   scroll-margin-top: 16px;
 }
 .example-row:target { background: var(--target-bg); }
-.example-q { font-size: 13px; font-weight: 600; color: var(--ink); overflow-wrap: break-word; }
+.example-q { font-size: 13px; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
 .example-kind, .example-id { display: block; font-size: 13px; font-weight: 500; margin-top: 2px; }
 .example-id { color: var(--muted); font-weight: 400; }
-.example-text { margin: 0; font-size: 15px; color: var(--ink); max-width: 72ch; overflow-wrap: break-word; }
+.example-text { margin: 0; font-size: 15px; color: var(--ink); max-width: 72ch; overflow-wrap: anywhere; }
 .example-meta {
   margin-top: 3px;
   font-size: 13px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 .example-meta strong { color: var(--ink); font-weight: 600; }
 .diff-list { list-style: none; margin: 12px 0 0; padding: 0; }
@@ -490,17 +505,18 @@ pre.code-block {
 .folded { margin-top: 32px; }
 body.compact .folded { margin-top: 20px; }
 details { border-top: 1px solid var(--rule); }
+details:last-of-type { border-bottom: 1px solid var(--rule); }
 summary {
-  padding: 11px 0;
+  padding: 11px 4px;
   min-height: 38px;
   cursor: pointer;
   font-size: 13px;
   font-weight: 500;
   color: var(--muted);
-  list-style-position: outside;
-  margin-left: 16px;
+  list-style-position: inside;
+  margin-left: 0;
 }
-body.compact summary { padding: 9px 0; min-height: 36px; }
+body.compact summary { padding: 9px 4px; min-height: 36px; }
 summary:hover { color: var(--ink); }
 .details-body { padding: 8px 0 20px; }
 .kv { width: 100%; }
@@ -517,6 +533,12 @@ footer.next-step {
   border-top: 1px solid var(--rule);
 }
 body.compact footer.next-step { margin-top: 24px; padding-top: 14px; }
+main:has(> .folded:last-child) + footer.next-step,
+body.compact main:has(> .folded:last-child) + footer.next-step {
+  margin-top: 16px;
+  padding-top: 0;
+  border-top: 0;
+}
 .next-label { font-size: 13px; color: var(--muted); margin-bottom: 4px; }
 .cmd {
   display: block;
@@ -538,6 +560,7 @@ body.compact footer.next-step { margin-top: 24px; padding-top: 14px; }
 }
 @media (max-width: 860px) {
   .charts-2, .multiples-3, .results-grid { grid-template-columns: 1fr; }
+  .charts-2 > figure, .charts-2 > .seed-box { max-width: 520px; }
   .matrix-wrap { flex: 1 1 100%; }
   .metric-strip-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
@@ -600,19 +623,22 @@ body.compact footer.next-step { margin-top: 24px; padding-top: 14px; }
   }
   table.stack-table th[scope="row"] {
     flex: 1 0 100%;
+    max-width: 100%;
+    min-width: 0;
     border: 0;
     padding: 0 0 2px;
     font-size: 15px;
     color: var(--ink);
     white-space: normal;
+    overflow-wrap: anywhere;
   }
-  table.stack-table td { border: 0; padding: 0; text-align: left; font-size: 13px; overflow-wrap: break-word; }
+  table.stack-table td { border: 0; padding: 0; text-align: left; font-size: 13px; overflow-wrap: anywhere; }
   table.stack-table td.action-col,
   table.stack-table td.track-col { flex: 1 0 100%; width: auto; min-width: 0; }
   table.stack-table td.action-col { color: var(--muted); }
   table.stack-table td.heat { background: transparent; padding: 0; }
   table.stack-table td[data-label]::before { content: attr(data-label) ": "; color: var(--muted); font-weight: 400; }
-  .example-row, .diff-item { grid-template-columns: 1fr; gap: 4px; }
+  .example-row, .diff-item { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .time-row { grid-template-columns: 1fr auto; }
   .time-row > span:first-child { grid-column: 1; grid-row: 1; }
   .time-row .time-num { grid-column: 2; grid-row: 1; }
@@ -683,6 +709,12 @@ body.compact footer.next-step { margin-top: 24px; padding-top: 14px; }
   .folded details:last-of-type .details-body { padding-bottom: 0; }
   .folded, body.compact .folded { margin-top: 16px; }
   footer.next-step, body.compact footer.next-step { margin-top: 14px; padding-top: 10px; }
+  main:has(> .folded:last-child) + footer.next-step,
+  body.compact main:has(> .folded:last-child) + footer.next-step {
+    margin-top: 12px;
+    padding-top: 0;
+    border-top: 0;
+  }
   a[href^="#"] { text-decoration: none; }
 }
 "##;
@@ -1726,8 +1758,8 @@ pub fn track_legend(items: &[TrackLegendItem]) -> String {
         };
         let _ = writeln!(
             out,
-            "<span class=\"leg-item\"><svg viewBox=\"0 0 22 12\">{swatch}</svg>{}</span>",
-            escape(&item.label)
+            "<span class=\"leg-item\"><svg viewBox=\"0 0 22 12\">{swatch}</svg><span>{}</span></span>",
+            ident(&item.label)
         );
     }
     out.push_str("</div>\n");
@@ -2388,6 +2420,45 @@ impl NiceAxis {
         suffix: &str,
         target_ticks: usize,
     ) -> Option<Self> {
+        if let Some((a, b)) = bounds
+            && unit == ChartUnit::Count
+            && drawable(a)
+            && drawable(b)
+            && b > a
+        {
+            let span = b - a;
+            let intervals = if span <= 4.0 {
+                (span.round() as u32).clamp(1, 4)
+            } else {
+                4
+            };
+            let mut raw_vals: Vec<f64> = (0..=intervals)
+                .map(|i| {
+                    if i == 0 {
+                        a.round()
+                    } else if i == intervals {
+                        b.round()
+                    } else {
+                        (a + span * (f64::from(i) / f64::from(intervals))).round()
+                    }
+                })
+                .collect();
+            raw_vals.dedup_by(|x, y| (*x - *y).abs() < 0.5);
+            let last_idx = raw_vals.len().saturating_sub(1);
+            let ticks = raw_vals
+                .into_iter()
+                .enumerate()
+                .map(|(idx, v)| {
+                    let is_end = idx == 0 || idx == last_idx;
+                    (v, format_axis_tick(v, unit, 1.0, is_end, suffix))
+                })
+                .collect();
+            return Some(Self {
+                ticks,
+                from: 0.0,
+                to: 0.0,
+            });
+        }
         let (mut lo, mut hi) = if let Some((a, b)) = bounds {
             if !drawable(a) || !drawable(b) || b <= a {
                 return None;
@@ -2768,7 +2839,7 @@ pub fn line_chart(chart: &LineChart) -> Option<String> {
         let ly = ey.max(above + 15.0).min(lowest).max(top + 8.0);
         above = ly;
         let dot_cls = if *highlight { "dot-new" } else { "dot-base" };
-        if (label_x - ex) > 30.0 || (ly - ey).abs() > 4.0 {
+        if (label_x - ex) <= 24.0 && (ly - ey).abs() <= 4.0 {
             let _ = writeln!(
                 out,
                 "<line x1=\"{:.1}\" y1=\"{ey:.1}\" x2=\"{:.1}\" y2=\"{ly:.1}\" class=\"grid-line\"/>",
@@ -2906,8 +2977,7 @@ pub fn scatter_chart(chart: &ScatterChart) -> Option<String> {
     let mut x_axis = NiceAxis::around(&xs, chart.x_unit, None, &suffix, 4)?;
     let mut y_axis = NiceAxis::around(&ys, chart.y_unit, chart.y_bounds, "", 4)?;
 
-    let (width, height, right, bottom) = (460.0, 222.0, 444.0, 176.0);
-    let top = if chart.y_title.is_empty() { 16.0 } else { 26.0 };
+    let (width, height, right, bottom, top) = (400.0, 222.0, 384.0, 176.0, 26.0);
     let max_y_lbl = y_axis
         .ticks
         .iter()
@@ -3033,62 +3103,148 @@ pub fn scatter_chart(chart: &ScatterChart) -> Option<String> {
         .copied()
         .filter(|(x, y)| drawable(*x) && drawable(*y))
         .collect();
-    if frontier.len() >= 2 {
-        let pts: Vec<String> = frontier
+    let frontier_px: Vec<(f64, f64)> = frontier
+        .iter()
+        .map(|(x, y)| (x_axis.at(*x), y_axis.at(*y)))
+        .collect();
+    if frontier_px.len() >= 2 {
+        let pts: Vec<String> = frontier_px
             .iter()
-            .map(|(x, y)| format!("{:.1},{:.1}", x_axis.at(*x), y_axis.at(*y)))
+            .map(|(px, py)| format!("{px:.1},{py:.1}"))
             .collect();
         let _ = writeln!(
             out,
             "<polyline class=\"pareto-line\" points=\"{}\"/>",
             pts.join(" ")
         );
-        let lbl = "Pareto frontier";
-        let lx = left + 6.0;
-        let ly = top + 14.0;
-        let w = text_width_est(lbl);
-        if lx + w <= right
-            && !svg_box_overlaps([lx - 2.0, ly - 10.0, lx + w + 2.0, ly + 2.0], &taken)
-        {
-            push_text(&mut out, &mut taken, lx, ly, "start", "", lbl);
-        }
     }
 
-    // Plot points (full escaped label always preserved in `<title>`; visible label fitted + collision-checked)
-    for p in &valid {
+    // Paint grey/context dots first, then blue selected/winning dots LAST so blue always sits on top.
+    let point_meta = |p: &&ScatterPoint| {
         let (px, py) = (x_axis.at(p.x), y_axis.at(p.y));
         let (cls, r, lbl_cls) = match p.style {
             PointStyle::New => ("dot-new", 5.5, "lbl-ink"),
             PointStyle::BaseDot => ("dot-base", 4.5, ""),
             PointStyle::BaseRing => ("ring-base", 5.0, ""),
         };
+        (px, py, cls, r, lbl_cls)
+    };
+    let mut dot_boxes: Vec<[f64; 4]> = Vec::with_capacity(valid.len());
+    for p in valid
+        .iter()
+        .filter(|p| p.style != PointStyle::New)
+        .chain(valid.iter().filter(|p| p.style == PointStyle::New))
+    {
+        let (px, py, cls, r, _) = point_meta(p);
+        dot_boxes.push([px - r - 3.0, py - r - 3.0, px + r + 3.0, py + r + 3.0]);
         let _ = writeln!(
             out,
             "<circle cx=\"{px:.1}\" cy=\"{py:.1}\" r=\"{r:.1}\" class=\"{cls}\"><title>{}</title></circle>",
             escape(&p.label)
         );
-        let fitted = fit_svg_text(&p.label, ((right - left) * 0.42).min(150.0));
+    }
+
+    // Reserve every dot's bounding box before placing visible labels so text never covers a dot.
+    taken.extend_from_slice(&dot_boxes);
+    let hits_frontier = |area: [f64; 4]| -> bool {
+        frontier_px.windows(2).any(|seg| {
+            let ((x1, y1), (x2, y2)) = (seg[0], seg[1]);
+            (0..=12).any(|k| {
+                let t = f64::from(k) / 12.0;
+                let x = x1 + (x2 - x1) * t;
+                let y = y1 + (y2 - y1) * t;
+                x >= area[0] && x <= area[2] && y >= area[1] && y <= area[3]
+            })
+        })
+    };
+
+    // Place labels in priority order: winning blue dot, baseline ring, then context dots.
+    for p in valid
+        .iter()
+        .filter(|p| p.style == PointStyle::New)
+        .chain(valid.iter().filter(|p| p.style == PointStyle::BaseRing))
+        .chain(valid.iter().filter(|p| p.style == PointStyle::BaseDot))
+    {
+        let (px, py, _, r, lbl_cls) = point_meta(p);
+        let fitted = fit_svg_text(&p.label, ((right - left) * 0.44).min(140.0));
         if fitted.is_empty() {
             continue;
         }
         let w = text_width_est(&fitted);
         let candidates = [
-            (px, py - 9.0, "middle", px - w / 2.0, px + w / 2.0),
-            (px, py + 17.0, "middle", px - w / 2.0, px + w / 2.0),
-            (px - 8.0, py + 4.0, "end", px - 8.0 - w, px - 8.0),
-            (px + 8.0, py + 4.0, "start", px + 8.0, px + 8.0 + w),
-            (px - 8.0, py - 9.0, "end", px - 8.0 - w, px - 8.0),
-            (px + 8.0, py - 9.0, "start", px + 8.0, px + 8.0 + w),
+            (px, py - r - 4.5, "middle", px - w / 2.0, px + w / 2.0),
+            (px, py + r + 12.5, "middle", px - w / 2.0, px + w / 2.0),
+            (
+                px - r - 4.5,
+                py + 4.0,
+                "end",
+                px - r - 4.5 - w,
+                px - r - 4.5,
+            ),
+            (
+                px + r + 4.5,
+                py + 4.0,
+                "start",
+                px + r + 4.5,
+                px + r + 4.5 + w,
+            ),
+            (
+                px - r - 4.0,
+                py - r - 2.5,
+                "end",
+                px - r - 4.0 - w,
+                px - r - 4.0,
+            ),
+            (
+                px + r + 4.0,
+                py - r - 2.5,
+                "start",
+                px + r + 4.0,
+                px + r + 4.0 + w,
+            ),
+            (
+                px - r - 4.0,
+                py + r + 11.5,
+                "end",
+                px - r - 4.0 - w,
+                px - r - 4.0,
+            ),
+            (
+                px + r + 4.0,
+                py + r + 11.5,
+                "start",
+                px + r + 4.0,
+                px + r + 4.0 + w,
+            ),
+            (
+                px - r - 6.0,
+                py - 2.0,
+                "end",
+                px - r - 6.0 - w,
+                px - r - 6.0,
+            ),
+            (
+                px + r + 6.0,
+                py + 10.0,
+                "start",
+                px + r + 6.0,
+                px + r + 6.0 + w,
+            ),
         ];
-        for (tx, ty, anchor, lx, rx) in candidates {
+        let valid_slot = |&(tx, ty, anchor, lx, rx): &(f64, f64, &'static str, f64, f64)| {
             if lx < left || rx > width - 2.0 || ty < top + 10.0 || ty > bottom - 2.0 {
-                continue;
+                return None;
             }
             let area = [lx - 2.0, ty - 10.0, rx + 2.0, ty + 2.0];
-            if !svg_box_overlaps(area, &taken) {
-                push_text(&mut out, &mut taken, tx, ty, anchor, lbl_cls, &fitted);
-                break;
-            }
+            (!svg_box_overlaps(area, &taken)).then_some((tx, ty, anchor, area))
+        };
+        let chosen = candidates
+            .iter()
+            .filter_map(valid_slot)
+            .find(|&(_, _, _, area)| !hits_frontier(area))
+            .or_else(|| candidates.iter().filter_map(valid_slot).next());
+        if let Some((tx, ty, anchor, _)) = chosen {
+            push_text(&mut out, &mut taken, tx, ty, anchor, lbl_cls, &fitted);
         }
     }
     out.push_str("</svg>");

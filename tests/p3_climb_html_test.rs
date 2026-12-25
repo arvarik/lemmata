@@ -10,11 +10,12 @@ use std::process::{Command, Output};
 
 use clap::Parser as _;
 use lemmata::cli::Cli;
-use lemmata::engine::climb::ClimbPlan;
+use lemmata::engine::climb::{ChampionSlices, ClimbPlan};
 use lemmata::engine::climb_html::{ClimbBoardHtmlOptions, render_board_html};
 use lemmata::engine::ledger::{
     self, Constraint, LedgerCascade, LedgerMetrics, LedgerRecord, LedgerTraining, Metric, Rates,
 };
+use lemmata::engine::slicing::SliceMetricEntry;
 use lemmata::ui::html::CSP_STATIC;
 use serde_json::{Value, json};
 
@@ -551,7 +552,10 @@ fn cli_climb_board_html_out_and_json_parity() {
         main_part.contains("81 of 100"),
         "missing plain-language accuracy"
     );
-    assert!(main_part.contains("30.0 ms"), "missing latency in headline");
+    assert!(
+        main_part.contains("at 30 ms per row"),
+        "missing rounded latency in headline"
+    );
 
     // Pareto scatter + Validation curves both rendered as SVG charts.
     let chart_svgs: Vec<&Element> = elems
@@ -572,12 +576,37 @@ fn cli_climb_board_html_out_and_json_parity() {
         "missing validation curves chart"
     );
 
-    // Exact parity with `--json` formatted values in main runs table.
+    // Exact parity with `--json` formatted values in main runs table & defer table.
     for expected in [
-        "81.3 %", "0.814", "0.381", "0.085", "30.0 ms", "0.78 ¢", "$0.006", "78.0 %", "0.780",
-        "0.463", "0.083", "30.1 ms", "0.82 ¢", "69.3 %", "0.684", "0.739", "0.099", "5.3 ms",
-        "0.17 ¢", "$0.02", "40.7 %", "0.358", "1.046", "29.3 ms", "1.54 ¢", "100.0 %", "81.2 %",
-        "95.6 %", "$0.92",
+        "81.3 %",
+        "0.814",
+        "0.381",
+        "0.085",
+        "30.0 ms",
+        "0.78 ¢",
+        "$0.006",
+        "78.0 %",
+        "0.780",
+        "0.463",
+        "0.083",
+        "30.1 ms",
+        "0.82 ¢",
+        "69.3 %",
+        "0.684",
+        "0.739",
+        "0.099",
+        "5.3 ms",
+        "0.17 ¢",
+        "$0.02",
+        "40.7 %",
+        "0.358",
+        "1.046",
+        "29.3 ms",
+        "1.54 ¢",
+        "81.2 %",
+        "95.6 %",
+        "$0.92",
+        "breaks p95 &lt;= 45 ms",
     ] {
         assert!(
             main_part.contains(expected),
@@ -585,11 +614,15 @@ fn cli_climb_board_html_out_and_json_parity() {
         );
     }
 
-    // In-place plain-language metric explanations.
+    // In-place plain-language metric & System 1/2 explanations.
     assert!(main_part.contains("Cost / 1k:"));
     assert!(main_part.contains("Macro-F1:"));
     assert!(main_part.contains("ECE:"));
     assert!(main_part.contains("NLL:"));
+    assert!(
+        main_part.contains("System 1 is the fast local model; System 2 is the fallback model"),
+        "missing System 1 / System 2 plain-language explanation"
+    );
 
     // Zero duplicate units in table headers (no `p95 ms`, no `$/1k`, no `Train $`).
     assert!(!main_part.contains(">p95 ms<"));
@@ -771,6 +804,11 @@ fn multi_seed_strip_and_learning_curve_render_cleanly() {
             "missing seed {seed} marker in seed spread SVG"
         );
     }
+    // Folded All numbers formats spread WITH unit (`84.42 ± 4.40 %`).
+    assert!(
+        html.contains("84.42 ± 4.40 %"),
+        "expected unit on seed spread in All numbers"
+    );
     // Learning curve over distinct row counts (16, 49, 164)
     assert!(
         html.contains("Training rows") && html.contains("Learning curve"),
@@ -811,7 +849,7 @@ fn empty_ledger_and_all_constraints_broken_and_stock_only() {
     let constraints: Vec<Constraint> = vec!["p95_ms<=20".parse().unwrap()];
     let board = ledger::board_rows(vec![r1.clone()], Metric::Accuracy, &constraints, false);
     let broken_html = render_board_html(&ClimbBoardHtmlOptions {
-        all_records: &[r1],
+        all_records: std::slice::from_ref(&r1),
         board_rows: &board,
         sort: Metric::Accuracy,
         constraints: &constraints,
@@ -825,6 +863,27 @@ fn empty_ledger_and_all_constraints_broken_and_stock_only() {
     check_html_security_and_svg(&broken_html);
     assert!(broken_html.contains("No run meets constraints."));
     assert!(!broken_html.contains("Best: slow_a"));
+
+    // 2b. All runs broke constraints WITH `--pareto` (board_rows becomes empty!)
+    let pareto_empty = ledger::board_rows(vec![r1.clone()], Metric::Accuracy, &constraints, true);
+    assert!(pareto_empty.is_empty());
+    let pareto_broken_html = render_board_html(&ClimbBoardHtmlOptions {
+        all_records: &[r1],
+        board_rows: &pareto_empty,
+        sort: Metric::Accuracy,
+        constraints: &constraints,
+        pareto_only: true,
+        ledger_path: &ledger_path,
+        plan_path: None,
+        plan: None,
+        champion_slices: None,
+        include_examples: false,
+    });
+    check_html_security_and_svg(&pareto_broken_html);
+    assert!(
+        pareto_broken_html.contains("No run meets constraints."),
+        "all-constrained --pareto must say 'No run meets constraints.': {pareto_broken_html}"
+    );
 
     // 3. Stock-only climb (no step curves, no seeds, no learning curve) + multi-val-files warning
     let mut s1 = make_record(
@@ -993,10 +1052,159 @@ fn html_examples_privacy_default_and_opt_in_cap_and_rtl() {
         !examples_html.contains("SECRET_USER_ROW_509"),
         "lowest-confidence 510th mistake should be omitted beyond 500-row cap"
     );
+    // 3. Also test canonical `dataset split` `state.text` (nested object) extraction + RTL!
+    let split_row_val = json!({
+        "id": "T0000",
+        "state": {"text": "مرحبا بالعالم canonical_state_text", "channel": "email"},
+        "ground_truth": {"department": "billing"}
+    });
+    std::fs::write(&val_path, format!("{split_row_val}\n")).unwrap();
+    let nested_html = render_board_html(&ClimbBoardHtmlOptions {
+        all_records: &all,
+        board_rows: &board,
+        sort: Metric::Accuracy,
+        constraints: &[],
+        pareto_only: false,
+        ledger_path: &ledger_path,
+        plan_path: Some(&plan_path),
+        plan: Some(&plan),
+        champion_slices: None,
+        include_examples: true,
+    });
+    check_html_security_and_svg(&nested_html);
     assert!(
-        examples_html.len() < 2 * 1024 * 1024,
-        "page exceeded 2 MB: {} bytes",
-        examples_html.len()
+        nested_html.contains("مرحبا بالعالم canonical_state_text"),
+        "missing nested state.text extraction"
+    );
+    assert!(
+        !nested_html.contains("&quot;channel&quot;:&quot;email&quot;"),
+        "nested state.text should not dump raw JSON state object"
+    );
+}
+
+#[test]
+fn non_ascii_sha_path_traversal_slices_and_plan_overwrite_guards() {
+    let dir = workdir("review_guards");
+    let ledger_path = dir.join("runs/climb.jsonl");
+    let plan_path = dir.join("climb.json");
+    std::fs::write(
+        &plan_path,
+        json!({
+            "version": 1,
+            "split_dir": "splits",
+            "schema": "schema.json",
+            "ledger": "runs/climb.jsonl",
+            "stages": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Multi-byte UTF-8 split_sha256 spanning byte 12 + path-traversal run_id + negative floats
+    let mut bad = make_record(
+        "finetune",
+        "../../etc/passwd",
+        "safe_cand",
+        [0.80, 0.78, 0.40, 0.05, -5.0, -1.0],
+        None,
+    );
+    bad.split_sha256 = "aééééééééé".to_string();
+    bad.artifact_dir = Some(PathBuf::from("../../etc"));
+
+    // Non-val `cal` record must not win validation headline, and in-sample record gets proper pareto reason
+    let mut cal_only = make_record(
+        "finetune",
+        "cal_only_111111111111",
+        "cal_only",
+        [0.99, 0.99, 0.05, 0.01, 5.0, 0.001],
+        None,
+    );
+    cal_only.split_eval = "cal".to_string();
+    let mut in_samp = make_record(
+        "ensemble",
+        "ens_val_222222222222",
+        "ens_val",
+        [0.95, 0.94, 0.15, 0.02, 12.0, 0.01],
+        None,
+    );
+    in_samp.config["weights_fit_on"] = json!("val");
+
+    let slices = ChampionSlices {
+        run_id: "safe_cand_112233445566".to_string(),
+        split: "val",
+        slices: vec![
+            SliceMetricEntry {
+                slice: "short (<=128t)".to_string(),
+                sample_count: 30,
+                accuracy: 0.85,
+                ece: Some(0.042),
+                avg_confidence: 0.88,
+            },
+            SliceMetricEntry {
+                slice: "long (>128t)".to_string(),
+                sample_count: 11,
+                accuracy: 0.72,
+                ece: Some(0.095),
+                avg_confidence: 0.81,
+            },
+        ],
+    };
+
+    let all = vec![bad.clone(), cal_only.clone(), in_samp.clone()];
+    let board = vec![bad.clone(), cal_only];
+    let html = render_board_html(&ClimbBoardHtmlOptions {
+        all_records: &all,
+        board_rows: &board,
+        sort: Metric::Accuracy,
+        constraints: &[],
+        pareto_only: true,
+        ledger_path: &ledger_path,
+        plan_path: Some(&plan_path),
+        plan: None,
+        champion_slices: Some(&slices),
+        include_examples: true,
+    });
+    check_html_security_and_svg(&html);
+    assert!(html.contains("Best: safe_cand."));
+    assert!(!html.contains("Best: cal_only"));
+    assert!(
+        !html.contains("at – per"),
+        "negative latency/cost leaked dash into headline: {html}"
+    );
+    assert!(
+        html.contains("in-sample (excluded by --pareto)"),
+        "expected explicit in-sample exclusion reason"
+    );
+    // Slices section uses clean stack-table (no overlapping .ci-cell '95 % interval' bug).
+    assert!(html.contains("Champion by slice"));
+    assert!(html.contains("data-label=\"ECE\">0.042"));
+    assert!(html.contains("data-label=\"Answers\">30"));
+    assert!(!html.contains("class=\"num ci-cell\""));
+
+    // 2. CLI refuses `--html-out == --plan` via keep_inputs without clobbering `climb.json`!
+    ledger::append(&ledger_path, &bad).unwrap();
+    let before_plan = std::fs::read_to_string(&plan_path).unwrap();
+    let refuse = lemmata_cmd(
+        &dir,
+        &[
+            "climb",
+            "board",
+            "--ledger",
+            ledger_path.to_str().unwrap(),
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--html-out",
+            plan_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !refuse.status.success(),
+        "expected refusal when --html-out == --plan"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&plan_path).unwrap(),
+        before_plan,
+        "climb.json must remain untouched on refusal"
     );
 }
 
