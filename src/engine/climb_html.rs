@@ -21,7 +21,7 @@ use crate::ui::html::{
     ScatterPoint, TableCol, TableRow, Tone, TrackLegendItem, data_table, escape, example_list,
     examples_included_note, figure, fmt_cost_per_1k, fmt_cost_usd, fmt_count, fmt_ms, fmt_pct,
     fmt_pct_opt, fmt_pts_delta, fmt_ratio_of_100, fmt_score, fmt_score_opt, fmt_secs, ident,
-    kv_table, line_chart, metric_glossary, scatter_chart, track_legend,
+    kv_table, line_chart, metric_glossary, prose, scatter_chart, track_legend,
 };
 use crate::ui::progress::{Event, EventKind};
 
@@ -1139,7 +1139,11 @@ fn build_validation_curves(
         };
         legend_items.push(TrackLegendItem::new(LegendKind::TrainLine, lbl));
     }
-    let legend_html = track_legend(&legend_items);
+    let legend_html = if legend_items.len() > 1 {
+        track_legend(&legend_items)
+    } else {
+        String::new()
+    };
 
     let caption_rest = match (&best_curve, grey_curves.len()) {
         (Some((i, _)), 0) => format!(
@@ -1159,7 +1163,7 @@ fn build_validation_curves(
     };
     Some(format!(
         "<figure>\n{svg}\n{legend_html}<figcaption><strong>Validation curves.</strong> {}</figcaption>\n</figure>\n",
-        escape(&caption_rest)
+        prose(&caption_rest)
     ))
 }
 
@@ -1361,7 +1365,7 @@ fn build_seed_spread(
     let _ = writeln!(
         out,
         "<p class=\"note\">{} Standard deviation (sd): typical spread of one seed around the mean (lower means more repeatable runs).</p>",
-        escape(&range_text)
+        prose(&range_text)
     );
     out.push_str(&figure(&svg, "One dot per seed.", &cap_rest));
     out.push_str("</div>\n");
@@ -1776,7 +1780,7 @@ fn build_runs_section(
         if show_main_coverage {
             glossary.push_str(" Coverage: share of items answered without abstaining.");
         }
-        let _ = writeln!(out, "<p class=\"lead-note\">{}</p>", escape(&glossary));
+        let _ = writeln!(out, "<p class=\"lead-note\">{}</p>", prose(&glossary));
     }
 
     if !cascade_indices.is_empty() {
@@ -1847,7 +1851,7 @@ fn build_runs_section(
              Coverage: share answered by System 1 alone. With S2: combined accuracy assuming System 2 reaches {} on deferred items.",
             fmt_pct(s2_acc)
         );
-        let _ = writeln!(out, "<p class=\"lead-note\">{}</p>", escape(&defer_note));
+        let _ = writeln!(out, "<p class=\"lead-note\">{}</p>", prose(&defer_note));
     }
 
     out

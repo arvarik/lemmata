@@ -553,8 +553,8 @@ fn cli_climb_board_html_out_and_json_parity() {
         "missing plain-language accuracy"
     );
     assert!(
-        main_part.contains("at 30 ms per row"),
-        "missing rounded latency in headline"
+        main_part.contains("at <span class=\"nu\">30 ms</span> per row"),
+        "missing rounded latency bound in nowrap span in headline"
     );
 
     // Pareto scatter + Validation curves both rendered as SVG charts.
@@ -1342,4 +1342,207 @@ fn atomic_write_refuses_input_overwrite_and_large_ledger_under_2mb() {
         html.len()
     );
     check_html_security_and_svg(&html);
+}
+
+#[test]
+fn stress_long_rtl_scatter_labels_prose_wrapping_and_shared_kit_polish() {
+    use lemmata::ui::html::{
+        CoveragePoint, TrackBaseStyle, TrackRow, TrackScale, selective_accuracy_chart, track_table,
+    };
+
+    let dir = workdir("stress_r3");
+    let ledger_path = dir.join("runs/climb.jsonl");
+    let plan_path = dir.join("climb.json");
+    let splits_dir = dir.join("splits");
+    std::fs::create_dir_all(&splits_dir).unwrap();
+    let val_path = splits_dir.join("val.jsonl");
+    std::fs::write(
+        &val_path,
+        "{\"id\":\"T-EN-002\",\"state\":{\"text\":\"Webhook 502 error\"},\"ground_truth\":{\"department\":\"technical\"}}\n",
+    )
+    .unwrap();
+    let val_sha = lemmata::engine::dataset::file_sha256_hex(&val_path).unwrap();
+
+    let long_best_cand = "lora_multilingual_r16_lr3e4_headtail_4096_classweights_auto_seed42";
+    let long_best_id = format!("{long_best_cand}_112233445566");
+    let rtl_cand = "تصنيف_التذاكر_العربية_لورا";
+    let rtl_id = format!("{rtl_cand}_998877665544");
+    let long_base_cand = "deberta_v3_zeroshot_baseline_extended_context_window_512_tokens_v2";
+    let long_base_id = format!("{long_base_cand}_aabbccddeeff");
+
+    let art = dir.join("runs/climb").join(&long_best_id).join("artifacts");
+    write_artifact_curve(
+        &art,
+        &[(8, 0.51), (16, 0.68), (24, 0.76), (32, 0.82)],
+        164,
+        0.407,
+    );
+
+    let preds_dir = dir.join("runs/climb/preds");
+    std::fs::create_dir_all(&preds_dir).unwrap();
+    let preds_file = preds_dir.join(format!("{long_best_id}.val.{}.jsonl", &val_sha[..12]));
+    std::fs::write(
+        &preds_file,
+        concat!(
+            "{\"kind\":\"lemmata_predictions\",\"version\":1,\"items\":1,\"questions\":{\"department\":{\"type\":\"choice\"}}}\n",
+            "{\"id\":\"T-EN-002\",\"answers\":{\"department\":{\"gold\":\"technical\",\"predicted\":\"billing\",\"correct\":false,\"confidence\":0.78}}}\n"
+        ),
+    )
+    .unwrap();
+
+    let mut r_best = make_record(
+        "finetune",
+        &long_best_id,
+        long_best_cand,
+        [0.824, 0.819, 0.392, 0.068, 31.4, 0.0085],
+        Some(0.012),
+    );
+    r_best.split_sha256 = val_sha.clone();
+    r_best.artifact_dir = Some(art);
+
+    let mut r_rtl = make_record(
+        "finetune",
+        &rtl_id,
+        rtl_cand,
+        [0.761, 0.752, 0.488, 0.089, 24.2, 0.0072],
+        Some(0.009),
+    );
+    r_rtl.split_sha256 = val_sha.clone();
+
+    let mut r_base = make_record(
+        "climb",
+        &long_base_id,
+        long_base_cand,
+        [0.435, 0.391, 1.112, 0.145, 29.6, 0.0151],
+        None,
+    );
+    r_base.split_sha256 = val_sha;
+
+    let plan: ClimbPlan = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "split_dir": splits_dir.to_str().unwrap(),
+        "schema": "schema.json",
+        "ledger": "runs/climb.jsonl",
+        "stages": []
+    }))
+    .unwrap();
+
+    let all = vec![r_best, r_rtl, r_base];
+    let board = ledger::board_rows(all.clone(), Metric::Accuracy, &[], false);
+    let html = render_board_html(&ClimbBoardHtmlOptions {
+        all_records: &all,
+        board_rows: &board,
+        sort: Metric::Accuracy,
+        constraints: &[],
+        pareto_only: false,
+        ledger_path: &ledger_path,
+        plan_path: Some(&plan_path),
+        plan: Some(&plan),
+        champion_slices: None,
+        include_examples: true,
+    });
+    check_html_security_and_svg(&html);
+
+    let (main_part, _) = html
+        .split_once("<div class=\"folded\">")
+        .expect("folded details");
+
+    // 1. All 3 scatter dots including the Arabic RTL Pareto run MUST have visible SVG <text> labels.
+    let scatter_svg = main_part
+        .split("<svg ")
+        .nth(1)
+        .and_then(|s| s.split("</svg>").next())
+        .expect("scatter svg");
+    assert!(
+        scatter_svg.contains("lora_multilingual"),
+        "missing best dot label in scatter SVG"
+    );
+    assert!(
+        scatter_svg.contains("تصنيف_التذاكر"),
+        "missing Arabic RTL Pareto dot label in scatter SVG: {scatter_svg}"
+    );
+    assert!(
+        scatter_svg.contains("deberta_v3"),
+        "missing baseline dot label in scatter SVG"
+    );
+
+    // 2. Long underscore names get <wbr/> in headline, captions, and mistakes meta.
+    assert!(
+        main_part.contains("headtail_<wbr/>4096_<wbr/>classweights"),
+        "expected <wbr/> break hints on 64-char run name"
+    );
+
+    // 3. Percentages in example meta stay bound in nowrap span so `%` never detaches.
+    assert!(
+        main_part.contains("<span class=\"nu\">(78.0 %)</span>"),
+        "expected nowrap unit binding on (78.0 %)"
+    );
+
+    // 4. Single-series validation curve omits redundant track-legend.
+    assert!(
+        !main_part.contains("class=\"track-legend\""),
+        "single-series validation curve should omit redundant legend"
+    );
+
+    // 5. Shared kit: track_table uses fixed-size HTML .scale-head (not shrinking SVG ticks).
+    let tt = track_table(
+        "Question",
+        TrackScale::Percent,
+        TrackBaseStyle::Tick,
+        Some("Accuracy"),
+        &[],
+        &[TrackRow {
+            label: "department".to_string(),
+            value: Some(0.8),
+            interval: None,
+            base: Some(0.4),
+            is_summary: false,
+            selected: true,
+            value_text: "80.0 %".to_string(),
+            extra_cells: vec![],
+            aria_label: "department 80 percent".to_string(),
+        }],
+    );
+    assert!(tt.contains("<div class=\"scale-head\""));
+    assert!(tt.contains("<span class=\"mid-tick\">25</span>"));
+    assert!(!tt.contains("viewBox=\"0 0 320 14\""));
+
+    // 6. Shared kit: selective_accuracy_chart avoids placing `promise` on top of steep curve dots.
+    let sel = selective_accuracy_chart(
+        &[
+            CoveragePoint {
+                coverage: 0.04,
+                accuracy: 1.0,
+                lower_bound: Some(0.45),
+                min_probability: Some(0.95),
+                count: 2,
+                chosen: false,
+            },
+            CoveragePoint {
+                coverage: 0.25,
+                accuracy: 0.92,
+                lower_bound: Some(0.60),
+                min_probability: Some(0.85),
+                count: 12,
+                chosen: false,
+            },
+            CoveragePoint {
+                coverage: 1.0,
+                accuracy: 0.72,
+                lower_bound: Some(0.55),
+                min_probability: Some(0.40),
+                count: 47,
+                chosen: false,
+            },
+        ],
+        Some(0.95),
+        0.50,
+        "Steep uncertified deferral curve with 95 percent promise line.",
+    );
+    assert!(sel.contains("viewBox=\"0 0 460 198\""));
+    // Curve crosses left near 95 %, so `promise` must NOT be placed on top of the curve at left+8 (`x="56.0"`).
+    assert!(
+        !sel.contains("x=\"56.0\""),
+        "promise label should avoid colliding with left-side curve: {sel}"
+    );
 }
