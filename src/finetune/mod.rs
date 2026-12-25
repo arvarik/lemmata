@@ -373,6 +373,877 @@ pub struct PrepareReport {
     pub cal_rows: usize,
     pub bundle_bytes: u64,
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epochs: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epochs_reason: Option<String>,
+}
+
+/// `--max-train-rows`: a positive row count (`50000`) or percentage (`10%`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum MaxTrainRows {
+    Count(usize),
+    Percent(f64),
+}
+
+impl MaxTrainRows {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let s = raw.trim();
+        if s.is_empty() {
+            bail!(
+                "--max-train-rows cannot be empty; pass a positive integer or percentage like 10%"
+            );
+        }
+        if let Some(pct_str) = s.strip_suffix('%') {
+            let p: f64 = pct_str.trim().parse().map_err(|_| {
+                anyhow!("--max-train-rows percentage must be a number in (0, 100], not '{raw}'")
+            })?;
+            if !(p.is_finite() && p > 0.0 && p <= 100.0) {
+                bail!("--max-train-rows percentage must be in (0, 100], not '{raw}'");
+            }
+            return Ok(Self::Percent(p));
+        }
+        let n: usize = s.parse().map_err(|_| {
+            anyhow!(
+                "--max-train-rows must be a positive integer or percentage like 10%, not '{raw}'"
+            )
+        })?;
+        if n == 0 {
+            bail!("--max-train-rows must be >= 1, not 0");
+        }
+        Ok(Self::Count(n))
+    }
+
+    pub fn canonical(&self) -> String {
+        match self {
+            Self::Count(n) => n.to_string(),
+            Self::Percent(p) => {
+                if (p - p.round()).abs() < 1e-9 {
+                    format!("{}%", p.round() as u64)
+                } else {
+                    format!("{p}%")
+                }
+            }
+        }
+    }
+
+    pub fn resolve(&self, total_rows: usize) -> usize {
+        if total_rows == 0 {
+            return 0;
+        }
+        match self {
+            Self::Count(n) => (*n).clamp(1, total_rows),
+            Self::Percent(p) => {
+                let target = (total_rows as f64 * (p / 100.0) + 0.5).floor() as usize;
+                target.clamp(1, total_rows)
+            }
+        }
+    }
+}
+
+/// Chosen training epoch count and the human-readable reason printed before launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochChoice {
+    pub epochs: usize,
+    pub explicit: bool,
+    pub reason: String,
+}
+
+/// Default epoch count by effective training row count (size-based rule calibrated on empirical
+/// 300 / 3,000 / 30,000 / 300,000 row sweeps). Explicit `--epochs` always overrides this.
+pub fn default_epochs_for_rows(train_rows: usize, direct_head: bool) -> (usize, String) {
+    let rows_fmt = format_int_commas(train_rows as u64);
+    let (ep, note) = if direct_head {
+        match train_rows {
+            0..=1_500 => (6, "small dataset with new head"),
+            1_501..=20_000 => (4, "medium dataset with new head"),
+            20_001..=300_000 => (2, "large dataset with new head"),
+            _ => (1, "very large dataset"),
+        }
+    } else {
+        match train_rows {
+            0..=2_000 => (4, "small dataset"),
+            2_001..=25_000 => (3, "medium dataset"),
+            25_001..=500_000 => (2, "large dataset"),
+            _ => (1, "very large dataset"),
+        }
+    };
+    (
+        ep,
+        format!("{ep} (auto for {rows_fmt} rows, {note}; pass --epochs to override)"),
+    )
+}
+
+/// Resolve the epoch count: explicit `--epochs` always wins; otherwise chooses by training rows.
+pub fn choose_epochs(
+    explicit: Option<usize>,
+    train_rows: usize,
+    direct_head: bool,
+) -> Result<EpochChoice> {
+    match explicit {
+        Some(0) => bail!("--epochs must be >= 1"),
+        Some(n) => Ok(EpochChoice {
+            epochs: n,
+            explicit: true,
+            reason: format!("{n} (explicit --epochs)"),
+        }),
+        None => {
+            let (epochs, reason) = default_epochs_for_rows(train_rows, direct_head);
+            Ok(EpochChoice {
+                epochs,
+                explicit: false,
+                reason,
+            })
+        }
+    }
+}
+
+/// Parse CLI `--batch-size`: `None` or `"auto"` selects GPU auto-fit; positive integers pin it.
+fn parse_batch_size_arg(raw: Option<&str>) -> Result<(bool, usize)> {
+    match raw {
+        None => Ok((true, 8)),
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.eq_ignore_ascii_case("auto") {
+                return Ok((true, 8));
+            }
+            let n: usize = trimmed
+                .parse()
+                .map_err(|_| anyhow!("--batch-size must be >= 1 or 'auto', not '{s}'"))?;
+            if n == 0 {
+                bail!("--batch-size must be >= 1 or 'auto', not '0'");
+            }
+            Ok((false, n))
+        }
+    }
+}
+
+/// Extra L3 training controls carried from CLI arguments into bundle creation without changing the
+/// public `PrepareOptions` struct layout used by existing callers and tests.
+#[derive(Debug, Clone, Default)]
+struct BundleControls {
+    epochs_explicit: bool,
+    batch_size_auto: bool,
+    grad_accum_explicit: bool,
+    max_train_rows: Option<MaxTrainRows>,
+    max_steps: Option<usize>,
+}
+
+impl BundleControls {
+    fn from_prepare_args(prep: &crate::cli::FinetunePrepareArgs) -> Result<Self> {
+        let (batch_size_auto, _) = parse_batch_size_arg(prep.batch_size.as_deref())?;
+        if let Some(0) = prep.epochs {
+            bail!("--epochs must be >= 1");
+        }
+        if let Some(0) = prep.grad_accum {
+            bail!("--grad-accum must be >= 1");
+        }
+        if let Some(0) = prep.max_steps {
+            bail!("--max-steps must be >= 1");
+        }
+        let max_train_rows = prep
+            .max_train_rows
+            .as_deref()
+            .map(MaxTrainRows::parse)
+            .transpose()?;
+        Ok(Self {
+            epochs_explicit: prep.epochs.is_some(),
+            batch_size_auto,
+            grad_accum_explicit: prep.grad_accum.is_some(),
+            max_train_rows,
+            max_steps: prep.max_steps,
+        })
+    }
+}
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Deterministic seeded sample of `keep` distinct indices in `0..total`, returned in ascending order.
+fn deterministic_sample_indices(total: usize, keep: usize, seed: u64) -> Vec<usize> {
+    if keep >= total {
+        return (0..total).collect();
+    }
+    let mut rng = seed ^ 0x5452_4149_4E52_4F57;
+    // Floyd's O(keep) exact uniform sampling without replacement.
+    let mut chosen = BTreeSet::new();
+    for j in (total - keep)..total {
+        let t = (splitmix64(&mut rng) as usize) % (j + 1);
+        if !chosen.insert(t) {
+            chosen.insert(j);
+        }
+    }
+    chosen.into_iter().collect()
+}
+
+fn format_int_commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Target hardware for pre-launch speed and cost estimation.
+#[derive(Debug, Clone)]
+pub enum PreviewHardware {
+    LocalGpu {
+        name: String,
+        vram_gb: f64,
+        hourly_usd: f64,
+    },
+    LocalMps {
+        hourly_usd: f64,
+    },
+    LocalCpu {
+        hourly_usd: f64,
+    },
+    AwsInstance {
+        instance_type: String,
+        hourly_usd: f64,
+    },
+}
+
+/// Inputs to [`estimate_training_preview`].
+#[derive(Debug, Clone)]
+pub struct PreviewRequest {
+    pub train_path: PathBuf,
+    pub val_path: Option<PathBuf>,
+    pub schema_path: PathBuf,
+    pub checkpoint: String,
+    pub direct_head: bool,
+    pub method: String,
+    pub max_len: Option<usize>,
+    pub chunk_strategy: ChunkStrategy,
+    pub max_windows: usize,
+    pub epochs: Option<usize>,
+    pub batch_size: Option<String>,
+    pub grad_accum: Option<usize>,
+    pub max_train_rows: Option<String>,
+    pub max_steps: Option<usize>,
+    pub eval_steps: Option<usize>,
+    pub val_sample_rows: Option<usize>,
+    pub smoke_test: bool,
+    pub hardware: PreviewHardware,
+    pub max_hours: Option<f64>,
+    pub budget_usd: Option<f64>,
+}
+
+/// Pre-launch estimate of a training run's rows, tokens, steps, duration, and cost.
+#[derive(Debug, Clone)]
+pub struct TrainingPreview {
+    pub checkpoint: String,
+    pub method: String,
+    pub hardware_label: String,
+    pub source_train_rows: usize,
+    pub effective_train_rows: usize,
+    pub val_rows: usize,
+    pub val_sample_rows: usize,
+    pub epochs: usize,
+    pub epochs_reason: String,
+    pub batch_size_label: String,
+    pub effective_batch_size: usize,
+    pub steps_per_epoch: usize,
+    pub planned_steps: usize,
+    pub eval_every: usize,
+    pub planned_evals: usize,
+    pub estimated_tokens: u64,
+    pub estimated_tok_per_sec: f64,
+    pub estimated_secs: f64,
+    pub estimated_hours: f64,
+    pub hourly_usd: f64,
+    pub estimated_cost_usd: f64,
+    pub warnings: Vec<String>,
+}
+
+/// Fast single-pass streaming scan of a dataset file: counts total rows and reservoir-samples up
+/// to 1,024 rows to estimate average and p95 state text length without loading `.jsonl` into RAM.
+fn scan_split_for_preview(path: &Path) -> Result<(usize, f64, f64)> {
+    let is_jsonl = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+    if !is_jsonl {
+        let items = FileSource::new(path).read_items()?;
+        if items.is_empty() {
+            return Ok((0, 0.0, 0.0));
+        }
+        let mut lens: Vec<usize> = items
+            .iter()
+            .map(|it| it.state_text().chars().count())
+            .collect();
+        let mean = lens.iter().sum::<usize>() as f64 / lens.len() as f64;
+        lens.sort_unstable();
+        let p95 = lens[((lens.len() as f64 * 0.95) as usize).min(lens.len() - 1)] as f64;
+        return Ok((items.len(), mean, p95));
+    }
+    let f = File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
+    let reader = BufReader::new(f);
+    let mut total_rows = 0usize;
+    let mut sample: Vec<usize> = Vec::with_capacity(1024);
+    let mut rng = 0x4C33_5052_4556_4945u64;
+
+    let extract_len = |line: &str| -> usize {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+            if let Some(s) = v.get("state").and_then(|x| x.as_str()) {
+                return s.chars().count();
+            }
+            if let Some(s) = v.get("state")
+                && !s.is_null()
+            {
+                return s.to_string().chars().count();
+            }
+            if let Some(s) = v.get("text").and_then(|x| x.as_str()) {
+                return s.chars().count();
+            }
+        }
+        line.len().saturating_sub(48)
+    };
+
+    for line_res in reader.lines() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idx = total_rows;
+        total_rows += 1;
+        if sample.len() < 1024 {
+            sample.push(extract_len(trimmed));
+        } else {
+            let slot = (splitmix64(&mut rng) as usize) % (idx + 1);
+            if slot < 1024 {
+                sample[slot] = extract_len(trimmed);
+            }
+        }
+    }
+    if sample.is_empty() {
+        return Ok((0, 0.0, 0.0));
+    }
+    let mean = sample.iter().sum::<usize>() as f64 / sample.len() as f64;
+    sample.sort_unstable();
+    let p95 = sample[((sample.len() as f64 * 0.95) as usize).min(sample.len() - 1)] as f64;
+    Ok((total_rows, mean, p95))
+}
+
+/// Calibrated baseline throughput (tokens/sec for 395M Laya/ModernBERT LoRA) + hardware label +
+/// VRAM GB + hourly USD for pre-launch estimation.
+fn hardware_profile(hw: &PreviewHardware) -> (String, f64, f64, f64, bool) {
+    match hw {
+        PreviewHardware::LocalGpu {
+            name,
+            vram_gb,
+            hourly_usd,
+        } => {
+            let upper = name.to_uppercase();
+            let tps = if upper.contains("H200") || upper.contains("H100") {
+                140_000.0
+            } else if upper.contains("A100") {
+                75_000.0
+            } else if upper.contains("L40") {
+                48_000.0
+            } else if upper.contains("L4") {
+                26_500.0
+            } else if upper.contains("A10") {
+                22_000.0
+            } else if upper.contains("T4") {
+                9_500.0
+            } else {
+                20_000.0
+            };
+            (name.clone(), tps, *vram_gb, *hourly_usd, true)
+        }
+        PreviewHardware::LocalMps { hourly_usd } => (
+            "Apple Silicon (MPS)".into(),
+            4_500.0,
+            16.0,
+            *hourly_usd,
+            false,
+        ),
+        PreviewHardware::LocalCpu { hourly_usd } => ("CPU".into(), 600.0, 0.0, *hourly_usd, false),
+        PreviewHardware::AwsInstance {
+            instance_type,
+            hourly_usd,
+        } => {
+            let (gpu, tps, vram) = if instance_type.starts_with("g6e.") {
+                ("NVIDIA L40S", 48_000.0, 48.0)
+            } else if instance_type.starts_with("g6.") {
+                ("NVIDIA L4", 26_500.0, 24.0)
+            } else if instance_type.starts_with("g5.") {
+                ("NVIDIA A10G", 22_000.0, 24.0)
+            } else if instance_type.starts_with("g4dn.") {
+                ("NVIDIA T4", 9_500.0, 16.0)
+            } else if instance_type.starts_with("p4d.") || instance_type.starts_with("p4de.") {
+                ("NVIDIA A100", 75_000.0, 40.0)
+            } else if instance_type.starts_with("p5.") {
+                ("NVIDIA H100", 140_000.0, 80.0)
+            } else {
+                ("AWS GPU", 26_500.0, 24.0)
+            };
+            (
+                format!("{instance_type} ({gpu})"),
+                tps,
+                vram,
+                *hourly_usd,
+                true,
+            )
+        }
+    }
+}
+
+/// Default on-demand hourly USD for an AWS instance type (used in pre-launch cost preview).
+fn aws_preview_hourly_usd(instance_type: &str, custom: &[(String, f64)]) -> f64 {
+    if let Some((_, usd)) = custom.iter().find(|(t, _)| t == instance_type) {
+        return *usd;
+    }
+    match instance_type {
+        "g5.xlarge" => 1.006,
+        "g5.2xlarge" => 1.212,
+        "g5.12xlarge" => 5.672,
+        "g6.xlarge" => 0.8048,
+        "g6.2xlarge" => 0.9776,
+        "g6.12xlarge" => 4.6016,
+        "g6e.xlarge" => 1.861,
+        "g6e.2xlarge" => 2.2421,
+        "g6e.12xlarge" => 10.4926,
+        _ => crate::engine::ledger::DEFAULT_GPU_HOURLY_USD,
+    }
+}
+
+/// Compute a pre-launch training preview from split files, schema, and target hardware.
+pub fn estimate_training_preview(req: &PreviewRequest) -> Result<TrainingPreview> {
+    let (source_train_rows, mean_chars, p95_chars) = scan_split_for_preview(&req.train_path)?;
+    if source_train_rows == 0 {
+        bail!("Training split {} is empty", req.train_path.display());
+    }
+    let val_rows = match &req.val_path {
+        Some(p) if p.exists() => {
+            if p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
+            {
+                count_jsonl_rows(p).unwrap_or(0)
+            } else {
+                FileSource::new(p).read_items().map_or(0, |v| v.len())
+            }
+        }
+        _ => source_train_rows.min(32),
+    };
+    let max_train_spec = req
+        .max_train_rows
+        .as_deref()
+        .map(MaxTrainRows::parse)
+        .transpose()?;
+    let effective_train_rows = match &max_train_spec {
+        Some(spec) => spec.resolve(source_train_rows),
+        None => source_train_rows,
+    };
+
+    let schema = Schema::load(&req.schema_path)?;
+    let n_questions = schema.entries.len().max(1);
+    let total_options: usize = schema
+        .entries
+        .values()
+        .map(|q| q.outputs().max(2))
+        .sum::<usize>()
+        .max(2);
+
+    let model_spec = ModelSpec::locate(&req.checkpoint, None).ok();
+    let ckpt = model_spec.as_ref().map(|m| m.family);
+    let base_dir = model_spec.as_ref().map(|m| m.base_weights_dir());
+    let direct = req.direct_head || base_dir.as_deref().is_some_and(is_base_encoder);
+    let defaults = ckpt.and_then(|c| peft_defaults_for(c, false, direct).ok());
+    let paradigm = defaults
+        .as_ref()
+        .map(|d| d.paradigm)
+        .unwrap_or("laya_joint_decision");
+    let max_len = req.max_len.unwrap_or_else(|| match paradigm {
+        "nli_cross_encoder" | "direct_classifier" => 512,
+        "mlm_cloze" => 2048,
+        _ => ckpt.map_or(2048, |c| c.context_window()),
+    });
+
+    let epoch_choice = choose_epochs(req.epochs, effective_train_rows, direct)?;
+    let epochs = if req.smoke_test {
+        1
+    } else {
+        epoch_choice.epochs
+    };
+
+    let (bs_auto, bs_explicit) = parse_batch_size_arg(req.batch_size.as_deref())?;
+    let (hw_label, base_tps, vram_gb, hourly_usd, is_cuda) = hardware_profile(&req.hardware);
+
+    let (est_bs, est_ga, bs_label) = if req.smoke_test {
+        (4usize, 1usize, "4 (smoke)".to_string())
+    } else if bs_auto {
+        let bs = if is_cuda { 16 } else { 8 };
+        let ga = req
+            .grad_accum
+            .unwrap_or(if bs >= 16 { 1 } else { 2 })
+            .max(1);
+        (bs, ga, format!("auto (~{bs})"))
+    } else {
+        let ga = req.grad_accum.unwrap_or(2).max(1);
+        let label = if ga > 1 {
+            format!("{bs_explicit} x {ga} accum")
+        } else {
+            bs_explicit.to_string()
+        };
+        (bs_explicit, ga, label)
+    };
+    let eff_bs = (est_bs * est_ga).max(1);
+
+    // Estimate examples per row and tokens per example.
+    let examples_per_row = if paradigm == "direct_classifier" {
+        1usize
+    } else {
+        n_questions
+    };
+    let total_examples = effective_train_rows.saturating_mul(examples_per_row);
+    let steps_per_epoch = total_examples.div_ceil(eff_bs).max(1);
+    let mut planned_steps = if req.smoke_test {
+        3.min(steps_per_epoch)
+    } else {
+        epochs.saturating_mul(steps_per_epoch)
+    };
+    if let Some(ms) = req.max_steps {
+        if ms == 0 {
+            bail!("--max-steps must be >= 1");
+        }
+        planned_steps = planned_steps.min(ms);
+    }
+
+    let eval_every = if let Some(es) = req.eval_steps.filter(|&n| n > 0) {
+        es
+    } else if planned_steps >= 20 {
+        ((planned_steps as f64 / 20.0).round() as usize).max(1)
+    } else {
+        (steps_per_epoch / 2).max(1)
+    };
+    let mut planned_evals = planned_steps / eval_every;
+    if planned_steps % eval_every != 0 {
+        planned_evals += 1;
+    }
+
+    let chars_per_tok = 4.4_f64;
+    let avg_prompt_chars: f64 = schema
+        .questions
+        .values()
+        .map(|q| {
+            let mut n = q.instructions.len();
+            if let Some(c) = &q.criteria {
+                n += match c {
+                    serde_json::Value::Array(items) => items
+                        .iter()
+                        .map(|v| v.as_str().map_or(8, str::len) + 4)
+                        .sum(),
+                    serde_json::Value::Object(map) => map
+                        .iter()
+                        .map(|(k, v)| k.len() + v.as_str().map_or(8, str::len) + 6)
+                        .sum(),
+                    _ => 0,
+                };
+            }
+            n
+        })
+        .sum::<usize>() as f64
+        / schema.questions.len().max(1) as f64;
+    let prompt_toks = ((avg_prompt_chars / chars_per_tok).ceil() + 5.0).min(256.0);
+    let mean_state_toks = (mean_chars / chars_per_tok).max(4.0);
+    let p95_state_toks = (p95_chars / chars_per_tok).max(mean_state_toks);
+
+    let room = (max_len as f64 - prompt_toks - 4.0).max(32.0);
+    let windows = if matches!(req.chunk_strategy, ChunkStrategy::SlidingWindow) {
+        (mean_state_toks / room)
+            .ceil()
+            .clamp(1.0, req.max_windows.max(1) as f64)
+    } else {
+        1.0
+    };
+    let toks_per_row: f64 = match paradigm {
+        "laya_joint_decision" => {
+            n_questions as f64 * (mean_state_toks.min(room) + prompt_toks + 2.0) * windows
+        }
+        "nli_cross_encoder" => {
+            total_options as f64
+                * (mean_state_toks.min((max_len as f64 - 28.0).max(32.0)) + 28.0)
+                * windows
+        }
+        "mlm_cloze" => {
+            n_questions as f64
+                * (mean_state_toks.min((max_len as f64 - 36.0).max(32.0)) + 36.0)
+                * windows
+        }
+        _ => (mean_state_toks.min((max_len as f64 - 4.0).max(32.0)) + 4.0) * windows,
+    };
+    let p95_seq_toks = (p95_state_toks + prompt_toks).min(max_len as f64);
+
+    let full_epoch_steps = epochs.saturating_mul(steps_per_epoch).max(1);
+    let step_frac = (planned_steps as f64 / full_epoch_steps as f64).min(1.0);
+    let estimated_tokens =
+        ((effective_train_rows as f64) * (epochs as f64) * toks_per_row * step_frac).round() as u64;
+
+    // Throughput scaling from L2 L4 calibration (`multilingual` 322M LoRA = 26,500 tok/s).
+    let params_m = ckpt
+        .and_then(|c| c.param_count().strip_suffix('M'))
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(322.0);
+    let param_factor = (322.0 / params_m.max(20.0)).powf(0.65).clamp(0.45, 2.2);
+    let method_factor = if req.method.eq_ignore_ascii_case("full") {
+        0.65
+    } else {
+        1.0
+    };
+    let auto_gc = p95_seq_toks > 768.0
+        || (is_cuda && vram_gb <= 16.0 && p95_seq_toks > 512.0)
+        || (req.method.eq_ignore_ascii_case("full")
+            && is_cuda
+            && vram_gb <= 24.0
+            && p95_seq_toks > 384.0);
+    let gc_factor = if auto_gc { 0.55 } else { 1.0 };
+    let compile_active =
+        is_cuda && !req.smoke_test && !auto_gc && total_examples.saturating_mul(epochs) >= 50_000;
+    let eager_factor = if is_cuda && !compile_active {
+        0.72
+    } else {
+        1.0
+    };
+
+    let estimated_tok_per_sec =
+        (base_tps * param_factor * method_factor * gc_factor * eager_factor).max(100.0);
+
+    let val_sample_cap = req.val_sample_rows.unwrap_or(2048);
+    let val_sample_rows = if val_sample_cap == 0 {
+        val_rows
+    } else {
+        val_rows.min(val_sample_cap)
+    };
+
+    let startup_secs = 12.0
+        + 30.0 * (effective_train_rows as f64 / 1_000_000.0)
+        + if compile_active { 36.0 } else { 0.0 };
+    let eval_tps = estimated_tok_per_sec * 1.4;
+    let mid_eval_secs =
+        ((planned_evals + 1) as f64) * (val_sample_rows as f64 * toks_per_row / eval_tps);
+    let final_val_secs = if val_rows > val_sample_rows {
+        val_rows as f64 * toks_per_row / eval_tps
+    } else {
+        0.0
+    };
+    let train_secs = estimated_tokens as f64 / estimated_tok_per_sec;
+    let estimated_secs = startup_secs + train_secs + mid_eval_secs + final_val_secs;
+    let estimated_hours = estimated_secs / 3600.0;
+    let estimated_cost_usd = estimated_hours * hourly_usd;
+
+    let mut warnings = Vec::new();
+    if let Some(limit_h) = req.max_hours
+        && estimated_hours > limit_h
+    {
+        warnings.push(format!(
+            "Estimated time ({estimated_hours:.1} h) exceeds --max-hours {limit_h:.1} h. Training will stop early at a checkpoint; raise --max-hours or pass --max-train-rows / --max-steps."
+        ));
+    }
+    if let Some(budget) = req.budget_usd
+        && estimated_cost_usd > budget
+    {
+        warnings.push(format!(
+            "Estimated cost (${estimated_cost_usd:.2}) exceeds --budget-usd ${budget:.2}. Raise --budget-usd or pass --max-train-rows / --max-steps."
+        ));
+    }
+
+    Ok(TrainingPreview {
+        checkpoint: req.checkpoint.clone(),
+        method: req.method.clone(),
+        hardware_label: hw_label,
+        source_train_rows,
+        effective_train_rows,
+        val_rows,
+        val_sample_rows,
+        epochs,
+        epochs_reason: epoch_choice.reason,
+        batch_size_label: bs_label,
+        effective_batch_size: eff_bs,
+        steps_per_epoch,
+        planned_steps,
+        eval_every,
+        planned_evals,
+        estimated_tokens,
+        estimated_tok_per_sec,
+        estimated_secs,
+        estimated_hours,
+        hourly_usd,
+        estimated_cost_usd,
+        warnings,
+    })
+}
+
+/// Read local AWS provider defaults (no subprocess or network calls) for pre-launch previews.
+fn aws_config_for_preview() -> crate::provider::aws::AwsConfig {
+    let dir = |name| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let path = dir("XDG_CONFIG_HOME")
+        .or_else(|| Some(dir("HOME")?.join(".config")))
+        .map(|d| d.join("lemmata/providers.toml"));
+    path.and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| crate::provider::aws::AwsConfig::parse(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Build a pre-launch [`TrainingPreview`] directly from `lemmata finetune run` CLI arguments.
+pub fn preview_for_run_args(
+    run: &crate::cli::FinetuneRunArgs,
+    max_len: Option<u32>,
+) -> Result<TrainingPreview> {
+    let prep = &run.prepare;
+    let train_path = match (&prep.train, &prep.split_dir) {
+        (Some(p), _) => p.clone(),
+        (None, Some(dir)) => dir.join("train.jsonl"),
+        (None, None) => bail!("Specify --split-dir or --train"),
+    };
+    let val_path = prep
+        .val
+        .clone()
+        .or_else(|| prep.split_dir.as_ref().map(|d| d.join("val.jsonl")));
+
+    let aws_cfg = run.remote.on.provider.map(|_| aws_config_for_preview());
+    let hardware = if let Some(cfg) = &aws_cfg {
+        let inst = run
+            .remote
+            .on
+            .instance_type
+            .clone()
+            .unwrap_or_else(|| cfg.default_instance_type.clone());
+        let hourly = aws_preview_hourly_usd(&inst, &run.remote.on.aws.aws_hourly_usd);
+        PreviewHardware::AwsInstance {
+            instance_type: inst,
+            hourly_usd: hourly,
+        }
+    } else if run.cpu {
+        PreviewHardware::LocalCpu {
+            hourly_usd: run.ledger.gpu_hourly_usd,
+        }
+    } else {
+        let gpus = crate::gpu::gpus();
+        if let Some(g) = gpus.first() {
+            PreviewHardware::LocalGpu {
+                name: g.name.clone(),
+                vram_gb: g.memory_mib as f64 / 1024.0,
+                hourly_usd: run.ledger.gpu_hourly_usd,
+            }
+        } else if cfg!(target_os = "macos") {
+            PreviewHardware::LocalMps {
+                hourly_usd: run.ledger.gpu_hourly_usd,
+            }
+        } else {
+            PreviewHardware::LocalCpu {
+                hourly_usd: run.ledger.gpu_hourly_usd,
+            }
+        }
+    };
+
+    let max_hours = run
+        .remote
+        .max_hours
+        .or_else(|| aws_cfg.as_ref().map(|c| c.max_hours_default));
+
+    estimate_training_preview(&PreviewRequest {
+        train_path,
+        val_path,
+        schema_path: prep.schema.clone(),
+        checkpoint: prep.checkpoint.clone(),
+        direct_head: prep.direct_head,
+        method: prep.method.clone(),
+        max_len: max_len.map(|n| n as usize),
+        chunk_strategy: prep.chunk_strategy,
+        max_windows: prep.max_windows as usize,
+        epochs: prep.epochs,
+        batch_size: prep.batch_size.clone(),
+        grad_accum: prep.grad_accum,
+        max_train_rows: prep.max_train_rows.clone(),
+        max_steps: prep.max_steps,
+        eval_steps: run.eval_steps,
+        val_sample_rows: run.val_sample_rows,
+        smoke_test: run.smoke_test,
+        hardware,
+        max_hours,
+        budget_usd: run.remote.budget_usd,
+    })
+}
+
+/// Format a [`TrainingPreview`] as a compact, <= 80-column pre-launch summary.
+pub fn format_training_preview(p: &TrainingPreview) -> String {
+    let mut out = String::new();
+    let tok_str = if p.estimated_tokens >= 1_000_000 {
+        format!("~{:.1}M", p.estimated_tokens as f64 / 1e6)
+    } else if p.estimated_tokens >= 1_000 {
+        format!("~{:.1}k", p.estimated_tokens as f64 / 1e3)
+    } else {
+        format!("~{}", p.estimated_tokens)
+    };
+    let time_str = if p.estimated_secs >= 3600.0 {
+        format!("~{:.2} h", p.estimated_hours)
+    } else if p.estimated_secs >= 60.0 {
+        format!("~{:.1} min", p.estimated_secs / 60.0)
+    } else {
+        format!("~{:.0} s", p.estimated_secs)
+    };
+    let speed_str = if p.estimated_tok_per_sec >= 1000.0 {
+        format!("{:.1}k tok/s", p.estimated_tok_per_sec / 1000.0)
+    } else {
+        format!("{:.0} tok/s", p.estimated_tok_per_sec)
+    };
+    let rows_part = if p.effective_train_rows < p.source_train_rows {
+        format!(
+            "{} / {} train (capped)",
+            format_int_commas(p.effective_train_rows as u64),
+            format_int_commas(p.source_train_rows as u64)
+        )
+    } else {
+        format!("{} train", format_int_commas(p.effective_train_rows as u64))
+    };
+    let val_part = if p.val_sample_rows < p.val_rows {
+        format!(
+            "{}/{} val sample, final on all {}",
+            format_int_commas(p.val_sample_rows as u64),
+            format_int_commas(p.val_rows as u64),
+            format_int_commas(p.val_rows as u64)
+        )
+    } else {
+        format!("{} val", format_int_commas(p.val_rows as u64))
+    };
+    out.push_str(&format!(
+        "Training preview ({}, {}, {})\n",
+        p.checkpoint, p.method, p.hardware_label
+    ));
+    out.push_str(&format!("  Rows    {rows_part} | {val_part}\n"));
+    out.push_str(&format!("  Epochs  {}\n", p.epochs_reason));
+    out.push_str(&format!("  Tokens  {tok_str} tokens\n"));
+    out.push_str(&format!(
+        "  Steps   {} (batch {}, ~{} evals every {} steps)\n",
+        format_int_commas(p.planned_steps as u64),
+        p.batch_size_label,
+        p.planned_evals,
+        format_int_commas(p.eval_every as u64)
+    ));
+    out.push_str(&format!("  Time    {time_str} (est. {speed_str})\n"));
+    out.push_str(&format!(
+        "  Cost    ~${:.2} (at ${:.2}/hr)\n",
+        p.estimated_cost_usd, p.hourly_usd
+    ));
+    for w in &p.warnings {
+        out.push_str(&format!("! {w}\n"));
+    }
+    out
 }
 
 fn compute_state_merkle(items: &[DataItem]) -> String {
@@ -792,6 +1663,7 @@ pub fn write_bundle(
     max_len: Option<u32>,
     tar: bool,
 ) -> Result<(PrepareOptions, PrepareReport)> {
+    let controls = BundleControls::from_prepare_args(prep)?;
     let (opts, ext) = match external_options(prep, max_len)? {
         Some((opts, ext)) => (opts, Some(ext)),
         None => (prepare_options(prep, cuda, max_len)?, None),
@@ -803,7 +1675,7 @@ pub fn write_bundle(
     let _lock = lock_artifacts(&opts.out_dir)?;
     let report = match &ext {
         Some(ext) => external::prepare_external(&opts, ext)?,
-        None => prepare_bundle(&opts)?,
+        None => prepare_bundle_with_controls(&opts, &controls)?,
     };
     Ok((opts, report))
 }
@@ -815,6 +1687,18 @@ fn options_on(
     max_len: Option<u32>,
 ) -> Result<PrepareOptions> {
     let method = prep.method.parse::<FinetuneMethod>()?;
+    let (_, batch_size) = parse_batch_size_arg(prep.batch_size.as_deref())?;
+    let grad_accum = prep.grad_accum.unwrap_or(2);
+    if grad_accum == 0 {
+        bail!("--grad-accum must be >= 1");
+    }
+    if let Some(0) = prep.epochs {
+        bail!("--epochs must be >= 1");
+    }
+    if let Some(0) = prep.max_steps {
+        bail!("--max-steps must be >= 1");
+    }
+    let epochs = prep.epochs.unwrap_or(4);
     Ok(PrepareOptions {
         split_dir: prep.split_dir.clone(),
         train_file: prep.train.clone(),
@@ -831,11 +1715,11 @@ fn options_on(
         use_rslora: !prep.no_rslora,
         lora_dropout: prep.lora_dropout,
         unfreeze_laya_head: prep.unfreeze_laya_head,
-        epochs: prep.epochs,
+        epochs,
         lr: prep.lr,
         lr_head: prep.lr_head,
-        batch_size: prep.batch_size,
-        grad_accum: prep.grad_accum,
+        batch_size,
+        grad_accum,
         label_smoothing: prep.label_smoothing,
         neftune_alpha: prep.neftune_alpha,
         rdrop_alpha: prep.rdrop_alpha,
@@ -1049,6 +1933,19 @@ fn pack_bundle(out_dir: &Path) -> Result<PathBuf> {
 
 /// Validate dataset splits, check zero train/test overlap, and generate a portable GPU bundle.
 pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
+    prepare_bundle_with_controls(
+        opts,
+        &BundleControls {
+            epochs_explicit: true,
+            ..BundleControls::default()
+        },
+    )
+}
+
+fn prepare_bundle_with_controls(
+    opts: &PrepareOptions,
+    controls: &BundleControls,
+) -> Result<PrepareReport> {
     let ckpt = opts.model.family;
     let TrainingSetup {
         slug,
@@ -1158,7 +2055,7 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         }
         Ok(items)
     };
-    let train_items = read(&train_src)?;
+    let mut train_items = read(&train_src)?;
     let val_items = read(&val_src)?;
     let cal_items = cal_src.as_deref().map(read).transpose()?;
 
@@ -1168,6 +2065,20 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
     if val_items.is_empty() {
         bail!("Validation split {} is empty", val_src.display());
     }
+    let source_train_rows = train_items.len();
+    if let Some(spec) = &controls.max_train_rows {
+        let keep = spec.resolve(source_train_rows);
+        if keep < source_train_rows {
+            let idxs = deterministic_sample_indices(source_train_rows, keep, opts.seed);
+            train_items = idxs.into_iter().map(|i| train_items[i].clone()).collect();
+        }
+    }
+    let epoch_choice = choose_epochs(
+        controls.epochs_explicit.then_some(opts.epochs),
+        train_items.len(),
+        direct,
+    )?;
+    let resolved_epochs = epoch_choice.epochs;
     check_teacher_fields(&train_items, questions, opts.multi_label)?;
     refuse_teacher_rows(&val_src, &val_items)?;
     if let (Some(path), Some(items)) = (&cal_src, &cal_items) {
@@ -1408,8 +2319,12 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
     });
     let mut hyperparameters = serde_json::json!({
         "seed": opts.seed,
-        "epochs": opts.epochs,
-        "batch_size": opts.batch_size,
+        "epochs": resolved_epochs,
+        "batch_size": if controls.batch_size_auto {
+            serde_json::json!("auto")
+        } else {
+            serde_json::json!(opts.batch_size)
+        },
         "grad_accum": opts.grad_accum,
         "lr_lora": effective_lr,
         "lr_head": lr_head,
@@ -1427,6 +2342,20 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         "distill_temp": opts.distill_temp,
         "teacher_weight": opts.teacher_weight,
     });
+    if controls.batch_size_auto {
+        hyperparameters["batch_size_auto"] = serde_json::json!(true);
+    }
+    if controls.grad_accum_explicit {
+        hyperparameters["grad_accum_explicit"] = serde_json::json!(true);
+    }
+    if let Some(spec) = &controls.max_train_rows {
+        hyperparameters["max_train_rows"] = serde_json::json!(spec.canonical());
+        hyperparameters["max_train_rows_applied"] = serde_json::json!(true);
+        hyperparameters["source_train_rows"] = serde_json::json!(source_train_rows);
+    }
+    if let Some(max_steps) = controls.max_steps {
+        hyperparameters["max_steps"] = serde_json::json!(max_steps);
+    }
     // Only when given, so that the id of every other run stays what it was.
     if !depths.is_empty() {
         hyperparameters["taxonomy_depth_weights"] = serde_json::json!(depths);
@@ -1553,6 +2482,8 @@ pub fn prepare_bundle(opts: &PrepareOptions) -> Result<PrepareReport> {
         cal_rows,
         bundle_bytes,
         warnings,
+        epochs: Some(resolved_epochs),
+        epochs_reason: Some(epoch_choice.reason),
     })
 }
 
@@ -2378,9 +3309,19 @@ pub(crate) fn shared_train_py(cache: &Path, cuda: CudaBackend) -> Result<PathBuf
     Ok(path)
 }
 
+/// Guard holding the `flock` on `<out>/artifacts`. Explicitly unlocks before closing the fd so
+/// a sibling thread's concurrent `fork()` -> `exec()` cannot briefly keep the lock alive.
+pub(crate) struct ArtifactsLock(File);
+
+impl Drop for ArtifactsLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Refuses `out` while a train.py trains into it. The lock is the one that train.py itself takes
 /// (`only_trainer`), so it has to be free again when one starts.
-fn lock_artifacts(out: &Path) -> Result<Option<File>> {
+fn lock_artifacts(out: &Path) -> Result<Option<ArtifactsLock>> {
     let dir = out.join("artifacts");
     // No training made the directory yet. Windows opens none, and train.py has no lock there.
     let Ok(lock) = File::open(&dir) else {
@@ -2392,12 +3333,22 @@ fn lock_artifacts(out: &Path) -> Result<Option<File>> {
             dir.display()
         );
     }
-    Ok(Some(lock)) // on a file system without locks too, as in train.py
+    Ok(Some(ArtifactsLock(lock))) // on a file system without locks too, as in train.py
 }
 
 /// Prepare the bundle, train it with `uv run train.py`, and verify the artifact. The base
 /// weights are reused when they are downloaded already, so train.py does not fetch them again.
 pub fn run(opts: &RunOptions) -> Result<RunOutcome> {
+    run_with_controls(
+        opts,
+        &BundleControls {
+            epochs_explicit: true,
+            ..BundleControls::default()
+        },
+    )
+}
+
+fn run_with_controls(opts: &RunOptions, controls: &BundleControls) -> Result<RunOutcome> {
     let s3 = opts.s3_backup.as_deref().map(|s| s.trim_end_matches('/'));
     if let Some(s3) = s3 {
         if !s3.starts_with("s3://") {
@@ -2414,7 +3365,7 @@ pub fn run(opts: &RunOptions) -> Result<RunOutcome> {
     }
     // Held while the bundle, the checkpoints, and the events change.
     let lock = lock_artifacts(&opts.prepare.out_dir)?;
-    let report = prepare_bundle(&opts.prepare)?;
+    let report = prepare_bundle_with_controls(&opts.prepare, controls)?;
     for w in &report.warnings {
         println!("⚠️  {w}");
     }
@@ -2589,6 +3540,9 @@ pub(crate) fn train_args(run: &crate::cli::FinetuneRunArgs) -> Vec<String> {
     if let Some(n) = run.eval_steps {
         args.extend(["--eval-steps".into(), n.to_string()]);
     }
+    if let Some(n) = run.val_sample_rows {
+        args.extend(["--val-sample-rows".into(), n.to_string()]);
+    }
     if let Some(n) = run.patience {
         args.extend(["--patience".into(), n.to_string()]);
     }
@@ -2678,13 +3632,14 @@ pub fn run_from_args(
             wheels
         }
     };
+    let controls = BundleControls::from_prepare_args(prep)?;
     let opts = RunOptions {
         prepare: prepare_options(prep, cuda, max_len)?,
         train_args: train_args(run),
         s3_backup: run.s3_backup.clone(),
         progress: run.progress,
     };
-    self::run(&opts)
+    run_with_controls(&opts, &controls)
 }
 
 /// `aws s3 sync from to`. A failed copy warns and goes on: the source files are still there.

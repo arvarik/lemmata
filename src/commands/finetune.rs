@@ -163,6 +163,9 @@ pub(super) fn finish_trained_run(
 /// `finetune run`: train on this host or on a provider's, then verify, and print what to run next.
 fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>) -> Result<()> {
     let prep = &run.prepare;
+    if let Ok(preview) = lemmata::finetune::preview_for_run_args(&run, max_len) {
+        eprint!("{}", lemmata::finetune::format_training_preview(&preview));
+    }
     let (outcome, billed_usd) = match run.remote.on.provider {
         Some(ProviderName::Aws) => match train_on_aws(&run, max_len)? {
             AwsTrainOutcome::Finished(outcome, usd) => (outcome, Some(usd)),
@@ -272,6 +275,9 @@ pub fn handle_finetune(args: FinetuneArgs, max_len: Option<u32>) -> Result<()> {
                     report.bundle_dir.display(),
                     report.bundle_bytes as f64 / 1024.0
                 );
+                if let Some(reason) = &report.epochs_reason {
+                    println!("   • Epochs     : {reason}");
+                }
                 if let Some(tar) = &report.tar_path {
                     println!("   • Archive    : {}", tar.display());
                 }
