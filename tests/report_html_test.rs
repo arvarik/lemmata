@@ -467,17 +467,70 @@ fn every_html_kit_component_handles_hostile_text_and_non_finite_floats() {
         HOSTILE,
     );
 
-    // 4. SVG charts: scatter / Pareto, reliability, selective accuracy, proportion bars, histogram
+    // 4. SVG charts: line_chart (hostile + NaN viewBox), scatter/Pareto (finite hostile + y_title),
+    // reliability (NaN low/high with finite conf/acc), selective accuracy (hostile + NaN promise/y_min),
+    // proportion bars, histogram (hostile + small lx + NaN/Inf/1e300 max_x).
+    let line_hostile = line_chart(&LineChart {
+        x_title: HOSTILE.to_string(),
+        y_title: HOSTILE.to_string(),
+        x_unit: ChartUnit::Count,
+        y_unit: ChartUnit::Number,
+        series: vec![
+            LineSeries {
+                name: HOSTILE.to_string(),
+                points: vec![(0.0, 1.5), (10.0, 0.8), (20.0, 0.4)],
+                highlight: false,
+                dashed: false,
+                show_dots: false,
+            },
+            LineSeries {
+                name: "very_long_candidate_run_name_lora_r16_lr3e4_alpha32_seed42".to_string(),
+                points: vec![(0.0, 1.6), (10.0, 0.5), (20.0, 0.3)],
+                highlight: true,
+                dashed: false,
+                show_dots: false,
+            },
+        ],
+        v_marker: Some((10.0, HOSTILE.to_string())),
+        h_marker: Some((0.5, HOSTILE.to_string())),
+        tooltips: vec![(0.0, HOSTILE.to_string()), (10.0, HOSTILE.to_string())],
+        width: 460.0,
+        height: 222.0,
+        aria_label: format!("Hostile line chart {HOSTILE}."),
+        ..LineChart::default()
+    })
+    .unwrap();
+    let line_nan_dims = line_chart(&LineChart {
+        x_title: "Step".to_string(),
+        y_title: "Loss".to_string(),
+        series: vec![LineSeries {
+            name: "Chance".to_string(),
+            points: vec![(0.0, 0.0), (10.0, 1.0)],
+            highlight: false,
+            dashed: true,
+            show_dots: false,
+        }],
+        width: f64::NAN,
+        height: f64::INFINITY,
+        aria_label: "Line chart with non-finite width and height falls back to default viewBox."
+            .to_string(),
+        ..LineChart::default()
+    })
+    .unwrap();
+    // Dashed reference line with show_dots=false emits no endpoint circles (only the right-margin legend dot).
+    assert_eq!(line_nan_dims.matches("<circle ").count(), 1);
+    assert!(line_nan_dims.contains("viewBox=\"0 0 460 222\""));
+
     let scatter = scatter_chart(&ScatterChart {
-        x_title: "p95 latency".to_string(),
-        y_title: "Accuracy".to_string(),
+        x_title: HOSTILE.to_string(),
+        y_title: HOSTILE.to_string(),
         x_unit: ChartUnit::Number,
         y_unit: ChartUnit::Percent,
-        x_suffix: "ms".to_string(),
+        x_suffix: HOSTILE.to_string(),
         y_bounds: Some((0.0, 1.0)),
         points: vec![
             ScatterPoint {
-                label: "stock".to_string(),
+                label: HOSTILE.to_string(),
                 x: 29.3,
                 y: 0.407,
                 style: PointStyle::BaseRing,
@@ -495,17 +548,43 @@ fn every_html_kit_component_handles_hostile_text_and_non_finite_floats() {
                 style: PointStyle::New,
             },
             ScatterPoint {
-                label: HOSTILE.to_string(),
+                label: "dropped_nan".to_string(),
                 x: f64::NAN,
                 y: f64::INFINITY,
                 style: PointStyle::BaseDot,
             },
         ],
         pareto_frontier: vec![(5.3, 0.693), (30.0, 0.813), (f64::NAN, 0.5)],
-        aria_label: "Pareto frontier of accuracy against p95 latency across candidate runs."
+        aria_label: format!("Pareto frontier {HOSTILE} across candidate runs."),
+    })
+    .unwrap();
+    let scatter_wide_y = scatter_chart(&ScatterChart {
+        x_title: "Latency".to_string(),
+        y_title: "Throughput (tok/s)".to_string(),
+        x_unit: ChartUnit::Number,
+        y_unit: ChartUnit::Number,
+        x_suffix: "ms".to_string(),
+        y_bounds: None,
+        points: vec![
+            ScatterPoint {
+                label: "small".to_string(),
+                x: 10.0,
+                y: 1e9,
+                style: PointStyle::BaseDot,
+            },
+            ScatterPoint {
+                label: "big".to_string(),
+                x: 25.0,
+                y: 2.5e9,
+                style: PointStyle::New,
+            },
+        ],
+        pareto_frontier: vec![],
+        aria_label: "Wide Y-axis scatter chart verifies dynamic left margin and y_title."
             .to_string(),
     })
     .unwrap();
+    assert!(scatter_wide_y.contains("Throughput (tok/s)"));
 
     let rel = reliability_chart(&[
         ReliabilityBinPoint {
@@ -514,6 +593,13 @@ fn every_html_kit_component_handles_hostile_text_and_non_finite_floats() {
             count: 5,
             mean_confidence: Some(0.35),
             accuracy: Some(0.40),
+        },
+        ReliabilityBinPoint {
+            low: f64::NAN,
+            high: f64::INFINITY,
+            count: 20,
+            mean_confidence: Some(0.75),
+            accuracy: Some(0.80),
         },
         ReliabilityBinPoint {
             low: 0.5,
@@ -562,6 +648,19 @@ fn every_html_kit_component_handles_hostile_text_and_non_finite_floats() {
         0.50,
         "Accuracy of kept items against share answered alone with 80 percent promise line.",
     );
+    let sel_hostile = selective_accuracy_chart(
+        &[CoveragePoint {
+            coverage: 0.8,
+            accuracy: 0.9,
+            lower_bound: Some(f64::NAN),
+            min_probability: Some(f64::INFINITY),
+            count: 10,
+            chosen: false,
+        }],
+        Some(f64::NAN),
+        f64::INFINITY,
+        &format!("Hostile selective chart {HOSTILE}."),
+    );
 
     let props = proportion_bars(&[
         ProportionRow {
@@ -600,30 +699,57 @@ fn every_html_kit_component_handles_hostile_text_and_non_finite_floats() {
             },
         ],
         1024.0,
-        Some((949.0, "model limit")),
-        "tokens",
-        Some(("45 to 78 tokens", "median 63, p95 71")),
-        "Text token lengths of 315 rows range from 45 to 78 tokens, below the 949-token limit.",
+        Some((5.0, HOSTILE)),
+        HOSTILE,
+        Some((HOSTILE, HOSTILE)),
+        &format!("Hostile histogram {HOSTILE} with small limit_x."),
     );
+    let hist_extreme = format!(
+        "{}{}{}",
+        histogram_chart(
+            &[HistogramBin {
+                low: 1e299,
+                high: 5e299,
+                count: 10,
+            }],
+            1e300,
+            Some((f64::NAN, "ignored")),
+            "tokens",
+            Some(("huge range", "no u64 saturation")),
+            "Histogram with 1e300 domain avoids u64 saturation on axis ticks.",
+        ),
+        histogram_chart(
+            &[],
+            f64::NAN,
+            Some((f64::INFINITY, "ignored")),
+            "tokens",
+            None,
+            "Histogram with non-finite max_x safely falls back to unit domain.",
+        ),
+        histogram_chart(
+            &[],
+            f64::INFINITY,
+            None,
+            "tokens",
+            None,
+            "Histogram with Inf max_x safely falls back to unit domain.",
+        ),
+    );
+    assert!(!hist_extreme.contains("18,446,744,073,709,551,615"));
 
-    // 5. Filterable example list, disclosure banners, tables, kv, multiline, bdi
+    // 5. Filterable example list, disclosure banners, tables, kv, multiline, bdi, csp_meta
     let filter = filter_bar(
-        "Filter changed answers",
-        "chg",
+        HOSTILE,
+        HOSTILE,
         &[
             FilterOption {
-                value: "broken".to_string(),
-                label: "Broken (1)".to_string(),
+                value: HOSTILE.to_string(),
+                label: HOSTILE.to_string(),
                 checked: true,
             },
             FilterOption {
                 value: "fixed".to_string(),
                 label: "Fixed (1)".to_string(),
-                checked: false,
-            },
-            FilterOption {
-                value: "all".to_string(),
-                label: "All (2)".to_string(),
                 checked: false,
             },
         ],
@@ -668,29 +794,40 @@ fn every_html_kit_component_handles_hostile_text_and_non_finite_floats() {
         true,
     );
     let kv = kv_table(&[(HOSTILE.to_string(), HOSTILE.to_string(), true)]);
+    let hostile_csp_tag = csp_meta(HOSTILE);
+    assert!(
+        !hostile_csp_tag.contains("<script")
+            && !hostile_csp_tag.contains("onmouseover=\"x")
+            && hostile_csp_tag.starts_with("<meta http-equiv=\"Content-Security-Policy\"")
+    );
 
     // Assemble everything inside a single Page and run strict XML + attribute + SVG validation
     let html = Page::new(HOSTILE, HOSTILE, HOSTILE, HOSTILE)
-        .verdict(Tone::Good, "Promote.")
+        .verdict(Tone::Good, HOSTILE)
         .hint(HOSTILE)
         .lead_note(HOSTILE)
         .compact(true)
-        .section(
-            "tracks",
-            "Tracks",
+        .section_sr_heading(
+            HOSTILE,
+            HOSTILE,
             format!("{legend}{pct_track}{unit_track}{strip}"),
         )
-        .section("mixups", "Mix-ups", format!("{matrix}{pairs}"))
+        .section(HOSTILE, HOSTILE, format!("{matrix}{pairs}"))
         .section(
             "charts",
             "Charts",
             format!(
-                "{}{}{}{}{}",
+                "{}{}{}{}{}{}{}{}{}{}",
+                figure(&line_hostile, "Line hostile.", HOSTILE),
+                figure(&line_nan_dims, "Line fallback.", "Non-finite dims."),
                 figure(&scatter, "Pareto.", HOSTILE),
+                figure(&scatter_wide_y, "Wide Y.", "Dynamic margin."),
                 figure(&rel, "Reliability.", "Calibrated."),
                 figure(&sel, "Deferral.", "80 % promise."),
+                figure(&sel_hostile, "Deferral hostile.", "Non-finite promise."),
                 props,
-                figure(&hist, "Lengths.", "0 truncated.")
+                figure(&hist, "Lengths.", "0 truncated."),
+                hist_extreme
             ),
         )
         .raw_section(format!(
@@ -700,7 +837,7 @@ fn every_html_kit_component_handles_hostile_text_and_non_finite_floats() {
         .section("table", "Table", tbl)
         .details(
             HOSTILE,
-            format!("{kv}<p>{} {}</p>\n", bdi(HOSTILE), bdi_ltr("INV-88412")),
+            format!("{kv}<p>{} {}</p>\n", bdi(HOSTILE), bdi_ltr(HOSTILE)),
         )
         .next_cmd(HOSTILE)
         .render();

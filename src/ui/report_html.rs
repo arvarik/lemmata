@@ -158,7 +158,7 @@ impl Report {
             ("Diverged", result("diverged")),
             ("Hardware", run.environment.get("gpu_name").and_then(text)),
             ("Training time", secs.and_then(Value::as_f64).map(clock)),
-            ("Estimated cost", cost_usd.map(|usd| format!("${usd:.2}"))),
+            ("Estimated cost", cost_usd.map(html::fmt_cost_usd)),
             (
                 "Prepared by",
                 Some(format!("lemmata {}", run.created_by_lemmata_version)),

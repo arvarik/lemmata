@@ -2108,13 +2108,17 @@ pub struct ExampleRow {
     /// Optional `data-kind` value matched by the pure-CSS filter bar (`"broken"` / `"fixed"`).
     pub data_kind: Option<String>,
     pub text: String,
-    /// Pre-escaped metadata line beneath the text (use [`escape`] / [`bdi`] on any user data).
+    /// Raw (unescaped) metadata pairs `(prefix, bold_value)` rendered beneath the text.
+    ///
+    /// [`example_list`] automatically escapes `prefix` via [`escape`] and wraps `bold_value`
+    /// with [`bdi`], so callers must pass plain text (do not pre-escape).
     pub meta_segments: Vec<(String, Option<String>)>,
 }
 
 /// Renders a list of user-row examples with `dir="auto"` on every user text.
 ///
-/// Each item in `meta_segments` is `(label, bold_value)` joined by ` · `.
+/// Each item in `meta_segments` is a raw `(prefix, bold_value)` pair joined by ` · `;
+/// `example_list` escapes all values automatically.
 pub fn example_list(rows: &[ExampleRow]) -> String {
     if rows.is_empty() {
         return String::new();
@@ -2147,7 +2151,7 @@ pub fn example_list(rows: &[ExampleRow]) -> String {
             }
             meta.push_str(&escape(prefix));
             if let Some(val) = bold {
-                let _ = write!(out_str(&mut meta), "<strong>{}</strong>", bdi(val));
+                let _ = write!(meta, "<strong>{}</strong>", bdi(val));
             }
         }
         let _ = writeln!(
@@ -2162,10 +2166,6 @@ pub fn example_list(rows: &[ExampleRow]) -> String {
     }
     out.push_str("</ol>\n");
     out
-}
-
-fn out_str(s: &mut String) -> &mut String {
-    s
 }
 
 /// Renders a pure-CSS `:has()` radio filter bar (zero JavaScript).
@@ -2279,14 +2279,54 @@ pub fn thin_points(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
         .collect()
 }
 
+fn char_width_est(c: char) -> f64 {
+    match c {
+        '\u{1100}'.. => 12.5,
+        c if c.is_uppercase() => 8.2,
+        _ => 6.8,
+    }
+}
+
 fn text_width_est(s: &str) -> f64 {
-    s.chars()
-        .map(|c| match c {
-            '\u{1100}'.. => 12.5,
-            c if c.is_uppercase() => 8.2,
-            _ => 6.8,
-        })
-        .sum()
+    s.chars().map(char_width_est).sum()
+}
+
+/// Cleans and truncates `s` so its estimated SVG width fits within `max_px`, keeping an ellipsis
+/// when shortened. Guarantees emitted `<text>` stays inside its SVG `viewBox`.
+fn fit_svg_text(s: &str, max_px: f64) -> String {
+    let cleaned = clean(s);
+    if max_px <= 12.0 || cleaned.is_empty() {
+        return String::new();
+    }
+    if text_width_est(&cleaned) <= max_px {
+        return cleaned;
+    }
+    let ellipsis_w = char_width_est('…');
+    let budget = (max_px - ellipsis_w).max(0.0);
+    let mut out = String::new();
+    let mut used = 0.0;
+    for ch in cleaned.chars() {
+        let cw = char_width_est(ch);
+        if used + cw > budget {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    if out.is_empty() {
+        return String::new();
+    }
+    out.push('…');
+    out
+}
+
+fn svg_box_overlaps(a: [f64; 4], taken: &[[f64; 4]]) -> bool {
+    taken
+        .iter()
+        .any(|b| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3])
 }
 
 fn format_axis_tick(v: f64, unit: ChartUnit, step: f64, is_end: bool, suffix: &str) -> String {
@@ -2503,8 +2543,16 @@ pub fn line_chart(chart: &LineChart) -> Option<String> {
     let mut y_axis = NiceAxis::around(&ys, chart.y_unit, chart.y_bounds, "", 4)?;
     let mut x_axis = NiceAxis::around(&xs, chart.x_unit, chart.x_bounds, "", 4)?;
 
-    let width = chart.width.clamp(280.0, 520.0);
-    let height = chart.height.clamp(160.0, 320.0);
+    let width = if chart.width.is_finite() {
+        chart.width.clamp(280.0, 520.0)
+    } else {
+        460.0
+    };
+    let height = if chart.height.is_finite() {
+        chart.height.clamp(160.0, 320.0)
+    } else {
+        222.0
+    };
     let top = 26.0;
     let bottom = height - 46.0;
     let max_y_lbl = y_axis
@@ -2517,7 +2565,7 @@ pub fn line_chart(chart: &LineChart) -> Option<String> {
         .series
         .iter()
         .filter(|s| s.points.iter().any(|(x, y)| drawable(*x) && drawable(*y)))
-        .map(|s| text_width_est(&s.name))
+        .map(|s| text_width_est(&clean(&s.name)))
         .fold(0.0, f64::max);
     let right_pad = if max_name > 0.0 {
         (max_name + 28.0).min(width * 0.40)
@@ -2538,10 +2586,11 @@ pub fn line_chart(chart: &LineChart) -> Option<String> {
     let mut taken: Vec<[f64; 4]> = Vec::new();
     let push_text =
         |dst: &mut String, taken: &mut Vec<[f64; 4]>, x: f64, y: f64, cls: &str, txt: &str| {
-            if txt.is_empty() {
+            let cleaned = clean(txt);
+            if cleaned.is_empty() {
                 return;
             }
-            let w = text_width_est(txt);
+            let w = text_width_est(&cleaned);
             let anchor = if cls.split(' ').any(|c| c == "e") {
                 x - w
             } else if cls.split(' ').any(|c| c == "m") {
@@ -2558,11 +2607,11 @@ pub fn line_chart(chart: &LineChart) -> Option<String> {
             let _ = writeln!(
                 dst,
                 "<text x=\"{x:.1}\" y=\"{y:.1}\" font-size=\"12\"{cls_attr}>{}</text>",
-                escape(txt)
+                escape(&cleaned)
             );
         };
 
-    // Gridlines & Y ticks
+    // Gridlines & Y ticks (fitted so wide ticks never clip past x = 0)
     for (idx, (v, label)) in y_axis.ticks.iter().enumerate() {
         let py = y_axis.at(*v);
         let line_cls = if idx == 0 { "axis-line" } else { "grid-line" };
@@ -2570,17 +2619,23 @@ pub fn line_chart(chart: &LineChart) -> Option<String> {
             out,
             "<line x1=\"{left:.1}\" y1=\"{py:.1}\" x2=\"{right:.1}\" y2=\"{py:.1}\" class=\"{line_cls}\"/>"
         );
-        push_text(&mut out, &mut taken, left - 8.0, py + 4.0, "e", label);
+        let fitted = fit_svg_text(label, left - 10.0);
+        push_text(&mut out, &mut taken, left - 8.0, py + 4.0, "e", &fitted);
     }
 
     // X ticks (guarantee zero overlap even with wide scientific-notation ticks)
     let x_count = x_axis.ticks.len();
-    let last_lbl_w = x_axis.ticks.last().map_or(0.0, |(_, l)| text_width_est(l));
-    let last_tick_left = right - last_lbl_w;
+    let last_lbl = x_axis
+        .ticks
+        .last()
+        .map(|(_, l)| fit_svg_text(l, (right - left) * 0.45))
+        .unwrap_or_default();
+    let last_tick_left = right - text_width_est(&last_lbl);
     let mut last_x_end = -1e9_f64;
     for (idx, (v, label)) in x_axis.ticks.iter().enumerate() {
         let px = x_axis.at(*v);
-        let w = text_width_est(label);
+        let fitted = fit_svg_text(label, (right - left) * 0.45);
+        let w = text_width_est(&fitted);
         let (cls, lx, rx) = if idx == 0 {
             ("", px, px + w)
         } else if idx + 1 == x_count {
@@ -2589,32 +2644,28 @@ pub fn line_chart(chart: &LineChart) -> Option<String> {
             ("m", px - w / 2.0, px + w / 2.0)
         };
         let fits = if idx == 0 {
-            true
+            rx <= right
         } else if idx + 1 == x_count {
-            lx > last_x_end + 8.0
+            lx >= left && lx > last_x_end + 8.0
         } else {
             lx > last_x_end + 10.0 && rx < last_tick_left - 10.0
         };
         if fits {
-            push_text(&mut out, &mut taken, px, bottom + 18.0, cls, label);
+            push_text(&mut out, &mut taken, px, bottom + 18.0, cls, &fitted);
             last_x_end = rx;
         }
     }
 
-    // Axis titles
+    // Axis titles (bounded strictly inside viewBox)
     if !chart.y_title.is_empty() {
-        let yt_x = left.min((width - text_width_est(&chart.y_title) - 4.0).max(0.0));
-        push_text(&mut out, &mut taken, yt_x, top - 11.0, "", &chart.y_title);
+        let fitted = fit_svg_text(&chart.y_title, width - left - 4.0);
+        push_text(&mut out, &mut taken, left, top - 11.0, "", &fitted);
     }
     if !chart.x_title.is_empty() {
-        push_text(
-            &mut out,
-            &mut taken,
-            (left + right) / 2.0,
-            bottom + 38.0,
-            "m",
-            &chart.x_title,
-        );
+        let mid = (left + right) / 2.0;
+        let max_w = 2.0 * mid.min(width - mid) - 8.0;
+        let fitted = fit_svg_text(&chart.x_title, max_w);
+        push_text(&mut out, &mut taken, mid, bottom + 38.0, "m", &fitted);
     }
 
     // Optional horizontal marker
@@ -2626,13 +2677,20 @@ pub fn line_chart(chart: &LineChart) -> Option<String> {
             out,
             "<line x1=\"{left:.1}\" y1=\"{py:.1}\" x2=\"{right:.1}\" y2=\"{py:.1}\" class=\"ref-line\"/>"
         );
-        if !label.is_empty() {
-            let ly = if py - 6.0 > top + 12.0 {
-                py - 6.0
-            } else {
-                py + 14.0
-            };
-            push_text(&mut out, &mut taken, right - 4.0, ly, "e", label);
+        let fitted = fit_svg_text(label, right - left - 8.0);
+        if !fitted.is_empty() {
+            let w = text_width_est(&fitted);
+            let candidates = [py - 6.0, py + 14.0];
+            for ly in candidates {
+                if ly < top + 10.0 || ly > bottom - 2.0 {
+                    continue;
+                }
+                let area = [right - 4.0 - w - 2.0, ly - 10.0, right - 2.0, ly + 2.0];
+                if !svg_box_overlaps(area, &taken) {
+                    push_text(&mut out, &mut taken, right - 4.0, ly, "e", &fitted);
+                    break;
+                }
+            }
         }
     }
 
@@ -2679,7 +2737,7 @@ pub fn line_chart(chart: &LineChart) -> Option<String> {
                 let cmd = if i == 0 { 'M' } else { 'L' };
                 let _ = write!(path, "{cmd}{px:.1} {py:.1}");
             }
-            if s.show_dots || mapped.len() == 1 || thinned.len() <= 24 {
+            if s.show_dots || (!s.dashed && (mapped.len() == 1 || thinned.len() <= 24)) {
                 dots.extend(&mapped);
             }
             last_valid = mapped.last().copied();
@@ -2700,10 +2758,11 @@ pub fn line_chart(chart: &LineChart) -> Option<String> {
         }
     }
 
-    // Right-margin non-overlapping series labels
+    // Right-margin non-overlapping series labels (bounded strictly within viewBox; full name in <title>)
     ends.sort_by(|a, b| a.1.total_cmp(&b.1));
     let mut above = top - 6.0;
     let label_x = right + 16.0;
+    let max_label_w = (width - label_x - 2.0).max(0.0);
     for (i, (ex, ey, name, highlight)) in ends.iter().enumerate() {
         let lowest = bottom - 15.0 * (ends.len() - 1 - i) as f64;
         let ly = ey.max(above + 15.0).min(lowest).max(top + 8.0);
@@ -2719,11 +2778,13 @@ pub fn line_chart(chart: &LineChart) -> Option<String> {
         }
         let _ = writeln!(
             out,
-            "<circle cx=\"{:.1}\" cy=\"{ly:.1}\" r=\"3.5\" class=\"{dot_cls}\"/>",
-            label_x - 8.0
+            "<circle cx=\"{:.1}\" cy=\"{ly:.1}\" r=\"3.5\" class=\"{dot_cls}\"><title>{}</title></circle>",
+            label_x - 8.0,
+            escape(name)
         );
         let text_cls = if *highlight { "lbl-ink" } else { "" };
-        push_text(&mut out, &mut taken, label_x, ly + 4.0, text_cls, name);
+        let fitted = fit_svg_text(name, max_label_w);
+        push_text(&mut out, &mut taken, label_x, ly + 4.0, text_cls, &fitted);
     }
 
     // Vertical marker label placed at the first collision-free slot inside the plot
@@ -2732,32 +2793,33 @@ pub fn line_chart(chart: &LineChart) -> Option<String> {
         && !label.is_empty()
     {
         let px = x_axis.at(*vx);
-        let w = text_width_est(label);
-        let mut chosen = None;
-        for step in 1..=16 {
-            let y = top + 10.0 + (bottom - top - 16.0) * (step as f64 / 17.0);
-            for (tx, cls, lx, rx) in [
-                (px + 6.0, "", px + 6.0, px + 6.0 + w),
-                (px - 6.0, "e", px - 6.0 - w, px - 6.0),
-            ] {
-                if lx < left || rx > right {
-                    continue;
+        let side_room = (right - px - 8.0).max(px - left - 8.0).max(0.0);
+        let fitted = fit_svg_text(label, side_room);
+        if !fitted.is_empty() {
+            let w = text_width_est(&fitted);
+            let mut chosen = None;
+            for step in 1..=16 {
+                let y = top + 10.0 + (bottom - top - 16.0) * (step as f64 / 17.0);
+                for (tx, cls, lx, rx) in [
+                    (px + 6.0, "", px + 6.0, px + 6.0 + w),
+                    (px - 6.0, "e", px - 6.0 - w, px - 6.0),
+                ] {
+                    if lx < left || rx > right {
+                        continue;
+                    }
+                    let area = [lx - 2.0, y - 10.0, rx + 2.0, y + 2.0];
+                    if !svg_box_overlaps(area, &taken) {
+                        chosen = Some((tx, y, cls));
+                        break;
+                    }
                 }
-                let area = [lx - 2.0, y - 10.0, rx + 2.0, y + 2.0];
-                let overlaps = taken
-                    .iter()
-                    .any(|b| area[0] < b[2] && b[0] < area[2] && area[1] < b[3] && b[1] < area[3]);
-                if !overlaps {
-                    chosen = Some((tx, y, cls));
+                if chosen.is_some() {
                     break;
                 }
             }
-            if chosen.is_some() {
-                break;
+            if let Some((tx, ty, cls)) = chosen {
+                push_text(&mut out, &mut taken, tx, ty, cls, &fitted);
             }
-        }
-        if let Some((tx, ty, cls)) = chosen {
-            push_text(&mut out, &mut taken, tx, ty, cls, label);
         }
     }
 
@@ -2840,10 +2902,18 @@ pub fn scatter_chart(chart: &ScatterChart) -> Option<String> {
     }
     let xs: Vec<f64> = valid.iter().map(|p| p.x).chain([0.0]).collect();
     let ys: Vec<f64> = valid.iter().map(|p| p.y).collect();
-    let mut x_axis = NiceAxis::around(&xs, chart.x_unit, None, &chart.x_suffix, 4)?;
+    let suffix = fit_svg_text(&chart.x_suffix, 48.0);
+    let mut x_axis = NiceAxis::around(&xs, chart.x_unit, None, &suffix, 4)?;
     let mut y_axis = NiceAxis::around(&ys, chart.y_unit, chart.y_bounds, "", 4)?;
 
-    let (width, height, left, right, top, bottom) = (460.0, 222.0, 52.0, 440.0, 16.0, 176.0);
+    let (width, height, right, bottom) = (460.0, 222.0, 444.0, 176.0);
+    let top = if chart.y_title.is_empty() { 16.0 } else { 26.0 };
+    let max_y_lbl = y_axis
+        .ticks
+        .iter()
+        .map(|(_, l)| text_width_est(l) + 16.0)
+        .fold(52.0, f64::max);
+    let left = max_y_lbl.min(width * 0.36);
     x_axis.from = left;
     x_axis.to = right;
     y_axis.from = bottom;
@@ -2853,6 +2923,38 @@ pub fn scatter_chart(chart: &ScatterChart) -> Option<String> {
         "<svg class=\"chart\" viewBox=\"0 0 {width:.0} {height:.0}\" role=\"img\" aria-label=\"{}\">\n",
         escape(&chart.aria_label)
     );
+    let mut taken: Vec<[f64; 4]> = Vec::new();
+    let push_text = |dst: &mut String,
+                     taken: &mut Vec<[f64; 4]>,
+                     x: f64,
+                     y: f64,
+                     anchor: &str,
+                     cls: &str,
+                     txt: &str| {
+        let cleaned = clean(txt);
+        if cleaned.is_empty() {
+            return;
+        }
+        let w = text_width_est(&cleaned);
+        let lx = match anchor {
+            "end" => x - w,
+            "middle" => x - w / 2.0,
+            _ => x,
+        };
+        taken.push([lx - 2.0, y - 10.0, lx + w + 2.0, y + 2.0]);
+        let cls_attr = if cls.is_empty() {
+            String::new()
+        } else {
+            format!(" class=\"{cls}\"")
+        };
+        let _ = writeln!(
+            dst,
+            "<text x=\"{x:.1}\" y=\"{y:.1}\" font-size=\"12\" text-anchor=\"{anchor}\"{cls_attr}>{}</text>",
+            escape(&cleaned)
+        );
+    };
+
+    // Gridlines & Y ticks (dynamic left margin + bounded text)
     for (idx, (v, lbl)) in y_axis.ticks.iter().enumerate() {
         let py = y_axis.at(*v);
         let cls = if idx == 0 { "axis-line" } else { "grid-line" };
@@ -2860,40 +2962,71 @@ pub fn scatter_chart(chart: &ScatterChart) -> Option<String> {
             out,
             "<line x1=\"{left:.1}\" y1=\"{py:.1}\" x2=\"{right:.1}\" y2=\"{py:.1}\" class=\"{cls}\"/>"
         );
-        let _ = writeln!(
-            out,
-            "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"12\" text-anchor=\"end\">{}</text>",
+        let fitted = fit_svg_text(lbl, left - 10.0);
+        push_text(
+            &mut out,
+            &mut taken,
             left - 8.0,
             py + 4.0,
-            escape(lbl)
+            "end",
+            "",
+            &fitted,
         );
     }
+
+    // X ticks (skip overlapping intermediate ticks when wide/suffixed)
     let xn = x_axis.ticks.len();
+    let last_lbl = x_axis
+        .ticks
+        .last()
+        .map(|(_, l)| fit_svg_text(l, (right - left) * 0.45))
+        .unwrap_or_default();
+    let last_tick_left = right - text_width_est(&last_lbl);
+    let mut last_x_end = -1e9_f64;
     for (idx, (v, lbl)) in x_axis.ticks.iter().enumerate() {
         let px = x_axis.at(*v);
-        let anchor = if idx == 0 {
-            "start"
+        let fitted = fit_svg_text(lbl, (right - left) * 0.45);
+        let w = text_width_est(&fitted);
+        let (anchor, lx, rx) = if idx == 0 {
+            ("start", px, px + w)
         } else if idx + 1 == xn {
-            "end"
+            ("end", px - w, px)
         } else {
-            "middle"
+            ("middle", px - w / 2.0, px + w / 2.0)
         };
-        let _ = writeln!(
-            out,
-            "<text x=\"{px:.1}\" y=\"{:.1}\" font-size=\"12\" text-anchor=\"{anchor}\">{}</text>",
-            bottom + 20.0,
-            escape(lbl)
-        );
+        let fits = if idx == 0 {
+            rx <= right
+        } else if idx + 1 == xn {
+            lx >= left && lx > last_x_end + 8.0
+        } else {
+            lx > last_x_end + 10.0 && rx < last_tick_left - 10.0
+        };
+        if fits {
+            push_text(&mut out, &mut taken, px, bottom + 20.0, anchor, "", &fitted);
+            last_x_end = rx;
+        }
+    }
+
+    // Y and X axis titles (bounded strictly inside viewBox)
+    if !chart.y_title.is_empty() {
+        let fitted = fit_svg_text(&chart.y_title, width - left - 4.0);
+        push_text(&mut out, &mut taken, left, top - 11.0, "start", "", &fitted);
     }
     if !chart.x_title.is_empty() {
-        let _ = writeln!(
-            out,
-            "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"12\" text-anchor=\"middle\">{}</text>",
-            (left + right) / 2.0,
+        let mid = (left + right) / 2.0;
+        let max_w = 2.0 * mid.min(width - mid) - 8.0;
+        let fitted = fit_svg_text(&chart.x_title, max_w);
+        push_text(
+            &mut out,
+            &mut taken,
+            mid,
             height - 6.0,
-            escape(&chart.x_title)
+            "middle",
+            "",
+            &fitted,
         );
     }
+
     let frontier: Vec<(f64, f64)> = chart
         .pareto_frontier
         .iter()
@@ -2910,17 +3043,22 @@ pub fn scatter_chart(chart: &ScatterChart) -> Option<String> {
             "<polyline class=\"pareto-line\" points=\"{}\"/>",
             pts.join(" ")
         );
-        let _ = writeln!(
-            out,
-            "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"12\">Pareto frontier</text>",
-            left + 6.0,
-            top + 16.0
-        );
+        let lbl = "Pareto frontier";
+        let lx = left + 6.0;
+        let ly = top + 14.0;
+        let w = text_width_est(lbl);
+        if lx + w <= right
+            && !svg_box_overlaps([lx - 2.0, ly - 10.0, lx + w + 2.0, ly + 2.0], &taken)
+        {
+            push_text(&mut out, &mut taken, lx, ly, "start", "", lbl);
+        }
     }
+
+    // Plot points (full escaped label always preserved in `<title>`; visible label fitted + collision-checked)
     for p in &valid {
         let (px, py) = (x_axis.at(p.x), y_axis.at(p.y));
         let (cls, r, lbl_cls) = match p.style {
-            PointStyle::New => ("dot-new", 5.5, " class=\"lbl-ink\""),
+            PointStyle::New => ("dot-new", 5.5, "lbl-ink"),
             PointStyle::BaseDot => ("dot-base", 4.5, ""),
             PointStyle::BaseRing => ("ring-base", 5.0, ""),
         };
@@ -2929,25 +3067,28 @@ pub fn scatter_chart(chart: &ScatterChart) -> Option<String> {
             "<circle cx=\"{px:.1}\" cy=\"{py:.1}\" r=\"{r:.1}\" class=\"{cls}\"><title>{}</title></circle>",
             escape(&p.label)
         );
-        if !p.label.is_empty() {
-            let anchor = if px > right - 75.0 {
-                "end"
-            } else if px < left + 55.0 {
-                "start"
-            } else {
-                "middle"
-            };
-            let tx = match anchor {
-                "end" => px - 8.0,
-                "start" => px + 8.0,
-                _ => px,
-            };
-            let ty = if py < top + 24.0 { py + 17.0 } else { py - 9.0 };
-            let _ = writeln!(
-                out,
-                "<text x=\"{tx:.1}\" y=\"{ty:.1}\" font-size=\"12\" text-anchor=\"{anchor}\"{lbl_cls}>{}</text>",
-                escape(&p.label)
-            );
+        let fitted = fit_svg_text(&p.label, ((right - left) * 0.42).min(150.0));
+        if fitted.is_empty() {
+            continue;
+        }
+        let w = text_width_est(&fitted);
+        let candidates = [
+            (px, py - 9.0, "middle", px - w / 2.0, px + w / 2.0),
+            (px, py + 17.0, "middle", px - w / 2.0, px + w / 2.0),
+            (px - 8.0, py + 4.0, "end", px - 8.0 - w, px - 8.0),
+            (px + 8.0, py + 4.0, "start", px + 8.0, px + 8.0 + w),
+            (px - 8.0, py - 9.0, "end", px - 8.0 - w, px - 8.0),
+            (px + 8.0, py - 9.0, "start", px + 8.0, px + 8.0 + w),
+        ];
+        for (tx, ty, anchor, lx, rx) in candidates {
+            if lx < left || rx > width - 2.0 || ty < top + 10.0 || ty > bottom - 2.0 {
+                continue;
+            }
+            let area = [lx - 2.0, ty - 10.0, rx + 2.0, ty + 2.0];
+            if !svg_box_overlaps(area, &taken) {
+                push_text(&mut out, &mut taken, tx, ty, anchor, lbl_cls, &fitted);
+                break;
+            }
         }
     }
     out.push_str("</svg>");
@@ -3047,17 +3188,28 @@ pub fn reliability_chart(bins: &[ReliabilityBinPoint]) -> String {
         out,
         "<line x1=\"{left}\" y1=\"173\" x2=\"{right}\" y2=\"173\" class=\"axis-line\"/>"
     );
-    for (bin, _, _) in &filled {
-        let mid = ((bin.low + bin.high) * 0.5).clamp(0.0, 1.0);
-        let bw = (((bin.high - bin.low).max(0.04) * (right - left)) - 8.0).clamp(10.0, 32.0);
+    for (bin, conf, _) in &filled {
+        let (lo, hi) = if bin.low.is_finite() && bin.high.is_finite() {
+            (
+                bin.low.min(bin.high).clamp(0.0, 1.0),
+                bin.low.max(bin.high).clamp(0.0, 1.0),
+            )
+        } else {
+            (
+                (*conf - 0.05).clamp(0.0, 1.0),
+                (*conf + 0.05).clamp(0.0, 1.0),
+            )
+        };
+        let mid = ((lo + hi) * 0.5).clamp(0.0, 1.0);
+        let bw = (((hi - lo).max(0.04) * (right - left)) - 8.0).clamp(10.0, 32.0);
         let bx = (to_x(mid) - bw * 0.5).clamp(left, right - bw);
         let bh = (24.0 * bin.count as f64 / max_count as f64).max(2.0);
         let by = 173.0 - bh;
         let tip = format!(
             "{} answers in {} to {}",
             fmt_count(bin.count as u64),
-            fmt_pct(bin.low),
-            fmt_pct(bin.high)
+            fmt_pct(lo),
+            fmt_pct(hi)
         );
         let _ = writeln!(
             out,
@@ -3281,19 +3433,50 @@ pub fn histogram_chart(
     summary: Option<(&str, &str)>,
     aria_label: &str,
 ) -> String {
-    let domain_max = if max_x.is_finite() && max_x > 0.0 {
+    let domain_max = if drawable(max_x) && max_x > 0.0 {
         max_x
     } else {
         1.0
     };
     let max_count = bins.iter().map(|b| b.count).max().unwrap_or(1).max(1) as f64;
-    let (left, right, top, bottom) = (12.0, 448.0, 16.0, 78.0);
+    let (width, left, right, top, bottom) = (460.0, 12.0, 448.0, 16.0, 78.0);
     let to_x = |v: f64| left + (v / domain_max).clamp(0.0, 1.0) * (right - left);
 
     let mut out = format!(
         "<svg class=\"chart\" viewBox=\"0 0 460 112\" role=\"img\" aria-label=\"{}\">\n",
         escape(aria_label)
     );
+    let mut taken: Vec<[f64; 4]> = Vec::new();
+    let push_text = |dst: &mut String,
+                     taken: &mut Vec<[f64; 4]>,
+                     x: f64,
+                     y: f64,
+                     anchor: &str,
+                     cls: &str,
+                     txt: &str| {
+        let cleaned = clean(txt);
+        if cleaned.is_empty() {
+            return;
+        }
+        let w = text_width_est(&cleaned);
+        let lx = match anchor {
+            "end" => x - w,
+            "middle" => x - w / 2.0,
+            _ => x,
+        };
+        taken.push([lx - 2.0, y - 10.0, lx + w + 2.0, y + 2.0]);
+        let cls_attr = if cls.is_empty() {
+            String::new()
+        } else {
+            format!(" class=\"{cls}\"")
+        };
+        let _ = writeln!(
+            dst,
+            "<text x=\"{x:.1}\" y=\"{y:.1}\" font-size=\"13\" text-anchor=\"{anchor}\"{cls_attr}>{}</text>",
+            escape(&cleaned)
+        );
+    };
+
     let _ = writeln!(
         out,
         "<line x1=\"{left}\" y1=\"{bottom}\" x2=\"{right}\" y2=\"{bottom}\" class=\"axis-line\"/>"
@@ -3309,8 +3492,8 @@ pub fn histogram_chart(
         if !b.low.is_finite() || !b.high.is_finite() || b.count == 0 {
             continue;
         }
-        let x1 = to_x(b.low);
-        let x2 = to_x(b.high).max(x1 + 4.0);
+        let x1 = to_x(b.low.min(b.high));
+        let x2 = to_x(b.low.max(b.high)).max(x1 + 4.0);
         let h = ((bottom - top - 4.0) * b.count as f64 / max_count).max(2.0);
         let _ = writeln!(
             out,
@@ -3319,52 +3502,85 @@ pub fn histogram_chart(
             (x2 - x1).min(right - x1).max(2.0)
         );
     }
-    if let Some((lead, sub)) = summary {
-        let _ = writeln!(
-            out,
-            "<text x=\"64\" y=\"42\" font-size=\"13\" class=\"lbl-ink\">{}</text>",
-            escape(lead)
-        );
-        if !sub.is_empty() {
-            let _ = writeln!(
-                out,
-                "<text x=\"64\" y=\"60\" font-size=\"13\">{}</text>",
-                escape(sub)
-            );
-        }
-    }
+
+    // Place vertical limit line & its label cleanly on whichever side has more room
     if let Some((lx, label)) = limit_x
-        && lx.is_finite()
+        && drawable(lx)
     {
         let px = to_x(lx);
         let _ = writeln!(
             out,
             "<line x1=\"{px:.1}\" y1=\"12\" x2=\"{px:.1}\" y2=\"{bottom}\" class=\"ref-line\"/>"
         );
-        let _ = writeln!(
-            out,
-            "<text x=\"{:.1}\" y=\"38\" font-size=\"13\" text-anchor=\"end\">{}</text>",
-            (px - 8.0).max(left + 60.0),
-            escape(label)
-        );
-    }
-    for i in 0..=4 {
-        let v = domain_max * i as f64 / 4.0;
-        let px = left + (i as f64 / 4.0) * (right - left);
-        let anchor = match i {
-            0 => "start",
-            4 => "end",
-            _ => "middle",
-        };
-        let txt = if i == 4 && !x_unit_label.is_empty() {
-            format!("{} {}", fmt_count(v.round() as u64), escape(x_unit_label))
+        let mid = (left + right) / 2.0;
+        let (tx, anchor, room) = if px < mid {
+            (px + 8.0, "start", right - (px + 8.0))
         } else {
-            fmt_count(v.round() as u64)
+            (px - 8.0, "end", (px - 8.0) - left)
         };
-        let _ = writeln!(
-            out,
-            "<text x=\"{px:.1}\" y=\"99\" font-size=\"13\" text-anchor=\"{anchor}\">{txt}</text>"
-        );
+        let fitted = fit_svg_text(label, room.min(180.0));
+        if !fitted.is_empty() {
+            push_text(&mut out, &mut taken, tx, 38.0, anchor, "", &fitted);
+        }
+    }
+
+    if let Some((lead, sub)) = summary {
+        let max_w = (right - 64.0).min(240.0);
+        let lead_fit = fit_svg_text(lead, max_w);
+        if !lead_fit.is_empty() {
+            let w = text_width_est(&lead_fit);
+            if !svg_box_overlaps([62.0, 32.0, 66.0 + w, 44.0], &taken) {
+                push_text(
+                    &mut out, &mut taken, 64.0, 42.0, "start", "lbl-ink", &lead_fit,
+                );
+            }
+        }
+        let sub_fit = fit_svg_text(sub, max_w);
+        if !sub_fit.is_empty() {
+            let w = text_width_est(&sub_fit);
+            if !svg_box_overlaps([62.0, 50.0, 66.0 + w, 62.0], &taken) {
+                push_text(&mut out, &mut taken, 64.0, 60.0, "start", "", &sub_fit);
+            }
+        }
+    }
+
+    // X ticks formatted without u64 saturation on huge max_x, skipping any colliding middle ticks
+    let unit_suffix = fit_svg_text(x_unit_label, 72.0);
+    let step = domain_max / 4.0;
+    let tick_strings: Vec<String> = (0..=4)
+        .map(|i| {
+            let v = domain_max * i as f64 / 4.0;
+            let raw = format_axis_tick(
+                v,
+                ChartUnit::Number,
+                step,
+                i == 4,
+                if i == 4 { &unit_suffix } else { "" },
+            );
+            fit_svg_text(&raw, (right - left) * 0.45)
+        })
+        .collect();
+    let last_tick_left = right - text_width_est(&tick_strings[4]);
+    let mut last_x_end = -1e9_f64;
+    for (i, txt) in tick_strings.iter().enumerate() {
+        let px = left + (i as f64 / 4.0) * (right - left);
+        let w = text_width_est(txt);
+        let (anchor, lx, rx) = match i {
+            0 => ("start", px, px + w),
+            4 => ("end", px - w, px),
+            _ => ("middle", px - w / 2.0, px + w / 2.0),
+        };
+        let fits = if i == 0 {
+            rx <= width - 2.0
+        } else if i == 4 {
+            lx >= 2.0 && lx > last_x_end + 8.0
+        } else {
+            lx > last_x_end + 10.0 && rx < last_tick_left - 10.0
+        };
+        if fits {
+            push_text(&mut out, &mut taken, px, 99.0, anchor, "", txt);
+            last_x_end = rx;
+        }
     }
     out.push_str("</svg>");
     out
