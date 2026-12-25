@@ -36,6 +36,10 @@ pub struct ConformalProfile {
     pub q_hat: BTreeMap<String, f64>,
     /// The number of items behind each `q_hat`: those with one usable label.
     pub labelled_items: BTreeMap<String, usize>,
+    /// Independent `leakage_group_id` groups behind each `q_hat`, recorded when fewer than
+    /// `labelled_items`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labelled_groups: BTreeMap<String, usize>,
     /// The schema of the fit. It also tells which columns of a data file are labels.
     pub questions: BTreeMap<String, Question>,
     /// [`TrainedInputsFilter`] of the calibration items in hex, to know them again.
@@ -56,9 +60,13 @@ pub struct SetReport {
     pub items: usize,
     /// The items with one usable label. The coverage is about these.
     pub labelled_items: usize,
-    /// Share of the labelled items whose set has the label.
+    /// Independent `leakage_group_id` groups among the labelled items, set when fewer than
+    /// `labelled_items`. Coverage and `coverage_ci95` weigh each group once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labelled_groups: Option<usize>,
+    /// Share of the labelled groups whose set holds the label.
     pub coverage: Option<f64>,
-    /// The 95% Wilson interval of `coverage`.
+    /// The 95% Wilson interval of `coverage`, over the independent labelled groups.
     pub coverage_ci95: Option<Interval>,
     /// The coverage is further under the target than chance explains, so these items differ from
     /// the calibration items.
@@ -269,21 +277,41 @@ impl Answers {
             .collect()
     }
 
-    /// Measure `sets`, one per item.
-    fn measure(&self, sets: &[Vec<usize>]) -> SetReport {
+    /// Measure `sets`, one per item, counting items that share a group (`leakage_group_id`) as
+    /// one independent unit in coverage and its Wilson confidence interval.
+    fn measure(&self, sets: &[Vec<usize>], groups: &[String]) -> SetReport {
         let share = |part: usize, whole: usize| part as f64 / whole.max(1) as f64;
         let count = |size: usize| sets.iter().filter(|set| set.len() == size).count();
-        let labelled = self.gold.iter().flatten().count();
-        let covered = sets.iter().zip(&self.gold);
-        let covered = covered
-            .filter(|(set, gold)| gold.is_some_and(|label| set.contains(&label)))
-            .count();
-        let coverage = (labelled > 0).then(|| share(covered, labelled));
+        let mut by_group: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+        let mut labelled = 0usize;
+        for ((set, gold), group) in sets.iter().zip(&self.gold).zip(groups) {
+            if let Some(label) = gold {
+                labelled += 1;
+                let entry = by_group.entry(group.as_str()).or_default();
+                entry.0 += 1;
+                entry.1 += usize::from(set.contains(label));
+            }
+        }
+        let n_groups = by_group.len();
+        let coverage = (n_groups > 0).then(|| {
+            let sum: f64 = by_group
+                .values()
+                .map(|&(total, covered)| {
+                    if covered == total {
+                        1.0
+                    } else {
+                        covered as f64 / total as f64
+                    }
+                })
+                .sum();
+            sum / n_groups as f64
+        });
         SetReport {
             items: sets.len(),
             labelled_items: labelled,
+            labelled_groups: (n_groups < labelled).then_some(n_groups),
             coverage,
-            coverage_ci95: coverage.map(|c| wilson(c, labelled as f64)),
+            coverage_ci95: coverage.map(|c| wilson(c, n_groups as f64)),
             below_target: false,
             mean_set_size: share(sets.iter().map(Vec::len).sum(), sets.len()),
             singleton_rate: share(count(1), sets.len()),
@@ -350,7 +378,8 @@ impl ConformalProfile {
                 "--alpha must be between 0 and 1. With 0.1, the sets hold the right label for 90% of new items"
             );
         }
-        let (mut q_hat, mut labelled_items) = (BTreeMap::new(), BTreeMap::new());
+        let (mut q_hat, mut labelled_items, mut labelled_groups) =
+            (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         let groups = items.iter().enumerate();
         let groups: Vec<String> = groups.map(|(row, i)| cluster_key(i, row)).collect();
         for (qid, answers) in read_answers(classifier, items, questions)? {
@@ -361,10 +390,14 @@ impl ConformalProfile {
                 eprintln!("⚠️  No item has a usable label for '{qid}', so it gets no sets.");
                 continue;
             }
+            let distinct = scores.iter().map(|s| s.0).collect::<BTreeSet<_>>().len();
             if let Some(warning) = too_few_groups(&qid, &scores, alpha) {
                 eprintln!("⚠️  {warning}");
             }
             q_hat.insert(qid.clone(), conformal_quantile(scores, alpha));
+            if distinct < n {
+                labelled_groups.insert(qid.clone(), distinct);
+            }
             labelled_items.insert(qid, n);
         }
         if q_hat.is_empty() {
@@ -378,6 +411,7 @@ impl ConformalProfile {
             alpha,
             q_hat,
             labelled_items,
+            labelled_groups,
             questions: questions.clone(),
             cal_rows: to_hex(&TrainedInputsFilter::from_items(items).to_bytes()),
         })
@@ -471,16 +505,27 @@ impl ConformalProfile {
         let mut questions = questions.clone();
         questions.retain(|qid, _| self.q_hat.contains_key(qid));
         let target = 1.0 - self.alpha;
+        let groups: Vec<String> = items
+            .iter()
+            .enumerate()
+            .map(|(row, i)| cluster_key(i, row))
+            .collect();
         let mut reports = BTreeMap::new();
         for (qid, answers) in read_answers(classifier, items, &questions)? {
             let ranked = answers.ranked.iter();
             let sets: Vec<_> = ranked
                 .map(|ranked| prediction_set(ranked, self.q_hat[&qid]))
                 .collect();
-            let mut report = answers.measure(&sets);
+            let mut report = answers.measure(&sets, &groups);
             if let Some(coverage) = report.coverage {
                 // These items are a sample, and so are the calibration items behind the quantile.
-                let samples = [report.labelled_items, self.labelled_items[&qid] + 2];
+                let eval_n = report.labelled_groups.unwrap_or(report.labelled_items);
+                let cal_n = self
+                    .labelled_groups
+                    .get(&qid)
+                    .copied()
+                    .unwrap_or(self.labelled_items[&qid]);
+                let samples = [eval_n, cal_n + 2];
                 let variance = samples.map(|n| target * self.alpha / n as f64);
                 report.below_target = coverage < target - 2.0 * variance.iter().sum::<f64>().sqrt();
             }
@@ -546,7 +591,12 @@ impl ConformalEngine {
             prediction_set: set.iter().map(|&i| labels[i].clone()).collect(),
             is_covered: gold.map(|label| set.contains(&label)),
         });
-        let measured = answers.measure(&sets);
+        let groups: Vec<String> = items
+            .iter()
+            .enumerate()
+            .map(|(row, i)| cluster_key(i, row))
+            .collect();
+        let measured = answers.measure(&sets, &groups);
         let several = sets.iter().filter(|set| set.len() > 1).count();
         let percent = |share: f64| (share * 10000.0).round() / 100.0;
         let report = ConformalReport {

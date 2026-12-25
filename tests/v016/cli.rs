@@ -320,12 +320,23 @@ fn a_split_made_with_a_preprocessor_is_not_preprocessed_again() {
     let dir = tmp("preprocess_once");
     let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
     let (raw, splits, log) = (path("raw.jsonl"), path("splits"), path("log"));
-    let rows: String = (0..40)
+    // Distinct made-up words per row so MinHash keeps every ticket in its own leakage group,
+    // paired with the department keyword so the mock backend predicts the ground-truth label.
+    let word = |n: u64| -> String {
+        let alphabet = b"bcdfghjklmnpqrstvwxz";
+        let base = alphabet.len() as u64;
+        let n = n * 2_654_435_761 % base.pow(6);
+        (0..6)
+            .map(|k| char::from(alphabet[(n / base.pow(k) % base) as usize]))
+            .collect()
+    };
+    let rows: String = (0..40u64)
         .map(|i| {
-            let department = ["billing", "technical"][i % 2];
+            let department = ["billing", "technical"][i as usize % 2];
+            let words: Vec<String> = (1..=8).map(|k| word(i * 9 + k)).collect();
             let row = json!({
                 "id": format!("t{i}"),
-                "state": format!("Ticket {i} about {department} from customer number {}", i * 7919),
+                "state": format!("{department} {}", words.join(" ")),
                 "ground_truth": {"department": department}
             });
             format!("{row}\n")
@@ -347,6 +358,15 @@ fn a_split_made_with_a_preprocessor_is_not_preprocessed_again() {
         &prep,
     ]);
     assert_eq!(logged(), 40);
+    let manifest: Value = serde_json::from_str(
+        &fs::read_to_string(format!("{splits}/dataset_manifest.json")).unwrap(),
+    )
+    .unwrap();
+    let train_groups = manifest["splits"]["train"]["groups"].as_u64().unwrap();
+    assert!(
+        train_groups >= 10,
+        "expected >= 10 distinct groups in train.jsonl, got {train_groups}"
+    );
 
     let (train, export) = (format!("{splits}/train.jsonl"), path("ensemble.json"));
     let defer = ["defer", "fit", "--target-accuracy", "0.01", "-v"];

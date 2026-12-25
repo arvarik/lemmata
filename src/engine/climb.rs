@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::cli::FinetuneRunArgs;
+use crate::engine::cache::{replace_file, write_output};
 use crate::engine::cascade::CascadeRouter;
 use crate::engine::classifier::ClassifierConfig;
 use crate::engine::consensus::{ConsensusEngine, EnsembleFit};
@@ -759,7 +760,7 @@ pub fn init(o: &InitOptions) -> Result<String> {
         std::fs::create_dir_all(dir)?;
     }
     plan.rates.validate()?;
-    std::fs::write(&o.out, serde_json::to_string_pretty(&plan)? + "\n")?;
+    write_output(&o.out, serde_json::to_string_pretty(&plan)? + "\n")?;
     Ok(summary)
 }
 
@@ -1746,7 +1747,7 @@ fn ensemble_top_k(
             equal_weights_log_loss: fit.equal_weights_log_loss,
         }),
     );
-    std::fs::write(&path, serde_json::to_string_pretty(&file)?)?;
+    replace_file(&path, |out| Ok(serde_json::to_writer_pretty(out, &file)?))?;
     let spec = path.to_string_lossy().into_owned();
     let mut rec = LedgerRecord::new("climb", &run_id, spec.as_str());
     rec.config = json!({"stage": stage, "ensemble_of": ids, "weights": fit.weights, "weights_fit_on": "cal"});

@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::io::Write;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 
@@ -17,6 +18,7 @@ use super::label::{self, LabelOptions};
 use super::select::{self, NEAR_DUP_THRESHOLD, SelectOptions, SelectSummary};
 use crate::cli::{TeacherRoundArgs, Tier};
 use crate::datasource::DataItem;
+use crate::engine::cache::replace_file;
 use crate::engine::cascade::DeferFit;
 use crate::engine::climb::{DEFER_CONFIDENCE, FinetuneArgv};
 use crate::engine::ledger::{
@@ -30,7 +32,6 @@ use crate::engine::probe::{
 use crate::engine::stats::interpolated_percentile;
 use crate::engine::{
     CascadeRouter, ClassifierConfig, TrainedInputsFilter, file_sha256_hex, read_dataset_items,
-    write_dataset_jsonl,
 };
 use crate::finetune::RunOutcome;
 use crate::model::{ModelSpec, Question};
@@ -274,7 +275,7 @@ impl Flywheel<'_> {
         }
         std::fs::create_dir_all(self.dir(k))?;
         let path = self.dir(k).join("answered_before.jsonl");
-        std::fs::write(&path, answered)?;
+        replace_file(&path, |out| Ok(out.write_all(answered.as_bytes())?))?;
         Ok(vec![path])
     }
 
@@ -406,13 +407,22 @@ impl Flywheel<'_> {
                     );
                 }
                 let teacher_path = dir.join("teacher_rows.jsonl");
-                write_dataset_jsonl(&teacher_path, &teacher)?;
+                std::fs::create_dir_all(&dir)?;
+                replace_file(&teacher_path, |out| {
+                    for item in &teacher {
+                        serde_json::to_writer(&mut *out, item)?;
+                        out.write_all(b"\n")?;
+                    }
+                    Ok(())
+                })?;
                 let mut merged = std::fs::read(a.split_dir.join("train.jsonl"))?;
                 if merged.last().is_some_and(|b| *b != b'\n') {
                     merged.push(b'\n');
                 }
                 merged.extend(std::fs::read(&teacher_path)?);
-                std::fs::write(dir.join("train_merged.jsonl"), merged)?;
+                replace_file(&dir.join("train_merged.jsonl"), |out| {
+                    Ok(out.write_all(&merged)?)
+                })?;
                 let r = Round {
                     round: k,
                     complete: false,
@@ -440,11 +450,14 @@ impl Flywheel<'_> {
             let out = dir.join("tier1");
             std::fs::create_dir_all(&out)?;
             let bundle = out.join(BUNDLE_FILE);
-            if bundle.exists() {
-                std::fs::remove_file(&bundle)?;
-            }
             if let Some(probe) = &r.system.probe {
-                std::fs::copy(probe, &bundle)?;
+                replace_file(&bundle, |out| {
+                    let mut src = std::fs::File::open(probe)?;
+                    std::io::copy(&mut src, out)?;
+                    Ok(())
+                })?;
+            } else if bundle.exists() {
+                std::fs::remove_file(&bundle)?;
             }
             let spec = ModelSpec::resolve(&r.system.model, None)?;
             let report = refresh(&RefreshOptions {
@@ -917,6 +930,7 @@ mod tests {
         let r = Rates::default();
         let fit = DeferFit {
             labelled_items: 8,
+            labelled_groups: None,
             abstain_rate: 0.0,
             alpha: 0.0025,
             points: Vec::new(),
@@ -929,5 +943,76 @@ mod tests {
         assert_eq!((c.coverage_s1, c.deferral_rate), (0.0, 1.0));
         assert!((c.system2_cost_per_1k_usd - 5.0).abs() < 1e-12);
         assert!((c.cost_per_1k_correct_usd - c.total_cost_per_1k_usd / 0.98).abs() < 1e-12);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn answered_before_writes_atomically_without_tmp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "lemmata_round_atom_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let r1 = dir.join("round_1");
+        let r2 = dir.join("round_2");
+        std::fs::create_dir_all(&r1).unwrap();
+        std::fs::create_dir_all(&r2).unwrap();
+        std::fs::write(
+            r1.join("queue.jsonl"),
+            "{\"id\":\"q1\",\"state\":{\"text\":\"hello\"}}\n",
+        )
+        .unwrap();
+        std::fs::write(r1.join("labeled.rejected.jsonl"), "").unwrap();
+
+        let target = r2.join("answered_before.jsonl");
+        let sentinel = "OLD_SENTINEL\n";
+        std::fs::write(&target, sentinel).unwrap();
+        let link = r2.join("answered_before.hardlink");
+        std::fs::hard_link(&target, &link).unwrap();
+
+        #[derive(Parser)]
+        #[command(no_binary_name = true)]
+        struct Wrap {
+            #[command(flatten)]
+            a: TeacherRoundArgs,
+        }
+        let args = Wrap::try_parse_from([
+            "--unlabeled",
+            "pool.jsonl",
+            "--split-dir",
+            "splits",
+            "--schema",
+            "schema.json",
+            "--teacher-cmd",
+            "true",
+            "--out",
+            dir.to_str().unwrap(),
+        ])
+        .unwrap()
+        .a;
+        let fw = Flywheel {
+            a: &args,
+            questions: std::collections::BTreeMap::new(),
+            val: Vec::new(),
+            cal: Vec::new(),
+            val_sha: String::new(),
+            inputs: String::new(),
+            rates: Rates::default(),
+        };
+        let written = fw.answered_before(2).unwrap();
+        assert_eq!(written, vec![target.clone()]);
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), sentinel);
+        assert!(std::fs::read_to_string(&target).unwrap().contains("\"q1\""));
+        let stray_tmp: Vec<_> = std::fs::read_dir(&r2)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "tmp"))
+            .collect();
+        assert!(stray_tmp.is_empty(), "stray tmp files: {stray_tmp:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

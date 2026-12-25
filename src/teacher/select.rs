@@ -8,6 +8,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::engine::cache::{replace_file, write_output};
 use crate::engine::conformal::prediction_sets;
 use crate::engine::{
     CascadeConfig, CascadeRouter, ClassifierConfig, ConformalProfile, ConformalReport,
@@ -274,7 +275,7 @@ pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&opts.output, lines)
+    write_output(&opts.output, lines.as_bytes())
         .with_context(|| format!("Cannot write {}", opts.output.display()))?;
     let summary = SelectSummary {
         pool_rows,
@@ -286,10 +287,9 @@ pub fn run(opts: &SelectOptions) -> Result<SelectSummary> {
         ranking: RANKING.to_string(),
         output: opts.output.clone(),
     };
-    std::fs::write(
-        opts.output.with_extension("summary.json"),
-        serde_json::to_string_pretty(&summary)?,
-    )?;
+    replace_file(&opts.output.with_extension("summary.json"), |out| {
+        Ok(serde_json::to_writer_pretty(out, &summary)?)
+    })?;
     Ok(summary)
 }
 

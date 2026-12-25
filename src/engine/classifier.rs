@@ -1260,7 +1260,7 @@ impl LayaClassifier {
     ) -> Result<Vec<f64>> {
         let ckpt = self.config.checkpoint;
         Ok(self
-            .score_options(state_text, q, Some(qid), options, ckpt, false)?
+            .score_options(state_text, q, Some(qid), options, ckpt, true)?
             .logits)
     }
 

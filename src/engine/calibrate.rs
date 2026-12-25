@@ -10,7 +10,7 @@ use crate::engine::eval::{InvalidLabel, QuestionJudge, number};
 use crate::engine::metrics::{
     P_FLOOR, calculate_ece, label_warning, resolve_ground_truth_for_question,
 };
-use crate::model::{Checkpoint, Question, QuestionType};
+use crate::model::{Checkpoint, ChunkStrategy, Question, QuestionType};
 
 /// Lowest temperature lemmata fits or applies to a bucket.
 pub const MIN_TEMPERATURE: f64 = 0.5;
@@ -207,6 +207,7 @@ pub struct CalibrationTuner {
     cost_weights: BTreeMap<String, f64>,
     min_bucket_samples: usize,
     label_sets: bool,
+    chunk_strategy: Option<ChunkStrategy>,
 }
 
 impl CalibrationTuner {
@@ -223,7 +224,14 @@ impl CalibrationTuner {
             cost_weights: BTreeMap::new(),
             min_bucket_samples: DEFAULT_MIN_BUCKET_SAMPLES,
             label_sets: false,
+            chunk_strategy: None,
         }
+    }
+
+    /// Override how long texts are cut or windowed while collecting calibration logits.
+    pub fn with_chunk_strategy(mut self, strategy: ChunkStrategy) -> Self {
+        self.chunk_strategy = Some(strategy);
+        self
     }
 
     /// Fit a stock model for sets of labels, as `--multi-label` asks it. One that was trained on
@@ -290,6 +298,16 @@ impl CalibrationTuner {
 
         let start_time = Instant::now();
         let mut config = ClassifierConfig::with_model_spec(&self.model_spec);
+        if let Some(strategy) = self.chunk_strategy {
+            config.chunk_strategy = strategy;
+        }
+        if let Some(remote) = &config.remote
+            && config.chunk_strategy != ChunkStrategy::default()
+        {
+            bail!(
+                "{remote} is on a server, which words and cuts the input itself, so --hypothesis-template and --chunk-strategy cannot apply to it. Leave them out."
+            );
+        }
         config.multi_label |= self.label_sets;
         let classifier = LayaClassifier::new(config);
 

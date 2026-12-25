@@ -24,12 +24,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::datasource::DataItem;
-use crate::engine::cache::{uv_run, write_script};
+use crate::engine::cache::{replace_file, uv_run, write_output, write_script};
 use crate::engine::eval::{InvalidLabel, QuestionJudge};
 use crate::engine::metrics::{cohens_kappa, label_warning};
 use crate::engine::{
     DeterministicRng, TrainedInputsFilter, choice_labels, compute_item_set_digest,
-    read_dataset_items, resolve_ground_truth_for_question, sha256_hex, write_dataset_jsonl,
+    read_dataset_items, resolve_ground_truth_for_question, sha256_hex,
 };
 use crate::model::{Question, QuestionType};
 
@@ -426,13 +426,22 @@ pub fn run(opts: &LabelOptions) -> Result<LabelSummary> {
         }
     }
 
-    write_dataset_jsonl(&opts.output, &items)?;
+    if let Some(parent) = opts.output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut out_bytes = Vec::new();
+    for item in &items {
+        serde_json::to_writer(&mut out_bytes, item)?;
+        out_bytes.push(b'\n');
+    }
+    write_output(&opts.output, out_bytes)?;
     let rejected_text: String = rejected.iter().map(|r| format!("{r}\n")).collect();
-    std::fs::write(opts.output.with_extension("rejected.jsonl"), rejected_text)?;
-    std::fs::write(
-        opts.output.with_extension("summary.json"),
-        serde_json::to_string_pretty(&summary)?,
-    )?;
+    replace_file(&opts.output.with_extension("rejected.jsonl"), |out| {
+        Ok(out.write_all(rejected_text.as_bytes())?)
+    })?;
+    replace_file(&opts.output.with_extension("summary.json"), |out| {
+        Ok(serde_json::to_writer_pretty(out, &summary)?)
+    })?;
     if let Some(failure) = asked.failure {
         bail!(
             "{failure}. The {} answers that arrived and passed the gate are in {}",
@@ -602,7 +611,9 @@ fn audit(
         cached: false,
     };
     std::fs::create_dir_all(&opts.audit_cache_dir)?;
-    std::fs::write(&cache, serde_json::to_string_pretty(&result)?)?;
+    replace_file(&cache, |out| {
+        Ok(serde_json::to_writer_pretty(out, &result)?)
+    })?;
     Ok(result)
 }
 

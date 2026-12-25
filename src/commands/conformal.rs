@@ -69,7 +69,10 @@ fn handle_fit(args: ConformalFitArgs) -> Result<()> {
     let mut table = Table::new();
     table.set_header(vec!["Question", "Labelled items", "q̂"]);
     for (qid, q_hat) in &profile.q_hat {
-        let labelled = profile.labelled_items[qid].to_string();
+        let labelled = match profile.labelled_groups.get(qid) {
+            Some(groups) => format!("{} ({groups} groups)", profile.labelled_items[qid]),
+            None => profile.labelled_items[qid].to_string(),
+        };
         table.add_row(vec![qid.clone(), labelled, format!("{q_hat:.4}")]);
     }
     println!(
@@ -142,9 +145,13 @@ fn handle_eval(args: ConformalEvalArgs) -> Result<()> {
             }
             _ => "N/A".to_string(),
         };
+        let labelled = match q.labelled_groups {
+            Some(groups) => format!("{} ({groups} groups)", q.labelled_items),
+            None => q.labelled_items.to_string(),
+        };
         table.add_row(vec![
             Cell::new(qid),
-            Cell::new(q.labelled_items),
+            Cell::new(labelled),
             Cell::new(coverage),
             Cell::new(format!("{:.2}", q.mean_set_size)),
             Cell::new(percent(q.singleton_rate)),

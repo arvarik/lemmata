@@ -1775,6 +1775,11 @@ pub struct CalibrateArgs {
     /// Path to a fine-tuned PEFT adapter directory folded at load time
     #[arg(long, value_name = "DIR")]
     pub adapter: Option<PathBuf>,
+
+    /// Long text: auto (the strategy a fine-tuned model was trained with, else truncate-prefix),
+    /// truncate-prefix, head-tail, or sliding-window
+    #[arg(long, default_value = "auto")]
+    pub chunk_strategy: String,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
