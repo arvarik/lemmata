@@ -7,7 +7,7 @@
 //! that label, and beats the given one.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -15,12 +15,16 @@ use serde_json::Value;
 
 use super::{DoctorOptions, Questions, clusters, label_key};
 use crate::datasource::DataItem;
+use crate::engine::dataset::DeterministicRng;
 use crate::engine::probe::{self, ProbeFitOptions, fit_probe_bundle, probe_labels};
 use crate::engine::{ClassifierConfig, cache_dir};
 use crate::model::{Checkpoint, Question, QuestionType, native};
 
 /// Fewest labelled rows of a question worth a cross-validation: each fold's probe needs 10.
 const MIN_ROWS: usize = 20;
+
+/// Maximum rows passed to `--find-label-errors` before switching to a deterministic seeded sample.
+pub const MAX_LABEL_ERROR_ROWS: usize = 100_000;
 
 /// A row whose label is probably wrong. One line of `suspected_mislabels.jsonl`.
 #[derive(Debug, Clone, Serialize)]
@@ -74,9 +78,55 @@ pub struct LabelErrorReport {
     pub fingerprint: String,
     pub folds: usize,
     pub embedding_cache: String,
+    /// Total rows in the dataset when a deterministic seeded sample was used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_rows: Option<usize>,
+    /// Number of rows sampled when the dataset exceeded the 100,000-row cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sampled_rows: Option<usize>,
+    /// Seed used for deterministic sampling when `sampled_rows` is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_seed: Option<u64>,
+    /// Clear explanation of the deterministic sample when `sampled_rows` is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_note: Option<String>,
     pub questions: Vec<QuestionLabelErrors>,
     /// Most suspect first, over all questions.
     pub suspects: Vec<SuspectedLabel>,
+}
+
+/// Deterministic unbiased selection of `limit` sorted row indices from `0..total` using Floyd's
+/// $O(\text{limit})$ algorithm without replacement.
+pub(super) fn sample_indices(total: usize, limit: usize, seed: u64) -> Vec<usize> {
+    if total <= limit {
+        return (0..total).collect();
+    }
+    let mut rng = DeterministicRng::new(seed ^ 0x4C41_4245_4C5F_5341);
+    let mut chosen = HashSet::with_capacity(limit);
+    for j in (total - limit)..total {
+        let t = rng.gen_range(j + 1);
+        if !chosen.insert(t) {
+            chosen.insert(j);
+        }
+    }
+    let mut indices: Vec<usize> = chosen.into_iter().collect();
+    indices.sort_unstable();
+    indices
+}
+
+fn sample_metadata(
+    total_rows: usize,
+    used_rows: usize,
+    seed: u64,
+) -> (Option<usize>, Option<usize>, Option<u64>, Option<String>) {
+    if total_rows > used_rows {
+        let note = format!(
+            "Dataset has {total_rows} rows (> {MAX_LABEL_ERROR_ROWS}); ran label-error detection on a deterministic seeded sample of {used_rows} rows (seed={seed})."
+        );
+        (Some(total_rows), Some(used_rows), Some(seed), Some(note))
+    } else {
+        (None, None, None, None)
+    }
 }
 
 /// One question that can be checked.
@@ -96,6 +146,24 @@ type Predict<'a> = &'a dyn Fn(&[DataItem], &[DataItem], &Questions) -> Result<Lo
 
 pub(super) fn find(
     items: &[DataItem],
+    questions: &Questions,
+    opts: &DoctorOptions,
+) -> Result<LabelErrorReport> {
+    if items.len() > MAX_LABEL_ERROR_ROWS {
+        let indices = sample_indices(items.len(), MAX_LABEL_ERROR_ROWS, opts.seed);
+        let sampled: Vec<DataItem> = indices.into_iter().map(|i| items[i].clone()).collect();
+        find_sampled(&sampled, items.len(), questions, opts)
+    } else {
+        find_sampled(items, items.len(), questions, opts)
+    }
+}
+
+/// Runs label-error detection on `sampled_items` drawn deterministically from a dataset of
+/// `total_rows` rows. When `total_rows > sampled_items.len()`, records the sample clearly in the
+/// returned [`LabelErrorReport`].
+pub(super) fn find_sampled(
+    sampled_items: &[DataItem],
+    total_rows: usize,
     questions: &Questions,
     opts: &DoctorOptions,
 ) -> Result<LabelErrorReport> {
@@ -148,13 +216,62 @@ pub(super) fn find(
         });
         Ok(logits.collect())
     };
-    let (questions, suspects) = find_with(&predict, items, questions, opts, config.multi_label)?;
+    let (questions, suspects) =
+        find_with(&predict, sampled_items, questions, opts, config.multi_label)?;
+    let (total_rows_opt, sampled_rows_opt, sample_seed, sample_note) =
+        sample_metadata(total_rows, sampled_items.len(), opts.seed);
+    if let Some(ref note) = sample_note {
+        eprintln!("ℹ️  {note}");
+    }
     Ok(LabelErrorReport {
         model: spec.display_model_id(),
         fingerprint,
         folds: opts.folds,
         embedding_cache: cache.display().to_string(),
+        total_rows: total_rows_opt,
+        sampled_rows: sampled_rows_opt,
+        sample_seed,
+        sample_note,
         questions,
+        suspects,
+    })
+}
+
+/// Helper used by [`find`] and tests: applies deterministic [`MAX_LABEL_ERROR_ROWS`] sampling
+/// before delegating to [`find_with`] and builds a [`LabelErrorReport`].
+#[cfg(test)]
+fn find_report_with_predict(
+    predict: Predict,
+    items: &[DataItem],
+    questions: &Questions,
+    opts: &DoctorOptions,
+    multi_label_model: bool,
+) -> Result<LabelErrorReport> {
+    let total_rows = items.len();
+    let sampled_buf;
+    let slice = if total_rows > MAX_LABEL_ERROR_ROWS {
+        let indices = sample_indices(total_rows, MAX_LABEL_ERROR_ROWS, opts.seed);
+        sampled_buf = indices
+            .into_iter()
+            .map(|i| items[i].clone())
+            .collect::<Vec<_>>();
+        sampled_buf.as_slice()
+    } else {
+        items
+    };
+    let (q_reports, suspects) = find_with(predict, slice, questions, opts, multi_label_model)?;
+    let (total_rows_opt, sampled_rows_opt, sample_seed, sample_note) =
+        sample_metadata(total_rows, slice.len(), opts.seed);
+    Ok(LabelErrorReport {
+        model: "mock-test-model".into(),
+        fingerprint: "0".repeat(16),
+        folds: opts.folds,
+        embedding_cache: String::new(),
+        total_rows: total_rows_opt,
+        sampled_rows: sampled_rows_opt,
+        sample_seed,
+        sample_note,
+        questions: q_reports,
         suspects,
     })
 }
@@ -728,5 +845,95 @@ mod tests {
                 rows(1)
             );
         }
+    }
+
+    #[test]
+    fn label_errors_samples_deterministically_above_100k_rows_and_reports_it() {
+        let total = MAX_LABEL_ERROR_ROWS + 50;
+        let idx_a = sample_indices(total, MAX_LABEL_ERROR_ROWS, 7);
+        let idx_b = sample_indices(total, MAX_LABEL_ERROR_ROWS, 7);
+        let idx_c = sample_indices(total, MAX_LABEL_ERROR_ROWS, 8);
+        assert_eq!(idx_a.len(), MAX_LABEL_ERROR_ROWS);
+        assert_eq!(idx_a, idx_b, "same seed must yield identical sample");
+        assert_ne!(idx_a, idx_c, "different seed must yield different sample");
+        assert!(
+            idx_a.windows(2).all(|w| w[0] < w[1]),
+            "must be strictly sorted & unique"
+        );
+        assert!(*idx_a.last().unwrap() < total);
+
+        // End-to-end check on >100,000 rows using a fast fake predictor.
+        let alpha_word = |mut n: usize| -> String {
+            let mut buf = [b'a'; 6];
+            for slot in &mut buf {
+                *slot = b'a' + (n % 26) as u8;
+                n /= 26;
+            }
+            String::from_utf8(buf.to_vec()).unwrap()
+        };
+        let items: Vec<DataItem> = (0..total)
+            .map(|i| {
+                // Distinct non-numeric 1-word texts (each its own template cluster; <4 words skips LSH).
+                let mut item = DataItem::new(format!("r{i}"), alpha_word(i).into(), "");
+                let lbl = if i % 2 == 0 { "a" } else { "b" };
+                item.ground_truth = Some(BTreeMap::from([("team".to_string(), json!(lbl))]));
+                item
+            })
+            .collect();
+        let questions = Questions::from([(
+            "team".to_string(),
+            Question::new_choice("?", vec!["a".into(), "b".into()]),
+        )]);
+        let predict = |_: &[DataItem], held: &[DataItem], _: &Questions| -> Result<Logits> {
+            Ok(held
+                .iter()
+                .map(|item| {
+                    let i: usize = item.id[1..].parse().unwrap();
+                    let p_b: f64 = if i % 2 == 0 { 0.05 } else { 0.95 };
+                    BTreeMap::from([("team".to_string(), vec![(1.0 - p_b).ln(), p_b.ln()])])
+                })
+                .collect())
+        };
+        let mut opts = DoctorOptions::new("big.jsonl");
+        opts.seed = 99;
+        opts.folds = 2;
+        let report = find_report_with_predict(&predict, &items, &questions, &opts, false).unwrap();
+        assert_eq!(report.total_rows, Some(total));
+        assert_eq!(report.sampled_rows, Some(MAX_LABEL_ERROR_ROWS));
+        assert_eq!(report.sample_seed, Some(99));
+        let note = report.sample_note.as_deref().unwrap_or("");
+        assert!(note.contains("100050"), "{note}");
+        assert!(note.contains("100000"), "{note}");
+        assert!(note.contains("seed=99"), "{note}");
+        assert_eq!(report.questions[0].rows, MAX_LABEL_ERROR_ROWS);
+
+        // Verify JSON and text output both surface the sampling clearly.
+        let doctor_report = super::super::DoctorReport {
+            kind: super::super::REPORT_KIND.into(),
+            input: super::super::FileRecord {
+                path: "big.jsonl".into(),
+                sha256: "0".repeat(64),
+                rows: total,
+            },
+            output: None,
+            review_files: Vec::new(),
+            findings: Vec::new(),
+            label_mappings: Vec::new(),
+            repairs: Vec::new(),
+            truncation: None,
+            trajectories: None,
+            label_errors: Some(report),
+            drift: None,
+            notes: Vec::new(),
+        };
+        let json_str = super::super::format_json(&doctor_report).unwrap();
+        assert!(json_str.contains("\"sampled_rows\": 100000"), "{json_str}");
+        assert!(json_str.contains("\"total_rows\": 100050"), "{json_str}");
+        assert!(json_str.contains("\"sample_note\""), "{json_str}");
+        let table_str = super::super::format_table(&doctor_report);
+        assert!(
+            table_str.contains("deterministic seeded sample of 100000 rows"),
+            "{table_str}"
+        );
     }
 }
