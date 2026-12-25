@@ -51,6 +51,11 @@ fn training_takes_the_best_device_there_is() {
     self_test("--self-test-device", "Device self-test OK");
 }
 
+#[test]
+fn l2_batched_loss_streaming_resume_and_fixes_hold() {
+    self_test("--self-test-streaming", "Streaming self-test OK");
+}
+
 /// A directory with a schema, two splits, and `bin/uv`, a shell script with this body.
 #[cfg(unix)]
 fn workspace(name: &str, uv_body: &str) -> PathBuf {

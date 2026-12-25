@@ -48,6 +48,7 @@ USER_SAFE_PATH = os.environ.get("PYTHONSAFEPATH", "")
 os.environ["PYTHONSAFEPATH"] = "1"
 
 import argparse
+from array import array
 import atexit
 import bisect
 import contextlib
@@ -56,6 +57,7 @@ import hashlib
 import io
 import json
 import math
+import queue
 import random
 import shutil
 import signal
@@ -167,25 +169,47 @@ def sha256_u64_le(text: str) -> int:
 def leakage_texts(row: dict[str, Any]) -> set[str]:
     """The texts by which a leakage check knows a row, as `leakage_texts` in lemmata's
     `src/engine/dataset.rs`: the row's own, and with sorted keys, as lemmata 0.1.5 split files."""
-    texts = {extract_state_text(row)}
-    if "state" in row:
+    base = extract_state_text(row)
+    texts = {base}
+    if "state" in row and isinstance(row["state"], (dict, list)):
         ordered = json.loads(json.dumps(row["state"], sort_keys=True))
         texts.add(extract_state_text({"state": ordered}))
     return texts
 
 
+def dedup_sorted_u64(values: array) -> array:
+    """Sort and deduplicate an `array('Q')` with minimal RAM (uses torch when available)."""
+    if not values:
+        return array("Q")
+    try:
+        import torch
+
+        # Flipping bit 63 maps unsigned uint64 [0, 2^64-1] monotonically onto signed int64.
+        sign_bit = -1 << 63
+        t = torch.frombuffer(values, dtype=torch.int64).clone()
+        t.bitwise_xor_(sign_bit)
+        u = torch.unique(t, sorted=True)
+        u.bitwise_xor_(sign_bit)
+        out = array("Q")
+        out.frombytes(memoryview(u.numpy()).cast("B"))
+        return out
+    except Exception:
+        return array("Q", sorted(set(values)))
+
+
 def compute_split_merkle_and_hashes(
     path: Path,
 ) -> tuple[int, str, str, set[int], set[int], list[dict[str, Any]]]:
-    file_sha = sha256_file(path)
+    file_hash = hashlib.sha256()
     rows: list[dict[str, Any]] = []
     exact_u64: set[int] = set()
     norm_u64: set[int] = set()
-    row_state_digests: list[str] = []
+    row_state_digests: list[bytes] = []
 
-    with path.open("r", encoding="utf-8") as f:
+    with path.open("rb") as f:
         for line_no, raw in enumerate(f, start=1):
-            stripped = raw.strip()
+            file_hash.update(raw)
+            stripped = raw.decode("utf-8").strip()
             if not stripped:
                 continue
             obj = json.loads(stripped)
@@ -195,30 +219,386 @@ def compute_split_merkle_and_hashes(
                 exact_u64.add(sha256_u64_le(text))
                 if norm_text := normalize_state_text(text):
                     norm_u64.add(sha256_u64_le(norm_text))
-            row_state_digests.append(sha256_bytes(extract_state_text(obj).encode("utf-8")))
+            row_state_digests.append(hashlib.sha256(extract_state_text(obj).encode("utf-8")).digest())
             rows.append(obj)
 
     row_state_digests.sort()
-    merkle = sha256_bytes("\n".join(row_state_digests).encode("utf-8"))
-    return len(rows), file_sha, merkle, exact_u64, norm_u64, rows
+    merkle_hash = hashlib.sha256()
+    for i, d in enumerate(row_state_digests):
+        if i:
+            merkle_hash.update(b"\n")
+        merkle_hash.update(d.hex().encode("ascii"))
+    return len(rows), file_hash.hexdigest(), merkle_hash.hexdigest(), exact_u64, norm_u64, rows
 
 
 def write_trained_inputs_filter(
-    out_path: Path, exact_hashes: set[int], norm_hashes: set[int]
+    out_path: Path, exact_hashes: Any, norm_hashes: Any
 ) -> tuple[int, int]:
-    exact_sorted = sorted(exact_hashes)
-    norm_sorted = sorted(norm_hashes)
+    if isinstance(exact_hashes, array) and exact_hashes.typecode == "Q":
+        exact_arr = exact_hashes
+    else:
+        exact_arr = array("Q", sorted(exact_hashes))
+    if isinstance(norm_hashes, array) and norm_hashes.typecode == "Q":
+        norm_arr = norm_hashes
+    else:
+        norm_arr = array("Q", sorted(norm_hashes))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(".bin.tmp")
     with tmp.open("wb") as f:
         f.write(FILTER_MAGIC)
-        f.write(struct.pack("<QQ", len(exact_sorted), len(norm_sorted)))
-        for val in exact_sorted:
-            f.write(struct.pack("<Q", val))
-        for val in norm_sorted:
-            f.write(struct.pack("<Q", val))
+        f.write(struct.pack("<QQ", len(exact_arr), len(norm_arr)))
+        if sys.byteorder == "little":
+            f.write(memoryview(exact_arr))
+            f.write(memoryview(norm_arr))
+        else:
+            for val in exact_arr:
+                f.write(struct.pack("<Q", val))
+            for val in norm_arr:
+                f.write(struct.pack("<Q", val))
     os.replace(tmp, out_path)
-    return len(exact_sorted), len(norm_sorted)
+    return len(exact_arr), len(norm_arr)
+
+
+class IndexedSplit:
+    """Compact on-disk byte-offset index of one JSONL split (rows never stay in RAM)."""
+
+    def __init__(
+        self,
+        path: Path,
+        row_offsets: array,
+        row_lengths: array,
+        n_rows: int,
+        file_sha256: str,
+        state_merkle_sha256: str,
+        gold_rows: int,
+        teacher_rows: int,
+        teacher_soft_rows: int,
+    ) -> None:
+        self.path = path
+        self.row_offsets = row_offsets
+        self.row_lengths = row_lengths
+        self.n_rows = n_rows
+        self.file_sha256 = file_sha256
+        self.state_merkle_sha256 = state_merkle_sha256
+        self.gold_rows = gold_rows
+        self.teacher_rows = teacher_rows
+        self.teacher_soft_rows = teacher_soft_rows
+        self._fd: int | None = None
+        self._lock = threading.Lock()
+        self._use_pread = hasattr(os, "pread")
+
+    def open_fd(self) -> int:
+        fd = self._fd
+        if fd is not None:
+            return fd
+        with self._lock:
+            if self._fd is None:
+                self._fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            return self._fd
+
+    def read_row(self, row_idx: int) -> dict[str, Any]:
+        fd = self.open_fd()
+        length = self.row_lengths[row_idx]
+        offset = self.row_offsets[row_idx]
+        if self._use_pread:
+            raw = os.pread(fd, length, offset)
+        else:
+            with self._lock:
+                os.lseek(fd, offset, os.SEEK_SET)
+                chunks: list[bytes] = []
+                rem = length
+                while rem > 0:
+                    chunk = os.read(fd, rem)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    rem -= len(chunk)
+                raw = b"".join(chunks)
+        return json.loads(raw.decode("utf-8"))
+
+    def close(self) -> None:
+        with self._lock:
+            if self._fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(self._fd)
+                self._fd = None
+
+
+class ExampleStore:
+    """Columnar C-array index of training/validation examples pointing into an `IndexedSplit`."""
+
+    def __init__(
+        self,
+        split: IndexedSplit,
+        schema_items: list[tuple[str, dict[str, Any]]],
+        ex_row_idx: array,
+        ex_q_idx: array,
+        ex_approx_len: array,
+        ex_target: array,
+        ex_weight: array,
+        ex_has_soft: bytearray,
+        ex_row_key: array,
+    ) -> None:
+        self.split = split
+        self.schema_items = schema_items
+        self.ex_row_idx = ex_row_idx
+        self.ex_q_idx = ex_q_idx
+        self.ex_approx_len = ex_approx_len
+        self.ex_target = ex_target
+        self.ex_weight = ex_weight
+        self.ex_has_soft = ex_has_soft
+        self.ex_row_key = ex_row_key
+
+    def __len__(self) -> int:
+        return len(self.ex_row_idx)
+
+    def slice_prefix(self, n: int) -> ExampleStore:
+        n = min(n, len(self))
+        return ExampleStore(
+            self.split,
+            self.schema_items,
+            self.ex_row_idx[:n],
+            self.ex_q_idx[:n],
+            self.ex_approx_len[:n],
+            self.ex_target[:n],
+            self.ex_weight[:n],
+            self.ex_has_soft[:n],
+            self.ex_row_key[:n],
+        )
+
+    def filter_indices(self, keep: list[int]) -> ExampleStore:
+        return ExampleStore(
+            self.split,
+            self.schema_items,
+            array("I", (self.ex_row_idx[i] for i in keep)),
+            array("H", (self.ex_q_idx[i] for i in keep)),
+            array("I", (self.ex_approx_len[i] for i in keep)),
+            array("i", (self.ex_target[i] for i in keep)),
+            array("f", (self.ex_weight[i] for i in keep)),
+            bytearray(self.ex_has_soft[i] for i in keep),
+            array("Q", (self.ex_row_key[i] for i in keep)),
+        )
+
+
+def index_split_streaming(
+    split_name: str,
+    path: Path,
+    schema: dict[str, Any],
+    multi_label: bool,
+    teacher_weight: float,
+    *,
+    skip_teacher: bool = False,
+    max_rows: int = 0,
+    collect_class_counts: bool = False,
+    expected_sha256: str | None = None,
+) -> tuple[
+    IndexedSplit,
+    ExampleStore,
+    array,
+    array,
+    dict[str, list[float]] | None,
+    dict[str, int] | None,
+]:
+    """Stream a JSONL split once: verify SHA-256, compute state merkle + leakage hashes, and build
+    compact on-disk byte offsets + columnar example arrays without keeping parsed rows in RAM."""
+    file_hash = hashlib.sha256()
+    row_offsets = array("Q")
+    row_lengths = array("I")
+    exact_u64 = array("Q")
+    norm_u64 = array("Q")
+    row_state_digests: list[bytes] = []
+
+    schema_items = list(schema.items())
+    num_questions = len(schema_items)
+    q_options = [render_options(q) for _, q in schema_items]
+    q_types = [q["type"].lower() for _, q in schema_items]
+    q_is_prim = [qt in PRIMITIVES for qt in q_types]
+
+    ex_row_idx = array("I")
+    ex_q_idx = array("H")
+    ex_approx_len = array("I")
+    ex_target = array("i")
+    ex_weight = array("f")
+    ex_has_soft = bytearray()
+    ex_row_key = array("Q")
+
+    class_counts: dict[str, list[float]] | None = (
+        {qid: [0.0] * len(opts) for (qid, _), opts, is_p in zip(schema_items, q_options, q_is_prim) if not is_p}
+        if collect_class_counts
+        else None
+    )
+    class_totals: dict[str, int] | None = (
+        {qid: 0 for (qid, _), is_p in zip(schema_items, q_is_prim) if not is_p}
+        if collect_class_counts
+        else None
+    )
+
+    n_rows = 0
+    gold_rows = 0
+    teacher_rows = 0
+    teacher_soft_rows = 0
+    unread_count = 0
+    unread_first = ""
+    alone_rank = 0
+    offset = 0
+
+    with path.open("rb") as f:
+        line_no = 0
+        while True:
+            raw = f.readline()
+            if not raw:
+                break
+            line_no += 1
+            raw_len = len(raw)
+            line_offset = offset
+            offset += raw_len
+            file_hash.update(raw)
+            if max_rows > 0 and n_rows >= max_rows:
+                continue
+            stripped = raw.decode("utf-8").strip()
+            if not stripped:
+                continue
+            obj = json.loads(stripped)
+            if not isinstance(obj, dict):
+                raise ValueError(f"{path}:{line_no}: expected JSON object")
+
+            st_text = extract_state_text(obj)
+            row_state_digests.append(hashlib.sha256(st_text.encode("utf-8")).digest())
+            for text in leakage_texts(obj):
+                exact_u64.append(sha256_u64_le(text))
+                if norm_text := normalize_state_text(text):
+                    norm_u64.append(sha256_u64_le(norm_text))
+
+            row_idx = n_rows
+            n_rows += 1
+            row_offsets.append(line_offset)
+            row_lengths.append(raw_len)
+
+            teacher_flag = is_teacher_row(obj)
+            if teacher_flag:
+                teacher_rows += 1
+                if row_metadata(obj).get("teacher_probs"):
+                    teacher_soft_rows += 1
+                if skip_teacher:
+                    continue
+            else:
+                gold_rows += 1
+
+            if not st_text.strip():
+                continue
+
+            base_len_est = max(len(st_text) // 4, 1)
+            meta = row_metadata(obj)
+            for q_index, ((qid, q), opts, qt, is_p) in enumerate(
+                zip(schema_items, q_options, q_types, q_is_prim)
+            ):
+                raw_gt = resolve_ground_truth(obj, qid, num_questions)
+                if is_p:
+                    if raw_gt is None:
+                        continue
+                    if qt == "rank":
+                        listed = meta[q["candidates_field"]]
+                        if len(listed) < 2:
+                            alone_rank += 1
+                            continue
+                        ex_row_idx.append(row_idx)
+                        ex_q_idx.append(q_index)
+                        ex_approx_len.append(max(base_len_est * len(listed), 1))
+                        ex_target.append(-1)
+                        ex_weight.append(sample_weight(obj, qid, teacher_weight))
+                        ex_has_soft.append(0)
+                        # Distinct row key for rank (its windows include candidates).
+                        ex_row_key.append(row_idx + (1 << 32) * (q_index + 1))
+                    else:
+                        ex_row_idx.append(row_idx)
+                        ex_q_idx.append(q_index)
+                        ex_approx_len.append(base_len_est)
+                        ex_target.append(-1)
+                        ex_weight.append(sample_weight(obj, qid, teacher_weight))
+                        ex_has_soft.append(0)
+                        ex_row_key.append(row_idx)
+                    continue
+
+                parsed = parse_target_for_question(raw_gt, q, opts, multi_label)
+                if parsed is None:
+                    if raw_gt is not None:
+                        unread_count += 1
+                        if not unread_first:
+                            unread_first = f"{raw_gt!r} for '{qid}' in row {obj.get('id', row_idx)}"
+                    continue
+                target_kind, target_val = parsed
+                # Validate teacher_probs eagerly (fast-fail on invalid option names).
+                tp = teacher_probs_vector(obj, qid, q, opts)
+                w = sample_weight(obj, qid, teacher_weight) * taxonomy_weight(obj, qid)
+
+                ex_row_idx.append(row_idx)
+                ex_q_idx.append(q_index)
+                ex_approx_len.append(base_len_est)
+                ex_target.append(-1 if target_kind == "multi_label" else int(target_val))
+                ex_weight.append(w)
+                ex_has_soft.append(1 if tp is not None else 0)
+                ex_row_key.append(row_idx)
+
+                if class_counts is not None and class_totals is not None:
+                    c = class_counts[qid]
+                    class_totals[qid] += 1
+                    if target_kind == "multi_label":
+                        for i, v in enumerate(target_val):
+                            c[i] += v
+                    else:
+                        c[int(target_val)] += 1.0
+
+    file_sha = file_hash.hexdigest()
+    if expected_sha256 is not None and file_sha != expected_sha256:
+        raise RuntimeError(
+            f"Data integrity failure on {split_name}: expected SHA-256 {expected_sha256}, got {file_sha}"
+        )
+
+    row_state_digests.sort()
+    merkle_hash = hashlib.sha256()
+    for i, d in enumerate(row_state_digests):
+        if i:
+            merkle_hash.update(b"\n")
+        merkle_hash.update(d.hex().encode("ascii"))
+    merkle = merkle_hash.hexdigest()
+    del row_state_digests
+
+    if unread_count:
+        print(
+            f"[warn] {split_name}: left out {unread_count} label(s) that are no option or level of their "
+            f"question, first {unread_first}",
+            file=sys.stderr,
+        )
+    if alone_rank:
+        print(
+            f"[warn] {split_name}: left out {alone_rank} label(s) of a rank question with only one candidate, "
+            "because they have no order to learn",
+            file=sys.stderr,
+        )
+
+    indexed = IndexedSplit(
+        path=path,
+        row_offsets=row_offsets,
+        row_lengths=row_lengths,
+        n_rows=n_rows,
+        file_sha256=file_sha,
+        state_merkle_sha256=merkle,
+        gold_rows=gold_rows,
+        teacher_rows=teacher_rows,
+        teacher_soft_rows=teacher_soft_rows,
+    )
+    store = ExampleStore(
+        split=indexed,
+        schema_items=schema_items,
+        ex_row_idx=ex_row_idx,
+        ex_q_idx=ex_q_idx,
+        ex_approx_len=ex_approx_len,
+        ex_target=ex_target,
+        ex_weight=ex_weight,
+        ex_has_soft=ex_has_soft,
+        ex_row_key=ex_row_key,
+    )
+    return indexed, store, exact_u64, norm_u64, class_counts, class_totals
 
 
 # ---------------------------------------------------------------------------
@@ -479,6 +859,257 @@ def teacher_probs_vector(
             raise ValueError(f"teacher_probs.{qid}: '{name}' is not an option of '{qid}'")
         vec[parsed[1]] = float(p)
     return vec
+
+
+def compute_example_loss_ref(
+    logits: Any, ex: dict[str, Any], label_smoothing: float = 0.02
+) -> Any:
+    """Reference per-example task loss across all question types (used by CPU 1e-5 parity test)."""
+    import torch
+    import torch.nn.functional as F
+
+    qtype = ex["qtype"]
+    if qtype in PRIMITIVES:
+        return primitive_loss(logits, ex)
+    tk = ex["target_kind"]
+    if tk == "multi_label":
+        tgt = torch.tensor(ex["target"], dtype=torch.float32, device=logits.device)
+        return F.binary_cross_entropy_with_logits(logits.float(), tgt)
+    if qtype == "score":
+        y = int(ex["target"])
+        k = logits.size(-1)
+        probs = F.softmax(logits.float(), dim=-1)
+        log_probs = F.log_softmax(logits.float(), dim=-1)
+        idx = torch.arange(k, dtype=torch.float32, device=logits.device)
+        sigma = 0.65
+        soft_q = torch.softmax(-((idx - float(y)) ** 2) / (2.0 * sigma * sigma), dim=-1)
+        kl = F.kl_div(log_probs, soft_q, reduction="sum")
+        cdf_pred = torch.cumsum(probs, dim=-1)[:-1]
+        cdf_true = (idx[:-1] >= float(y)).float()
+        rps = torch.sum((cdf_pred - cdf_true) ** 2)
+        return 0.5 * kl + 0.5 * rps
+    if qtype == "noul":
+        y_t = torch.tensor(int(ex["target"]), dtype=torch.long, device=logits.device)
+        ce = F.cross_entropy(logits.float(), y_t)
+        probs = F.softmax(logits.float(), dim=-1)
+        onehot = F.one_hot(y_t, num_classes=logits.size(-1)).float()
+        brier = torch.sum((probs - onehot) ** 2)
+        return 0.8 * ce + 0.2 * brier
+    y_t = torch.tensor(int(ex["target"]), dtype=torch.long, device=logits.device)
+    return F.cross_entropy(logits.float(), y_t, label_smoothing=label_smoothing)
+
+
+def compute_batch_task_losses(
+    logits_or_list: Any,
+    batch: list[dict[str, Any]],
+    label_smoothing: float = 0.02,
+    class_weights: dict[str, list[float]] | None = None,
+    focal_gamma: float = 0.0,
+) -> Any:
+    """Vectorized per-batch task losses matching `compute_example_loss_ref` + class weights + focal
+    factor within 1e-5 for every question type (`choice`, multi-label `choice`, `score`, `noul`,
+    `abstain`, `taxonomy`, `rank`, `span`, `extract`). Returns a 1D float32 tensor of length B."""
+    import torch
+    import torch.nn.functional as F
+
+    b_size = len(batch)
+    is_tensor = isinstance(logits_or_list, torch.Tensor)
+    if b_size == 0:
+        return torch.empty(0, dtype=torch.float32, device=logits_or_list.device if is_tensor else "cpu")
+    device = logits_or_list.device if is_tensor else logits_or_list[0].device
+
+    def group_loss(
+        z: Any,
+        qtype: str,
+        tk: str,
+        ex_group: list[dict[str, Any]],
+    ) -> Any:
+        z = z.float()
+        k = z.size(-1)
+        if tk == "multi_label":
+            tgt = torch.tensor([ex["target"] for ex in ex_group], dtype=torch.float32, device=device)
+            has_cw = class_weights is not None and any(ex["qid"] in class_weights for ex in ex_group)
+            pos_w = None
+            if has_cw:
+                pos_w = torch.tensor(
+                    [class_weights.get(ex["qid"], [1.0] * k) for ex in ex_group],
+                    dtype=torch.float32,
+                    device=device,
+                )
+            if not has_cw and focal_gamma <= 0.0:
+                return F.binary_cross_entropy_with_logits(z, tgt, reduction="none").mean(dim=-1)
+            per = F.binary_cross_entropy_with_logits(z, tgt, pos_weight=pos_w, reduction="none")
+            if focal_gamma > 0.0:
+                p = torch.sigmoid(z)
+                miss = (1.0 - (p * tgt + (1.0 - p) * (1.0 - tgt))).clamp_min(1e-12)
+                per = per * (miss**focal_gamma)
+            return per.mean(dim=-1)
+
+        y = torch.tensor([int(ex["target"]) for ex in ex_group], dtype=torch.long, device=device)
+        if qtype == "score":
+            probs = F.softmax(z, dim=-1)
+            log_probs = F.log_softmax(z, dim=-1)
+            idx = torch.arange(k, dtype=torch.float32, device=device).unsqueeze(0)
+            y_f = y.float().unsqueeze(1)
+            sigma = 0.65
+            soft_q = torch.softmax(-((idx - y_f) ** 2) / (2.0 * sigma * sigma), dim=-1)
+            kl = F.kl_div(log_probs, soft_q, reduction="none").sum(dim=-1)
+            cdf_pred = torch.cumsum(probs, dim=-1)[:, :-1]
+            cdf_true = (idx[:, :-1] >= y_f).float()
+            rps = ((cdf_pred - cdf_true) ** 2).sum(dim=-1)
+            loss = 0.5 * kl + 0.5 * rps
+        elif qtype == "noul":
+            ce = F.cross_entropy(z, y, reduction="none")
+            probs = F.softmax(z, dim=-1)
+            onehot = F.one_hot(y, num_classes=k).float()
+            brier = ((probs - onehot) ** 2).sum(dim=-1)
+            loss = 0.8 * ce + 0.2 * brier
+        else:
+            loss = F.cross_entropy(z, y, label_smoothing=label_smoothing, reduction="none")
+
+        if class_weights is not None:
+            cw_vals = [
+                class_weights[ex["qid"]][int(ex["target"])] if ex["qid"] in class_weights else 1.0
+                for ex in ex_group
+            ]
+            if any(w != 1.0 for w in cw_vals):
+                loss = loss * torch.tensor(cw_vals, dtype=torch.float32, device=device)
+        if focal_gamma > 0.0:
+            p_t = F.softmax(z, dim=-1).gather(1, y.unsqueeze(1)).squeeze(1)
+            loss = loss * (1.0 - p_t).clamp_min(1e-12) ** focal_gamma
+        return loss
+
+    # Fast path: single homogeneous 2D tensor [B, K] for one (qtype, target_kind)
+    first_qt = batch[0]["qtype"]
+    first_tk = batch[0].get("target_kind", "")
+    if (
+        is_tensor
+        and first_qt not in PRIMITIVES
+        and all(ex["qtype"] == first_qt and ex.get("target_kind", "") == first_tk for ex in batch)
+    ):
+        return group_loss(logits_or_list, first_qt, first_tk, batch)
+
+    # Heterogeneous batch: group non-primitives by (qtype, target_kind, num_options)
+    groups: dict[tuple[str, str, int], list[int]] = {}
+    prim_indices: list[int] = []
+    for i, ex in enumerate(batch):
+        qt = ex["qtype"]
+        if qt in PRIMITIVES:
+            prim_indices.append(i)
+        else:
+            z_i = logits_or_list[i]
+            groups.setdefault((qt, ex["target_kind"], int(z_i.size(-1))), []).append(i)
+
+    pieces: list[Any] = []
+    order: list[int] = []
+    for (qt, tk, _), idxs in groups.items():
+        z_g = (
+            logits_or_list[idxs]
+            if is_tensor
+            else torch.stack([logits_or_list[i] for i in idxs], dim=0)
+        )
+        pieces.append(group_loss(z_g, qt, tk, [batch[i] for i in idxs]))
+        order.extend(idxs)
+    for i in prim_indices:
+        pieces.append(primitive_loss(logits_or_list[i], batch[i]).float().unsqueeze(0))
+        order.append(i)
+
+    cat = torch.cat(pieces, dim=0)
+    if len(order) == b_size and order == list(range(b_size)):
+        return cat
+    inv = [0] * b_size
+    for pos, orig_i in enumerate(order):
+        inv[orig_i] = pos
+    return cat.index_select(0, torch.tensor(inv, dtype=torch.long, device=device))
+
+
+def apply_batch_distill_and_weights(
+    task_losses: Any,
+    logits_or_list: Any,
+    batch: list[dict[str, Any]],
+    alpha: float,
+    temp: float,
+) -> Any:
+    """Vectorized distillation mixing + sample/taxonomy weighting matching `distill_loss`."""
+    import torch
+    import torch.nn.functional as F
+
+    device = task_losses.device
+    is_tensor = isinstance(logits_or_list, torch.Tensor)
+    losses = task_losses
+    if alpha < 1.0 and any(ex.get("teacher_probs") is not None for ex in batch):
+        soft_groups: dict[tuple[str, int], list[int]] = {}
+        for i, ex in enumerate(batch):
+            if ex.get("teacher_probs") is not None:
+                z_i = logits_or_list[i]
+                soft_groups.setdefault((ex["target_kind"], int(z_i.size(-1))), []).append(i)
+        losses = losses.clone()
+        for (tk, _), idxs in soft_groups.items():
+            z_g = (
+                logits_or_list[idxs].float()
+                if is_tensor
+                else torch.stack([logits_or_list[i] for i in idxs], dim=0).float()
+            )
+            p_g = torch.tensor(
+                [batch[i]["teacher_probs"] for i in idxs], dtype=torch.float32, device=device
+            )
+            if tk == "multi_label":
+                soft = F.binary_cross_entropy_with_logits(z_g, p_g, reduction="none").mean(dim=-1)
+            else:
+                log_p_t = F.log_softmax(p_g.clamp_min(1e-12).log() / temp, dim=-1)
+                soft = (
+                    temp
+                    * temp
+                    * F.kl_div(
+                        F.log_softmax(z_g / temp, dim=-1),
+                        log_p_t,
+                        reduction="none",
+                        log_target=True,
+                    ).sum(dim=-1)
+                )
+            idx_t = torch.tensor(idxs, dtype=torch.long, device=device)
+            losses = losses.index_copy(0, idx_t, alpha * losses.index_select(0, idx_t) + (1.0 - alpha) * soft)
+
+    weights = [float(ex.get("weight", 1.0)) for ex in batch]
+    if any(w != 1.0 for w in weights):
+        losses = losses * torch.tensor(weights, dtype=torch.float32, device=device)
+    return losses
+
+
+def compute_batch_rdrop_kl(logits_1: Any, logits_2: Any) -> Any:
+    """Vectorized mean symmetric KL between two passes' logits (handles 2D tensor or list)."""
+    import torch
+    import torch.nn.functional as F
+
+    if len(logits_1) == 0:
+        dev = logits_1.device if isinstance(logits_1, torch.Tensor) else "cpu"
+        return torch.tensor(0.0, dtype=torch.float32, device=dev)
+    if isinstance(logits_1, torch.Tensor) and isinstance(logits_2, torch.Tensor):
+        z1, z2 = logits_1.float(), logits_2.float()
+        p1, lp1 = F.softmax(z1, -1), F.log_softmax(z1, -1)
+        p2, lp2 = F.softmax(z2, -1), F.log_softmax(z2, -1)
+        kl = 0.5 * (
+            F.kl_div(lp1, p2, reduction="none").sum(-1)
+            + F.kl_div(lp2, p1, reduction="none").sum(-1)
+        )
+        return kl.mean()
+    groups: dict[int, list[int]] = {}
+    for i, l1 in enumerate(logits_1):
+        groups.setdefault(int(l1.size(-1)), []).append(i)
+    kls = []
+    for _, idxs in groups.items():
+        z1 = torch.stack([logits_1[i] for i in idxs], dim=0).float()
+        z2 = torch.stack([logits_2[i] for i in idxs], dim=0).float()
+        p1, lp1 = F.softmax(z1, -1), F.log_softmax(z1, -1)
+        p2, lp2 = F.softmax(z2, -1), F.log_softmax(z2, -1)
+        kls.append(
+            0.5
+            * (
+                F.kl_div(lp1, p2, reduction="none").sum(-1)
+                + F.kl_div(lp2, p1, reduction="none").sum(-1)
+            )
+        )
+    return torch.cat(kls, dim=0).mean()
 
 
 def distill_loss(task: Any, logits: Any, ex: dict[str, Any], alpha: float, temp: float) -> Any:
@@ -1265,9 +1896,11 @@ def validation_metrics(
         buckets.setdefault(ex["bucket"], []).extend(samples)
         if ex["qid"] in parts:
             continue
-        counted += samples
-        nlls.append(compute_bucket_metrics(samples, 1.0)[1])
         multi_label = ex["target_kind"] == "multi_label"
+        # Match `lemmata eval` (`Judged::has_calibration`): scores and multi-label sets have no ECE.
+        if not multi_label and not ex["bucket"].startswith("score:"):
+            counted += samples
+        nlls.append(compute_bucket_metrics(samples, 1.0)[1])
         truth = {i for i, y in enumerate(ex["target"]) if y} if multi_label else {int(ex["target"])}
         picked = predicted_options(logits, ex)
         right.append(picked == truth)
@@ -1283,7 +1916,7 @@ def validation_metrics(
         "true_nll": mean(nlls),
         "accuracy": mean(right),
         "macro_f1": mean([mean(f1s) for f1s in per_question if f1s]),
-        "ece": compute_bucket_metrics(counted, 1.0)[0],
+        "ece": compute_bucket_metrics(counted, 1.0)[0] if counted else None,
     }
     if multi_right:
         metrics |= {"micro_f1": f1(*multi_counts), "exact_match": mean(multi_right)}
@@ -1404,8 +2037,8 @@ def run_dry_validate(bundle_dir: Path, artifacts_dir: Path | None, args: argpars
     schema_sha = sha256_bytes(
         json.dumps(schema, separators=(",", ":"), sort_keys=True).encode("utf-8")
     )
-    all_exact: set[int] = set()
-    all_norm: set[int] = set()
+    all_exact = array("Q")
+    all_norm = array("Q")
     split_counts: dict[str, int] = {}
 
     for split_name in ("train", "val", "cal"):
@@ -1413,25 +2046,44 @@ def run_dry_validate(bundle_dir: Path, artifacts_dir: Path | None, args: argpars
         if not info:
             continue
         p = bundle_dir / info["rel_path"]
-        rows_n, f_sha, _, ex_set, nm_set, rows = compute_split_merkle_and_hashes(p)
+        file_hash = hashlib.sha256()
+        rows_n = 0
+        sample_rows: list[dict[str, Any]] = []
+        with p.open("rb") as f:
+            for line_no, raw in enumerate(f, start=1):
+                file_hash.update(raw)
+                stripped = raw.decode("utf-8").strip()
+                if not stripped:
+                    continue
+                obj = json.loads(stripped)
+                if not isinstance(obj, dict):
+                    raise ValueError(f"{p}:{line_no}: expected JSON object")
+                for text in leakage_texts(obj):
+                    all_exact.append(sha256_u64_le(text))
+                    if norm_text := normalize_state_text(text):
+                        all_norm.append(sha256_u64_le(norm_text))
+                if len(sample_rows) < 5:
+                    sample_rows.append(obj)
+                rows_n += 1
+        f_sha = file_hash.hexdigest()
         if f_sha != info["file_sha256"]:
             raise RuntimeError(
                 f"SHA-256 mismatch for {split_name}: expected {info['file_sha256']}, got {f_sha}"
             )
-        all_exact |= ex_set
-        all_norm |= nm_set
         split_counts[split_name] = rows_n
-        for row in rows[:5]:
+        for row in sample_rows:
             for qid, q in schema.items():
                 opts = render_options(q)
                 _ = resolve_ground_truth(row, qid, len(schema))
                 if len(opts) < 2 and q["type"] not in PRIMITIVES:
                     raise RuntimeError(f"Question '{qid}' rendered <2 options")
 
+    exact_sorted = dedup_sorted_u64(all_exact)
+    norm_sorted = dedup_sorted_u64(all_norm)
     if artifacts_dir is not None:
         # Under another name: TRAINED_INPUTS tells `refuse_foreign_model` that a fine-tune, and not
         # the user, wrote the model beside it.
-        write_trained_inputs_filter(artifacts_dir / DRY_RUN_INPUTS, all_exact, all_norm)
+        write_trained_inputs_filter(artifacts_dir / DRY_RUN_INPUTS, exact_sorted, norm_sorted)
 
     print(
         json.dumps(
@@ -1441,8 +2093,8 @@ def run_dry_validate(bundle_dir: Path, artifacts_dir: Path | None, args: argpars
                 "paradigm": bundle.get("base_model", {}).get("paradigm"),
                 "schema_sha256_checked": bool(schema_sha),
                 "split_counts": split_counts,
-                "unique_exact_hashes": len(all_exact),
-                "unique_norm_hashes": len(all_norm),
+                "unique_exact_hashes": len(exact_sorted),
+                "unique_norm_hashes": len(norm_sorted),
             }
         )
     )
@@ -1540,8 +2192,8 @@ def refuse_foreign_checkpoint(state: dict[str, Any], run: dict[str, Any], ckpt_d
         ("total_steps", "another number of steps, as --smoke-test sets"),
     ):
         there, here = state.get(key), run[key]
-        if key == "flags":  # name only those that differ
-            differ = [k for k in here if there.get(k) != here[k]]
+        if key == "flags" and isinstance(there, dict) and isinstance(here, dict):  # name only those that differ
+            differ = sorted(k for k in (set(here) | set(there)) if there.get(k) != here.get(k))
             there, here = ({k: flags.get(k) for k in differ} for flags in (there, here))
         if there != here:
             raise SystemExit(
@@ -1900,7 +2552,7 @@ def only_trainer(artifacts_dir: Path) -> Any:
         os.close(fd)
 
 
-def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
+def run_training(args: argparse.Namespace, monitor: Any = None, on_batch: Any = None) -> int:
     """Train the bundle. A run that stops for good says why in a `failed` event."""
     if args.device == "cpu":
         # Even a backward pass on the CPU opens every GPU that PyTorch sees, and a full one stops it.
@@ -1908,14 +2560,69 @@ def run_training(args: argparse.Namespace, monitor: Any = None) -> int:
     events = Events(args.emit_events)
     with only_trainer(Path(args.artifacts_dir)):
         try:
-            return train(args, monitor or InterruptionMonitor(), events)
+            return train(args, monitor or InterruptionMonitor(), events, on_batch=on_batch)
         except (Exception, SystemExit) as e:
             reason = str(e) if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}"
             events.emit("failed", error=reason[:500])
             raise
 
 
-def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
+def build_laya_head_container(d: int, n_layers: int) -> Any:
+    """Laya decision head whose `self_attn.out_proj` is called as a module so PEFT LoRA trains it,
+    with exact state_dict and math parity to `HeadLayer` in `src/model/native.rs`."""
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    class LayaSelfAttention(nn.Module):
+        def __init__(self, dim: int, n_heads: int) -> None:
+            super().__init__()
+            self.n_heads = n_heads
+            self.head_dim = dim // n_heads
+            self.in_proj_weight = nn.Parameter(torch.empty(3 * dim, dim))
+            self.in_proj_bias = nn.Parameter(torch.empty(3 * dim))
+            self.out_proj = nn.Linear(dim, dim)
+
+        def forward(self, h: torch.Tensor, attn_mask: torch.Tensor | None) -> torch.Tensor:
+            b, t, dim = h.shape
+            qkv = F.linear(h, self.in_proj_weight, self.in_proj_bias)
+            q, k, v = (
+                qkv.view(b, t, 3, self.n_heads, self.head_dim).permute(2, 0, 3, 1, 4).unbind(0)
+            )
+            ctx = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+            return self.out_proj(ctx.transpose(1, 2).reshape(b, t, dim))
+
+    class LayaHeadLayer(nn.Module):
+        def __init__(self, dim: int, n_heads: int) -> None:
+            super().__init__()
+            self.norm1 = nn.LayerNorm(dim, eps=1e-5)
+            self.self_attn = LayaSelfAttention(dim, n_heads)
+            self.norm2 = nn.LayerNorm(dim, eps=1e-5)
+            self.linear1 = nn.Linear(dim, 4 * dim)
+            self.linear2 = nn.Linear(4 * dim, dim)
+
+        def forward(self, h: torch.Tensor, attn_mask: torch.Tensor | None) -> torch.Tensor:
+            h = h + self.self_attn(self.norm1(h), attn_mask)
+            h = h + self.linear2(F.relu(self.linear1(self.norm2(h))))
+            return h
+
+    class LayaHeadContainer(nn.Module):
+        def __init__(self, dim: int, layers: int) -> None:
+            super().__init__()
+            n_heads = max(dim // 64, 1)
+            self.layers = nn.ModuleList([LayaHeadLayer(dim, n_heads) for _ in range(layers)])
+
+        def forward(self, h: torch.Tensor, key_padding_mask: torch.Tensor) -> torch.Tensor:
+            # `key_padding_mask` is True for padding; SDPA bool mask is True for real tokens.
+            attn_mask = (~key_padding_mask)[:, None, None, :]
+            for layer in self.layers:
+                h = layer(h, attn_mask)
+            return h
+
+    return LayaHeadContainer(d, n_layers)
+
+
+def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any = None) -> int:
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
@@ -1973,1712 +2680,2286 @@ def train(args: argparse.Namespace, monitor: Any, events: Events) -> int:
     chunk_strategy = settings["chunking"]["strategy"]
     max_windows = settings["chunking"]["max_windows"]
     distill = settings["distill"]
+    hp = bundle["hyperparameters"]
+    multi_label_flag = bool(hp.get("multi_label", False))
 
-    seed = int(bundle["hyperparameters"].get("seed", 42))
+    seed = int(hp.get("seed", 42))
     random.seed(seed)
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
-    # 1. Verify bundle split SHA-256 digests and hash the inputs for `trained_inputs.sha256.bin`
-    all_exact: set[int] = set()
-    all_norm: set[int] = set()
-    split_rows: dict[str, list[dict[str, Any]]] = {}
+    # 1. Stream-index bundle splits on disk: verify SHA-256, compute state merkle + compact u64
+    # leakage hashes, and keep only compact C arrays in RAM (rows stay on disk).
+    raw_exact = array("Q")
+    raw_norm = array("Q")
+    indexed_splits: dict[str, IndexedSplit] = {}
+    stores: dict[str, ExampleStore] = {}
     split_prov: dict[str, dict[str, Any]] = {}
+    train_class_counts: dict[str, list[float]] | None = None
+    train_class_totals: dict[str, int] | None = None
 
-    for split_name in ("train", "val", "cal"):
-        s_info = bundle.get("splits", {}).get(split_name)
-        if not s_info:
-            continue
-        s_path = bundle_dir / s_info["rel_path"]
-        n_rows, f_sha, merkle, ex_u64, nm_u64, rows = compute_split_merkle_and_hashes(
-            s_path
-        )
-        if f_sha != s_info["file_sha256"]:
-            raise RuntimeError(
-                f"Data integrity failure on {split_name}: expected SHA-256 {s_info['file_sha256']}, got {f_sha}"
+    try:
+        for split_name in ("train", "val", "cal"):
+            s_info = bundle.get("splits", {}).get(split_name)
+            if not s_info:
+                continue
+            s_path = bundle_dir / s_info["rel_path"]
+            idx_sp, store, ex_u64, nm_u64, c_counts, c_totals = index_split_streaming(
+                split_name,
+                s_path,
+                schema,
+                multi_label_flag,
+                distill["teacher_weight"],
+                skip_teacher=(split_name != "train"),
+                collect_class_counts=(split_name == "train"),
+                expected_sha256=s_info["file_sha256"],
             )
-        all_exact |= ex_u64
-        all_norm |= nm_u64
-        split_rows[split_name] = rows
-        split_prov[split_name] = {
-            "rows": n_rows,
-            "file_sha256": f_sha,
-            "state_merkle_sha256": merkle,
-        }
-
-    # 2. Resolve base checkpoint directory (local override or HF Hub snapshot)
-    bm = bundle["base_model"]
-    paradigm = bm["paradigm"]
-    repo_id = bm["repo_id"]
-    slug = str(bm.get("checkpoint_slug", ""))
-    if args.local_base_dir:
-        base_dir = Path(args.local_base_dir).resolve()
-    else:
-        base_dir = download_base(bm, snapshot_download)
-    # A base can be any repository on the Hub, and the folder of a built-in one can come with the
-    # project of another person. So no Python code of it runs: not the tokenizer's, not the model's.
-    refuse_hub_code(base_dir, builtin=not slug.startswith("hf:"))
-    trust_code = slug == NEOBERT_SLUG
-    if trust_code:
-        base_dir = with_model_code(base_dir, hf_hub_download)
-
-    remote_hdr_sha = safetensors_header_sha256(base_dir / "model.safetensors")
-    if bm.get("local_base_header_sha256") and bm["local_base_header_sha256"] != remote_hdr_sha:
-        print(
-            f"[warn] Local base header SHA-256 ({bm['local_base_header_sha256'][:12]}) "
-            f"differs from training host base ({remote_hdr_sha[:12]}).",
-            file=sys.stderr,
-        )
-
-    # 3. Hardware & precision auto-detection (with DeBERTa-v3 FP16 guard!)
-    # DeBERTa-v3 disentangled c2p/p2c attention overflows FP16 (65504) -> force FP32 on T4!
-    is_deberta = "deberta" in bm["checkpoint_slug"].lower() or "deberta" in repo_id.lower()
-    hw = pick_device(torch, args.device, is_deberta)
-    device, precision, use_scaler = hw.device, hw.precision, hw.use_scaler
-    torch.backends.cuda.matmul.allow_tf32 = precision == "bf16"
-    torch.backends.cudnn.allow_tf32 = precision == "bf16"
-    # In evaluation without autocast, the fast path of nn.TransformerEncoderLayer reads the weights of
-    # its linear layers directly, so it leaves their LoRA out.
-    torch.backends.mha.set_fastpath_enabled(False)
-    gpu_fields = gpu_meter(device)
-
-    def autocast() -> Any:
-        return torch.autocast(
-            device_type=device.type if device.type in ("cuda", "cpu") else "cpu",
-            dtype=hw.amp_dtype,
-            enabled=precision != "fp32",
-        )
-
-    # 4. Construct native-parity PyTorch model for the checkpoint paradigm
-    class LayaHeadContainer(nn.Module):
-        def __init__(self, d: int, n_layers: int) -> None:
-            super().__init__()
-            n_heads = max(d // 64, 1)
-            self.layers = nn.ModuleList(
-                [
-                    nn.TransformerEncoderLayer(
-                        d_model=d,
-                        nhead=n_heads,
-                        dim_feedforward=4 * d,
-                        dropout=0.0,
-                        activation="relu",
-                        layer_norm_eps=1e-5,
-                        batch_first=True,
-                        norm_first=True,
-                    )
-                    for _ in range(n_layers)
-                ]
-            )
-
-        def forward(self, h: torch.Tensor, key_padding_mask: torch.Tensor) -> torch.Tensor:
-            for layer in self.layers:
-                h = layer(h, src_key_padding_mask=key_padding_mask)
-            return h
-
-    class LayaDecisionModule(nn.Module):
-        """Exact PyTorch counterpart to `LayaModel` in `src/model/native.rs`."""
-
-        def __init__(self, ckpt_dir: Path) -> None:
-            super().__init__()
-            agent_cfg = json.loads((ckpt_dir / "rl_agent_config.json").read_text("utf-8"))
-            enc_cfg_dir = ckpt_dir / "encoder" if (ckpt_dir / "encoder").exists() else ckpt_dir
-            enc_cfg = AutoConfig.from_pretrained(str(enc_cfg_dir), trust_remote_code=False)
-            if hasattr(enc_cfg, "_attn_implementation"):
-                enc_cfg._attn_implementation = "sdpa"
-            self.config = enc_cfg
-            # The checkpoint sets every weight below. Random ones first would take up to minutes.
-            with no_init_weights():
-                self.encoder = AutoModel.from_config(enc_cfg, trust_remote_code=False)
-            d = enc_cfg.hidden_size
-            head_layers = int(agent_cfg["head_layers"])
-            self.type_emb = nn.Embedding(3, d)
-            self.head = LayaHeadContainer(d, head_layers)
-            self.scorer = nn.Sequential(
-                nn.LayerNorm(d, eps=1e-5),
-                nn.Linear(d, d),
-                nn.GELU(approximate="none"),
-                nn.Linear(d, 1),
-            )
-            self.max_len = int(agent_cfg["max_len"])
-            self.head_max_len = int(agent_cfg["head_max_len"])
-            state = load_file(str(ckpt_dir / "model.safetensors"))
-            filtered = {
-                k: v
-                for k, v in state.items()
-                if not k.startswith("act_head.") and k != "temperature"
+            raw_exact.extend(ex_u64)
+            raw_norm.extend(nm_u64)
+            indexed_splits[split_name] = idx_sp
+            stores[split_name] = store
+            split_prov[split_name] = {
+                "rows": idx_sp.n_rows,
+                "file_sha256": idx_sp.file_sha256,
+                "state_merkle_sha256": idx_sp.state_merkle_sha256,
             }
-            missing, unexpected = self.load_state_dict(filtered, strict=False)
-            bad_missing = [m for m in missing if not m.startswith("act_head.")]
-            if bad_missing:
-                raise RuntimeError(
-                    f"Laya state_dict missing required keys: {bad_missing[:8]}"
+            if split_name == "train":
+                train_class_counts = c_counts
+                train_class_totals = c_totals
+
+        all_exact = dedup_sorted_u64(raw_exact)
+        all_norm = dedup_sorted_u64(raw_norm)
+        del raw_exact, raw_norm
+
+        if "val" not in stores:
+            tr_info = bundle["splits"]["train"]
+            val_fallback_sp, val_fallback, _, _, _, _ = index_split_streaming(
+                "val",
+                bundle_dir / tr_info["rel_path"],
+                schema,
+                multi_label_flag,
+                distill["teacher_weight"],
+                skip_teacher=True,
+                max_rows=32,
+            )
+            indexed_splits["val_fallback"] = val_fallback_sp
+            stores["val"] = val_fallback
+        if "cal" not in stores:
+            stores["cal"] = stores["val"]
+
+        train_store = stores["train"]
+        val_store = stores["val"]
+        cal_store = stores["cal"]
+        train_split_info = indexed_splits["train"]
+
+        # 2. Resolve base checkpoint directory (local override or HF Hub snapshot)
+        bm = bundle["base_model"]
+        paradigm = bm["paradigm"]
+        repo_id = bm["repo_id"]
+        slug = str(bm.get("checkpoint_slug", ""))
+        if args.local_base_dir:
+            base_dir = Path(args.local_base_dir).resolve()
+        else:
+            base_dir = download_base(bm, snapshot_download)
+        # A base can be any repository on the Hub, and the folder of a built-in one can come with the
+        # project of another person. So no Python code of it runs: not the tokenizer's, not the model's.
+        refuse_hub_code(base_dir, builtin=not slug.startswith("hf:"))
+        trust_code = slug == NEOBERT_SLUG
+        if trust_code:
+            base_dir = with_model_code(base_dir, hf_hub_download)
+
+        remote_hdr_sha = safetensors_header_sha256(base_dir / "model.safetensors")
+        if bm.get("local_base_header_sha256") and bm["local_base_header_sha256"] != remote_hdr_sha:
+            print(
+                f"[warn] Local base header SHA-256 ({bm['local_base_header_sha256'][:12]}) "
+                f"differs from training host base ({remote_hdr_sha[:12]}).",
+                file=sys.stderr,
+            )
+
+        # 3. Hardware & precision auto-detection (with DeBERTa-v3 FP16 guard!)
+        # DeBERTa-v3 disentangled c2p/p2c attention overflows FP16 (65504) -> force FP32 on T4!
+        is_deberta = "deberta" in bm["checkpoint_slug"].lower() or "deberta" in repo_id.lower()
+        hw = pick_device(torch, args.device, is_deberta)
+        device, precision, use_scaler = hw.device, hw.precision, hw.use_scaler
+        torch.backends.cuda.matmul.allow_tf32 = precision == "bf16"
+        torch.backends.cudnn.allow_tf32 = precision == "bf16"
+        # In evaluation without autocast, the fast path of nn.TransformerEncoderLayer reads the weights of
+        # its linear layers directly, so it leaves their LoRA out.
+        torch.backends.mha.set_fastpath_enabled(False)
+        gpu_fields = gpu_meter(device)
+        pin_mem = device.type == "cuda"
+
+        def autocast() -> Any:
+            return torch.autocast(
+                device_type=device.type if device.type in ("cuda", "cpu") else "cpu",
+                dtype=hw.amp_dtype,
+                enabled=precision != "fp32",
+            )
+
+        # 4. Construct native-parity PyTorch model for the checkpoint paradigm
+        class LayaDecisionModule(nn.Module):
+            """Exact PyTorch counterpart to `LayaModel` in `src/model/native.rs`."""
+
+            def __init__(self, ckpt_dir: Path) -> None:
+                super().__init__()
+                agent_cfg = json.loads((ckpt_dir / "rl_agent_config.json").read_text("utf-8"))
+                enc_cfg_dir = ckpt_dir / "encoder" if (ckpt_dir / "encoder").exists() else ckpt_dir
+                enc_cfg = AutoConfig.from_pretrained(str(enc_cfg_dir), trust_remote_code=False)
+                if hasattr(enc_cfg, "_attn_implementation"):
+                    enc_cfg._attn_implementation = "sdpa"
+                self.config = enc_cfg
+                # The checkpoint sets every weight below. Random ones first would take up to minutes.
+                with no_init_weights():
+                    self.encoder = AutoModel.from_config(enc_cfg, trust_remote_code=False)
+                d = enc_cfg.hidden_size
+                head_layers = int(agent_cfg["head_layers"])
+                self.type_emb = nn.Embedding(3, d)
+                self.head = build_laya_head_container(d, head_layers)
+                self.scorer = nn.Sequential(
+                    nn.LayerNorm(d, eps=1e-5),
+                    nn.Linear(d, d),
+                    nn.GELU(approximate="none"),
+                    nn.Linear(d, 1),
                 )
-            if unexpected:
+                self.max_len = int(agent_cfg["max_len"])
+                self.head_max_len = int(agent_cfg["head_max_len"])
+                state = load_file(str(ckpt_dir / "model.safetensors"))
+                filtered = {
+                    k: v
+                    for k, v in state.items()
+                    if not k.startswith("act_head.") and k != "temperature"
+                }
+                missing, unexpected = self.load_state_dict(filtered, strict=False)
+                bad_missing = [m for m in missing if not m.startswith("act_head.")]
+                if bad_missing:
+                    raise RuntimeError(
+                        f"Laya state_dict missing required keys: {bad_missing[:8]}"
+                    )
+                if unexpected:
+                    print(
+                        f"[info] Ignored extra checkpoint tensors: {unexpected[:5]}",
+                        file=sys.stderr,
+                    )
+
+            def get_input_embeddings(self) -> nn.Module:
+                return self.encoder.get_input_embeddings()
+
+            def forward_markers_batched(
+                self,
+                input_ids: torch.Tensor,
+                attention_mask: torch.Tensor,
+                qtypes: torch.Tensor,
+                markers_t: torch.Tensor,
+            ) -> torch.Tensor:
+                enc_out = self.encoder(input_ids=input_ids, attention_mask=attention_mask)
+                h = enc_out.last_hidden_state + self.type_emb(qtypes).unsqueeze(1)
+                h = self.head(h, attention_mask == 0)
+                b, t, d = h.shape
+                offsets = torch.arange(b, device=h.device).unsqueeze(1) * t
+                idx = (offsets + markers_t).reshape(-1)
+                return self.scorer(h.reshape(b * t, d).index_select(0, idx)).view(b, -1)
+
+            def forward_markers(
+                self,
+                input_ids: torch.Tensor,
+                attention_mask: torch.Tensor,
+                qtypes: torch.Tensor,
+                markers_per_seq: list[list[int]],
+            ) -> list[torch.Tensor]:
+                enc_out = self.encoder(input_ids=input_ids, attention_mask=attention_mask)
+                h = enc_out.last_hidden_state + self.type_emb(qtypes).unsqueeze(1)
+                h = self.head(h, attention_mask == 0)
+                b, t, d = h.shape
+                flat = h.reshape(b * t, d)
+                flat_indices: list[int] = []
+                counts: list[int] = []
+                for i, m_list in enumerate(markers_per_seq):
+                    counts.append(len(m_list))
+                    base_off = i * t
+                    for m in m_list:
+                        flat_indices.append(base_off + m)
+                idx_t = torch.tensor(flat_indices, dtype=torch.long, device=h.device)
+                all_scores = self.scorer(flat.index_select(0, idx_t)).squeeze(-1)
+                return list(torch.split(all_scores, counts))
+
+        class DirectClassifier(nn.Module):
+            """A bare encoder's states mean-pooled over real tokens, then one linear head per
+            question in schema order (the model `src/model/direct.rs` loads)."""
+
+            def __init__(self, encoder: nn.Module, sizes: list[int]) -> None:
+                super().__init__()
+                self.encoder = encoder
+                self.config = encoder.config
+                self.heads = nn.ModuleList(nn.Linear(self.config.hidden_size, k) for k in sizes)
+
+            def get_input_embeddings(self) -> nn.Module:
+                return self.encoder.get_input_embeddings()
+
+            def states(
+                self, input_ids: torch.Tensor, attention_mask: torch.Tensor
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                """The last hidden states, and their mean over the real tokens of each sequence."""
+                h = self.encoder(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
+                m = attention_mask.unsqueeze(-1).to(h.dtype)
+                return h, (h * m).sum(1) / m.sum(1)
+
+        tok_dir = (
+            base_dir / "tokenizer"
+            if (base_dir / "tokenizer" / "tokenizer.json").exists()
+            else base_dir
+        )
+        if model_type_of(base_dir) == "neobert":
+            install_xformers_swiglu_shim()
+        tokenizer = AutoTokenizer.from_pretrained(str(tok_dir), trust_remote_code=False)
+
+        entail_idx = 0
+        not_entail_idx = 1
+        non_entail_indices: list[int] = [1]
+        mlm_prefix_ids: list[int] = []
+        mlm_suffix_ids: list[int] = []
+        mlm_rows: list[Any] = [None]  # flat (batch * time) [MASK] rows of the next MLM forward
+
+        def _keep_mask_rows(_mod: nn.Module, inputs: tuple[Any, ...]) -> tuple[Any, ...] | None:
+            if mlm_rows[0] is None:
+                return None
+            h = inputs[0]
+            return (h.reshape(-1, h.size(-1)).index_select(0, mlm_rows[0]), *inputs[1:])
+
+        if paradigm == "laya_joint_decision":
+            base_model: nn.Module = LayaDecisionModule(base_dir)
+            default_max_len = base_model.max_len
+            head_max_len = int(args.head_max_len or bm.get("head_max_len") or base_model.head_max_len)
+        elif paradigm == "nli_cross_encoder":
+            base_model = AutoModelForSequenceClassification.from_pretrained(
+                str(base_dir), trust_remote_code=needs_remote_code(base_dir, trust_code), dtype=torch.float32
+            )
+            recompute_rope_tables(base_model)
+            cfg_id2label = {
+                int(k): str(v).lower() for k, v in base_model.config.id2label.items()
+            }
+            entail_candidates = [i for i, l in cfg_id2label.items() if l.startswith("entail")]
+            if not entail_candidates:
+                raise RuntimeError(f"No entailment label in id2label: {cfg_id2label}")
+            entail_idx = entail_candidates[0]
+            contra_candidates = [
+                i
+                for i, l in cfg_id2label.items()
+                if l.startswith("contra") or l.startswith("not")
+            ]
+            not_entail_idx = (
+                contra_candidates[0]
+                if contra_candidates
+                else next(i for i in cfg_id2label if i != entail_idx)
+            )
+            non_entail_indices = [i for i in sorted(cfg_id2label) if i != entail_idx]
+            default_max_len = 512
+            head_max_len = 256
+        elif paradigm == "mlm_cloze":
+            base_model = AutoModelForMaskedLM.from_pretrained(
+                str(base_dir), trust_remote_code=needs_remote_code(base_dir, trust_code), dtype=torch.float32
+            )
+            recompute_rope_tables(base_model)
+            with_sp = tokenizer.encode("probe", add_special_tokens=True)
+            bare_sp = tokenizer.encode("probe", add_special_tokens=False)
+            start = next(
+                i
+                for i in range(len(with_sp) - len(bare_sp) + 1)
+                if with_sp[i : i + len(bare_sp)] == bare_sp
+            )
+            mlm_prefix_ids = with_sp[:start]
+            mlm_suffix_ids = with_sp[start + len(bare_sp) :]
+            vocab_proj = base_model.get_output_embeddings() or [
+                m
+                for m in base_model.modules()
+                if isinstance(m, nn.Linear) and m.out_features == base_model.config.vocab_size
+            ][-1]
+            vocab_proj.register_forward_pre_hook(_keep_mask_rows)
+            default_max_len = 2048
+            head_max_len = 256
+        elif paradigm == "direct_classifier":
+            if model_type_of(base_dir) == "laya":
+                raise RuntimeError("direct_classifier needs a bare encoder base, not a Laya checkpoint")
+            base_model = AutoModel.from_pretrained(
+                str(base_dir), trust_remote_code=needs_remote_code(base_dir, trust_code), dtype=torch.float32
+            )
+            recompute_rope_tables(base_model)
+            if getattr(base_model, "pooler", None) is not None:
+                base_model.pooler = None
+            default_max_len = 512
+            head_max_len = 256
+        else:
+            raise RuntimeError(f"Unsupported paradigm: {paradigm}")
+
+        requested_len = int(args.max_len or bm.get("max_len") or default_max_len)
+        pos_limit = position_limit(base_dir)
+        max_seq_len = min(requested_len, pos_limit) if pos_limit else requested_len
+        if max_seq_len < requested_len:
+            print(
+                f"[warn] max_len {requested_len} exceeds the model's {pos_limit} positions; "
+                f"training at {max_seq_len}.",
+                file=sys.stderr,
+            )
+
+        # 5. Precompute per-question prompt token caches (once per schema, not per row!)
+        mask_token_str = str(tokenizer.mask_token or "[MASK]")
+        cls_id = int(tokenizer.cls_token_id or 0)
+        sep_id = int(tokenizer.sep_token_id or 0)
+        mask_id = int(tokenizer.mask_token_id or 0)
+        pad_id = int(tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0)
+        frame_first, frame_last = (
+            next((t for t in pair if t is not None), None)
+            for pair in [
+                (tokenizer.cls_token_id, tokenizer.bos_token_id),
+                (tokenizer.sep_token_id, tokenizer.eos_token_id),
+            ]
+        )
+        if paradigm == "direct_classifier" and (frame_first is None or frame_last is None):
+            raise RuntimeError("The tokenizer has no cls/bos or no sep/eos token to frame inputs")
+        nli_between, second_type = [sep_id], 0
+        if paradigm == "nli_cross_encoder" and model_type_of(base_dir) in (
+            "bert", "roberta", "xlm-roberta", "electra", "distilbert"
+        ):
+            pair = tokenizer("a", "b", return_special_tokens_mask=True, return_token_type_ids=True)
+            inner = zip(pair["input_ids"][1:-1], pair["special_tokens_mask"][1:-1])
+            nli_between = [t for t, special in inner if special]
+            if model_type_of(base_dir) in ("bert", "electra"):
+                second_type = pair["token_type_ids"][-1]
+
+        def encode_bare(text: str) -> list[int]:
+            return list(tokenizer.encode(text, add_special_tokens=False))
+
+        def state_room(qid: str, used: int) -> int:
+            """Tokens left for the state beside `used` prompt tokens."""
+            if used >= max_seq_len:
+                raise SystemExit(
+                    f"Question '{qid}' fills all {max_seq_len} tokens with its prompt and options, and "
+                    "leaves none for the text. Raise --max-len, or shorten or drop options."
+                )
+            return max_seq_len - used
+
+        def laya_options(q: dict[str, Any]) -> list[list[int]]:
+            return [
+                [mask_id] + encode_bare(" " + o.replace(mask_token_str, " "))[:MAX_OPTION_TOKENS]
+                for o in render_options(q)
+            ]
+
+        if paradigm == "laya_joint_decision":
+            needed = {qid: sum(map(len, laya_options(q))) + 16 for qid, q in schema.items()}
+            widest = max(needed, key=needed.__getitem__)
+            if needed[widest] > head_max_len:
                 print(
-                    f"[info] Ignored extra checkpoint tensors: {unexpected[:5]}",
+                    f"[warn] The options of question '{widest}' need a head_max_len of {needed[widest]}, "
+                    f"not {head_max_len}. Training with it, and recording it for inference.",
                     file=sys.stderr,
                 )
+                head_max_len = needed[widest]
 
-        def get_input_embeddings(self) -> nn.Module:
-            return self.encoder.get_input_embeddings()
-
-        def forward_markers(
-            self,
-            input_ids: torch.Tensor,
-            attention_mask: torch.Tensor,
-            qtypes: torch.Tensor,
-            markers_per_seq: list[list[int]],
-        ) -> list[torch.Tensor]:
-            enc_out = self.encoder(input_ids=input_ids, attention_mask=attention_mask)
-            h = enc_out.last_hidden_state + self.type_emb(qtypes).unsqueeze(1)
-            pad_mask = attention_mask == 0
-            h = self.head(h, pad_mask)
-            b, t, d = h.shape
-            flat = h.reshape(b * t, d)
-            flat_indices: list[int] = []
-            counts: list[int] = []
-            for i, m_list in enumerate(markers_per_seq):
-                counts.append(len(m_list))
-                for m in m_list:
-                    flat_indices.append(i * t + m)
-            idx_t = torch.tensor(flat_indices, dtype=torch.long, device=h.device)
-            all_scores = self.scorer(flat.index_select(0, idx_t)).squeeze(-1)
-            return list(torch.split(all_scores, counts))
-
-    class DirectClassifier(nn.Module):
-        """A bare encoder's states mean-pooled over real tokens, then one linear head per
-        question in schema order (the model `src/model/direct.rs` loads)."""
-
-        def __init__(self, encoder: nn.Module, sizes: list[int]) -> None:
-            super().__init__()
-            self.encoder = encoder
-            self.config = encoder.config
-            self.heads = nn.ModuleList(nn.Linear(self.config.hidden_size, k) for k in sizes)
-
-        def get_input_embeddings(self) -> nn.Module:
-            return self.encoder.get_input_embeddings()
-
-        def states(
-            self, input_ids: torch.Tensor, attention_mask: torch.Tensor
-        ) -> tuple[torch.Tensor, torch.Tensor]:
-            """The last hidden states, and their mean over the real tokens of each sequence."""
-            h = self.encoder(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
-            m = attention_mask.unsqueeze(-1).to(h.dtype)
-            return h, (h * m).sum(1) / m.sum(1)
-
-    tok_dir = (
-        base_dir / "tokenizer"
-        if (base_dir / "tokenizer" / "tokenizer.json").exists()
-        else base_dir
-    )
-    if model_type_of(base_dir) == "neobert":
-        install_xformers_swiglu_shim()
-    tokenizer = AutoTokenizer.from_pretrained(str(tok_dir), trust_remote_code=False)
-
-    entail_idx = 0
-    not_entail_idx = 1
-    non_entail_indices: list[int] = [1]
-    mlm_prefix_ids: list[int] = []
-    mlm_suffix_ids: list[int] = []
-    mlm_rows: list[Any] = [None]  # flat (batch * time) [MASK] rows of the next MLM forward
-
-    def _keep_mask_rows(_mod: nn.Module, inputs: tuple[Any, ...]) -> tuple[Any, ...] | None:
-        if mlm_rows[0] is None:
-            return None
-        h = inputs[0]
-        return (h.reshape(-1, h.size(-1)).index_select(0, mlm_rows[0]), *inputs[1:])
-
-    if paradigm == "laya_joint_decision":
-        base_model: nn.Module = LayaDecisionModule(base_dir)
-        default_max_len = base_model.max_len
-        head_max_len = int(args.head_max_len or bm.get("head_max_len") or base_model.head_max_len)
-    elif paradigm == "nli_cross_encoder":
-        # transformers 5 loads the stored dtype by default (bf16 for some checkpoints). Train F32
-        # master weights; autocast runs the bf16/fp16 math.
-        base_model = AutoModelForSequenceClassification.from_pretrained(
-            str(base_dir), trust_remote_code=needs_remote_code(base_dir, trust_code), dtype=torch.float32
-        )
-        recompute_rope_tables(base_model)
-        cfg_id2label = {
-            int(k): str(v).lower() for k, v in base_model.config.id2label.items()
-        }
-        entail_candidates = [i for i, l in cfg_id2label.items() if l.startswith("entail")]
-        if not entail_candidates:
-            raise RuntimeError(f"No entailment label in id2label: {cfg_id2label}")
-        entail_idx = entail_candidates[0]
-        contra_candidates = [
-            i
-            for i, l in cfg_id2label.items()
-            if l.startswith("contra") or l.startswith("not")
-        ]
-        not_entail_idx = (
-            contra_candidates[0]
-            if contra_candidates
-            else next(i for i in cfg_id2label if i != entail_idx)
-        )
-        non_entail_indices = [i for i in sorted(cfg_id2label) if i != entail_idx]
-        default_max_len = 512
-        head_max_len = 256
-    elif paradigm == "mlm_cloze":
-        base_model = AutoModelForMaskedLM.from_pretrained(
-            str(base_dir), trust_remote_code=needs_remote_code(base_dir, trust_code), dtype=torch.float32
-        )
-        recompute_rope_tables(base_model)
-        with_sp = tokenizer.encode("probe", add_special_tokens=True)
-        bare_sp = tokenizer.encode("probe", add_special_tokens=False)
-        start = next(
-            i
-            for i in range(len(with_sp) - len(bare_sp) + 1)
-            if with_sp[i : i + len(bare_sp)] == bare_sp
-        )
-        mlm_prefix_ids = with_sp[:start]
-        mlm_suffix_ids = with_sp[start + len(bare_sp) :]
-        # Project only the [MASK] rows onto the vocabulary: a batch of long sequences times a
-        # 128k vocabulary would not fit in memory.
-        vocab_proj = base_model.get_output_embeddings() or [
-            m
-            for m in base_model.modules()
-            if isinstance(m, nn.Linear) and m.out_features == base_model.config.vocab_size
-        ][-1]
-        vocab_proj.register_forward_pre_hook(_keep_mask_rows)
-        default_max_len = 2048
-        head_max_len = 256
-    elif paradigm == "direct_classifier":
-        if model_type_of(base_dir) == "laya":
-            raise RuntimeError("direct_classifier needs a bare encoder base, not a Laya checkpoint")
-        # The bare encoder: task prefixes (`model.`, `deberta.`) and heads are dropped.
-        base_model = AutoModel.from_pretrained(
-            str(base_dir), trust_remote_code=needs_remote_code(base_dir, trust_code), dtype=torch.float32
-        )
-        recompute_rope_tables(base_model)
-        # Mean pooling never reads the pooler of a BERT-family model, so nothing may train it.
-        if getattr(base_model, "pooler", None) is not None:
-            base_model.pooler = None
-        default_max_len = 512
-        head_max_len = 256
-    else:
-        raise RuntimeError(f"Unsupported paradigm: {paradigm}")
-
-    # The bundle's (or `--max-len`'s) length, capped only by the model's position table.
-    requested_len = int(args.max_len or bm.get("max_len") or default_max_len)
-    pos_limit = position_limit(base_dir)
-    max_seq_len = min(requested_len, pos_limit) if pos_limit else requested_len
-    if max_seq_len < requested_len:
-        print(
-            f"[warn] max_len {requested_len} exceeds the model's {pos_limit} positions; "
-            f"training at {max_seq_len}.",
-            file=sys.stderr,
-        )
-
-    # Activation checkpointing on the Hugging Face encoder, before PEFT wraps it. transformers
-    # already picks SDPA attention for every model that supports it.
-    hp = bundle["hyperparameters"]
-    hf_encoder = base_model.encoder if paradigm == "laya_joint_decision" else base_model
-    gc_mode = settings["grad_checkpointing"]
-    grad_checkpointing = False
-    if gc_mode == "on" or (
-        gc_mode == "auto"
-        and (max_seq_len > 1024 or (device.type == "cuda" and hw.vram_gb <= 24.0))
-    ):
-        try:
-            hf_encoder.activation_checkpointing_enable(
-                activation_checkpointing_kwargs={"use_reentrant": False}
-            )
-            grad_checkpointing = bool(hf_encoder.is_activation_checkpointing)
-        except (ValueError, NotImplementedError, AttributeError) as e:
-            print(
-                f"[warn] Gradient checkpointing is unavailable for {type(hf_encoder).__name__} "
-                f"({e}); training without it.",
-                file=sys.stderr,
-            )
-
-    # 5. Apply PEFT (`lora` / `dora`) or `full` fine-tuning
-    method_cfg = bundle["method"]
-    mode = method_cfg["mode"].lower()
-    target_modules = list(method_cfg.get("target_modules") or [])
-    modules_to_save = list(method_cfg.get("modules_to_save") or [])
-    if paradigm == "direct_classifier" and not target_modules and mode != "full":
-        target_modules = DIRECT_LORA_TARGETS.get(model_type_of(base_dir) or "", [])
-        print(f"[info] direct_classifier LoRA targets: {target_modules}", file=sys.stderr)
-
-    if mode in ("lora", "dora"):
-        # Filter target_modules to linear/embedding suffixes actually present in base_model
-        named_mod_names = [name for name, _ in base_model.named_modules() if name]
-        valid_targets = [
-            tm
-            for tm in target_modules
-            if any(n == tm or n.endswith(f".{tm}") for n in named_mod_names)
-        ]
-        if not valid_targets:
-            raise RuntimeError(
-                f"None of target_modules {target_modules} matched modules in {repo_id}"
-            )
-        valid_mts = [
-            ms
-            for ms in modules_to_save
-            if any(n == ms or n.endswith(f".{ms}") for n in named_mod_names)
-        ]
-        lora_cfg = LoraConfig(
-            base_model_name_or_path=repo_id,
-            r=int(method_cfg["r"]),
-            lora_alpha=float(method_cfg["lora_alpha"]),
-            lora_dropout=float(method_cfg.get("lora_dropout", 0.05)),
-            use_rslora=bool(method_cfg.get("use_rslora", True)),
-            use_dora=(mode == "dora" or bool(method_cfg.get("use_dora", False))),
-            bias="none",
-            target_modules=valid_targets,
-            modules_to_save=valid_mts if valid_mts else None,
-        )
-        # PEFT writes the base's name into the adapter's config and its model card. By default that is
-        # a folder of this host, which says nothing elsewhere, and may name the user.
-        base_model.name_or_path = repo_id
-        if hasattr(base_model, "config"):
-            base_model.config._name_or_path = repo_id
-        model: nn.Module = get_peft_model(base_model, lora_cfg)
-        target_modules = valid_targets
-        modules_to_save = valid_mts
-    elif mode == "full":
-        model = base_model
-        for p in model.parameters():
-            p.requires_grad = True
-    else:
-        raise RuntimeError(f"Unsupported fine-tune mode: {mode}")
-
-    # What the encoder weights are saved from: the PEFT model (or the fully tuned model). A
-    # direct classifier's heads are ordinary trained parameters beside its (PEFT) encoder.
-    export_model = model
-    if paradigm == "direct_classifier":
-        model = DirectClassifier(model, [len(render_options(q)) for q in schema.values()])
-    model.to(device)
-
-    # 6. Register NEFTune noisy-embedding hook during `model.train()`
-    neftune_alpha = float(hp.get("neftune_alpha", 5.0))
-    emb_owner = model.get_base_model() if hasattr(model, "get_base_model") else model
-    try:
-        emb_module = emb_owner.get_input_embeddings()
-    except NotImplementedError:
-        # NeoBERT names its token embedding `encoder`, which transformers 5 does not find.
-        vocab = getattr(getattr(emb_owner, "config", None), "vocab_size", None)
-        emb_module = next(
-            (
-                m
-                for m in emb_owner.modules()
-                if isinstance(m, nn.Embedding) and m.num_embeddings == vocab
-            ),
-            None,
-        )
-
-    def _neftune_hook(_mod: nn.Module, _inp: Any, output: torch.Tensor) -> torch.Tensor:
-        if model.training and neftune_alpha > 0.0 and output.ndim == 3:
-            dims = float(output.size(1) * output.size(2))
-            mag = neftune_alpha / math.sqrt(max(dims, 1.0))
-            noise = torch.empty_like(output).uniform_(-mag, mag)
-            return output + noise
-        return output
-
-    if emb_module is not None and neftune_alpha > 0.0:
-        emb_module.register_forward_hook(_neftune_hook)
-
-    # 7. Tokenize & compile dataset examples matching `src/model/native.rs`
-    multi_label_flag = bool(hp.get("multi_label", False))
-    mask_token_str = str(tokenizer.mask_token or "[MASK]")
-    cls_id = int(tokenizer.cls_token_id or 0)
-    sep_id = int(tokenizer.sep_token_id or 0)
-    mask_id = int(tokenizer.mask_token_id or 0)
-    pad_id = int(tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0)
-    # A direct classifier frames windows as native.rs's `framed`: cls (else bos), sep (else eos).
-    frame_first, frame_last = (
-        next((t for t in pair if t is not None), None)
-        for pair in [
-            (tokenizer.cls_token_id, tokenizer.bos_token_id),
-            (tokenizer.sep_token_id, tokenizer.eos_token_id),
-        ]
-    )
-    if paradigm == "direct_classifier" and (frame_first is None or frame_last is None):
-        raise RuntimeError("The tokenizer has no cls/bos or no sep/eos token to frame inputs")
-    # An NLI pair is `cls text between hypothesis sep`. The BERT family's tokenizers frame it as
-    # native.rs's `PairFrame` reads it: RoBERTa puts two separators between the texts, and BERT and
-    # ELECTRA number the texts.
-    nli_between, second_type = [sep_id], 0
-    if paradigm == "nli_cross_encoder" and model_type_of(base_dir) in (
-        "bert", "roberta", "xlm-roberta", "electra", "distilbert"
-    ):
-        pair = tokenizer("a", "b", return_special_tokens_mask=True, return_token_type_ids=True)
-        inner = zip(pair["input_ids"][1:-1], pair["special_tokens_mask"][1:-1])
-        nli_between = [t for t, special in inner if special]
-        if model_type_of(base_dir) in ("bert", "electra"):
-            second_type = pair["token_type_ids"][-1]
-
-    def encode_bare(text: str) -> list[int]:
-        return list(tokenizer.encode(text, add_special_tokens=False))
-
-    def state_room(qid: str, used: int) -> int:
-        """Tokens left for the state beside `used` prompt tokens. Without any, every row would
-        look the same to the model."""
-        if used >= max_seq_len:
-            raise SystemExit(
-                f"Question '{qid}' fills all {max_seq_len} tokens with its prompt and options, and "
-                "leaves none for the text. Raise --max-len, or shorten or drop options."
-            )
-        return max_seq_len - used
-
-    def laya_options(q: dict[str, Any]) -> list[list[int]]:
-        """Each option's [MASK] marker and text tokens."""
-        return [
-            [mask_id] + encode_bare(" " + o.replace(mask_token_str, " "))[:MAX_OPTION_TOKENS]
-            for o in render_options(q)
-        ]
-
-    if paradigm == "laya_joint_decision":
-        # Inference never shortens options to fit `head_max_len`: it scores them in rounds, which
-        # one training sequence cannot mirror. It also reads `head_max_len` from this run's
-        # manifest, so a budget that holds every option makes both read the same prompt.
-        needed = {qid: sum(map(len, laya_options(q))) + 16 for qid, q in schema.items()}
-        widest = max(needed, key=needed.__getitem__)
-        if needed[widest] > head_max_len:
-            print(
-                f"[warn] The options of question '{widest}' need a head_max_len of {needed[widest]}, "
-                f"not {head_max_len}. Training with it, and recording it for inference.",
-                file=sys.stderr,
-            )
-            head_max_len = needed[widest]
-
-    def build_laya_example(
-        state_text: str, qid: str, q: dict[str, Any]
-    ) -> tuple[list[list[int]], list[int], int]:
-        qtype = q["type"].lower()
-        ins = str(q.get("instructions") or "").replace(mask_token_str, " ")
-        head_ids = encode_bare(f"{qtype} question: {ins}")
-        opt_ids = laya_options(q)
-        head_len = min(len(head_ids), head_max_len - sum(len(o) for o in opt_ids))
-
-        prefix = [cls_id] + head_ids[:head_len] + [sep_id]
-        markers: list[int] = []
-        for o in opt_ids:
-            markers.append(len(prefix))
-            prefix.extend(o)
-        prefix.append(sep_id)
-
-        room = state_room(qid, len(prefix) + 1)
-        st_ids = encode_bare(state_text.replace(mask_token_str, " "))
-        seqs = [
-            prefix + w + [sep_id] for w in state_windows(st_ids, room, chunk_strategy, max_windows)
-        ]
-        return seqs, markers, QTYPE_INDEX[qtype]
-
-    def primitive_examples(split: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """The examples of the rank and span heads. `Schema::training_rows` wrote their labels: a
-        grade for each candidate, or the marks with their offsets."""
-        compiled: list[dict[str, Any]] = []
-        lost, cut, alone, half = 0, 0, 0, (max_seq_len - 3) // 2
-        for row_idx, row in enumerate(rows):
-            text = extract_state_text(row)
-            for q_index, (qid, q) in enumerate(schema.items()):
-                label = resolve_ground_truth(row, qid, len(schema))
-                if q["type"] not in PRIMITIVES or label is None or not text.strip():
-                    continue
-                key = row_idx
-                if q["type"] == "rank":
-                    key += len(rows) * (q_index + 1)  # its windows have the candidates, too
-                    listed = row_metadata(row)[q["candidates_field"]]
-                    if len(listed) < 2:  # its loss is always 0
-                        alone += 1
-                        continue
-                    ends = [encode_bare(c["text"]) for c in listed]
-                    cut += sum(len(c) > half for c in ends)
-                    ends = [c[:half] for c in ends]
-                    room = state_room(qid, max(map(len, ends)) + 3)
-                    cuts = state_windows(encode_bare(text), room, chunk_strategy, max_windows)
-                    grades = [float(label[c["id"]]) for c in listed]
-                    ex = {
-                        "windows": [
-                            [frame_first, *w, frame_last, *c, frame_last] for w in cuts for c in ends
-                        ],
-                        "target": [g / sum(grades) for g in grades],
-                    }
+        schema_items = list(schema.items())
+        q_cache: list[dict[str, Any]] = []
+        na_ids_shared = encode_bare("N/A") if paradigm == "mlm_cloze" else []
+        for q_index, (qid, q) in enumerate(schema_items):
+            qtype = q["type"].lower()
+            options = render_options(q)
+            entry: dict[str, Any] = {
+                "qid": qid,
+                "q": q,
+                "q_index": q_index,
+                "qtype": qtype,
+                "options": options,
+                "num_options": len(options),
+                "bucket": get_temperature_bucket(qtype, max(len(options), 2)),
+                "target_kind": (
+                    "multi_label"
+                    if (qtype == "choice" and multi_label_flag)
+                    else ("score" if qtype == "score" else "index")
+                ),
+            }
+            if qtype in PRIMITIVES:
+                entry["room"] = state_room(qid, 2) if qtype == "span" else max_seq_len
+            elif paradigm == "laya_joint_decision":
+                ins = str(q.get("instructions") or "").replace(mask_token_str, " ")
+                head_ids = encode_bare(f"{qtype} question: {ins}")
+                opt_ids = laya_options(q)
+                head_len = min(len(head_ids), head_max_len - sum(len(o) for o in opt_ids))
+                prefix = [cls_id] + head_ids[:head_len] + [sep_id]
+                markers: list[int] = []
+                for o in opt_ids:
+                    markers.append(len(prefix))
+                    prefix.extend(o)
+                prefix.append(sep_id)
+                entry |= {
+                    "prefix": prefix,
+                    "markers": markers,
+                    "qtype_idx": QTYPE_INDEX[qtype],
+                    "room": state_room(qid, len(prefix) + 1),
+                }
+            elif paradigm == "nli_cross_encoder":
+                noul_has_desc = qtype == "noul" and noul_descriptions(q) is not None
+                if qtype == "noul" and not noul_has_desc:
+                    hyps = [str(q.get("instructions") or "")]
+                    bare_noul = True
+                elif noul_has_desc:
+                    hyps = [
+                        (o.split(":", 1)[1] if ":" in o else o).strip().rstrip(".") + "."
+                        for o in options
+                    ]
+                    bare_noul = False
                 else:
-                    enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
-                    offsets = byte_offsets(text, enc["offset_mapping"])
-                    room = state_room(qid, 2)
-                    cuts = state_windows(list(range(len(offsets))), room, chunk_strategy, max_windows)
-                    ex, n = span_example(q, label, row.get("evidence_units") or [], offsets, cuts)
-                    lost += n
-                    if not ex["target"]:
-                        continue
-                    ids = enc["input_ids"]
-                    ex["windows"] = [[frame_first, *(ids[i] for i in cut), frame_last] for cut in cuts]
-                compiled.append(
-                    {
-                        "paradigm": paradigm,
-                        "qid": qid,
-                        "q_index": q_index,
-                        "row": key,
-                        "n_windows": len(ex["windows"]),
-                        "qtype": q["type"],
-                        "approx_len": sum(map(len, ex["windows"])),
-                        "weight": sample_weight(row, qid, distill["teacher_weight"]),
-                        **ex,
-                    }
-                )
-        if lost:
-            print(
-                f"[warn] {split}: {lost} labelled span(s) are not learned in full, because no window reads "
-                "them, or because the next one has a token of theirs. For long texts, raise --max-len or "
-                "--max-windows, or use --chunk-strategy sliding-window.",
-                file=sys.stderr,
-            )
-        if alone:
-            print(
-                f"[warn] {split}: left out {alone} label(s) of a rank question with only one candidate, "
-                "because they have no order to learn",
-                file=sys.stderr,
-            )
-        if cut:
-            print(
-                f"[warn] {split}: the model reads only the first {half} tokens of {cut} candidate text(s). "
-                "Shorten them, or raise --max-len.",
-                file=sys.stderr,
-            )
-        return compiled
-
-    def build_examples(split: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        compiled: list[dict[str, Any]] = []
-        unread: list[str] = []
-        for row_idx, row in enumerate(rows):
-            st_text = extract_state_text(row)
-            if not st_text.strip():
-                continue
-            if paradigm == "direct_classifier":  # the state alone, read once for every question
-                direct_windows = [
-                    [frame_first, *w, frame_last]
-                    for w in state_windows(
-                        encode_bare(st_text), max(max_seq_len - 2, 0), chunk_strategy, max_windows
+                    hyps = [build_nli_hypothesis(q, o) for o in options]
+                    bare_noul = False
+                hyp_ids = [encode_bare(h) for h in hyps]
+                longest = max((len(h) for h in hyp_ids), default=0)
+                entry |= {
+                    "hyp_ids": hyp_ids,
+                    "bare_noul": bare_noul,
+                    "room": state_room(qid, longest + 2 + len(nli_between)),
+                }
+            elif paradigm == "mlm_cloze":
+                if qtype == "noul":
+                    words = ["no", "yes"]
+                else:
+                    words = [
+                        level_description(q, o)
+                        or render_nli_hypothesis(q, o, "{label}").replace("_", " ")
+                        for o in options
+                    ]
+                q_ids, end_ids = map(encode_bare, mlm_prompt(q))
+                label_toks = [encode_bare(f" {w}")[:MAX_LABEL_TOKENS] for w in words]
+                if not all(label_toks):
+                    raise SystemExit(
+                        f"Question '{qid}': option label '{words[label_toks.index([])]}' has no tokens"
                     )
+                longest = max(len(lt) for lt in label_toks)
+                overhead = (
+                    len(mlm_prefix_ids) + len(q_ids) + longest + len(end_ids) + len(mlm_suffix_ids)
+                )
+                entry |= {
+                    "q_ids": q_ids,
+                    "end_ids": end_ids,
+                    "label_toks": label_toks,
+                    "na_ids": na_ids_shared,
+                    "prior_key": (tuple(q_ids), tuple(end_ids), tuple(map(tuple, label_toks))),
+                    "overhead": overhead,
+                    "room": state_room(qid, overhead),
+                }
+            elif paradigm == "direct_classifier":
+                entry["room"] = max(max_seq_len - 2, 0)
+            q_cache.append(entry)
+
+        has_primitives = any(qc["qtype"] in PRIMITIVES for qc in q_cache)
+        has_rank = any(qc["qtype"] == "rank" for qc in q_cache)
+        has_span = any(qc["qtype"] == "span" for qc in q_cache)
+        max_prompt_room = max((qc["room"] for qc in q_cache if qc["qtype"] not in PRIMITIVES), default=max_seq_len)
+        laya_uniform_k = (
+            paradigm == "laya_joint_decision"
+            and chunk_strategy != "sliding-window"
+            and len({qc["num_options"] for qc in q_cache}) == 1
+        )
+
+        # For span/rank schemas, validate empty turn-span targets and emit lost/cut warnings cleanly.
+        if has_primitives:
+            half_rank = (max_seq_len - 3) // 2
+
+            def validate_primitives(split_label: str, store: ExampleStore) -> ExampleStore:
+                lost, cut = 0, 0
+                keep: list[int] = []
+                for ex_i in range(len(store)):
+                    qc = q_cache[store.ex_q_idx[ex_i]]
+                    qt = qc["qtype"]
+                    if qt not in PRIMITIVES:
+                        keep.append(ex_i)
+                        continue
+                    row = store.split.read_row(store.ex_row_idx[ex_i])
+                    text = extract_state_text(row)
+                    label = resolve_ground_truth(row, qc["qid"], len(schema_items))
+                    if qt == "rank":
+                        listed = row_metadata(row)[qc["q"]["candidates_field"]]
+                        ends = [encode_bare(c["text"]) for c in listed]
+                        cut += sum(len(c) > half_rank for c in ends)
+                        keep.append(ex_i)
+                    else:
+                        enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+                        offsets = byte_offsets(text, enc["offset_mapping"])
+                        cuts = state_windows(list(range(len(offsets))), qc["room"], chunk_strategy, max_windows)
+                        ex_sp, n_lost = span_example(
+                            qc["q"], label, row.get("evidence_units") or [], offsets, cuts
+                        )
+                        lost += n_lost
+                        if ex_sp["target"]:
+                            keep.append(ex_i)
+                if lost:
+                    print(
+                        f"[warn] {split_label}: {lost} labelled span(s) are not learned in full, because no window reads "
+                        "them, or because the next one has a token of theirs. For long texts, raise --max-len or "
+                        "--max-windows, or use --chunk-strategy sliding-window.",
+                        file=sys.stderr,
+                    )
+                if cut:
+                    print(
+                        f"[warn] {split_label}: the model reads only the first {half_rank} tokens of {cut} candidate text(s). "
+                        "Shorten them, or raise --max-len.",
+                        file=sys.stderr,
+                    )
+                return store.filter_indices(keep) if len(keep) != len(store) else store
+
+            train_store = validate_primitives("train", train_store)
+            val_store = validate_primitives("val", val_store)
+            if cal_store is stores["val"]:
+                cal_store = val_store
+            else:
+                cal_store = validate_primitives("cal", cal_store)
+
+        class_weights = settings["class_weights"]
+        if class_weights == "auto":  # from the whole train split, never val/cal/test
+            class_weights = {
+                qid: [
+                    min(max(math.sqrt(train_class_totals[qid] / (len(c) * n)), 0.5), 5.0)
+                    if n
+                    else 5.0
+                    for n in c
                 ]
-            for q_index, (qid, q) in enumerate(schema.items()):
-                if q["type"] in PRIMITIVES:  # `primitive_examples`
-                    continue
-                raw_gt = resolve_ground_truth(row, qid, len(schema))
-                options = render_options(q)
-                parsed = parse_target_for_question(raw_gt, q, options, multi_label_flag)
-                if parsed is None:
-                    if raw_gt is not None:
-                        unread.append(f"{raw_gt!r} for '{qid}' in row {row.get('id', row_idx)}")
-                    continue
-                target_kind, target_val = parsed
-                qtype = q["type"].lower()
-                bucket = get_temperature_bucket(qtype, max(len(options), 2))
-                teacher = {
-                    "weight": sample_weight(row, qid, distill["teacher_weight"]) * taxonomy_weight(row, qid),
-                    "teacher_probs": teacher_probs_vector(row, qid, q, options),
+                for qid, c in (train_class_counts or {}).items()
+                if train_class_totals and train_class_totals.get(qid, 0) > 0
+            }
+
+        if args.smoke_test:
+            train_store = train_store.slice_prefix(16)
+            val_store = val_store.slice_prefix(8)
+            cal_store = cal_store.slice_prefix(8)
+
+        if len(train_store) == 0:
+            raise RuntimeError("Zero valid labeled training examples matched schema")
+        if len(val_store) == 0:
+            raise RuntimeError("Zero valid labeled validation examples matched schema")
+
+        # On-the-fly batch collator: reads rows by byte offset, batch-tokenizes with Rust fast
+        # tokenizer (serialized via `tok_lock` so prefetch + mid-epoch eval never race on PyO3
+        # `&mut self` state), and builds compact tensors.
+        tok_lock = threading.Lock()
+
+        def collate_batch(
+            store: ExampleStore, ex_indices: list[int]
+        ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+            unique_rows = list(dict.fromkeys(store.ex_row_idx[i] for i in ex_indices))
+            row_map = {r: store.split.read_row(r) for r in unique_rows}
+            st_texts = {r: extract_state_text(row_map[r]) for r in unique_rows}
+
+            # Batch-encode state texts in one fast Rust tokenizer call.
+            need_non_span = any(q_cache[store.ex_q_idx[i]]["qtype"] != "span" for i in ex_indices)
+            enc_map: dict[int, list[int]] = {}
+            if need_non_span:
+                if paradigm == "laya_joint_decision":
+                    raw_texts = [st_texts[r].replace(mask_token_str, " ") for r in unique_rows]
+                else:
+                    raw_texts = [st_texts[r] for r in unique_rows]
+                with tok_lock:
+                    if chunk_strategy == "truncate-prefix" and not has_rank:
+                        ids_batch = tokenizer(
+                            raw_texts,
+                            add_special_tokens=False,
+                            truncation=True,
+                            max_length=max_prompt_room,
+                        )["input_ids"]
+                    else:
+                        ids_batch = tokenizer(raw_texts, add_special_tokens=False)["input_ids"]
+                enc_map = dict(zip(unique_rows, ids_batch))
+
+            # Fast path: single-window Laya with uniform K options -> build padded tensors directly.
+            if laya_uniform_k:
+                seqs: list[list[int]] = []
+                qtype_idxs: list[int] = []
+                markers_list: list[list[int]] = []
+                batch_meta: list[dict[str, Any]] = []
+                tot_toks = 0
+                for ex_i in ex_indices:
+                    r_idx = store.ex_row_idx[ex_i]
+                    qc = q_cache[store.ex_q_idx[ex_i]]
+                    st_ids = enc_map[r_idx]
+                    wins = state_windows(st_ids, qc["room"], chunk_strategy, max_windows)
+                    seq = qc["prefix"] + wins[0] + [sep_id]
+                    seqs.append(seq)
+                    tot_toks += len(seq)
+                    qtype_idxs.append(qc["qtype_idx"])
+                    markers_list.append(qc["markers"])
+                    row_obj = row_map[r_idx]
+                    t_val: Any = store.ex_target[ex_i]
+                    if t_val < 0:
+                        raw_gt = resolve_ground_truth(row_obj, qc["qid"], len(schema_items))
+                        t_val = parse_target_for_question(raw_gt, qc["q"], qc["options"], multi_label_flag)[1]
+                    t_probs = (
+                        teacher_probs_vector(row_obj, qc["qid"], qc["q"], qc["options"])
+                        if store.ex_has_soft[ex_i]
+                        else None
+                    )
+                    batch_meta.append(
+                        {
+                            "qid": qc["qid"],
+                            "qtype": qc["qtype"],
+                            "bucket": qc["bucket"],
+                            "num_options": qc["num_options"],
+                            "target_kind": qc["target_kind"],
+                            "target": t_val,
+                            "weight": float(store.ex_weight[ex_i]),
+                            "teacher_probs": t_probs,
+                            "n_windows": 1,
+                        }
+                    )
+                max_t = max(len(s) for s in seqs)
+                if pin_mem:
+                    # Align padded length to 16 for Ada/Ampere Tensor Cores and lower CUDA allocator churn.
+                    max_t = min(((max_t + 15) // 16) * 16, max_seq_len)
+                inp = torch.tensor(
+                    [s + [pad_id] * (max_t - len(s)) for s in seqs], dtype=torch.long
+                )
+                msk = torch.tensor(
+                    [[1] * len(s) + [0] * (max_t - len(s)) for s in seqs], dtype=torch.long
+                )
+                qts = torch.tensor(qtype_idxs, dtype=torch.long)
+                mt = torch.tensor(markers_list, dtype=torch.long)
+                if pin_mem:
+                    inp, msk, qts, mt = inp.pin_memory(), msk.pin_memory(), qts.pin_memory(), mt.pin_memory()
+                return batch_meta, {
+                    "kind": "laya_fast",
+                    "input_ids": inp,
+                    "attention_mask": msk,
+                    "qtypes": qts,
+                    "markers_t": mt,
+                    "tokens": tot_toks,
                 }
 
+            # General path: all paradigms, multi-window, rank, span, heterogeneous K.
+            batch_list: list[dict[str, Any]] = []
+            half_rank = (max_seq_len - 3) // 2
+            direct_win_cache: dict[int, list[list[int]]] = {}
+            for ex_i in ex_indices:
+                r_idx = store.ex_row_idx[ex_i]
+                row_obj = row_map[r_idx]
+                qc = q_cache[store.ex_q_idx[ex_i]]
+                qid, q, qt = qc["qid"], qc["q"], qc["qtype"]
+                w_val = float(store.ex_weight[ex_i])
+
+                if qt in PRIMITIVES:
+                    label = resolve_ground_truth(row_obj, qid, len(schema_items))
+                    if qt == "rank":
+                        listed = row_metadata(row_obj)[q["candidates_field"]]
+                        cand_texts = [c["text"] for c in listed]
+                        with tok_lock:
+                            cand_batch = tokenizer(cand_texts, add_special_tokens=False)["input_ids"]
+                        ends = [ids[:half_rank] for ids in cand_batch]
+                        room = state_room(qid, max(map(len, ends)) + 3)
+                        cuts = state_windows(enc_map[r_idx], room, chunk_strategy, max_windows)
+                        grades = [float(label[c["id"]]) for c in listed]
+                        g_sum = sum(grades)
+                        batch_list.append(
+                            {
+                                "paradigm": paradigm,
+                                "qid": qid,
+                                "q_index": qc["q_index"],
+                                "row": int(store.ex_row_key[ex_i]),
+                                "qtype": "rank",
+                                "state_windows": cuts,
+                                "cand_ids": ends,
+                                "n_windows": len(cuts) * len(ends),
+                                "n_state_windows": len(cuts),
+                                "n_cands": len(ends),
+                                "target": [g / g_sum for g in grades],
+                                "weight": w_val,
+                            }
+                        )
+                    else:
+                        text = st_texts[r_idx]
+                        with tok_lock:
+                            enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+                        offsets = byte_offsets(text, enc["offset_mapping"])
+                        cuts = state_windows(list(range(len(offsets))), qc["room"], chunk_strategy, max_windows)
+                        ex_sp, _ = span_example(
+                            q, label, row_obj.get("evidence_units") or [], offsets, cuts
+                        )
+                        ids = enc["input_ids"]
+                        ex_sp["windows"] = [[frame_first, *(ids[i] for i in cut), frame_last] for cut in cuts]
+                        batch_list.append(
+                            {
+                                "paradigm": paradigm,
+                                "qid": qid,
+                                "q_index": qc["q_index"],
+                                "row": int(store.ex_row_key[ex_i]),
+                                "qtype": "span",
+                                "n_windows": len(ex_sp["windows"]),
+                                "weight": w_val,
+                                **ex_sp,
+                            }
+                        )
+                    continue
+
+                t_val = store.ex_target[ex_i]
+                if t_val < 0:
+                    raw_gt = resolve_ground_truth(row_obj, qid, len(schema_items))
+                    t_val = parse_target_for_question(raw_gt, q, qc["options"], multi_label_flag)[1]
+                t_probs = (
+                    teacher_probs_vector(row_obj, qid, q, qc["options"])
+                    if store.ex_has_soft[ex_i]
+                    else None
+                )
+                common = {
+                    "paradigm": paradigm,
+                    "qid": qid,
+                    "qtype": qt,
+                    "bucket": qc["bucket"],
+                    "num_options": qc["num_options"],
+                    "target_kind": qc["target_kind"],
+                    "target": t_val,
+                    "weight": w_val,
+                    "teacher_probs": t_probs,
+                }
                 if paradigm == "laya_joint_decision":
-                    seqs, markers, qt_idx = build_laya_example(st_text, qid, q)
-                    compiled.append(
+                    wins = state_windows(enc_map[r_idx], qc["room"], chunk_strategy, max_windows)
+                    seqs = [qc["prefix"] + w + [sep_id] for w in wins]
+                    batch_list.append(
                         {
-                            "paradigm": paradigm,
-                            "qid": qid,
+                            **common,
                             "seqs": seqs,
                             "n_windows": len(seqs),
-                            "markers": markers,
-                            "qtype_idx": qt_idx,
-                            "qtype": qtype,
-                            "bucket": bucket,
-                            "num_options": len(options),
-                            "target_kind": target_kind,
-                            "target": target_val,
-                            "approx_len": sum(len(s) for s in seqs),
-                            **teacher,
+                            "markers": qc["markers"],
+                            "qtype_idx": qc["qtype_idx"],
                         }
                     )
                 elif paradigm == "nli_cross_encoder":
-                    noul_has_desc = qtype == "noul" and noul_descriptions(q) is not None
-                    if qtype == "noul" and not noul_has_desc:
-                        hyps = [str(q.get("instructions") or "")]
-                        bare_noul = True
-                    elif noul_has_desc:
-                        hyps = [
-                            (o.split(":", 1)[1] if ":" in o else o).strip().rstrip(".") + "."
-                            for o in options
-                        ]
-                        bare_noul = False
-                    else:
-                        hyps = [build_nli_hypothesis(q, o) for o in options]
-                        bare_noul = False
-                    hyp_ids = [encode_bare(h) for h in hyps]
-                    longest = max((len(h) for h in hyp_ids), default=0)
-                    room = state_room(qid, longest + 2 + len(nli_between))
-                    windows = state_windows(encode_bare(st_text), room, chunk_strategy, max_windows)
-                    pairs = [
-                        [cls_id] + w + nli_between + h + [sep_id] for w in windows for h in hyp_ids
-                    ]
-                    compiled.append(
+                    wins = state_windows(enc_map[r_idx], qc["room"], chunk_strategy, max_windows)
+                    hyp_ids = qc["hyp_ids"]
+                    pairs = [[cls_id] + w + nli_between + h + [sep_id] for w in wins for h in hyp_ids]
+                    starts = [1 + len(w) + len(nli_between) for w in wins for _ in hyp_ids]
+                    batch_list.append(
                         {
-                            "paradigm": paradigm,
-                            "qid": qid,
+                            **common,
                             "pairs": pairs,
-                            # Where each pair's second text starts.
-                            "starts": [1 + len(w) + len(nli_between) for w in windows for _ in hyp_ids],
-                            "n_windows": len(windows),
-                            "bare_noul": bare_noul,
-                            "qtype": qtype,
-                            "bucket": bucket,
-                            "num_options": len(options),
-                            "target_kind": target_kind,
-                            "target": target_val,
-                            "approx_len": sum(len(p) for p in pairs),
-                            **teacher,
+                            "starts": starts,
+                            "n_windows": len(wins),
+                            "bare_noul": qc["bare_noul"],
                         }
                     )
                 elif paradigm == "mlm_cloze":
-                    if qtype == "noul":
-                        words = ["no", "yes"]
-                    else:
-                        words = [
-                            level_description(q, o)
-                            or render_nli_hypothesis(q, o, "{label}").replace("_", " ")
-                            for o in options
-                        ]
-                    q_ids, end_ids = map(encode_bare, mlm_prompt(q))
-                    label_toks = [
-                        encode_bare(f" {w}")[:MAX_LABEL_TOKENS] for w in words
-                    ]
-                    if not all(label_toks):
-                        raise SystemExit(
-                            f"Question '{qid}': option label '{words[label_toks.index([])]}' has no tokens"
-                        )
-                    longest = max(len(lt) for lt in label_toks)
-                    overhead = (
-                        len(mlm_prefix_ids)
-                        + len(q_ids)
-                        + longest
-                        + len(end_ids)
-                        + len(mlm_suffix_ids)
-                    )
-                    room = state_room(qid, overhead)
-                    windows = state_windows(encode_bare(st_text), room, chunk_strategy, max_windows)
-                    na_ids = encode_bare("N/A")
-                    compiled.append(
+                    wins = state_windows(enc_map[r_idx], qc["room"], chunk_strategy, max_windows)
+                    batch_list.append(
                         {
-                            "paradigm": paradigm,
-                            "qid": qid,
-                            "windows": windows,
-                            "n_windows": len(windows),
-                            "na_ids": na_ids,
-                            "q_ids": q_ids,
-                            "end_ids": end_ids,
-                            "label_toks": label_toks,
-                            # The content-free "N/A" scores depend only on these, as native caches them.
-                            "prior_key": (tuple(q_ids), tuple(end_ids), tuple(map(tuple, label_toks))),
-                            "qtype": qtype,
-                            "bucket": bucket,
-                            "num_options": len(options),
-                            "target_kind": target_kind,
-                            "target": target_val,
-                            "approx_len": sum(len(w) + overhead for w in windows),
-                            **teacher,
+                            **common,
+                            "windows": wins,
+                            "n_windows": len(wins),
+                            "na_ids": qc["na_ids"],
+                            "q_ids": qc["q_ids"],
+                            "end_ids": qc["end_ids"],
+                            "label_toks": qc["label_toks"],
+                            "prior_key": qc["prior_key"],
                         }
                     )
                 elif paradigm == "direct_classifier":
-                    compiled.append(
+                    if r_idx not in direct_win_cache:
+                        direct_win_cache[r_idx] = [
+                            [frame_first, *w, frame_last]
+                            for w in state_windows(
+                                enc_map[r_idx], qc["room"], chunk_strategy, max_windows
+                            )
+                        ]
+                    wins = direct_win_cache[r_idx]
+                    batch_list.append(
                         {
-                            "paradigm": paradigm,
-                            "qid": qid,
-                            "q_index": q_index,
-                            "row": row_idx,
-                            "windows": direct_windows,
-                            "n_windows": len(direct_windows),
-                            "qtype": qtype,
-                            "bucket": bucket,
-                            "num_options": len(options),
-                            "target_kind": target_kind,
-                            "target": target_val,
-                            "approx_len": sum(len(w) for w in direct_windows),
-                            **teacher,
+                            **common,
+                            "q_index": qc["q_index"],
+                            "row": int(store.ex_row_key[ex_i]),
+                            "windows": wins,
+                            "n_windows": len(wins),
                         }
                     )
-        if unread:
-            print(
-                f"[warn] {split}: left out {len(unread)} label(s) that are no option or level of their "
-                f"question, first {unread[0]}",
-                file=sys.stderr,
-            )
-        # The examples of a row stay together, because they share its pass.
-        return sorted(compiled + primitive_examples(split, rows), key=lambda ex: ex.get("row", 0))
+            return batch_list, None
 
-    train_examples = build_examples("train", split_rows["train"])
-    # Validation and calibration read gold labels only.
-    val_rows = split_rows.get("val") or split_rows["train"][:32]
-    val_examples = build_examples("val", [r for r in val_rows if not is_teacher_row(r)])
-    cal_rows = split_rows.get("cal") or val_rows
-    cal_examples = build_examples("cal", [r for r in cal_rows if not is_teacher_row(r)])
-    class_weights = settings["class_weights"]
-    if class_weights == "auto":  # from the whole train split, never val/cal/test
-        plain = [ex for ex in train_examples if ex["qtype"] not in PRIMITIVES]
-        class_weights = auto_class_weights(plain)
+        # Sample up to 256 deterministic examples to measure real tokenized length (p95 / max)
+        # for smart `grad_checkpointing="auto"` and GPU batch-size auto-fit.
+        sample_n = min(len(train_store), 256)
+        sample_stride = max(len(train_store) // max(sample_n, 1), 1)
+        sample_idxs = [i * sample_stride for i in range(sample_n) if i * sample_stride < len(train_store)]
+        sample_lens: list[int] = []
+        sample_wins_max = 1
+        if sample_idxs:
+            s_rows = list(dict.fromkeys(train_store.ex_row_idx[i] for i in sample_idxs))
+            s_texts = [extract_state_text(train_store.split.read_row(r)) for r in s_rows]
+            s_ids = tokenizer(s_texts, add_special_tokens=False)["input_ids"]
+            s_len_map = dict(zip(s_rows, (len(x) for x in s_ids)))
+            for ex_i in sample_idxs:
+                qc = q_cache[train_store.ex_q_idx[ex_i]]
+                raw_l = s_len_map[train_store.ex_row_idx[ex_i]]
+                overhead = len(qc.get("prefix", ())) + 1 if paradigm == "laya_joint_decision" else 16
+                room = max(qc["room"], 1)
+                if chunk_strategy == "sliding-window" and raw_l > room:
+                    step = max(room * 2 // 3, 1)
+                    nw = 1 + math.ceil((raw_l - room) / step)
+                    if max_windows > 0:
+                        nw = min(nw, max_windows)
+                    sample_wins_max = max(sample_wins_max, nw)
+                sample_lens.append(min(raw_l, room) + overhead)
+        sample_lens.sort()
+        p95_len = sample_lens[int(0.95 * (len(sample_lens) - 1))] if sample_lens else max_seq_len
+        max_sample_len = sample_lens[-1] if sample_lens else max_seq_len
 
-    if args.smoke_test:
-        train_examples = train_examples[:16]
-        val_examples = val_examples[:8]
-        cal_examples = cal_examples[:8]
-
-    if not train_examples:
-        raise RuntimeError("Zero valid labeled training examples matched schema")
-    if not val_examples:
-        raise RuntimeError("Zero valid labeled validation examples matched schema")
-    n_windows = [ex["n_windows"] for ex in train_examples]
-    print(
-        f"[info] {chunk_strategy} at max_len {max_seq_len}: {len(n_windows)} training examples, "
-        f"{sum(n_windows)} windows (up to {max(n_windows)} each)",
-        file=sys.stderr,
-    )
-
-    # 8. Task-aligned loss computation (Choice CE, Multi-label BCE, Score Soft-KL + RPS, Noul CE+Brier)
-    label_smoothing = float(hp.get("label_smoothing", 0.02))
-    rdrop_alpha = float(hp.get("rdrop_alpha", 0.0))
-    config_dropout = [v for k, v in hf_encoder.config.to_dict().items() if "drop" in k]
-    dropout = [m.p for m in model.modules() if isinstance(m, nn.Dropout)] + config_dropout
-    if rdrop_alpha > 0.0 and neftune_alpha <= 0.0 and not any(dropout):
         print(
-            "[warn] R-Drop compares two passes with different noise, and this run has no dropout and no "
-            "NEFTune noise. Training without R-Drop: the result is the same, in half the time.",
+            f"[info] {chunk_strategy} at max_len {max_seq_len}: {len(train_store)} training examples "
+            f"(sampled p95={p95_len}, max={max_sample_len} tok, up to {sample_wins_max} window(s))",
             file=sys.stderr,
         )
-        rdrop_alpha = 0.0
 
-    def compute_example_loss(logits: torch.Tensor, ex: dict[str, Any]) -> torch.Tensor:
-        qtype = ex["qtype"]
-        if qtype in PRIMITIVES:
-            return primitive_loss(logits, ex)
-        tk = ex["target_kind"]
-        if tk == "multi_label":
-            tgt = torch.tensor(ex["target"], dtype=torch.float32, device=logits.device)
-            return F.binary_cross_entropy_with_logits(logits.float(), tgt)
-        if qtype == "score":
-            y = int(ex["target"])
-            k = logits.size(-1)
-            probs = F.softmax(logits.float(), dim=-1)
-            log_probs = F.log_softmax(logits.float(), dim=-1)
-            idx = torch.arange(k, dtype=torch.float32, device=logits.device)
-            sigma = 0.65
-            soft_q = torch.softmax(-((idx - float(y)) ** 2) / (2.0 * sigma * sigma), dim=-1)
-            kl = F.kl_div(log_probs, soft_q, reduction="sum")
-            cdf_pred = torch.cumsum(probs, dim=-1)[:-1]
-            cdf_true = (idx[:-1] >= float(y)).float()
-            rps = torch.sum((cdf_pred - cdf_true) ** 2)
-            return 0.5 * kl + 0.5 * rps
-        if qtype == "noul":
-            y_t = torch.tensor(int(ex["target"]), dtype=torch.long, device=logits.device)
-            ce = F.cross_entropy(logits.float(), y_t)
-            probs = F.softmax(logits.float(), dim=-1)
-            onehot = F.one_hot(y_t, num_classes=logits.size(-1)).float()
-            brier = torch.sum((probs - onehot) ** 2)
-            return 0.8 * ce + 0.2 * brier
-        y_t = torch.tensor(int(ex["target"]), dtype=torch.long, device=logits.device)
-        return F.cross_entropy(
-            logits.float(), y_t, label_smoothing=label_smoothing
+        # Smart activation checkpointing on the HF encoder before PEFT wraps it:
+        # in `auto` mode, enable only when actual sequence lengths need it, not on short rows.
+        hf_encoder = base_model.encoder if paradigm == "laya_joint_decision" else base_model
+        method_cfg = bundle["method"]
+        mode = method_cfg["mode"].lower()
+        gc_mode = settings["grad_checkpointing"]
+        grad_checkpointing = False
+        need_gc_auto = (
+            p95_len > 768
+            or (device.type == "cuda" and hw.vram_gb <= 16.0 and p95_len > 512)
+            or (mode == "full" and device.type == "cuda" and hw.vram_gb <= 24.0 and p95_len > 384)
         )
-
-    focal_gamma = settings["focal_gamma"]
-
-    def training_loss(logits: torch.Tensor, ex: dict[str, Any]) -> torch.Tensor:
-        """The row-weighted task loss, mixed with distillation on rows with teacher probabilities."""
-        return distill_loss(task_loss(logits, ex), logits, ex, distill["alpha"], distill["temp"])
-
-    def task_loss(logits: torch.Tensor, ex: dict[str, Any]) -> torch.Tensor:
-        """The task loss times the target's class weight and the focal factor (1 - p_t)**gamma.
-        Validation NLL stays unweighted. Multi-label weights are BCE positive-class weights."""
-        weights = class_weights.get(ex["qid"]) if class_weights else None
-        if ex["qtype"] in PRIMITIVES or (weights is None and focal_gamma <= 0.0):
-            return compute_example_loss(logits, ex)
-        z = logits.float()
-        if ex["target_kind"] == "multi_label":
-            tgt = torch.tensor(ex["target"], dtype=torch.float32, device=z.device)
-            pos_w = None if weights is None else torch.tensor(weights, device=z.device)
-            per = F.binary_cross_entropy_with_logits(z, tgt, pos_weight=pos_w, reduction="none")
-            p = torch.sigmoid(z)
-            miss = (1.0 - (p * tgt + (1.0 - p) * (1.0 - tgt))).clamp_min(1e-12)
-            return (per * miss**focal_gamma).mean()
-        y = int(ex["target"])
-        loss = compute_example_loss(logits, ex) * (1.0 if weights is None else weights[y])
-        # The clamp keeps a fractional gamma's gradient finite when p_t rounds to exactly 1.
-        return loss * (1.0 - F.softmax(z, dim=-1)[y]).clamp_min(1e-12) ** focal_gamma
-
-    def padded(seqs: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
-        """Right-padded token ids and their attention mask."""
-        interval.tokens += sum(map(len, seqs))
-        max_t = max(len(s) for s in seqs)
-        ids = [s + [pad_id] * (max_t - len(s)) for s in seqs]
-        mask = [[1] * len(s) + [0] * (max_t - len(s)) for s in seqs]
-        return (
-            torch.tensor(ids, dtype=torch.long, device=device),
-            torch.tensor(mask, dtype=torch.long, device=device),
-        )
-
-    def pool_examples(
-        per_window: list[torch.Tensor], batch: list[dict[str, Any]]
-    ) -> list[torch.Tensor]:
-        """Each example's window logits, in order, pooled as native inference pools them."""
-        out: list[torch.Tensor] = []
-        at = 0
-        for ex in batch:
-            n = ex["n_windows"]
-            out.append(pool_window_logits_torch(torch.stack(per_window[at : at + n]).float()))
-            at += n
-        return out
-
-    # Content-free "N/A" label scores per MLM question, reset after every optimizer step.
-    na_cache: dict[Any, torch.Tensor] = {}
-
-    def mlm_label_scores(jobs: list[tuple[list[int], dict[str, Any]]]) -> list[torch.Tensor]:
-        """Each label's log-probability (summed over its tokens) after each (context, example):
-        one sequence per distinct label length, all in one padded forward pass."""
-        seqs: list[list[int]] = []
-        spans: list[tuple[int, int]] = []  # (first [MASK] position, masks) per sequence
-        at: dict[tuple[int, int], int] = {}  # (job, label length) -> first output row
-        n_rows = 0
-        for j, (ctx, ex) in enumerate(jobs):
-            first = len(mlm_prefix_ids) + len(ctx) + len(ex["q_ids"])
-            for n in sorted({len(lt) for lt in ex["label_toks"]}):
-                seqs.append(
-                    mlm_prefix_ids + ctx + ex["q_ids"] + [mask_id] * n + ex["end_ids"] + mlm_suffix_ids
-                )
-                spans.append((first, n))
-                at[j, n] = n_rows
-                n_rows += n
-        inp, msk = padded(seqs)
-        t = inp.size(1)
-        rows = [i * t + first + k for i, (first, n) in enumerate(spans) for k in range(n)]
-        mlm_rows[0] = torch.tensor(rows, dtype=torch.long, device=device)
-        try:
-            lp = F.log_softmax(model(input_ids=inp, attention_mask=msk).logits.float(), dim=-1)
-        finally:
-            mlm_rows[0] = None
-        return [
-            torch.stack(
-                [
-                    lp[
-                        at[j, len(lt)] + torch.arange(len(lt), device=device),
-                        torch.tensor(lt, dtype=torch.long, device=device),
-                    ].sum()
-                    for lt in ex["label_toks"]
-                ]
-            )
-            for j, (_, ex) in enumerate(jobs)
-        ]
-
-    def forward_batch_logits(batch: list[dict[str, Any]]) -> list[torch.Tensor]:
-        """Every window of every example in one forward pass, then pooled per example."""
-        if paradigm == "direct_classifier":
-            # Each state's windows run once for all of its questions in the batch.
-            first_window: dict[int, int] = {}
-            seqs: list[list[int]] = []
-            for ex in batch:
-                if ex["row"] not in first_window:
-                    first_window[ex["row"]] = len(seqs)
-                    seqs.extend(ex["windows"])
-            hidden, pooled = model.states(*padded(seqs))
-            out: list[torch.Tensor] = []
-            for ex in batch:
-                at = first_window[ex["row"]]
-                if ex["qtype"] in PRIMITIVES:
-                    own = slice(at, at + ex["n_windows"])
-                    out.append(primitive_logits(model.heads[ex["q_index"]], hidden[own], pooled[own], ex))
-                    continue
-                z = model.heads[ex["q_index"]](pooled[at : at + ex["n_windows"]]).float()
-                # Multi-label (choice) windows pool by elementwise max, as direct.rs does.
-                multi = multi_label_flag and ex["qtype"] == "choice"
-                out.append(z.max(dim=0).values if multi else pool_window_logits_torch(z))
-            return out
-
-        if paradigm == "laya_joint_decision":
-            inp, msk = padded([s for ex in batch for s in ex["seqs"]])
-            qts = torch.tensor(
-                [ex["qtype_idx"] for ex in batch for _ in ex["seqs"]], dtype=torch.long, device=device
-            )
-            markers = [ex["markers"] for ex in batch for _ in ex["seqs"]]
-            inner = model.base_model.model if hasattr(model, "base_model") else model
-            return pool_examples(inner.forward_markers(inp, msk, qts, markers), batch)
-
-        if paradigm == "nli_cross_encoder":
-            inp, msk = padded([p for ex in batch for p in ex["pairs"]])
-            types = {}
-            if second_type:
-                starts = torch.tensor([[s] for ex in batch for s in ex["starts"]], device=device)
-                second = torch.arange(inp.size(1), device=device) >= starts
-                types["token_type_ids"] = second.long() * second_type
-            raw_out = model(input_ids=inp, attention_mask=msk, **types).logits
-            per_window: list[torch.Tensor] = []
-            cursor = 0
-            for ex in batch:
-                n_hyps = len(ex["pairs"]) // ex["n_windows"]
-                for _ in range(ex["n_windows"]):
-                    chunk = raw_out[cursor : cursor + n_hyps].float()
-                    cursor += n_hyps
-                    if ex["bare_noul"]:
-                        # As native: [logsumexp of the non-entailment logits, entailment logit].
-                        non_ent = torch.logsumexp(chunk[0, non_entail_indices], dim=0)
-                        per_window.append(torch.stack([non_ent, chunk[0, entail_idx]]))
-                    elif ex["target_kind"] == "multi_label":
-                        per_window.append(chunk[:, entail_idx] - chunk[:, not_entail_idx])
-                    else:
-                        per_window.append(chunk[:, entail_idx])
-            return pool_examples(per_window, batch)
-
-        # mlm_cloze: window scores minus the content-free "N/A" scores (contextual calibration).
-        missing = {ex["prior_key"]: ex for ex in batch if ex["prior_key"] not in na_cache}
-        if missing:
-            with torch.no_grad():
-                priors = mlm_label_scores([(ex["na_ids"], ex) for ex in missing.values()])
-            na_cache.update(zip(missing, priors))
-        jobs = [(w, ex) for ex in batch for w in ex["windows"]]
-        per_window = [
-            s - na_cache[ex["prior_key"]] for (_, ex), s in zip(jobs, mlm_label_scores(jobs))
-        ]
-        return pool_examples(per_window, batch)
-
-    # 9. Differential AdamW optimizer & cosine warmup scheduler
-    lr_lora = float(hp.get("lr_lora", 1.5e-4 if mode != "full" else 2e-5))
-    lr_head = float(args.lr_head if args.lr_head is not None else hp.get("lr_head", 1.0e-4))
-    weight_decay = float(hp.get("weight_decay", 0.01))
-    no_decay = ("bias", "LayerNorm", "layer_norm", "norm")
-
-    # `decoder` projects the MLM head's states onto the vocabulary, in NeoBERT and ModernBERT.
-    head_markers = (
-        "scorer", "type_emb", "classifier", "pooler", "head", "decoder", "modules_to_save"
-    )
-    lora_decay, lora_nodecay, head_decay, head_nodecay = [], [], [], []
-    for pname, param in model.named_parameters():
-        if not param.requires_grad:
-            continue
-        is_head_p = any(hm in pname for hm in head_markers) and "lora_" not in pname
-        is_nd = any(nd in pname for nd in no_decay)
-        if is_head_p and is_nd:
-            head_nodecay.append(param)
-        elif is_head_p:
-            head_decay.append(param)
-        elif is_nd:
-            lora_nodecay.append(param)
-        else:
-            lora_decay.append(param)
-
-    param_groups = [
-        g
-        for g in [
-            {"params": lora_decay, "lr": lr_lora, "weight_decay": weight_decay},
-            {"params": lora_nodecay, "lr": lr_lora, "weight_decay": 0.0},
-            {"params": head_decay, "lr": lr_head, "weight_decay": weight_decay},
-            {"params": head_nodecay, "lr": lr_head, "weight_decay": 0.0},
-        ]
-        if g["params"]
-    ]
-    optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.98))
-
-    batch_size = 4 if args.smoke_test else max(int(hp.get("batch_size", 16)), 1)
-    grad_accum = 1 if args.smoke_test else max(int(hp.get("grad_accum", 2)), 1)
-    epochs = 1 if args.smoke_test else max(int(hp.get("epochs", 5)), 1)
-    steps_per_epoch = max(math.ceil(len(train_examples) / (batch_size * grad_accum)), 1)
-    # The last step always runs an eval, so training never ends without a best state to export.
-    total_steps = min(3, steps_per_epoch) if args.smoke_test else epochs * steps_per_epoch
-    warmup_steps = max(int(total_steps * float(hp.get("warmup_ratio", 0.08))), 1)
-
-    def lr_lambda(step: int) -> float:
-        if step < warmup_steps:
-            return float(step + 1) / float(max(warmup_steps, 1))
-        prog = float(step - warmup_steps) / float(max(total_steps - warmup_steps, 1))
-        return max(0.05, 0.5 * (1.0 + math.cos(math.pi * min(prog, 1.0))))
-
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
-    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
-
-    def fit_memory(run: Any) -> Any:
-        """`run()`, and again with half the examples per forward pass each time the GPU has no memory
-        left, up to three times. An optimizer step keeps its examples: it takes more passes."""
-        while True:
+        if gc_mode == "on" or (gc_mode == "auto" and need_gc_auto):
             try:
-                return run()
-            except RuntimeError as e:
-                if not is_out_of_memory(e) or progress.pass_size <= max(batch_size // 8, 1):
-                    raise
-            # Not in the except clause: the exception keeps the tensors of the failed pass alive.
-            optimizer.zero_grad(set_to_none=True)
-            if torch.accelerator.is_available():
-                torch.accelerator.empty_cache()
-            progress.pass_size //= 2
-            passes = math.ceil(batch_size / progress.pass_size) * grad_accum
+                hf_encoder.activation_checkpointing_enable(
+                    activation_checkpointing_kwargs={"use_reentrant": False}
+                )
+                grad_checkpointing = bool(hf_encoder.is_activation_checkpointing)
+            except (ValueError, NotImplementedError, AttributeError) as e:
+                print(
+                    f"[warn] Gradient checkpointing is unavailable for {type(hf_encoder).__name__} "
+                    f"({e}); training without it.",
+                    file=sys.stderr,
+                )
+
+        # 6. Apply PEFT (`lora` / `dora`) or `full` fine-tuning
+        target_modules = list(method_cfg.get("target_modules") or [])
+        modules_to_save = list(method_cfg.get("modules_to_save") or [])
+        if paradigm == "direct_classifier" and not target_modules and mode != "full":
+            target_modules = DIRECT_LORA_TARGETS.get(model_type_of(base_dir) or "", [])
+            print(f"[info] direct_classifier LoRA targets: {target_modules}", file=sys.stderr)
+
+        if mode in ("lora", "dora"):
+            named_mod_names = [name for name, _ in base_model.named_modules() if name]
+            valid_targets = [
+                tm
+                for tm in target_modules
+                if any(n == tm or n.endswith(f".{tm}") for n in named_mod_names)
+            ]
+            if not valid_targets:
+                raise RuntimeError(
+                    f"None of target_modules {target_modules} matched modules in {repo_id}"
+                )
+            valid_mts = [
+                ms
+                for ms in modules_to_save
+                if any(n == ms or n.endswith(f".{ms}") for n in named_mod_names)
+            ]
+            lora_cfg = LoraConfig(
+                base_model_name_or_path=repo_id,
+                r=int(method_cfg["r"]),
+                lora_alpha=float(method_cfg["lora_alpha"]),
+                lora_dropout=float(method_cfg.get("lora_dropout", 0.05)),
+                use_rslora=bool(method_cfg.get("use_rslora", True)),
+                use_dora=(mode == "dora" or bool(method_cfg.get("use_dora", False))),
+                bias="none",
+                target_modules=valid_targets,
+                modules_to_save=valid_mts if valid_mts else None,
+            )
+            base_model.name_or_path = repo_id
+            if hasattr(base_model, "config"):
+                base_model.config._name_or_path = repo_id
+            model: nn.Module = get_peft_model(base_model, lora_cfg)
+            target_modules = valid_targets
+            modules_to_save = valid_mts
+        elif mode == "full":
+            model = base_model
+            for p in model.parameters():
+                p.requires_grad = True
+        else:
+            raise RuntimeError(f"Unsupported fine-tune mode: {mode}")
+
+        export_model = model
+        if paradigm == "direct_classifier":
+            model = DirectClassifier(model, [len(render_options(q)) for q in schema.values()])
+        model.to(device)
+        # On BF16 CUDA LoRA/DoRA (without --merge-full), keep frozen base weights in BF16 to avoid
+        # redundant FP32->BF16 casts on every forward/backward pass; trainable adapters stay FP32.
+        if precision == "bf16" and mode in ("lora", "dora") and not args.merge_full:
+            for p in model.parameters():
+                if not p.requires_grad and p.is_floating_point():
+                    p.data = p.data.to(torch.bfloat16)
+
+        # 7. Register NEFTune noisy-embedding hook during `model.train()`
+        neftune_alpha = float(hp.get("neftune_alpha", 5.0))
+        emb_owner = model.get_base_model() if hasattr(model, "get_base_model") else model
+        try:
+            emb_module = emb_owner.get_input_embeddings()
+        except NotImplementedError:
+            vocab = getattr(getattr(emb_owner, "config", None), "vocab_size", None)
+            emb_module = next(
+                (
+                    m
+                    for m in emb_owner.modules()
+                    if isinstance(m, nn.Embedding) and m.num_embeddings == vocab
+                ),
+                None,
+            )
+
+        def _neftune_hook(_mod: nn.Module, _inp: Any, output: torch.Tensor) -> torch.Tensor:
+            if model.training and neftune_alpha > 0.0 and output.ndim == 3:
+                dims = float(output.size(1) * output.size(2))
+                mag = neftune_alpha / math.sqrt(max(dims, 1.0))
+                noise = torch.empty_like(output).uniform_(-mag, mag)
+                return output + noise
+            return output
+
+        if emb_module is not None and neftune_alpha > 0.0:
+            emb_module.register_forward_hook(_neftune_hook)
+
+        # 8. Task-aligned vectorized loss, forward, and chunked rank helpers
+        label_smoothing = float(hp.get("label_smoothing", 0.02))
+        rdrop_alpha = float(hp.get("rdrop_alpha", 0.0))
+        config_dropout = [v for k, v in hf_encoder.config.to_dict().items() if "drop" in k]
+        dropout = [m.p for m in model.modules() if isinstance(m, nn.Dropout)] + config_dropout
+        if rdrop_alpha > 0.0 and neftune_alpha <= 0.0 and not any(dropout):
             print(
-                f"[warn] Out of GPU memory at step {progress.global_step}. Each optimizer step now takes "
-                f"{passes} passes of {progress.pass_size} example(s), which add up to the same gradient.",
+                "[warn] R-Drop compares two passes with different noise, and this run has no dropout and no "
+                "NEFTune noise. Training without R-Drop: the result is the same, in half the time.",
                 file=sys.stderr,
             )
-            emit("oom_backoff", batch_size=progress.pass_size, grad_accum=passes)
+            rdrop_alpha = 0.0
+        focal_gamma = settings["focal_gamma"]
 
-    @torch.no_grad()
-    def score_examples(examples: list[dict[str, Any]]) -> tuple[list[float], list[Any]]:
-        """The task loss of every example, and its (option logits, example) pair."""
-        na_cache.clear()  # eval-mode priors; the training step after this recomputes its own
-        losses: list[float] = []
-        scored: list[tuple[list[float], dict[str, Any]]] = []
-        for start_i in range(0, len(examples), progress.pass_size):
-            batch = examples[start_i : start_i + progress.pass_size]
-            with autocast():
-                logits_list = forward_batch_logits(batch)
-            for logits, ex in zip(logits_list, batch):
-                losses.append(float(compute_example_loss(logits, ex).item()))
-                scored.append((logits.detach().float().cpu().tolist(), ex))
-                if not all(map(math.isfinite, scored[-1][0])):
-                    raise Diverged(
-                        f"The model's logits are NaN or infinite after {progress.global_step} steps."
-                    )
-        na_cache.clear()
-        return losses, scored
+        def new_interval() -> SimpleNamespace:
+            return SimpleNamespace(at=time.monotonic(), tokens=0, loss=0.0, batches=0)
 
-    def evaluate_examples(
-        examples: list[dict[str, Any]],
-    ) -> tuple[dict[str, float], dict[str, list[tuple[list[float], int]]]]:
-        """Validation metrics and calibration samples. `nll`, which early stopping reads, is the
-        unweighted training loss of the task. New heads get too confident while they still learn, and
-        the calibration after training corrects that. So a direct classifier has the NLL at the best
-        temperature here, and its rank and span heads, which have no temperature, their loss."""
-        model.eval()
-        losses, scored = fit_memory(lambda: score_examples(examples))
-        metrics, buckets = validation_metrics(scored, parts)
-        if paradigm == "direct_classifier":
-            nlls = {bucket: calibrated_nll(samples) for bucket, samples in buckets.items()}
-            losses = [nlls.get(ex.get("bucket"), loss) for loss, (_, ex) in zip(losses, scored)]
-        return {"nll": round(sum(losses) / max(len(losses), 1), 6), **metrics}, buckets
+        interval = new_interval()
 
-    def length_grouped_batches(
-        examples: list[dict[str, Any]], ep_seed: int
-    ) -> list[list[dict[str, Any]]]:
-        rng = random.Random(ep_seed)
-        pool = list(examples)
-        rng.shuffle(pool)
-        mega = batch_size * 16
-        batches: list[list[dict[str, Any]]] = []
-        for i in range(0, len(pool), mega):
-            # A direct classifier's questions about one state stay together to share its pass.
-            window = sorted(
-                pool[i : i + mega], key=lambda x: (x["approx_len"], x.get("row", 0)), reverse=True
+        def padded(seqs: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
+            """Right-padded token ids and attention mask (pinned CPU -> async GPU transfer)."""
+            interval.tokens += sum(map(len, seqs))
+            max_t = max(len(s) for s in seqs)
+            ids_t = torch.tensor(
+                [s + [pad_id] * (max_t - len(s)) for s in seqs], dtype=torch.long
             )
-            for j in range(0, len(window), batch_size):
-                batches.append(window[j : j + batch_size])
-        rng.shuffle(batches)
-        return batches
+            msk_t = torch.tensor(
+                [[1] * len(s) + [0] * (max_t - len(s)) for s in seqs], dtype=torch.long
+            )
+            if pin_mem:
+                ids_t, msk_t = ids_t.pin_memory(), msk_t.pin_memory()
+            return (
+                ids_t.to(device, non_blocking=pin_mem),
+                msk_t.to(device, non_blocking=pin_mem),
+            )
 
-    def head_tensors() -> dict[str, torch.Tensor]:
-        """The direct classifier's heads as `heads.{i}.weight` / `heads.{i}.bias` F32 tensors."""
-        return {
-            f"heads.{k}": v.detach().float().cpu().contiguous()
-            for k, v in model.heads.state_dict().items()
-        }
+        def pool_examples(
+            per_window: list[torch.Tensor], batch: list[dict[str, Any]]
+        ) -> list[torch.Tensor]:
+            out: list[torch.Tensor] = []
+            at = 0
+            for ex in batch:
+                n = ex["n_windows"]
+                if n == 1:
+                    out.append(per_window[at].float())
+                else:
+                    out.append(pool_window_logits_torch(torch.stack(per_window[at : at + n]).float()))
+                at += n
+            return out
 
-    def environment() -> dict[str, Any]:
-        """The training host, and the seconds trained so far, interrupted attempts included."""
-        return {
-            "gpu_name": hw.gpu_name,
-            "vram_gb": hw.vram_gb,
-            "driver_version": hw.driver,
-            "torch_version": torch.__version__,
-            "wall_time_secs": round(time.monotonic() - events.started, 2),
-        }
+        na_cache: dict[Any, torch.Tensor] = {}
 
-    eval_every = max(args.eval_steps or max(steps_per_epoch // 2, 1), 1)
-    patience = max(args.patience, 1)
-    # New heads first learn how often each label occurs, and the val loss then stands still until the
-    # encoder follows. Early stopping must not end a run on that plateau.
-    count_bad_from = total_steps // 3 if paradigm == "direct_classifier" else 0
-    # What a checkpoint must share with the run that resumes it. The bundle does not know this
-    # script's flags. Gradient checkpointing only trades time for memory, so it may change.
-    flags = {k: settings[k] for k in ("chunking", "class_weights", "focal_gamma", "distill")}
-    flags |= {"max_len": max_seq_len, "head_max_len": head_max_len, "lr_head": lr_head}
-    flags |= {"eval_every": eval_every, "patience": patience, "smoke_test": args.smoke_test}
-    if paradigm == "direct_classifier":
-        flags["val_loss"] = "calibrated"  # an older train.py kept a `best_val_nll` of another kind
-    identity = {
-        "run_id": bundle["run_id"],
-        "bundle_manifest_sha256": bundle_sha256(bundle),
-        "flags": flags,
-        # The whole file: other weights of the same shapes have the same header.
-        "base_sha256": sha256_file(base_dir / "model.safetensors"),
-        "total_steps": total_steps,
-    }
-    # Where training is, and what early stopping and the reports remember. A checkpoint holds all
-    # of it, so a resumed run goes on as if it had never stopped.
-    progress = SimpleNamespace(
-        epoch=0,
-        batch_idx=0,
-        global_step=0,
-        best_val_nll=math.inf,
-        best_val_metrics=None,
-        best_step=0,
-        bad_evals=0,
-        val_pre_train=None,
-        window_loss=0.0,  # `train_loss` since the last eval: a sum, and its batches
-        window_batches=0,
-        history=[],
-        pass_size=batch_size,  # examples in one forward pass; out of memory halves it
-    )
-    best_state_cpu: dict[str, torch.Tensor] | None = None
-    # When the last checkpoint was saved, and the seconds it took with its command.
-    saved = SimpleNamespace(at=time.monotonic(), secs=0.0)
+        def mlm_label_scores(jobs: list[tuple[list[int], dict[str, Any]]]) -> list[torch.Tensor]:
+            seqs: list[list[int]] = []
+            spans: list[tuple[int, int]] = []
+            at: dict[tuple[int, int], int] = {}
+            n_rows_m = 0
+            for j, (ctx, ex) in enumerate(jobs):
+                first = len(mlm_prefix_ids) + len(ctx) + len(ex["q_ids"])
+                for n in sorted({len(lt) for lt in ex["label_toks"]}):
+                    seqs.append(
+                        mlm_prefix_ids + ctx + ex["q_ids"] + [mask_id] * n + ex["end_ids"] + mlm_suffix_ids
+                    )
+                    spans.append((first, n))
+                    at[j, n] = n_rows_m
+                    n_rows_m += n
+            inp, msk = padded(seqs)
+            t = inp.size(1)
+            rows = [i * t + first + k for i, (first, n) in enumerate(spans) for k in range(n)]
+            mlm_rows[0] = torch.tensor(rows, dtype=torch.long, device=device)
+            try:
+                lp = F.log_softmax(model(input_ids=inp, attention_mask=msk).logits.float(), dim=-1)
+            finally:
+                mlm_rows[0] = None
+            return [
+                torch.stack(
+                    [
+                        lp[
+                            at[j, len(lt)] + torch.arange(len(lt), device=device),
+                            torch.tensor(lt, dtype=torch.long, device=device),
+                        ].sum()
+                        for lt in ex["label_toks"]
+                    ]
+                )
+                for j, (_, ex) in enumerate(jobs)
+            ]
 
-    def emit(event: str, **fields: Any) -> None:
-        events.step = progress.global_step
-        events.emit(event, **fields)
+        def rank_candidate_seqs(ex: dict[str, Any], c0: int, c1: int) -> list[list[int]]:
+            cuts = ex["state_windows"]
+            ends = ex["cand_ids"][c0:c1]
+            return [[frame_first, *w, frame_last, *c, frame_last] for w in cuts for c in ends]
 
-    def val_fields(m: dict[str, float]) -> dict[str, float]:
-        """Validation metrics by the names that events use."""
-        names = {"nll": "val_loss", "true_nll": "val_true_nll", "accuracy": "val_acc"}
-        names |= {"macro_f1": "val_macro_f1", "ece": "val_ece"}
-        return {event_key: m[k] for k, event_key in names.items()}
+        def rank_chunk_logits(ex: dict[str, Any], c0: int, c1: int) -> torch.Tensor:
+            """Relevance logits `[c1 - c0]` for candidates `c0..c1` (max over state windows)."""
+            head = model.heads[ex["q_index"]]
+            cuts = ex["state_windows"]
+            ends = ex["cand_ids"][c0:c1]
+            n_c = c1 - c0
+            n_w = len(cuts)
+            max_seqs = max(progress.rank_chunk_seqs, 1)
+            if n_w * n_c <= max_seqs:
+                _, pooled = model.states(*padded(rank_candidate_seqs(ex, c0, c1)))
+                return head(pooled).float().view(n_w, n_c).max(dim=0).values
+            # Even 1 candidate has more windows than `max_seqs`: chunk windows too.
+            win_scores = []
+            w_step = max(max_seqs // max(n_c, 1), 1)
+            for w0 in range(0, n_w, w_step):
+                w1 = min(w0 + w_step, n_w)
+                seqs = [[frame_first, *w, frame_last, *c, frame_last] for w in cuts[w0:w1] for c in ends]
+                _, pooled = model.states(*padded(seqs))
+                win_scores.append(head(pooled).float().view(w1 - w0, n_c))
+            return torch.cat(win_scores, dim=0).max(dim=0).values
 
-    def finish(manifest: dict[str, Any], **more: Any) -> int:
-        """The end of a run whose export is whole: say how it did, and drop what only serves
-        `--resume`."""
-        results = manifest["results"]
-        if args.metrics_out:
-            metrics = {"run_id": manifest["run_id"], **results, **manifest["environment"]}
-            Path(args.metrics_out).write_text(json.dumps(metrics, indent=2), encoding="utf-8")
-        emit(
-            "done",
-            total_steps=total_steps,
-            **val_fields(results["val_best_raw"]),
-            best_step=results["best_step"],
-            **more,
+        def rank_all_logits_no_grad(ex: dict[str, Any]) -> torch.Tensor:
+            """Score all candidates of a `rank` row in bounded chunks (no OOM in eval)."""
+            n_c = ex["n_cands"]
+            n_w = ex["n_state_windows"]
+            c_step = max(progress.rank_chunk_seqs // max(n_w, 1), 1)
+            parts_z = [rank_chunk_logits(ex, c0, min(c0 + c_step, n_c)) for c0 in range(0, n_c, c_step)]
+            return torch.cat(parts_z, dim=0)
+
+        def forward_batch_logits(
+            batch: list[dict[str, Any]], fast_tensors: dict[str, Any] | None = None
+        ) -> Any:
+            """Every window of every example in one forward pass, then pooled per example."""
+            if fast_tensors is not None and fast_tensors["kind"] == "laya_fast":
+                interval.tokens += fast_tensors["tokens"]
+                inp = fast_tensors["input_ids"].to(device, non_blocking=pin_mem)
+                msk = fast_tensors["attention_mask"].to(device, non_blocking=pin_mem)
+                qts = fast_tensors["qtypes"].to(device, non_blocking=pin_mem)
+                mt = fast_tensors["markers_t"].to(device, non_blocking=pin_mem)
+                inner = model.base_model.model if hasattr(model, "base_model") else model
+                return inner.forward_markers_batched(inp, msk, qts, mt)
+
+            if paradigm == "direct_classifier":
+                first_window: dict[int, int] = {}
+                seqs: list[list[int]] = []
+                for ex in batch:
+                    if ex["qtype"] == "rank" and ex["n_windows"] > progress.rank_chunk_seqs:
+                        continue
+                    if ex["row"] not in first_window:
+                        first_window[ex["row"]] = len(seqs)
+                        if ex["qtype"] == "rank":
+                            seqs.extend(rank_candidate_seqs(ex, 0, ex["n_cands"]))
+                        else:
+                            seqs.extend(ex["windows"])
+                hidden, pooled = model.states(*padded(seqs)) if seqs else (None, None)
+                out: list[torch.Tensor] = []
+                for ex in batch:
+                    if ex["qtype"] == "rank" and ex["n_windows"] > progress.rank_chunk_seqs:
+                        out.append(rank_all_logits_no_grad(ex))
+                        continue
+                    at = first_window[ex["row"]]
+                    if ex["qtype"] in PRIMITIVES:
+                        own = slice(at, at + ex["n_windows"])
+                        out.append(primitive_logits(model.heads[ex["q_index"]], hidden[own], pooled[own], ex))
+                        continue
+                    z = model.heads[ex["q_index"]](pooled[at : at + ex["n_windows"]]).float()
+                    multi = multi_label_flag and ex["qtype"] == "choice"
+                    out.append(z.max(dim=0).values if multi else pool_window_logits_torch(z))
+                return out
+
+            if paradigm == "laya_joint_decision":
+                inp, msk = padded([s for ex in batch for s in ex["seqs"]])
+                qts = torch.tensor(
+                    [ex["qtype_idx"] for ex in batch for _ in ex["seqs"]], dtype=torch.long, device=device
+                )
+                markers = [ex["markers"] for ex in batch for _ in ex["seqs"]]
+                inner = model.base_model.model if hasattr(model, "base_model") else model
+                if all(ex["n_windows"] == 1 for ex in batch) and len({len(m) for m in markers}) == 1:
+                    mt = torch.tensor(markers, dtype=torch.long, device=device)
+                    return inner.forward_markers_batched(inp, msk, qts, mt)
+                return pool_examples(inner.forward_markers(inp, msk, qts, markers), batch)
+
+            if paradigm == "nli_cross_encoder":
+                inp, msk = padded([p for ex in batch for p in ex["pairs"]])
+                types = {}
+                if second_type:
+                    starts = torch.tensor([[s] for ex in batch for s in ex["starts"]], device=device)
+                    second = torch.arange(inp.size(1), device=device) >= starts
+                    types["token_type_ids"] = second.long() * second_type
+                raw_out = model(input_ids=inp, attention_mask=msk, **types).logits
+                per_window: list[torch.Tensor] = []
+                cursor = 0
+                for ex in batch:
+                    n_hyps = len(ex["pairs"]) // ex["n_windows"]
+                    for _ in range(ex["n_windows"]):
+                        chunk = raw_out[cursor : cursor + n_hyps].float()
+                        cursor += n_hyps
+                        if ex["bare_noul"]:
+                            non_ent = torch.logsumexp(chunk[0, non_entail_indices], dim=0)
+                            per_window.append(torch.stack([non_ent, chunk[0, entail_idx]]))
+                        elif ex["target_kind"] == "multi_label":
+                            per_window.append(chunk[:, entail_idx] - chunk[:, not_entail_idx])
+                        else:
+                            per_window.append(chunk[:, entail_idx])
+                return pool_examples(per_window, batch)
+
+            missing = {ex["prior_key"]: ex for ex in batch if ex["prior_key"] not in na_cache}
+            if missing:
+                with torch.no_grad():
+                    priors = mlm_label_scores([(ex["na_ids"], ex) for ex in missing.values()])
+                na_cache.update(zip(missing, priors))
+            jobs = [(w, ex) for ex in batch for w in ex["windows"]]
+            per_window = [
+                s - na_cache[ex["prior_key"]] for (_, ex), s in zip(jobs, mlm_label_scores(jobs))
+            ]
+            return pool_examples(per_window, batch)
+
+        # 9. Differential AdamW optimizer (fused on CUDA) & auto-fit batch size
+        lr_lora = float(hp.get("lr_lora", 1.5e-4 if mode != "full" else 2e-5))
+        lr_head = float(args.lr_head if args.lr_head is not None else hp.get("lr_head", 1.0e-4))
+        weight_decay = float(hp.get("weight_decay", 0.01))
+        no_decay = ("bias", "LayerNorm", "layer_norm", "norm")
+
+        head_markers = (
+            "scorer", "type_emb", "classifier", "pooler", "head", "decoder", "modules_to_save"
         )
-        if results["best_step"] == 0:
+        lora_decay, lora_nodecay, head_decay, head_nodecay = [], [], [], []
+        for pname, param in model.named_parameters():
+            if not param.requires_grad:
+                continue
+            is_head_p = any(hm in pname for hm in head_markers) and "lora_" not in pname
+            is_nd = any(nd in pname for nd in no_decay)
+            if is_head_p and is_nd:
+                head_nodecay.append(param)
+            elif is_head_p:
+                head_decay.append(param)
+            elif is_nd:
+                lora_nodecay.append(param)
+            else:
+                lora_decay.append(param)
+
+        param_groups = [
+            g
+            for g in [
+                {"params": lora_decay, "lr": lr_lora, "weight_decay": weight_decay},
+                {"params": lora_nodecay, "lr": lr_lora, "weight_decay": 0.0},
+                {"params": head_decay, "lr": lr_head, "weight_decay": weight_decay},
+                {"params": head_nodecay, "lr": lr_head, "weight_decay": 0.0},
+            ]
+            if g["params"]
+        ]
+        if device.type == "cuda":
+            try:
+                optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.98), fused=True)
+            except RuntimeError:
+                optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.98))
+        else:
+            optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.98))
+
+        # Resolve batch_size and grad_accum (supporting `--batch-size auto` / explicit `--batch-size N`).
+        user_pinned_bs = False
+        auto_fit_bs = False
+        if args.smoke_test:
+            batch_size, grad_accum = 4, 1
+        else:
+            raw_bs = args.batch_size if args.batch_size is not None else hp.get("batch_size")
+            if args.batch_size is not None:
+                if str(args.batch_size).strip().lower() in ("auto", "0"):
+                    auto_fit_bs = True
+                    batch_size = 16
+                else:
+                    try:
+                        batch_size = int(args.batch_size)
+                    except ValueError:
+                        raise SystemExit(
+                            f"--batch-size must be >= 1 or 'auto', not {args.batch_size!r}"
+                        ) from None
+                    if batch_size < 1:
+                        raise SystemExit(f"--batch-size must be >= 1 or 'auto', not {args.batch_size!r}")
+                    user_pinned_bs = True
+            elif raw_bs is None or str(raw_bs).strip().lower() in ("auto", "0") or hp.get("batch_size_auto"):
+                auto_fit_bs = True
+                batch_size = 16
+            else:
+                batch_size = max(int(raw_bs), 1)
+            raw_ga = args.grad_accum if args.grad_accum is not None else hp.get("grad_accum", 2)
+            grad_accum = max(int(raw_ga), 1)
+
+        # Peek checkpoint batch_size/grad_accum when resuming an auto-fit run.
+        resumed_state: dict[str, Any] | None = None
+        if resumed:
+            state_path = last_ckpt / "trainer_state.pt"
+            try:
+                resumed_state = torch.load(str(state_path), map_location="cpu", weights_only=True)
+            except Exception as e:
+                raise SystemExit(
+                    f"Refusing {state_path}: it does not load as tensors and plain values ({e}). "
+                    f"Delete {last_ckpt} to train from the start."
+                ) from None
+            if auto_fit_bs and "batch_size" in resumed_state:
+                batch_size = int(resumed_state["batch_size"])
+                if args.grad_accum is None and "grad_accum" in resumed_state:
+                    grad_accum = int(resumed_state["grad_accum"])
+
+        # Temporary `progress` stub for probing before full initialization.
+        progress = SimpleNamespace(pass_size=batch_size, rank_chunk_seqs=max(batch_size * 2, 16))
+        scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+
+        def pass_loss(batch: list[dict[str, Any]], fast_tensors: dict[str, Any] | None = None) -> torch.Tensor:
+            """Vectorized mean loss of one forward pass, with optional R-Drop second pass."""
+            logits_1 = forward_batch_logits(batch, fast_tensors)
+            t1 = compute_batch_task_losses(logits_1, batch, label_smoothing, class_weights, focal_gamma)
+            loss_1 = apply_batch_distill_and_weights(
+                t1, logits_1, batch, distill["alpha"], distill["temp"]
+            ).mean()
+            if rdrop_alpha <= 0.0:
+                return loss_1
+            logits_2 = forward_batch_logits(batch, fast_tensors)
+            t2 = compute_batch_task_losses(logits_2, batch, label_smoothing, class_weights, focal_gamma)
+            loss_2 = apply_batch_distill_and_weights(
+                t2, logits_2, batch, distill["alpha"], distill["temp"]
+            ).mean()
+            kl = compute_batch_rdrop_kl(logits_1, logits_2)
+            return 0.5 * (loss_1 + loss_2) + rdrop_alpha * kl
+
+        def probe_batch_fits(cand_bs: int, probe_pool: list[int]) -> tuple[bool, float, float]:
+            """Dry forward+backward probe at `cand_bs` without modifying weights or RNG."""
+            sel = [probe_pool[i % len(probe_pool)] for i in range(cand_bs)]
+            batch_m, fast_t = collate_batch(train_store, sel)
+            py_s, th_s = random.getstate(), torch.get_rng_state()
+            cu_s = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
+            total_vram = torch.cuda.get_device_properties(device).total_memory
+            model.train()
+            optimizer.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(device)
+            ok = False
+            peak_bytes = 0
+            tok_per_s = 0.0
+            try:
+                # 1 warmup + 2 timed iterations
+                with autocast():
+                    loss = pass_loss(batch_m, fast_t)
+                loss.backward()
+                optimizer.zero_grad(set_to_none=True)
+                torch.cuda.synchronize(device)
+                tok_before = interval.tokens
+                t0 = time.perf_counter()
+                for _ in range(2):
+                    with autocast():
+                        loss = pass_loss(batch_m, fast_t)
+                    loss.backward()
+                    optimizer.zero_grad(set_to_none=True)
+                torch.cuda.synchronize(device)
+                dt = max(time.perf_counter() - t0, 1e-6)
+                peak_bytes = torch.cuda.max_memory_allocated(device)
+                tok_per_s = (interval.tokens - tok_before) / dt
+                ok = peak_bytes <= int(0.62 * total_vram)
+            except RuntimeError as e:
+                if not is_out_of_memory(e):
+                    raise
+                ok = False
+            finally:
+                optimizer.zero_grad(set_to_none=True)
+                na_cache.clear()
+                torch.cuda.empty_cache()
+                random.setstate(py_s)
+                torch.set_rng_state(th_s)
+                if cu_s is not None:
+                    torch.cuda.set_rng_state(cu_s, device)
+                interval.tokens = 0
+            return ok, tok_per_s, peak_bytes / (1024**3)
+
+        coalesce_pass_size = batch_size
+        if device.type == "cuda" and not args.smoke_test and not has_primitives:
+            # Build a deterministic high-percentile probe pool (~p90-p95 lengths from sample).
+            sorted_sample = sorted(sample_idxs, key=lambda idx: train_store.ex_approx_len[idx], reverse=True)
+            top_cut = max(len(sorted_sample) // 20, 0)
+            probe_pool = sorted_sample[top_cut : top_cut + 128] or sorted_sample
+            if auto_fit_bs and not resumed:
+                n_ex = len(train_store)
+                max_cand = 128 if n_ex >= 4000 else max(min(32, n_ex // 8), 4)
+                candidates = [c for c in (8, 16, 24, 32, 48, 64, 96, 128) if c <= max_cand] or [max(min(n_ex, 8), 1)]
+                best_cand, best_tps, best_gb = candidates[0], 0.0, 0.0
+                fitted_results: list[tuple[int, float, float]] = []
+                for cand in candidates:
+                    ok, tps, pgb = probe_batch_fits(cand, probe_pool)
+                    if not ok:
+                        break
+                    fitted_results.append((cand, tps, pgb))
+                if not fitted_results:
+                    for cand in (4, 2, 1):
+                        if cand < candidates[0]:
+                            ok, tps, pgb = probe_batch_fits(cand, probe_pool)
+                            if ok:
+                                fitted_results.append((cand, tps, pgb))
+                                break
+                    if not fitted_results:
+                        best_cand, best_tps, best_gb = 1, 0.0, 0.0
+                if fitted_results:
+                    peak_tps = max(r[1] for r in fitted_results)
+                    # Prefer larger batches (up to 64) that keep >= 78% of eager peak tok/s so the
+                    # GPU stays saturated (>= 85% util) and compiled steps amortize host overhead.
+                    viable = [r for r in fitted_results if r[0] <= 64 and r[1] >= 0.78 * peak_tps]
+                    best_cand, best_tps, best_gb = (viable or fitted_results)[-1]
+                batch_size = best_cand
+                if args.grad_accum is None:
+                    grad_accum = 1 if batch_size >= 16 else max(16 // batch_size, 1)
+                coalesce_pass_size = batch_size
+                print(
+                    f"[info] auto-fit GPU batch_size={batch_size}, grad_accum={grad_accum} "
+                    f"(effective {batch_size * grad_accum}, probe {best_tps:.0f} tok/s, "
+                    f"{best_gb:.2f}/{hw.vram_gb:.1f} GB VRAM)",
+                    file=sys.stderr,
+                )
+            elif not user_pinned_bs and grad_accum > 1:
+                eff_bs = batch_size * grad_accum
+                ok, _, _ = probe_batch_fits(eff_bs, probe_pool)
+                if ok:
+                    coalesce_pass_size = eff_bs
+
+        epochs = 1 if args.smoke_test else max(int(hp.get("epochs", 5)), 1)
+        steps_per_epoch = max(math.ceil(len(train_store) / (batch_size * grad_accum)), 1)
+        total_steps = min(3, steps_per_epoch) if args.smoke_test else epochs * steps_per_epoch
+        warmup_steps = max(int(total_steps * float(hp.get("warmup_ratio", 0.08))), 1)
+
+        def lr_lambda(step: int) -> float:
+            if step < warmup_steps:
+                return float(step + 1) / float(max(warmup_steps, 1))
+            prog = float(step - warmup_steps) / float(max(total_steps - warmup_steps, 1))
+            return max(0.05, 0.5 * (1.0 + math.cos(math.pi * min(prog, 1.0))))
+
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+        def fit_memory(run: Any) -> Any:
+            """`run()`, un-coalescing or halving examples per pass (or rank candidate chunks) on OOM."""
+            nonlocal coalesce_pass_size
+            while True:
+                try:
+                    return run()
+                except RuntimeError as e:
+                    if not is_out_of_memory(e):
+                        raise
+                    can_uncoalesce = coalesce_pass_size > progress.pass_size
+                    can_halve_pass = progress.pass_size > max(batch_size // 8, 1)
+                    can_halve_rank = has_rank and progress.rank_chunk_seqs > 1
+                    if not can_uncoalesce and not can_halve_pass and not can_halve_rank:
+                        raise
+                # Not in the except clause: the exception keeps the tensors of the failed pass alive.
+                optimizer.zero_grad(set_to_none=True)
+                if torch.accelerator.is_available():
+                    torch.accelerator.empty_cache()
+                if coalesce_pass_size > progress.pass_size:
+                    coalesce_pass_size = progress.pass_size
+                    passes = math.ceil(batch_size / progress.pass_size) * grad_accum
+                    print(
+                        f"[warn] Out of GPU memory at step {progress.global_step} on coalesced pass; "
+                        f"running {passes} passes of {progress.pass_size} example(s) per step.",
+                        file=sys.stderr,
+                    )
+                    emit("oom_backoff", batch_size=progress.pass_size, grad_accum=passes)
+                elif progress.pass_size > max(batch_size // 8, 1):
+                    progress.pass_size //= 2
+                    coalesce_pass_size = min(coalesce_pass_size, progress.pass_size)
+                    passes = math.ceil(batch_size / progress.pass_size) * grad_accum
+                    print(
+                        f"[warn] Out of GPU memory at step {progress.global_step}. Each optimizer step now takes "
+                        f"{passes} passes of {progress.pass_size} example(s), which add up to the same gradient.",
+                        file=sys.stderr,
+                    )
+                    emit("oom_backoff", batch_size=progress.pass_size, grad_accum=passes)
+                elif has_rank and progress.rank_chunk_seqs > 1:
+                    progress.rank_chunk_seqs = max(progress.rank_chunk_seqs // 2, 1)
+                    print(
+                        f"[warn] Out of GPU memory at step {progress.global_step} on rank candidates; "
+                        f"chunking to {progress.rank_chunk_seqs} sequence(s) per pass.",
+                        file=sys.stderr,
+                    )
+
+        compiled_layers = False
+
+        def maybe_compile_layers() -> None:
+            nonlocal compiled_layers
+            if (
+                compiled_layers
+                or device.type != "cuda"
+                or args.smoke_test
+                or args.no_compile
+                or grad_checkpointing
+                or len(train_store) * epochs < 50_000
+            ):
+                return
+            try:
+                if torch.cuda.get_device_capability(device) < (7, 0):
+                    return
+                if not any(shutil.which(cc) for cc in ("gcc", "g++", "clang", "cc")):
+                    print(
+                        "[info] torch.compile skipped (no C compiler in PATH); continuing in eager mode.",
+                        file=sys.stderr,
+                    )
+                    return
+                import triton  # noqa: F401
+
+                layer_lists = []
+                for attr in ("layers", "layer"):
+                    cand = getattr(hf_encoder, attr, None)
+                    if isinstance(cand, nn.ModuleList) and len(cand) > 0:
+                        layer_lists.append(cand)
+                if paradigm == "laya_joint_decision":
+                    inner = model.base_model.model if hasattr(model, "base_model") else model
+                    if hasattr(inner, "head") and isinstance(getattr(inner.head, "layers", None), nn.ModuleList):
+                        layer_lists.append(inner.head.layers)
+                if not layer_lists:
+                    return
+                with contextlib.suppress(Exception):
+                    torch._dynamo.config.suppress_errors = True
+                for mlist in layer_lists:
+                    for layer in mlist:
+                        layer.compile(dynamic=True)
+                compiled_layers = True
+                print("[info] Enabled per-layer torch.compile(dynamic=True) on CUDA.", file=sys.stderr)
+            except Exception as e:
+                print(f"[warn] torch.compile skipped ({e}); continuing in eager mode.", file=sys.stderr)
+
+        def eager_ctx() -> Any:
+            if compiled_layers and hasattr(torch, "compiler") and hasattr(torch.compiler, "set_stance"):
+                return torch.compiler.set_stance("force_eager")
+            return contextlib.nullcontext()
+
+        @torch.no_grad()
+        def score_examples(store: ExampleStore) -> tuple[list[float], list[Any]]:
+            """Batched task losses and (option logits, example) pairs without per-example syncs."""
+            na_cache.clear()
+            losses: list[float] = []
+            scored: list[tuple[list[float], dict[str, Any]]] = []
+            eval_bs = max(progress.pass_size, 1)
+            n_eval = len(store)
+            with eager_ctx():
+                for start_i in range(0, n_eval, eval_bs):
+                    idxs = list(range(start_i, min(start_i + eval_bs, n_eval)))
+                    batch, fast_t = collate_batch(store, idxs)
+                    with autocast():
+                        logits_out = forward_batch_logits(batch, fast_t)
+                        batch_losses_t = compute_batch_task_losses(
+                            logits_out, batch, label_smoothing, None, 0.0
+                        )
+                    losses.extend(batch_losses_t.detach().float().cpu().tolist())
+                    if isinstance(logits_out, torch.Tensor):
+                        z_cpu = logits_out.detach().float().cpu()
+                        if not bool(torch.isfinite(z_cpu).all()):
+                            raise Diverged(
+                                f"The model's logits are NaN or infinite after {progress.global_step} steps."
+                            )
+                        for row_z, ex in zip(z_cpu.tolist(), batch):
+                            scored.append((row_z, ex))
+                    else:
+                        for lg, ex in zip(logits_out, batch):
+                            z_list = lg.detach().float().cpu().tolist()
+                            if not all(map(math.isfinite, z_list)):
+                                raise Diverged(
+                                    f"The model's logits are NaN or infinite after {progress.global_step} steps."
+                                )
+                            scored.append((z_list, ex))
+            na_cache.clear()
+            return losses, scored
+
+        def evaluate_examples(
+            store: ExampleStore,
+        ) -> tuple[dict[str, float], dict[str, list[tuple[list[float], int]]]]:
+            model.eval()
+            losses, scored = fit_memory(lambda: score_examples(store))
+            metrics, buckets = validation_metrics(scored, parts)
+            if paradigm == "direct_classifier":
+                nlls = {bucket: calibrated_nll(samples) for bucket, samples in buckets.items()}
+                losses = [nlls.get(ex.get("bucket"), loss) for loss, (_, ex) in zip(losses, scored)]
+            return {"nll": round(sum(losses) / max(len(losses), 1), 6), **metrics}, buckets
+
+        def build_epoch_schedule(store: ExampleStore, ep_seed: int) -> tuple[array, array, array]:
+            """Deterministic length-grouped epoch schedule in compact C arrays (~17 MB for 2.09M
+            examples). Every index 0..N-1 appears in exactly one batch per epoch."""
+            n = len(store)
+            g = torch.Generator()
+            g.manual_seed(ep_seed)
+            perm_t = torch.randperm(n, generator=g, dtype=torch.int32)
+            perm = array("I")
+            perm.frombytes(memoryview(perm_t.numpy()).cast("B"))
+            del perm_t
+
+            mega = batch_size * 16
+            approx_len = store.ex_approx_len
+            row_key = store.ex_row_key
+            sorted_perm = array("I")
+            batch_meta: list[tuple[int, int]] = []
+            for i in range(0, n, mega):
+                chunk = list(perm[i : i + mega])
+                chunk.sort(key=lambda idx: (approx_len[idx], row_key[idx]), reverse=True)
+                base_off = len(sorted_perm)
+                sorted_perm.extend(chunk)
+                for j in range(0, len(chunk), batch_size):
+                    batch_meta.append((base_off + j, min(batch_size, len(chunk) - j)))
+            rng = random.Random(ep_seed ^ 0x9E3779B9)
+            rng.shuffle(batch_meta)
+            return (
+                sorted_perm,
+                array("I", (s for s, _ in batch_meta)),
+                array("I", (ln for _, ln in batch_meta)),
+            )
+
+        def head_tensors() -> dict[str, torch.Tensor]:
+            return {
+                f"heads.{k}": v.detach().float().cpu().contiguous()
+                for k, v in model.heads.state_dict().items()
+            }
+
+        def environment() -> dict[str, Any]:
+            return {
+                "gpu_name": hw.gpu_name,
+                "vram_gb": hw.vram_gb,
+                "driver_version": hw.driver,
+                "torch_version": torch.__version__,
+                "wall_time_secs": round(time.monotonic() - events.started, 2),
+            }
+
+        eval_every = max(args.eval_steps or max(steps_per_epoch // 2, 1), 1)
+        patience = max(args.patience, 1)
+        count_bad_from = total_steps // 3 if paradigm == "direct_classifier" else 0
+        flags = {k: settings[k] for k in ("chunking", "class_weights", "focal_gamma", "distill")}
+        flags |= {"max_len": max_seq_len, "head_max_len": head_max_len, "lr_head": lr_head}
+        flags |= {"eval_every": eval_every, "patience": patience, "smoke_test": args.smoke_test}
+        flags |= {"batch_size": batch_size, "grad_accum": grad_accum}
+        if paradigm == "direct_classifier":
+            flags["val_loss"] = "calibrated"
+        identity = {
+            "run_id": bundle["run_id"],
+            "bundle_manifest_sha256": bundle_sha256(bundle),
+            "flags": flags,
+            "base_sha256": sha256_file(base_dir / "model.safetensors"),
+            "total_steps": total_steps,
+        }
+        progress = SimpleNamespace(
+            epoch=0,
+            batch_idx=0,
+            global_step=0,
+            best_val_nll=math.inf,
+            best_val_metrics=None,
+            best_step=0,
+            bad_evals=0,
+            val_pre_train=None,
+            window_loss=0.0,
+            window_batches=0,
+            history=[],
+            pass_size=batch_size,
+            rank_chunk_seqs=max(batch_size * 2, 16),
+        )
+        best_state_cpu: dict[str, torch.Tensor] | None = None
+        saved = SimpleNamespace(at=time.monotonic(), secs=0.0)
+
+        def emit(event: str, **fields: Any) -> None:
+            events.step = progress.global_step
+            events.emit(event, **fields)
+
+        def val_fields(m: dict[str, float]) -> dict[str, float]:
+            names = {"nll": "val_loss", "true_nll": "val_true_nll", "accuracy": "val_acc"}
+            names |= {"macro_f1": "val_macro_f1", "ece": "val_ece"}
+            return {event_key: m[k] for k, event_key in names.items()}
+
+        def finish(manifest: dict[str, Any], **more: Any) -> int:
+            results = manifest["results"]
+            if args.metrics_out:
+                metrics = {"run_id": manifest["run_id"], **results, **manifest["environment"]}
+                Path(args.metrics_out).write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+            emit(
+                "done",
+                total_steps=total_steps,
+                **val_fields(results["val_best_raw"]),
+                best_step=results["best_step"],
+                **more,
+            )
+            if results["best_step"] == 0:
+                print(
+                    "WARNING: No validation was better than the base model's, so the exported model IS the "
+                    "base model, with a calibration of its own (best_step 0). Try more data, more epochs, or "
+                    "another --lr, and check the labels of val.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            for left in (last_ckpt, old_ckpt, tmp_ckpt):
+                shutil.rmtree(left, ignore_errors=True)
+            return 0
+
+        def save_adapter(directory: Path) -> None:
+            export_model.save_pretrained(
+                str(directory), safe_serialization=True, save_embedding_layers=False
+            )
+
+        def save_checkpoint() -> float:
+            saved.at = time.monotonic()
+            elapsed_wall_secs = environment()["wall_time_secs"]
+            for stale in (tmp_ckpt, old_ckpt):
+                if stale.exists():
+                    shutil.rmtree(stale)
+            tmp_ckpt.mkdir(parents=True)
+            if mode in ("lora", "dora"):
+                save_adapter(tmp_ckpt)
+                if paradigm == "direct_classifier":
+                    save_file(head_tensors(), str(tmp_ckpt / "direct_head.safetensors"))
+            else:
+                save_file(tensors_to_save(model.state_dict()), str(tmp_ckpt / "model.safetensors"))
+            if best_state_cpu is not None:
+                save_file(best_state_cpu, str(tmp_ckpt / "best_state.safetensors"))
+            torch.save(
+                {
+                    **identity,
+                    **vars(progress),
+                    "batch_size": batch_size,
+                    "grad_accum": grad_accum,
+                    "elapsed_wall_secs": elapsed_wall_secs,
+                    "optimizer": optimizer.state_dict(),
+                    "scheduler": scheduler.state_dict(),
+                    "scaler": scaler.state_dict(),
+                    "py_rng": random.getstate(),
+                    "torch_rng": torch.get_rng_state(),
+                    "cuda_rng_all": torch.cuda.get_rng_state_all() if device.type == "cuda" else [],
+                    "mps_rng": torch.mps.get_rng_state() if device.type == "mps" else None,
+                },
+                str(tmp_ckpt / "trainer_state.pt"),
+            )
+            about = {
+                "run_id": bundle["run_id"],
+                "step": progress.global_step,
+                "total_steps": total_steps,
+                "wall_time_secs": elapsed_wall_secs,
+            }
+            (tmp_ckpt / "checkpoint.json").write_text(json.dumps(about), encoding="utf-8")
+            for path in tmp_ckpt.iterdir():
+                with path.open("rb") as f:
+                    os.fsync(f.fileno())
+            if last_ckpt.exists():
+                os.replace(last_ckpt, old_ckpt)
+            os.replace(tmp_ckpt, last_ckpt)
+            shutil.rmtree(old_ckpt, ignore_errors=True)
+            emit("checkpoint")
+            if args.on_checkpoint_cmd:
+                env = {**os.environ, "PYTHONSAFEPATH": USER_SAFE_PATH}
+                code = subprocess.run(args.on_checkpoint_cmd, shell=True, check=False, env=env).returncode
+                if code:
+                    print(
+                        f"[warn] --on-checkpoint-cmd exited with {code} after step {progress.global_step}.",
+                        file=sys.stderr,
+                    )
+            saved.secs = time.monotonic() - saved.at
+            return elapsed_wall_secs
+
+        if args.resume and (done := finished_run(artifacts_dir, identity)):
+            progress.global_step = done["results"]["last_step"]
+            events.started = time.monotonic() - done["environment"]["wall_time_secs"]
+            events.open(events_path, bundle["run_id"], progress.global_step)
+            print(f"Run {bundle['run_id']} is trained already: {artifacts_dir}", flush=True)
+            if args.merge_full and not (artifacts_dir / "model.safetensors").exists():
+                print(f"For merged weights: lemmata finetune merge --adapter {artifacts_dir} --output <dir>")
+            return finish(done, already_complete=True)
+
+        if resumed:
+            assert resumed_state is not None
+            st = resumed_state
+            refuse_foreign_checkpoint(st, identity, last_ckpt)
+            if mode in ("lora", "dora"):
+                from peft import set_peft_model_state_dict
+
+                ad_tensors = load_file(str(last_ckpt / "adapter_model.safetensors"))
+                set_peft_model_state_dict(export_model, ad_tensors)
+                if paradigm == "direct_classifier":
+                    heads = load_file(str(last_ckpt / "direct_head.safetensors"))
+                    model.heads.load_state_dict({k.removeprefix("heads."): v for k, v in heads.items()})
+            else:
+                model.load_state_dict(load_file(str(last_ckpt / "model.safetensors")))
+            progress = SimpleNamespace(**{k: st.get(k, v) for k, v in vars(progress).items()})
+            if progress.best_val_nll < math.inf:
+                best_state_cpu = load_file(str(last_ckpt / "best_state.safetensors"))
+            optimizer.load_state_dict(st["optimizer"])
+            scheduler.load_state_dict(st["scheduler"])
+            if st["scaler"]:
+                scaler.load_state_dict(st["scaler"])
+            random.setstate(st["py_rng"])
+            torch.set_rng_state(st["torch_rng"])
+            if device.type == "cuda" and st["cuda_rng_all"]:
+                torch.cuda.set_rng_state(st["cuda_rng_all"][0], device)
+            if device.type == "mps" and st.get("mps_rng") is not None:
+                torch.mps.set_rng_state(st["mps_rng"])
+            events.started -= st["elapsed_wall_secs"]
+            start_events(progress.global_step)
             print(
-                "WARNING: No validation was better than the base model's, so the exported model IS the "
-                "base model, with a calibration of its own (best_step 0). Try more data, more epochs, or "
-                "another --lr, and check the labels of val.",
+                f"Resuming from {last_ckpt}: epoch {progress.epoch}, step {progress.global_step}", flush=True
+            )
+        elif args.resume:
+            print(
+                f"WARNING: --resume found no checkpoint in {last_ckpt}; training starts from scratch.",
                 file=sys.stderr,
                 flush=True,
             )
-        for left in (last_ckpt, old_ckpt, tmp_ckpt):
-            shutil.rmtree(left, ignore_errors=True)
-        return 0
+            start_events()
 
-    def save_adapter(directory: Path) -> None:
-        # The vocabulary never changes, and PEFT would ask the Hub about it.
-        export_model.save_pretrained(
-            str(directory), safe_serialization=True, save_embedding_layers=False
-        )
+        batches_per_epoch = math.ceil(len(train_store) / batch_size)
+        history_path = artifacts_dir / "metrics_history.jsonl"
+        history_path.write_text("".join(json.dumps(r) + "\n" for r in progress.history), encoding="utf-8")
 
-    def save_checkpoint() -> float:
-        """Replace `checkpoints/last` once the new one is whole and on the disk, so that a kill or a
-        crash at any moment leaves one to resume. Returns the seconds trained that it records."""
-        saved.at = time.monotonic()
-        elapsed_wall_secs = environment()["wall_time_secs"]
-        for stale in (tmp_ckpt, old_ckpt):
-            if stale.exists():
-                shutil.rmtree(stale)
-        tmp_ckpt.mkdir(parents=True)
-        if mode in ("lora", "dora"):
-            save_adapter(tmp_ckpt)
-            if paradigm == "direct_classifier":
-                save_file(head_tensors(), str(tmp_ckpt / "direct_head.safetensors"))
-        else:
-            save_file(tensors_to_save(model.state_dict()), str(tmp_ckpt / "model.safetensors"))
-        if best_state_cpu is not None:
-            save_file(best_state_cpu, str(tmp_ckpt / "best_state.safetensors"))
-        torch.save(
-            {
-                **identity,
-                **vars(progress),
-                "elapsed_wall_secs": elapsed_wall_secs,
-                "optimizer": optimizer.state_dict(),
-                "scheduler": scheduler.state_dict(),
-                "scaler": scaler.state_dict(),
-                "py_rng": random.getstate(),
-                "torch_rng": torch.get_rng_state(),
-                "cuda_rng_all": torch.cuda.get_rng_state_all() if device.type == "cuda" else [],
-                "mps_rng": torch.mps.get_rng_state() if device.type == "mps" else None,
-            },
-            str(tmp_ckpt / "trainer_state.pt"),
-        )
-        # What a program that cannot read PyTorch files wants to know, such as `lemmata climb`.
-        about = {
-            "run_id": bundle["run_id"],
-            "step": progress.global_step,
-            "total_steps": total_steps,
-            "wall_time_secs": elapsed_wall_secs,
-        }
-        (tmp_ckpt / "checkpoint.json").write_text(json.dumps(about), encoding="utf-8")
-        for path in tmp_ckpt.iterdir():
-            with path.open("rb") as f:
-                os.fsync(f.fileno())
-        if last_ckpt.exists():
-            os.replace(last_ckpt, old_ckpt)
-        os.replace(tmp_ckpt, last_ckpt)
-        shutil.rmtree(old_ckpt, ignore_errors=True)
-        emit("checkpoint")
-        if args.on_checkpoint_cmd:
-            env = {**os.environ, "PYTHONSAFEPATH": USER_SAFE_PATH}
-            code = subprocess.run(args.on_checkpoint_cmd, shell=True, check=False, env=env).returncode
-            if code:
-                print(
-                    f"[warn] --on-checkpoint-cmd exited with {code} after step {progress.global_step}.",
-                    file=sys.stderr,
+        trainable_names = {n for n, p in model.named_parameters() if p.requires_grad}
+
+        def snapshot_trainable_cpu() -> dict[str, torch.Tensor]:
+            return tensors_to_save(
+                {k: v for k, v in model.state_dict().items() if k in trainable_names or mode == "full"}
+            )
+
+        def eval_if_due() -> bool:
+            nonlocal best_state_cpu
+            step = progress.global_step
+            last_step = step >= total_steps
+            if step % eval_every != 0 and not last_step:
+                return False
+            if not (progress.history and progress.history[-1]["step"] == step):
+                val_m, _ = evaluate_examples(val_store)
+                rec = {
+                    "step": step,
+                    "epoch": round(progress.epoch + progress.batch_idx / batches_per_epoch, 4),
+                    "train_loss": round(progress.window_loss / max(progress.window_batches, 1), 6),
+                    "lr": round(float(scheduler.get_last_lr()[0]), 8),
+                    **{f"val_{k}": v for k, v in val_m.items()},
+                }
+                progress.window_loss, progress.window_batches = 0.0, 0
+                progress.history.append(rec)
+                with history_path.open("a", encoding="utf-8") as hf:
+                    hf.write(json.dumps(rec) + "\n")
+                is_best = val_m["nll"] < progress.best_val_nll - 1e-5
+                if is_best:
+                    progress.best_val_nll = val_m["nll"]
+                    progress.best_val_metrics = val_m
+                    progress.best_step = step
+                    progress.bad_evals = 0
+                    best_state_cpu = snapshot_trainable_cpu()
+                elif step >= count_bad_from:
+                    progress.bad_evals += 1
+                emit(
+                    "eval",
+                    **val_fields(val_m),
+                    is_best=is_best,
+                    bad_evals=progress.bad_evals,
+                    patience=patience,
                 )
-        saved.secs = time.monotonic() - saved.at
-        return elapsed_wall_secs
+            return last_step or (progress.bad_evals >= patience and not args.smoke_test)
 
-    # A crash after training, such as while lemmata scored the model, resumes behind it.
-    if args.resume and (done := finished_run(artifacts_dir, identity)):
-        progress.global_step = done["results"]["last_step"]
-        events.started = time.monotonic() - done["environment"]["wall_time_secs"]
-        events.open(events_path, bundle["run_id"], progress.global_step)
-        print(f"Run {bundle['run_id']} is trained already: {artifacts_dir}", flush=True)
-        if args.merge_full and not (artifacts_dir / "model.safetensors").exists():
-            print(f"For merged weights: lemmata finetune merge --adapter {artifacts_dir} --output <dir>")
-        return finish(done, already_complete=True)
-
-    # Optional `--resume` from `checkpoints/last`
-    if resumed:
-        # Tensors and plain values only: unpickling anything else could run code planted there.
-        state_path = last_ckpt / "trainer_state.pt"
-        try:
-            st = torch.load(str(state_path), map_location="cpu", weights_only=True)
-        except Exception as e:
-            raise SystemExit(
-                f"Refusing {state_path}: it does not load as tensors and plain values ({e}). "
-                f"Delete {last_ckpt} to train from the start."
-            ) from None
-        refuse_foreign_checkpoint(st, identity, last_ckpt)
-        if mode in ("lora", "dora"):
-            from peft import set_peft_model_state_dict
-
-            ad_tensors = load_file(str(last_ckpt / "adapter_model.safetensors"))
-            set_peft_model_state_dict(export_model, ad_tensors)
-            if paradigm == "direct_classifier":
-                heads = load_file(str(last_ckpt / "direct_head.safetensors"))
-                model.heads.load_state_dict({k.removeprefix("heads."): v for k, v in heads.items()})
-        else:
-            model.load_state_dict(load_file(str(last_ckpt / "model.safetensors")))
-        progress = SimpleNamespace(**{k: st.get(k, v) for k, v in vars(progress).items()})
-        if progress.best_val_nll < math.inf:
-            best_state_cpu = load_file(str(last_ckpt / "best_state.safetensors"))
-        optimizer.load_state_dict(st["optimizer"])
-        scheduler.load_state_dict(st["scheduler"])
-        if st["scaler"]:  # empty after a run on a GPU that needs no loss scaling
-            scaler.load_state_dict(st["scaler"])
-        random.setstate(st["py_rng"])
-        torch.set_rng_state(st["torch_rng"])
-        if device.type == "cuda" and st["cuda_rng_all"]:
-            torch.cuda.set_rng_state(st["cuda_rng_all"][0], device)
-        if device.type == "mps" and st.get("mps_rng") is not None:
-            torch.mps.set_rng_state(st["mps_rng"])
-        events.started -= st["elapsed_wall_secs"]
-        start_events(progress.global_step)
-        print(
-            f"Resuming from {last_ckpt}: epoch {progress.epoch}, step {progress.global_step}", flush=True
-        )
-    elif args.resume:
-        print(
-            f"WARNING: --resume found no checkpoint in {last_ckpt}; training starts from scratch.",
-            file=sys.stderr,
-            flush=True,
-        )
-        start_events()
-
-    batches_per_epoch = math.ceil(len(train_examples) / batch_size)
-    # Only this run's evals: a new run drops what an earlier one left, and a resumed run may be on
-    # a new host.
-    history_path = artifacts_dir / "metrics_history.jsonl"
-    history_path.write_text("".join(json.dumps(r) + "\n" for r in progress.history), encoding="utf-8")
-
-    def new_interval() -> SimpleNamespace:
-        """What the next `step` event reports: the time, tokens, and losses since the last one."""
-        return SimpleNamespace(at=time.monotonic(), tokens=0, loss=0.0, batches=0)
-
-    interval = new_interval()
-
-    # `state_dict()` tensors are detached (never `requires_grad`): select by parameter name.
-    trainable_names = {n for n, p in model.named_parameters() if p.requires_grad}
-
-    def snapshot_trainable_cpu() -> dict[str, torch.Tensor]:
-        return tensors_to_save(
-            {k: v for k, v in model.state_dict().items() if k in trainable_names or mode == "full"}
-        )
-
-    def eval_if_due() -> bool:
-        """At an eval step, log the metrics and keep the best weights. True ends training."""
-        nonlocal best_state_cpu
-        step = progress.global_step
-        last_step = step >= total_steps
-        if step % eval_every != 0 and not last_step:
-            return False
-        # A checkpoint can hold the state from before its step's eval, or from after it.
-        if not (progress.history and progress.history[-1]["step"] == step):
-            val_m, _ = evaluate_examples(val_examples)
-            rec = {
-                "step": step,
-                "epoch": round(progress.epoch + progress.batch_idx / batches_per_epoch, 4),
-                "train_loss": round(progress.window_loss / max(progress.window_batches, 1), 6),
-                "lr": round(float(scheduler.get_last_lr()[0]), 8),
-                **{f"val_{k}": v for k, v in val_m.items()},
-            }
-            progress.window_loss, progress.window_batches = 0.0, 0
-            progress.history.append(rec)
-            with history_path.open("a", encoding="utf-8") as hf:
-                hf.write(json.dumps(rec) + "\n")
-            is_best = val_m["nll"] < progress.best_val_nll - 1e-5
-            if is_best:
-                progress.best_val_nll = val_m["nll"]
-                progress.best_val_metrics = val_m
-                progress.best_step = step
-                progress.bad_evals = 0
-                best_state_cpu = snapshot_trainable_cpu()
-            elif step >= count_bad_from:
-                progress.bad_evals += 1
-            emit(
-                "eval",
-                **val_fields(val_m),
-                is_best=is_best,
-                bad_evals=progress.bad_evals,
-                patience=patience,
+        def backward_chunked_rank(ex: dict[str, Any], weight_scale: float) -> torch.Tensor:
+            """Exact two-pass chunked backward for a `rank` row with many candidates: matches
+            unchunked loss and parameter gradients while bounding peak memory to `rank_chunk_seqs`."""
+            n_c = ex["n_cands"]
+            n_w = ex["n_state_windows"]
+            c_step = max(progress.rank_chunk_seqs // max(n_w, 1), 1)
+            chunks = [(c0, min(c0 + c_step, n_c)) for c0 in range(0, n_c, c_step)]
+            has_mps_rng = (
+                device.type == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "get_rng_state")
             )
-        return last_step or (progress.bad_evals >= patience and not args.smoke_test)
-
-    def pass_loss(batch: list[dict[str, Any]]) -> torch.Tensor:
-        """The mean loss of the examples of one forward pass, with R-Drop's second pass and KL term."""
-        logits_1 = forward_batch_logits(batch)
-        loss_1 = torch.stack([training_loss(lg, ex) for lg, ex in zip(logits_1, batch)]).mean()
-        if rdrop_alpha <= 0.0:
-            return loss_1
-        logits_2 = forward_batch_logits(batch)
-        loss_2 = torch.stack([training_loss(lg, ex) for lg, ex in zip(logits_2, batch)]).mean()
-        kl_terms = []
-        for l1, l2 in zip(logits_1, logits_2):
-            p1, lp1 = F.softmax(l1.float(), -1), F.log_softmax(l1.float(), -1)
-            p2, lp2 = F.softmax(l2.float(), -1), F.log_softmax(l2.float(), -1)
-            kl_terms.append(
-                0.5 * (F.kl_div(lp1, p2, reduction="sum") + F.kl_div(lp2, p1, reduction="sum"))
-            )
-        return 0.5 * (loss_1 + loss_2) + rdrop_alpha * torch.stack(kl_terms).mean()
-
-    def accumulate(group: list[list[dict[str, Any]]]) -> list[float]:
-        """Sum the gradients of one optimizer step, and return the loss of each of its batches."""
-        losses = []
-        for batch in group:
-            losses.append(0.0)
-            for i in range(0, len(batch), progress.pass_size):
-                part = batch[i : i + progress.pass_size]
+            saved_rng: list[tuple[Any, Any, Any]] = []
+            z_parts: list[torch.Tensor] = []
+            with torch.no_grad():
+                for c0, c1 in chunks:
+                    saved_rng.append(
+                        (
+                            torch.get_rng_state(),
+                            torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+                            torch.mps.get_rng_state() if has_mps_rng else None,
+                        )
+                    )
+                    with autocast():
+                        z_parts.append(rank_chunk_logits(ex, c0, c1))
+            z_all = torch.cat(z_parts, dim=0)
+            z_leaf = z_all.detach().requires_grad_(True)
+            loss_unscaled = primitive_loss(z_leaf, ex) * float(ex["weight"])
+            loss_for_grad = loss_unscaled * weight_scale
+            (grad_z,) = torch.autograd.grad(loss_for_grad, z_leaf)
+            for (c0, c1), (th_s, cu_s, mps_s) in zip(chunks, saved_rng):
+                torch.set_rng_state(th_s)
+                if cu_s is not None:
+                    torch.cuda.set_rng_state(cu_s, device)
+                if mps_s is not None:
+                    torch.mps.set_rng_state(mps_s)
                 with autocast():
-                    # The parts of a batch add up to its mean, and the batches to the step's.
-                    loss = pass_loss(part) * (len(part) / len(batch))
-                    scaled_loss = loss / len(group)
-                scaler.scale(scaled_loss).backward()
-                losses[-1] += float(loss.detach().item())
-        return losses
+                    z_chunk = rank_chunk_logits(ex, c0, c1)
+                    surrogate = (z_chunk * grad_z[c0:c1]).sum()
+                scaler.scale(surrogate).backward()
+            return loss_unscaled.detach()
 
-    def train_to_the_end() -> bool:
-        """Every step up to the last one or the early stop. False: interrupted, at a checkpoint."""
-        nonlocal best_state_cpu, interval
-        if not resumed:
-            progress.val_pre_train, _ = evaluate_examples(val_examples)
-            # The base model is the one to beat. A direct classifier's heads start random, so its
-            # first eval always sets the best state instead, and untrained heads are never exported.
-            has_base = paradigm != "direct_classifier"
-            if has_base:
-                progress.best_val_nll = progress.val_pre_train["nll"]
-                progress.best_val_metrics = progress.val_pre_train
-                best_state_cpu = snapshot_trainable_cpu()
-            base_fields = val_fields(progress.val_pre_train)
-            emit("eval", **base_fields, is_best=has_base, bad_evals=0, patience=patience)
-        elif eval_if_due():
-            # An interruption saves before its step's eval, so that a Spot notice never waits for one.
+        def accumulate(
+            group_idx_lists: list[list[int]],
+            prefetched: tuple[list[dict[str, Any]], dict[str, Any] | None] | None = None,
+        ) -> list[float]:
+            """Sum gradients of one optimizer step, returning one scalar loss per batch in `group`."""
+            # Fast coalesced path: when `coalesce_pass_size >= total examples` and all batches in
+            # `group` have equal size (and OOM hasn't backed off `pass_size`), run 1 GPU pass!
+            if (
+                prefetched is not None
+                and progress.pass_size == batch_size
+                and len(group_idx_lists) > 1
+                and coalesce_pass_size >= sum(len(b) for b in group_idx_lists)
+                and len({len(b) for b in group_idx_lists}) == 1
+            ):
+                batch_m, fast_t = prefetched
+                with autocast():
+                    loss = pass_loss(batch_m, fast_t)
+                scaler.scale(loss).backward()
+                val = float(loss.detach().item())
+                return [val] * len(group_idx_lists)
+
+            if (
+                prefetched is not None
+                and len(group_idx_lists) == 1
+                and progress.pass_size >= len(group_idx_lists[0])
+            ):
+                batch_m, fast_t = prefetched
+                with autocast():
+                    loss = pass_loss(batch_m, fast_t)
+                scaler.scale(loss).backward()
+                return [float(loss.detach().item())]
+
+            loss_tensors: list[torch.Tensor] = []
+            n_grp = len(group_idx_lists)
+            for b_idxs in group_idx_lists:
+                b_len = len(b_idxs)
+                b_loss_acc: torch.Tensor | None = None
+                for i in range(0, b_len, progress.pass_size):
+                    part_idxs = b_idxs[i : i + progress.pass_size]
+                    part_m, fast_t = collate_batch(train_store, part_idxs)
+                    # Split out huge `rank` examples so they run with exact chunked backward.
+                    big_ranks = [
+                        ex for ex in part_m if ex["qtype"] == "rank" and ex["n_windows"] > progress.rank_chunk_seqs
+                    ]
+                    if big_ranks:
+                        normal = [ex for ex in part_m if ex not in big_ranks]
+                        if normal:
+                            with autocast():
+                                n_loss = pass_loss(normal, None) * (len(normal) / b_len)
+                                scaled = n_loss / n_grp
+                            scaler.scale(scaled).backward()
+                            b_loss_acc = n_loss.detach() if b_loss_acc is None else b_loss_acc + n_loss.detach()
+                        for rex in big_ranks:
+                            r_loss = backward_chunked_rank(rex, (1.0 / b_len) / n_grp) * (1.0 / b_len)
+                            b_loss_acc = r_loss if b_loss_acc is None else b_loss_acc + r_loss
+                    else:
+                        with autocast():
+                            loss = pass_loss(part_m, fast_t) * (len(part_m) / b_len)
+                            scaled_loss = loss / n_grp
+                        scaler.scale(scaled_loss).backward()
+                        ld = loss.detach()
+                        b_loss_acc = ld if b_loss_acc is None else b_loss_acc + ld
+                assert b_loss_acc is not None
+                loss_tensors.append(b_loss_acc)
+            return torch.stack(loss_tensors).float().cpu().tolist()
+
+        def train_to_the_end() -> bool:
+            nonlocal best_state_cpu, interval
+            if not resumed:
+                progress.val_pre_train, _ = evaluate_examples(val_store)
+                has_base = paradigm != "direct_classifier"
+                if has_base:
+                    progress.best_val_nll = progress.val_pre_train["nll"]
+                    progress.best_val_metrics = progress.val_pre_train
+                    best_state_cpu = snapshot_trainable_cpu()
+                base_fields = val_fields(progress.val_pre_train)
+                emit("eval", **base_fields, is_best=has_base, bad_evals=0, patience=patience)
+            elif eval_if_due():
+                return True
+
+            # Compile layers ONCE right before training (after initial eager eval!).
+            maybe_compile_layers()
+
+            began, first_step = time.monotonic(), progress.global_step
+            interval = new_interval()
+            start_epoch, start_batch = progress.epoch, progress.batch_idx
+
+            for epoch in range(start_epoch, epochs):
+                sorted_perm, b_starts, b_lens = build_epoch_schedule(train_store, seed + epoch)
+                n_batches = len(b_starts)
+                ep_start = start_batch if epoch == start_epoch else 0
+                if ep_start >= n_batches:
+                    continue
+                model.train()
+
+                # Prefetch collated batches on a background thread on CUDA to overlap tokenization
+                # + disk pread + pinned-tensor creation with GPU forward/backward.
+                use_prefetch = (
+                    device.type == "cuda"
+                    and not args.smoke_test
+                    and not has_primitives
+                    and (n_batches - ep_start) >= 4
+                )
+                stop_prefetch = threading.Event()
+                pref_q: queue.Queue[Any] = queue.Queue(maxsize=12)
+                worker: threading.Thread | None = None
+
+                def group_for(at_pos: int) -> list[list[int]]:
+                    end_pos = min(at_pos + grad_accum, n_batches)
+                    return [
+                        list(sorted_perm[b_starts[bi] : b_starts[bi] + b_lens[bi]])
+                        for bi in range(at_pos, end_pos)
+                    ]
+
+                if use_prefetch:
+                    def _prefetch_loop() -> None:
+                        try:
+                            for at_pos in range(ep_start, n_batches, grad_accum):
+                                if stop_prefetch.is_set():
+                                    return
+                                grp = group_for(at_pos)
+                                pref = None
+                                cur_pass = progress.pass_size
+                                if len(grp) == 1:
+                                    if cur_pass >= len(grp[0]):
+                                        pref = collate_batch(train_store, grp[0])
+                                elif (
+                                    cur_pass == batch_size
+                                    and coalesce_pass_size >= sum(len(b) for b in grp)
+                                    and len({len(b) for b in grp}) == 1
+                                ):
+                                    flat = [idx for b in grp for idx in b]
+                                    pref = collate_batch(train_store, flat)
+                                while not stop_prefetch.is_set():
+                                    try:
+                                        pref_q.put((at_pos, grp, pref), timeout=0.2)
+                                        break
+                                    except queue.Full:
+                                        continue
+                        except BaseException as exc:
+                            while not stop_prefetch.is_set():
+                                try:
+                                    pref_q.put(("__err__", exc, None), timeout=0.2)
+                                    break
+                                except queue.Full:
+                                    continue
+                        finally:
+                            while not stop_prefetch.is_set():
+                                try:
+                                    pref_q.put(None, timeout=0.2)
+                                    break
+                                except queue.Full:
+                                    continue
+
+                    worker = threading.Thread(target=_prefetch_loop, daemon=True)
+                    worker.start()
+
+                try:
+                    step_iter: Any
+                    if use_prefetch:
+                        def _iter_prefetched() -> Any:
+                            while True:
+                                item = pref_q.get()
+                                if item is None:
+                                    return
+                                if item[0] == "__err__":
+                                    raise item[1]
+                                yield item
+
+                        step_iter = _iter_prefetched()
+                    else:
+                        step_iter = (
+                            (at_pos, group_for(at_pos), None)
+                            for at_pos in range(ep_start, n_batches, grad_accum)
+                        )
+
+                    for at, group, pref in step_iter:
+                        if on_batch is not None:
+                            for b_idxs in group:
+                                on_batch(epoch, b_idxs, [train_store.ex_row_idx[i] for i in b_idxs])
+                        losses = fit_memory(lambda: accumulate(group, pref))
+                        if not (use_scaler or all(map(math.isfinite, losses))):
+                            raise Diverged(
+                                f"The training loss is NaN or infinite after {progress.global_step} steps."
+                            )
+                        for loss in filter(math.isfinite, losses):
+                            progress.window_loss += loss
+                            progress.window_batches += 1
+                            interval.loss += loss
+                            interval.batches += 1
+                        scaler.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                        scaler.step(optimizer)
+                        scaler.update()
+                        scheduler.step()
+                        optimizer.zero_grad(set_to_none=True)
+                        na_cache.clear()
+                        progress.epoch, progress.batch_idx = epoch, at + len(group)
+                        progress.global_step = events.step = step = progress.global_step + 1
+
+                        now = time.monotonic()
+                        eval_due = step % eval_every == 0 or step >= total_steps
+                        secs = max(now - interval.at, 1e-6)
+                        if eval_due or step % STEP_EVENT_STEPS == 0 or secs >= STEP_EVENT_SECS:
+                            emit(
+                                "step",
+                                total_steps=total_steps,
+                                epoch=round(epoch + progress.batch_idx / n_batches, 4),
+                                train_loss=round(interval.loss / max(interval.batches, 1), 6),
+                                lr=float(scheduler.get_last_lr()[0]),
+                                tok_per_sec=round(interval.tokens / secs),
+                                eta_s=round((now - began) / (step - first_step) * (total_steps - step), 1),
+                                **gpu_fields(),
+                            )
+                            interval = new_interval()
+
+                        if monitor.stop_event.is_set():
+                            interrupted(save_checkpoint())
+                            return False
+                        if eval_if_due():
+                            return True
+                        if eval_due:
+                            model.train()
+                        idle = time.monotonic() - saved.at
+                        save_due = (eval_due and args.save_every_eval and idle >= 10.0 * saved.secs) or (
+                            0.0 < args.save_every_mins * 60.0 <= idle
+                        )
+                        if save_due:
+                            try:
+                                save_checkpoint()
+                            except Exception as e:
+                                shutil.rmtree(tmp_ckpt, ignore_errors=True)
+                                print(
+                                    f"[warn] No checkpoint at step {step}: {e}. Training goes on.",
+                                    file=sys.stderr,
+                                )
+                        if eval_due or save_due:
+                            interval.at, interval.tokens = time.monotonic(), 0
+                finally:
+                    stop_prefetch.set()
+                    if worker is not None:
+                        while not pref_q.empty():
+                            with contextlib.suppress(queue.Empty):
+                                pref_q.get_nowait()
+                        worker.join(timeout=5.0)
             return True
 
-        began, first_step = time.monotonic(), progress.global_step
-        interval = new_interval()
-        start_epoch, start_batch = progress.epoch, progress.batch_idx
-        for epoch in range(start_epoch, epochs):
-            batches = length_grouped_batches(train_examples, seed + epoch)
-            model.train()
-            # An epoch's last group can hold fewer batches than `grad_accum`.
-            for at in range(start_batch if epoch == start_epoch else 0, len(batches), grad_accum):
-                group = batches[at : at + grad_accum]
-                losses = fit_memory(lambda: accumulate(group))
-                # The FP16 scaler skips a step that overflows. Any other NaN goes into the weights.
-                if not (use_scaler or all(map(math.isfinite, losses))):
-                    raise Diverged(
-                        f"The training loss is NaN or infinite after {progress.global_step} steps."
-                    )
-                for loss in filter(math.isfinite, losses):
-                    progress.window_loss += loss
-                    progress.window_batches += 1
-                    interval.loss += loss
-                    interval.batches += 1
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                scaler.step(optimizer)
-                scaler.update()
-                scheduler.step()
-                optimizer.zero_grad(set_to_none=True)
-                na_cache.clear()  # the weights changed: MLM recomputes its "N/A" scores once
-                progress.epoch, progress.batch_idx = epoch, at + len(group)
-                progress.global_step = events.step = step = progress.global_step + 1
+        def interrupted(wall_time_secs: float) -> None:
+            if any((artifacts_dir / name).exists() for name in EXPORTED_FILES):
+                return
+            interrupted_manifest = {
+                "manifest_version": MANIFEST_VERSION,
+                "run_id": bundle["run_id"],
+                "status": "interrupted_resumable",
+                "interruption_reason": monitor.reason,
+                "created_by_lemmata_version": bundle.get("created_by_lemmata_version", "0.1.0"),
+                "base_model": {**bm, "remote_base_header_sha256": remote_hdr_sha},
+                "schema": bundle["schema"],
+                "dataset_provenance": {
+                    "split_id": bundle.get("split_id"),
+                    **split_prov,
+                },
+                "environment": {**environment(), "wall_time_secs": wall_time_secs},
+            }
+            (artifacts_dir / "training_manifest.json").write_text(
+                json.dumps(interrupted_manifest, indent=2), encoding="utf-8"
+            )
 
-                now = time.monotonic()
-                eval_due = step % eval_every == 0 or step >= total_steps
-                secs = max(now - interval.at, 1e-6)
-                if eval_due or step % STEP_EVENT_STEPS == 0 or secs >= STEP_EVENT_SECS:
-                    emit(
-                        "step",
-                        total_steps=total_steps,
-                        epoch=round(epoch + progress.batch_idx / len(batches), 4),
-                        train_loss=round(interval.loss / max(interval.batches, 1), 6),
-                        lr=float(scheduler.get_last_lr()[0]),
-                        tok_per_sec=round(interval.tokens / secs),
-                        eta_s=round((now - began) / (step - first_step) * (total_steps - step), 1),
-                        **gpu_fields(),
-                    )
-                    interval = new_interval()
+        diverged = None
+        try:
+            if not train_to_the_end():
+                return EXIT_SPOT_INTERRUPTED
+        except Diverged as e:
+            advice = "Lower the learning rate (--lr, --lr-head), or check the data for a broken row."
+            if progress.global_step == 0:
+                advice = "No step was taken yet, so check the base weights and the data."
+            if progress.best_step == 0:
+                raise SystemExit(f"{e} Nothing better than the start was trained. {advice}") from None
+            diverged = f"{e} Training stopped, and the best weights, of step {progress.best_step}, are kept."
+            print(f"WARNING: {diverged} {advice}", file=sys.stderr, flush=True)
+        except RuntimeError as e:
+            if not is_out_of_memory(e):
+                raise
+            resume = f" `--resume` goes on from {last_ckpt}." if last_ckpt.exists() else ""
+            raise SystemExit(
+                f"Out of memory at step {progress.global_step} on {hw.gpu_name} ({hw.vram_gb} GB), with "
+                f"{progress.pass_size} example(s) of up to {max_seq_len} tokens in one pass. Try "
+                "--grad-checkpointing on, a smaller --max-len or --max-windows, --method lora, or a GPU with "
+                f"more memory, and check that no other program uses this one.{resume}\n{e}"
+            ) from None
 
-                # Safe step-boundary Spot / SIGTERM interruption save
-                if monitor.stop_event.is_set():
-                    interrupted(save_checkpoint())
-                    return False
-                if eval_if_due():
-                    return True
-                if eval_due:
-                    model.train()
-                idle = time.monotonic() - saved.at
-                # At an eval, a large model waits until saving takes at most a tenth of the time.
-                save_due = (eval_due and args.save_every_eval and idle >= 10.0 * saved.secs) or (
-                    0.0 < args.save_every_mins * 60.0 <= idle
+        # 10. Restore best validation checkpoint & fit post-training temperature scaling on `cal`
+        model.load_state_dict(best_state_cpu, strict=False)
+
+        _, cal_buckets = evaluate_examples(cal_store)
+        cal_cfg, cal_summary = fit_temperature_buckets(
+            cal_buckets, repo_id, "cal_split" if "cal" in indexed_splits else "val_split", multi_label_flag
+        )
+
+        clear_exported_model(artifacts_dir)
+        n_exact_u, n_norm_u = write_trained_inputs_filter(
+            artifacts_dir / TRAINED_INPUTS, all_exact, all_norm
+        )
+        cal_out_path = artifacts_dir / "lemmata_calibration.json"
+        cal_out_path.write_text(json.dumps(cal_cfg, indent=2), encoding="utf-8")
+        cal_sha = sha256_file(cal_out_path)
+
+        # 11. Export PEFT adapter (or full merged model) + `training_manifest.json`
+        adapter_sha: str | None = None
+        merged_hdr_sha: str | None = None
+        adapter_bytes: int | None = None
+
+        def copy_sanitized_model_configs(src_dir: Path, dst_dir: Path) -> None:
+            for cfg_name in ("config.json", "tokenizer.json", "tokenizer_config.json"):
+                src = src_dir / cfg_name
+                if src.is_file():
+                    shutil.copy2(src, dst_dir / cfg_name)
+            rl_src = src_dir / "rl_agent_config.json"
+            if rl_src.is_file():
+                rl_obj = json.loads(rl_src.read_text(encoding="utf-8"))
+                if isinstance(rl_obj, dict):
+                    rl_obj.pop("temperature", None)
+                    rl_obj.pop("temperature_by_options", None)
+                (dst_dir / "rl_agent_config.json").write_text(
+                    json.dumps(rl_obj, indent=2), encoding="utf-8"
                 )
-                if save_due:
-                    try:
-                        save_checkpoint()
-                    except Exception as e:  # such as a full disk: the last checkpoint is still there
-                        shutil.rmtree(tmp_ckpt, ignore_errors=True)
-                        print(
-                            f"[warn] No checkpoint at step {step}: {e}. Training goes on.",
-                            file=sys.stderr,
-                        )
-                if eval_due or save_due:  # the pause is not training time
-                    interval.at, interval.tokens = time.monotonic(), 0
-        return True
+            for sub_n in ("encoder", "tokenizer"):
+                if (src_dir / sub_n).is_dir():
+                    shutil.copytree(src_dir / sub_n, dst_dir / sub_n, dirs_exist_ok=True)
 
-    def interrupted(wall_time_secs: float) -> None:
-        """Record why training stopped, and the seconds trained. An earlier run's model keeps its own
-        manifest: this one would disown it."""
-        if any((artifacts_dir / name).exists() for name in EXPORTED_FILES):
-            return
-        interrupted_manifest = {
+        if mode in ("lora", "dora"):
+            save_adapter(artifacts_dir)
+            ad_st = artifacts_dir / "adapter_model.safetensors"
+            adapter_sha = sha256_file(ad_st)
+            adapter_bytes = ad_st.stat().st_size
+            if args.merge_full:
+                merged_model = export_model.merge_and_unload()
+                merged_st = artifacts_dir / "model.safetensors"
+                save_file(tensors_to_save(merged_model.state_dict()), str(merged_st))
+                merged_hdr_sha = safetensors_header_sha256(merged_st)
+                copy_sanitized_model_configs(base_dir, artifacts_dir)
+        else:
+            merged_st = artifacts_dir / "model.safetensors"
+            save_file(tensors_to_save(export_model.state_dict()), str(merged_st))
+            merged_hdr_sha = safetensors_header_sha256(merged_st)
+            copy_sanitized_model_configs(base_dir, artifacts_dir)
+
+        direct_head_sha: str | None = None
+        if paradigm == "direct_classifier":
+            head_st = artifacts_dir / "direct_head.safetensors"
+            save_file(head_tensors(), str(head_st))
+            direct_head_sha = sha256_file(head_st)
+            head_cfg = {
+                "paradigm": paradigm,
+                "pooling": "mean",
+                "hidden_size": int(model.config.hidden_size),
+                "model_type": model_type_of(base_dir),
+                "multi_label": multi_label_flag,
+                "schema_sha256": bundle["schema"]["schema_sha256"],
+                "questions": [
+                    {"id": qid, "type": q["type"].lower(), "options": render_options(q)}
+                    for qid, q in schema.items()
+                ],
+            }
+            (artifacts_dir / "lemmata_head_config.json").write_text(
+                json.dumps(head_cfg, indent=2), encoding="utf-8"
+            )
+
+        env = environment()
+        final_manifest = {
             "manifest_version": MANIFEST_VERSION,
             "run_id": bundle["run_id"],
-            "status": "interrupted_resumable",
-            "interruption_reason": monitor.reason,
+            "status": "completed",
+            "trained_as": identity,
             "created_by_lemmata_version": bundle.get("created_by_lemmata_version", "0.1.0"),
-            "base_model": {**bm, "remote_base_header_sha256": remote_hdr_sha},
+            "git_commit": bundle.get("git_commit"),
+            "base_model": {
+                "checkpoint_slug": bm["checkpoint_slug"],
+                "repo_id": repo_id,
+                "hf_revision": bm.get("hf_revision"),
+                "paradigm": paradigm,
+                "local_base_header_sha256": bm.get("local_base_header_sha256"),
+                "remote_base_header_sha256": remote_hdr_sha,
+                "max_len": max_seq_len,
+                "head_max_len": head_max_len,
+            },
             "schema": bundle["schema"],
             "dataset_provenance": {
                 "split_id": bundle.get("split_id"),
                 **split_prov,
+                "locked_test_guard": {
+                    "expected_test_file_sha256": bundle.get("expected_test_file_sha256"),
+                    "trained_inputs_filter_file": TRAINED_INPUTS,
+                    "trained_unique_exact_hashes": n_exact_u,
+                    "trained_unique_norm_hashes": n_norm_u,
+                },
             },
-            "environment": {**environment(), "wall_time_secs": wall_time_secs},
+            "method": {
+                **method_cfg,
+                "target_modules": target_modules,
+                "modules_to_save": modules_to_save,
+            },
+            "hyperparameters": {
+                **hp,
+                "batch_size": batch_size,
+                "grad_accum": grad_accum,
+                "grad_checkpointing": gc_mode,
+                "class_weights": settings["class_weights_spec"],
+                "focal_gamma": focal_gamma,
+                "distill_alpha": distill["alpha"],
+                "distill_temp": distill["temp"],
+                "teacher_weight": distill["teacher_weight"],
+                "effective_batch_size": batch_size * grad_accum,
+                "precision": precision,
+                "attn_implementation": getattr(hf_encoder.config, "_attn_implementation", None)
+                or "eager",
+                "early_stopping_metric": "val_nll",
+                "lr_head": lr_head,
+                "examples_per_pass": progress.pass_size,
+            },
+            "chunking": settings["chunking"],
+            "class_weights": {
+                qid: dict(zip(option_labels(schema[qid]), weights))
+                for qid, weights in (class_weights or {}).items()
+            }
+            or None,
+            "focal_gamma": focal_gamma,
+            "distillation": {
+                **distill,
+                "gold_rows": train_split_info.gold_rows,
+                "teacher_rows": train_split_info.teacher_rows,
+                "teacher_soft_rows": train_split_info.teacher_soft_rows,
+            },
+            "grad_checkpointing": grad_checkpointing,
+            "preprocessor": bundle.get("preprocessor"),
+            "results": {
+                "best_step": progress.best_step,
+                "last_step": progress.global_step,
+                "diverged": diverged,
+                "val_pre_train": progress.val_pre_train,
+                "val_best_raw": progress.best_val_metrics,
+                "cal_post_temp": cal_summary,
+            },
+            "environment": env,
+            "artifacts": {
+                "adapter_safetensors_sha256": adapter_sha,
+                "merged_safetensors_header_sha256": merged_hdr_sha,
+                "adapter_bytes": adapter_bytes,
+                "direct_head_sha256": direct_head_sha,
+                "calibration_sha256": cal_sha,
+            },
         }
         (artifacts_dir / "training_manifest.json").write_text(
-            json.dumps(interrupted_manifest, indent=2), encoding="utf-8"
+            json.dumps(final_manifest, indent=2), encoding="utf-8"
         )
-
-    diverged = None
-    try:
-        if not train_to_the_end():
-            return EXIT_SPOT_INTERRUPTED
-    except Diverged as e:
-        advice = "Lower the learning rate (--lr, --lr-head), or check the data for a broken row."
-        if progress.global_step == 0:
-            advice = "No step was taken yet, so check the base weights and the data."
-        if progress.best_step == 0:
-            raise SystemExit(f"{e} Nothing better than the start was trained. {advice}") from None
-        diverged = f"{e} Training stopped, and the best weights, of step {progress.best_step}, are kept."
-        print(f"WARNING: {diverged} {advice}", file=sys.stderr, flush=True)
-    except RuntimeError as e:
-        if not is_out_of_memory(e):
-            raise
-        resume = f" `--resume` goes on from {last_ckpt}." if last_ckpt.exists() else ""
-        raise SystemExit(
-            f"Out of memory at step {progress.global_step} on {hw.gpu_name} ({hw.vram_gb} GB), with "
-            f"{progress.pass_size} example(s) of up to {max_seq_len} tokens in one pass. Try "
-            "--grad-checkpointing on, a smaller --max-len or --max-windows, --method lora, or a GPU with "
-            f"more memory, and check that no other program uses this one.{resume}\n{e}"
-        ) from None
-
-    # 10. Restore best validation checkpoint & fit post-training temperature scaling on `cal`
-    model.load_state_dict(best_state_cpu, strict=False)
-
-    _, cal_buckets = evaluate_examples(cal_examples)
-    cal_cfg, cal_summary = fit_temperature_buckets(
-        cal_buckets, repo_id, "cal_split" if "cal" in split_rows else "val_split", multi_label_flag
-    )
-
-    # From here on, this run's files replace what an earlier run left in the directory.
-    clear_exported_model(artifacts_dir)
-    n_exact_u, n_norm_u = write_trained_inputs_filter(
-        artifacts_dir / TRAINED_INPUTS, all_exact, all_norm
-    )
-    cal_out_path = artifacts_dir / "lemmata_calibration.json"
-    cal_out_path.write_text(json.dumps(cal_cfg, indent=2), encoding="utf-8")
-    cal_sha = sha256_file(cal_out_path)
-
-    # 11. Export PEFT adapter (or full merged model) + `training_manifest.json`
-    adapter_sha: str | None = None
-    merged_hdr_sha: str | None = None
-    adapter_bytes: int | None = None
-
-    def copy_sanitized_model_configs(src_dir: Path, dst_dir: Path) -> None:
-        for cfg_name in ("config.json", "tokenizer.json", "tokenizer_config.json"):
-            src = src_dir / cfg_name
-            if src.is_file():
-                shutil.copy2(src, dst_dir / cfg_name)
-        rl_src = src_dir / "rl_agent_config.json"
-        if rl_src.is_file():
-            rl_obj = json.loads(rl_src.read_text(encoding="utf-8"))
-            if isinstance(rl_obj, dict):
-                rl_obj.pop("temperature", None)
-                rl_obj.pop("temperature_by_options", None)
-            (dst_dir / "rl_agent_config.json").write_text(
-                json.dumps(rl_obj, indent=2), encoding="utf-8"
-            )
-        for sub_n in ("encoder", "tokenizer"):
-            if (src_dir / sub_n).is_dir():
-                shutil.copytree(src_dir / sub_n, dst_dir / sub_n, dirs_exist_ok=True)
-
-    if mode in ("lora", "dora"):
-        save_adapter(artifacts_dir)
-        ad_st = artifacts_dir / "adapter_model.safetensors"
-        adapter_sha = sha256_file(ad_st)
-        adapter_bytes = ad_st.stat().st_size
-        if args.merge_full:
-            merged_model = export_model.merge_and_unload()
-            merged_st = artifacts_dir / "model.safetensors"
-            save_file(tensors_to_save(merged_model.state_dict()), str(merged_st))
-            merged_hdr_sha = safetensors_header_sha256(merged_st)
-            copy_sanitized_model_configs(base_dir, artifacts_dir)
-    else:
-        merged_st = artifacts_dir / "model.safetensors"
-        save_file(tensors_to_save(export_model.state_dict()), str(merged_st))
-        merged_hdr_sha = safetensors_header_sha256(merged_st)
-        copy_sanitized_model_configs(base_dir, artifacts_dir)
-
-    direct_head_sha: str | None = None
-    if paradigm == "direct_classifier":
-        head_st = artifacts_dir / "direct_head.safetensors"
-        save_file(head_tensors(), str(head_st))
-        direct_head_sha = sha256_file(head_st)
-        head_cfg = {
-            "paradigm": paradigm,
-            "pooling": "mean",
-            "hidden_size": int(model.config.hidden_size),
-            "model_type": model_type_of(base_dir),
-            "multi_label": multi_label_flag,
-            "schema_sha256": bundle["schema"]["schema_sha256"],
-            "questions": [
-                {"id": qid, "type": q["type"].lower(), "options": render_options(q)}
-                for qid, q in schema.items()
-            ],
-        }
-        (artifacts_dir / "lemmata_head_config.json").write_text(
-            json.dumps(head_cfg, indent=2), encoding="utf-8"
+        print(
+            f"Completed fine-tuning run {bundle['run_id']} in {env['wall_time_secs']:.1f}s -> {artifacts_dir}"
         )
-
-    env = environment()
-    teacher_rows = [r for r in split_rows["train"] if is_teacher_row(r)]
-    final_manifest = {
-        "manifest_version": MANIFEST_VERSION,
-        "run_id": bundle["run_id"],
-        "status": "completed",
-        "trained_as": identity,
-        "created_by_lemmata_version": bundle.get("created_by_lemmata_version", "0.1.0"),
-        "git_commit": bundle.get("git_commit"),
-        "base_model": {
-            "checkpoint_slug": bm["checkpoint_slug"],
-            "repo_id": repo_id,
-            "hf_revision": bm.get("hf_revision"),
-            "paradigm": paradigm,
-            "local_base_header_sha256": bm.get("local_base_header_sha256"),
-            "remote_base_header_sha256": remote_hdr_sha,
-            "max_len": max_seq_len,
-            "head_max_len": head_max_len,
-        },
-        "schema": bundle["schema"],
-        "dataset_provenance": {
-            "split_id": bundle.get("split_id"),
-            **split_prov,
-            "locked_test_guard": {
-                "expected_test_file_sha256": bundle.get("expected_test_file_sha256"),
-                "trained_inputs_filter_file": TRAINED_INPUTS,
-                "trained_unique_exact_hashes": n_exact_u,
-                "trained_unique_norm_hashes": n_norm_u,
-            },
-        },
-        "method": {
-            **method_cfg,
-            "target_modules": target_modules,
-            "modules_to_save": modules_to_save,
-        },
-        "hyperparameters": {
-            **hp,
-            "grad_checkpointing": gc_mode,
-            "class_weights": settings["class_weights_spec"],
-            "focal_gamma": focal_gamma,
-            "distill_alpha": distill["alpha"],
-            "distill_temp": distill["temp"],
-            "teacher_weight": distill["teacher_weight"],
-            "effective_batch_size": batch_size * grad_accum,
-            "precision": precision,
-            "attn_implementation": getattr(hf_encoder.config, "_attn_implementation", None)
-            or "eager",
-            "early_stopping_metric": "val_nll",
-            "lr_head": lr_head,
-            "examples_per_pass": progress.pass_size,
-        },
-        "chunking": settings["chunking"],
-        "class_weights": {
-            qid: dict(zip(option_labels(schema[qid]), weights))
-            for qid, weights in (class_weights or {}).items()
-        }
-        or None,
-        "focal_gamma": focal_gamma,
-        "distillation": {
-            **distill,
-            "gold_rows": len(split_rows["train"]) - len(teacher_rows),
-            "teacher_rows": len(teacher_rows),
-            "teacher_soft_rows": sum(1 for r in teacher_rows if row_metadata(r).get("teacher_probs")),
-        },
-        "grad_checkpointing": grad_checkpointing,
-        "preprocessor": bundle.get("preprocessor"),
-        "results": {
-            "best_step": progress.best_step,
-            "last_step": progress.global_step,
-            "diverged": diverged,
-            "val_pre_train": progress.val_pre_train,
-            "val_best_raw": progress.best_val_metrics,
-            "cal_post_temp": cal_summary,
-        },
-        "environment": env,
-        "artifacts": {
-            "adapter_safetensors_sha256": adapter_sha,
-            "merged_safetensors_header_sha256": merged_hdr_sha,
-            "adapter_bytes": adapter_bytes,
-            "direct_head_sha256": direct_head_sha,
-            "calibration_sha256": cal_sha,
-        },
-    }
-    (artifacts_dir / "training_manifest.json").write_text(
-        json.dumps(final_manifest, indent=2), encoding="utf-8"
-    )
-    print(
-        f"Completed fine-tuning run {bundle['run_id']} in {env['wall_time_secs']:.1f}s -> {artifacts_dir}"
-    )
-    return finish(final_manifest)
+        return finish(final_manifest)
+    finally:
+        for sp in indexed_splits.values():
+            sp.close()
 
 
 # ---------------------------------------------------------------------------
@@ -3805,11 +5086,15 @@ def write_tiny_bundle(
     (bundle / "schema.json").write_text(json.dumps(schema), encoding="utf-8")
 
 
-def train_tiny(base: Path, bundle: Path, out: Path, *flags: str, stop_at: int = 0) -> int:
+def train_tiny(
+    base: Path, bundle: Path, out: Path, *flags: str, stop_at: int = 0, on_batch: Any = None
+) -> int:
     """`run_training` on the CPU, interrupted at optimizer step `stop_at`."""
     argv = ["--cpu", "--local-base-dir", str(base), "--bundle-dir", str(bundle)]
     argv += ["--artifacts-dir", str(out / "artifacts"), "--checkpoints-dir", str(out / "checkpoints")]
-    return run_training(build_arg_parser().parse_args([*argv, *flags]), StopAtStep(stop_at))
+    return run_training(
+        build_arg_parser().parse_args([*argv, *flags]), StopAtStep(stop_at), on_batch=on_batch
+    )
 
 
 def read_manifest(out: Path) -> dict[str, Any]:
@@ -4539,6 +5824,513 @@ def self_test_device() -> int:
     return 0
 
 
+def self_test_streaming() -> int:
+    """Verify streaming/batched correctness: batched-loss 1e-5 parity across all question types,
+    streaming index parity, exact mid-epoch resume row coverage, self_attn.out_proj LoRA training,
+    val ECE exclusions, rank candidate chunking, Windows fallback, and --batch-size / OOM recovery."""
+    from collections import Counter
+    import torch
+    import torch.nn.functional as F
+    from safetensors.torch import load_file
+    from torch.nn.modules import module as hooks
+
+    torch.set_num_threads(1)
+    torch.manual_seed(123)
+
+    # 1. CPU 1e-5 parity: vectorized batched loss vs per-example reference across EVERY question type
+    # (choice, multi-label choice, score, noul, abstain, taxonomy, rank, span token & turn, extract)
+    # including class weights, focal gamma, soft distillation, taxonomy/sample weights, and R-Drop.
+    def ref_training_loss(
+        logits: torch.Tensor,
+        ex: dict[str, Any],
+        label_smoothing: float,
+        cw: dict[str, list[float]] | None,
+        focal_gamma: float,
+        alpha: float,
+        temp: float,
+    ) -> torch.Tensor:
+        weights = cw.get(ex["qid"]) if cw else None
+        if ex["qtype"] in PRIMITIVES or (weights is None and focal_gamma <= 0.0):
+            base = compute_example_loss_ref(logits, ex, label_smoothing)
+        else:
+            z = logits.float()
+            if ex["target_kind"] == "multi_label":
+                tgt = torch.tensor(ex["target"], dtype=torch.float32)
+                pos_w = None if weights is None else torch.tensor(weights, dtype=torch.float32)
+                per = F.binary_cross_entropy_with_logits(z, tgt, pos_weight=pos_w, reduction="none")
+                p = torch.sigmoid(z)
+                miss = (1.0 - (p * tgt + (1.0 - p) * (1.0 - tgt))).clamp_min(1e-12)
+                base = (per * miss**focal_gamma).mean()
+            else:
+                y = int(ex["target"])
+                base = compute_example_loss_ref(logits, ex, label_smoothing) * (
+                    1.0 if weights is None else weights[y]
+                )
+                base = base * (1.0 - F.softmax(z, dim=-1)[y]).clamp_min(1e-12) ** focal_gamma
+        return distill_loss(base, logits, ex, alpha, temp)
+
+    cw_map = {
+        "choice_q": [0.8, 1.5, 2.2],
+        "multi_q": [1.2, 0.7, 1.8, 0.9],
+        "score_q": [0.6, 1.0, 1.3, 1.7, 2.0],
+        "noul_q": [0.9, 1.4],
+        "abstain_q": [1.0, 1.1, 2.5],
+        "tax_node": [0.7, 1.3],
+    }
+
+    # Build examples covering all 9 question types (plus extract = span + choice + noul mixed batch).
+    cases: dict[str, tuple[list[torch.Tensor], list[dict[str, Any]]]] = {
+        "choice": (
+            [torch.randn(3) for _ in range(4)],
+            [
+                {"qid": "choice_q", "qtype": "choice", "target_kind": "index", "target": i % 3, "weight": 1.0, "teacher_probs": [0.2, 0.5, 0.3] if i % 2 else None}
+                for i in range(4)
+            ],
+        ),
+        "multi_label": (
+            [torch.randn(4) for _ in range(4)],
+            [
+                {"qid": "multi_q", "qtype": "choice", "target_kind": "multi_label", "target": [1.0, 0.0, float(i % 2), 1.0], "weight": 0.7 if i % 2 else 1.0, "teacher_probs": [0.8, 0.1, 0.6, 0.9] if i == 1 else None}
+                for i in range(4)
+            ],
+        ),
+        "score": (
+            [torch.randn(5) for _ in range(5)],
+            [
+                {"qid": "score_q", "qtype": "score", "target_kind": "score", "target": i, "weight": 1.0, "teacher_probs": [0.1, 0.2, 0.4, 0.2, 0.1] if i == 2 else None}
+                for i in range(5)
+            ],
+        ),
+        "noul": (
+            [torch.randn(2) for _ in range(4)],
+            [
+                {"qid": "noul_q", "qtype": "noul", "target_kind": "index", "target": i % 2, "weight": 0.85, "teacher_probs": [0.25, 0.75] if i == 0 else None}
+                for i in range(4)
+            ],
+        ),
+        "abstain": (
+            [torch.randn(3) for _ in range(4)],
+            [
+                {"qid": "abstain_q", "qtype": "choice", "target_kind": "index", "target": 2 if i == 3 else i % 2, "weight": 1.0, "teacher_probs": [0.1, 0.1, 0.8] if i == 3 else None}
+                for i in range(4)
+            ],
+        ),
+        "taxonomy": (
+            [torch.randn(2) for _ in range(4)],
+            [
+                {"qid": "tax_node", "qtype": "choice", "target_kind": "index", "target": i % 2, "weight": [1.0, 0.5, 0.25, 0.0][i], "teacher_probs": None}
+                for i in range(4)
+            ],
+        ),
+        "rank": (
+            [torch.randn(6), torch.randn(4)],
+            [
+                {"qid": "rank_q", "qtype": "rank", "target": [0.5, 0.2, 0.1, 0.1, 0.05, 0.05], "weight": 1.0},
+                {"qid": "rank_q", "qtype": "rank", "target": [0.7, 0.2, 0.1, 0.0], "weight": 0.6},
+            ],
+        ),
+        "span_token": (
+            [torch.randn(5 * 5), torch.randn(3 * 5)],
+            [
+                {"qid": "span_tok", "qtype": "span", "members": [], "target": [0, 1, 2, 0, 3], "weight": 1.0},
+                {"qid": "span_tok", "qtype": "span", "members": [], "target": [0, 1, 0], "weight": 0.8},
+            ],
+        ),
+        "span_turn": (
+            [torch.randn(3 * 2)],
+            [
+                {"qid": "span_trn", "qtype": "span", "members": [(0, 0), (1, 1), (2, 2)], "target": [[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]], "weight": 0.9},
+            ],
+        ),
+    }
+    # `extract` mixes span + choice + noul (+ all other types) in one heterogeneous batch!
+    extract_logits = [zs[0] for zs, _ in cases.values()]
+    extract_exs = [exs[0] for _, exs in cases.values()]
+    cases["extract"] = (extract_logits, extract_exs)
+
+    max_diff_seen = 0.0
+    max_grad_diff_seen = 0.0
+    for name, (raw_zs, exs) in cases.items():
+        for use_cw, fg, alpha in ((False, 0.0, 1.0), (True, 1.5, 0.4)):
+            cw = cw_map if use_cw else None
+            # Reference per-example
+            ref_zs = [z.detach().clone().requires_grad_(True) for z in raw_zs]
+            ref_losses = [ref_training_loss(z, ex, 0.02, cw, fg, alpha, 2.0) for z, ex in zip(ref_zs, exs)]
+            ref_vec = torch.stack(ref_losses)
+            ref_vec.mean().backward()
+
+            # Batched (both list input and 2D tensor input when shapes match)
+            bat_zs = [z.detach().clone().requires_grad_(True) for z in raw_zs]
+            uniform = len({z.shape for z in bat_zs}) == 1 and all(ex["qtype"] not in PRIMITIVES for ex in exs)
+            inp_z: Any = torch.stack(bat_zs, dim=0) if uniform else bat_zs
+            t_bat = compute_batch_task_losses(inp_z, exs, 0.02, cw, fg)
+            bat_vec = apply_batch_distill_and_weights(t_bat, inp_z, exs, alpha, 2.0)
+            bat_vec.mean().backward()
+
+            diff = float((ref_vec.detach() - bat_vec.detach()).abs().max())
+            g_diff = max(float((rz.grad - bz.grad).abs().max()) for rz, bz in zip(ref_zs, bat_zs))
+            max_diff_seen = max(max_diff_seen, diff)
+            max_grad_diff_seen = max(max_grad_diff_seen, g_diff)
+            assert diff < 1e-5, f"{name} (cw={use_cw}, fg={fg}, alpha={alpha}): loss diff {diff} >= 1e-5"
+            assert g_diff < 1e-5, f"{name} (cw={use_cw}, fg={fg}, alpha={alpha}): grad diff {g_diff} >= 1e-5"
+
+    # R-Drop vectorized KL parity (both 2D tensor and mixed-K list)
+    r1 = [torch.randn(3), torch.randn(5), torch.randn(3), torch.randn(2)]
+    r2 = [torch.randn(3), torch.randn(5), torch.randn(3), torch.randn(2)]
+    ref_kl = torch.stack([
+        0.5 * (F.kl_div(F.log_softmax(a, -1), F.softmax(b, -1), reduction="sum")
+               + F.kl_div(F.log_softmax(b, -1), F.softmax(a, -1), reduction="sum"))
+        for a, b in zip(r1, r2)
+    ]).mean()
+    bat_kl = compute_batch_rdrop_kl(r1, r2)
+    assert abs(float(ref_kl - bat_kl)) < 1e-5, (ref_kl, bat_kl)
+    t1, t2 = torch.randn(6, 4), torch.randn(6, 4)
+    ref_kl2 = torch.stack([
+        0.5 * (F.kl_div(F.log_softmax(a, -1), F.softmax(b, -1), reduction="sum")
+               + F.kl_div(F.log_softmax(b, -1), F.softmax(a, -1), reduction="sum"))
+        for a, b in zip(t1, t2)
+    ]).mean()
+    assert abs(float(ref_kl2 - compute_batch_rdrop_kl(t1, t2))) < 1e-5
+
+    # 2. LayaHeadContainer parity vs nn.TransformerEncoderLayer + self_attn.out_proj LoRA trains!
+    d = 32
+    ref_layer = torch.nn.TransformerEncoderLayer(
+        d, 1, 4 * d, dropout=0.0, activation="relu", layer_norm_eps=1e-5, batch_first=True, norm_first=True
+    )
+    our_head = build_laya_head_container(d, 1)
+    our_head.layers[0].load_state_dict(ref_layer.state_dict(), strict=True)
+    x_in = torch.randn(2, 6, d)
+    kpm = torch.tensor([[False, False, False, False, True, True], [False, False, False, False, False, False]])
+    with torch.no_grad():
+        y_ref = ref_layer(x_in, src_key_padding_mask=kpm)
+        y_our = our_head(x_in, kpm)
+    assert float((y_ref - y_our).abs().max()) < 1e-5, float((y_ref - y_our).abs().max())
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        write_tiny_base(root / "laya_base", "laya_joint_decision")
+        write_tiny_bundle(root / "laya_bundle", "laya_joint_decision", epochs=2, grad_accum=1)
+        m_path = root / "laya_bundle" / "bundle_manifest.json"
+        bm_obj = json.loads(m_path.read_text(encoding="utf-8"))
+        bm_obj["method"]["target_modules"] = [
+            "attn.Wqkv", "attn.Wo", "mlp.Wi", "mlp.Wo", "self_attn.out_proj", "linear1", "linear2"
+        ]
+        bm_obj["method"]["modules_to_save"] = ["type_emb", "scorer"]
+        # Align val with train so best_step > 0 and adapter is trained (not base).
+        val_p = root / "laya_bundle" / "data" / "val.jsonl"
+        tr_lines = (root / "laya_bundle" / "data" / "train.jsonl").read_text(encoding="utf-8").splitlines()[:8]
+        val_p.write_text("\n".join(tr_lines) + "\n", encoding="utf-8")
+        bm_obj["splits"]["val"]["file_sha256"] = sha256_file(val_p)
+        m_path.write_text(json.dumps(bm_obj), encoding="utf-8")
+        assert train_tiny(root / "laya_base", root / "laya_bundle", root / "laya_out", "--eval-steps", "99", "--patience", "99") == 0
+        ad = load_file(str(root / "laya_out" / "artifacts" / "adapter_model.safetensors"))
+        out_proj_b = {k: float(v.abs().sum()) for k, v in ad.items() if "self_attn.out_proj" in k and "lora_B" in k}
+        assert out_proj_b and all(v > 0.0 for v in out_proj_b.values()), f"self_attn.out_proj LoRA did not train: {out_proj_b}"
+
+        # 3. val_ece excludes scores and multi-label sets (matching `lemmata eval`).
+        ex_c = {"qid": "dept", "bucket": "choice:2", "target_kind": "index", "target": 0}
+        ex_s = {"qid": "urg", "bucket": "score:3-5", "target_kind": "score", "target": 1}
+        ex_m = {"qid": "tags", "bucket": "choice:3-5", "target_kind": "multi_label", "target": [1.0, 0.0, 1.0]}
+        m_c, _ = validation_metrics([([2.0, 0.0], ex_c)])
+        m_mix, _ = validation_metrics([([2.0, 0.0], ex_c), ([0.0, 0.0, 5.0], ex_s), ([2.0, -1.0, 2.0], ex_m)])
+        m_s, _ = validation_metrics([([0.0, 0.0, 5.0], ex_s)])
+        m_m, _ = validation_metrics([([2.0, -1.0, 2.0], ex_m)])
+        assert m_mix["ece"] == m_c["ece"], (m_mix, m_c)
+        assert m_s["ece"] is None and m_m["ece"] is None, (m_s, m_m)
+
+        # 4. rank many-candidate chunking: succeeds under 12-seq cap AND matches unchunked weights!
+        write_tiny_base(root / "nli_base", "nli_cross_encoder")
+        listed = [{"id": f"c{i}", "text": f"w{i % 20} w{(i + 1) % 20}"} for i in range(40)]
+        grades = {f"c{i}": (2.0 if i == 0 else 0.1) for i in range(40)}
+        r_rows = [
+            {"state": f"w{j % 10} w{(j + 3) % 10}", "metadata": {"cands": listed}, "ground_truth": {"rk": grades}}
+            for j in range(6)
+        ]
+        heads = {"rk": {"type": "rank", "instructions": "Rank", "candidates_field": "cands"}}
+        write_tiny_heads(
+            root / "rk_bundle",
+            heads,
+            {"train": r_rows[:4], "val": r_rows[4:5], "cal": r_rows[5:]},
+            epochs=2,
+            batch_size=1,
+            grad_accum=1,
+            neftune_alpha=0.0,
+        )
+        # Set method.lora_dropout = 0.0 so chunk=8 and chunk=16 have identical deterministic grads.
+        rk_m_path = root / "rk_bundle" / "bundle_manifest.json"
+        rk_m = json.loads(rk_m_path.read_text(encoding="utf-8"))
+        rk_m["method"]["lora_dropout"] = 0.0
+        rk_m_path.write_text(json.dumps(rk_m), encoding="utf-8")
+        max_seen_seqs = [0]
+
+        def cap_seqs(mod: Any, inp: Any) -> None:
+            if isinstance(mod, torch.nn.Embedding):
+                n_s = int(inp[0].size(0))
+                if n_s > 12:
+                    raise torch.OutOfMemoryError(f"CUDA out of memory: {n_s} seqs > 12 cap")
+                max_seen_seqs[0] = max(max_seen_seqs[0], n_s)
+
+        h_cap = hooks.register_module_forward_pre_hook(cap_seqs)
+        try:
+            assert train_tiny(root / "nli_base", root / "rk_bundle", root / "rk_chunked", "--eval-steps", "99", "--patience", "99") == 0
+        finally:
+            h_cap.remove()
+        assert 0 < max_seen_seqs[0] <= 12, max_seen_seqs
+        # Compare against ref run: `heads.0.weight` & val NLL match closely (note `heads.0.bias` is
+        # shift-invariant under softmax, so AdamW amplifies ~1e-8 rounding sign on bias alone).
+        assert train_tiny(root / "nli_base", root / "rk_bundle", root / "rk_ref", "--eval-steps", "99", "--patience", "99") == 0
+        h_chunked = load_file(str(root / "rk_chunked" / "artifacts" / "direct_head.safetensors"))
+        h_ref = load_file(str(root / "rk_ref" / "artifacts" / "direct_head.safetensors"))
+        diff_w = float((h_chunked["heads.0.weight"] - h_ref["heads.0.weight"]).abs().max())
+        assert diff_w < 1e-5, f"rank chunked vs ref heads.0.weight diff {diff_w}"
+        nll_c = read_manifest(root / "rk_chunked")["results"]["val_best_raw"]["nll"]
+        nll_r = read_manifest(root / "rk_ref")["results"]["val_best_raw"]["nll"]
+        assert abs(nll_c - nll_r) < 1e-5, (nll_c, nll_r)
+        # Also verify exact gradient parity (< 1e-5) of two-pass chunked vs unchunked rank backward!
+        x_rk = torch.randn(40, 16)
+        w_rk = torch.nn.Linear(16, 1)
+        tgt_rk = torch.softmax(torch.randn(40), dim=0)
+        z_full = w_rk(x_rk).squeeze(-1)
+        F.cross_entropy(z_full, tgt_rk).backward()
+        g_w_ref, g_b_ref = w_rk.weight.grad.clone(), w_rk.bias.grad.clone()
+        w_rk.zero_grad()
+        with torch.no_grad():
+            z_all = torch.cat([w_rk(x_rk[i : i + 8]).squeeze(-1) for i in range(0, 40, 8)])
+        z_leaf = z_all.detach().requires_grad_(True)
+        (gz,) = torch.autograd.grad(F.cross_entropy(z_leaf, tgt_rk), z_leaf)
+        for i in range(0, 40, 8):
+            (w_rk(x_rk[i : i + 8]).squeeze(-1) * gz[i : i + 8]).sum().backward()
+        assert float((w_rk.weight.grad - g_w_ref).abs().max()) < 1e-5
+        assert float((w_rk.bias.grad - g_b_ref).abs().max()) < 1e-5
+
+        # 5. Exact mid-epoch resume: stop TWICE mid-epoch across 3 epochs (30 rows, bs=3, ga=2 -> 5 steps/ep)
+        # Verify EVERY row 0..29 is seen EXACTLY once per epoch (3 times total) and matches whole run!
+        write_tiny_bundle(root / "mid_bundle", "nli_cross_encoder", epochs=3, batch_size=3, grad_accum=2)
+        tr_p = root / "mid_bundle" / "data" / "train.jsonl"
+        rows_30 = [
+            {"state": f"w{i % 2} w{2 + (i % 15)} w{18 + (i % 15)}", "ground_truth": {"team": "billing" if i % 2 == 0 else "support"}}
+            for i in range(30)
+        ]
+        tr_p.write_text("".join(json.dumps(r) + "\n" for r in rows_30), encoding="utf-8")
+        bm_mid = json.loads((root / "mid_bundle" / "bundle_manifest.json").read_text(encoding="utf-8"))
+        bm_mid["splits"]["train"]["file_sha256"] = sha256_file(tr_p)
+        (root / "mid_bundle" / "bundle_manifest.json").write_text(json.dumps(bm_mid), encoding="utf-8")
+
+        def collect_rows(store_dict: dict[int, list[int]]) -> Any:
+            def _cb(ep: int, _ex_idxs: list[int], row_idxs: list[int]) -> None:
+                store_dict.setdefault(ep, []).extend(row_idxs)
+            return _cb
+
+        whole_seen: dict[int, list[int]] = {}
+        assert train_tiny(
+            root / "nli_base", root / "mid_bundle", root / "mid_whole",
+            "--eval-steps", "5", "--patience", "99", on_batch=collect_rows(whole_seen)
+        ) == 0
+
+        resumed_seen: dict[int, list[int]] = {}
+        # Stop at step 2 (mid epoch 0), then resume & stop at step 7 (mid epoch 1 -> 5 steps after step 2), then finish!
+        assert train_tiny(
+            root / "nli_base", root / "mid_bundle", root / "mid_res",
+            "--eval-steps", "5", "--patience", "99", stop_at=2, on_batch=collect_rows(resumed_seen)
+        ) == EXIT_SPOT_INTERRUPTED
+        assert train_tiny(
+            root / "nli_base", root / "mid_bundle", root / "mid_res",
+            "--resume", "--eval-steps", "5", "--patience", "99", stop_at=5, on_batch=collect_rows(resumed_seen)
+        ) == EXIT_SPOT_INTERRUPTED
+        assert train_tiny(
+            root / "nli_base", root / "mid_bundle", root / "mid_res",
+            "--resume", "--eval-steps", "5", "--patience", "99", on_batch=collect_rows(resumed_seen)
+        ) == 0
+
+        assert resumed_seen == whole_seen, "mid-epoch resume changed row order"
+        for ep in range(3):
+            c = Counter(resumed_seen[ep])
+            assert len(c) == 30 and all(v == 1 for v in c.values()), f"epoch {ep} row counts: {c}"
+        tot_counts = Counter(r for rs in resumed_seen.values() for r in rs)
+        assert len(tot_counts) == 30 and all(v == 3 for v in tot_counts.values()), tot_counts
+        assert sha256_file(root / "mid_res" / "artifacts" / "adapter_model.safetensors") == sha256_file(
+            root / "mid_whole" / "artifacts" / "adapter_model.safetensors"
+        )
+
+        # 6. Streaming index parity vs compute_split_merkle_and_hashes
+        schema_mid = json.loads((root / "mid_bundle" / "schema.json").read_text(encoding="utf-8"))
+        ref_n, ref_sha, ref_merkle, ref_ex, ref_nm, _ = compute_split_merkle_and_hashes(tr_p)
+        sp, st_store, ex_arr, nm_arr, _, _ = index_split_streaming(
+            "train", tr_p, schema_mid, False, 0.7, collect_class_counts=True
+        )
+        sp.close()
+        assert (sp.n_rows, sp.file_sha256, sp.state_merkle_sha256) == (ref_n, ref_sha, ref_merkle)
+        assert set(dedup_sorted_u64(ex_arr)) == ref_ex and set(dedup_sorted_u64(nm_arr)) == ref_nm
+        assert len(st_store) == 30
+
+        # 7. Explicit --batch-size respected and recorded in manifest & identity
+        assert train_tiny(
+            root / "nli_base", root / "mid_bundle", root / "bs_explicit",
+            "--batch-size", "5", "--grad-accum", "2", "--eval-steps", "99", "--patience", "99"
+        ) == 0
+        m_exp = read_manifest(root / "bs_explicit")
+        assert m_exp["hyperparameters"]["batch_size"] == 5 and m_exp["hyperparameters"]["grad_accum"] == 2
+        assert m_exp["trained_as"]["flags"]["batch_size"] == 5
+        assert m_exp["trained_as"]["flags"]["grad_accum"] == 2
+        assert m_exp["results"]["last_step"] == 3 * math.ceil(30 / 10)
+
+        # 8. Resume refuses changed (batch_size, grad_accum) even with equal effective batch size,
+        # refuses invalid --batch-size, and checks symmetric flag diffs.
+        assert train_tiny(
+            root / "nli_base", root / "mid_bundle", root / "bs_change",
+            "--batch-size", "4", "--grad-accum", "2", "--eval-steps", "99", "--patience", "99", stop_at=1
+        ) == EXIT_SPOT_INTERRUPTED
+        for bad_flags in (
+            ("--batch-size", "8", "--grad-accum", "1"),  # equal eff_bs=8, different schedule!
+            (),  # bundle defaults (3, 1)
+        ):
+            try:
+                train_tiny(
+                    root / "nli_base", root / "mid_bundle", root / "bs_change",
+                    "--resume", *bad_flags, "--eval-steps", "99", "--patience", "99"
+                )
+            except SystemExit as e:
+                assert "Refusing to resume" in str(e) and "flags" in str(e), e
+            else:
+                raise AssertionError(f"accepted resumed checkpoint with changed flags {bad_flags}")
+        try:
+            train_tiny(root / "nli_base", root / "mid_bundle", root / "bs_bad", "--batch-size", "notanint")
+        except SystemExit as e:
+            assert "--batch-size" in str(e), e
+        else:
+            raise AssertionError("accepted non-integer --batch-size")
+        try:
+            refuse_foreign_checkpoint(
+                {"run_id": "r", "bundle_manifest_sha256": "b", "base_sha256": "w", "total_steps": 1,
+                 "flags": {"a": 1, "extra_old": 2}},
+                {"run_id": "r", "bundle_manifest_sha256": "b", "base_sha256": "w", "total_steps": 1,
+                 "flags": {"a": 1}},
+                root / "fake_ckpt",
+            )
+        except SystemExit as e:
+            assert "extra_old" in str(e), e
+        else:
+            raise AssertionError("refuse_foreign_checkpoint missed key present only in checkpoint")
+
+        # 9. Windows non-pread fallback + concurrent locked reads + val_fallback FD cleanup
+        sp_win, _, _, _, _, _ = index_split_streaming("train", tr_p, schema_mid, False, 0.7)
+        try:
+            ref_rows = [sp_win.read_row(i) for i in range(sp_win.n_rows)]
+            sp_win._use_pread = False
+            errs: list[BaseException] = []
+
+            def _read_worker(tid: int) -> None:
+                try:
+                    for i in range(sp_win.n_rows):
+                        idx = (i + tid * 7) % sp_win.n_rows
+                        assert sp_win.read_row(idx) == ref_rows[idx]
+                except BaseException as e:
+                    errs.append(e)
+
+            threads = [threading.Thread(target=_read_worker, args=(t,)) for t in range(4)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            assert not errs, errs
+        finally:
+            sp_win.close()
+            assert sp_win._fd is None
+
+        # Bundle without a `val` split exercises `val_fallback` and closes its FD cleanly.
+        no_val_b = root / "no_val_bundle"
+        write_tiny_bundle(no_val_b, "nli_cross_encoder", epochs=1, batch_size=4, grad_accum=1)
+        nv_m = json.loads((no_val_b / "bundle_manifest.json").read_text(encoding="utf-8"))
+        nv_m["splits"].pop("val", None)
+        nv_m["splits"].pop("cal", None)
+        (no_val_b / "bundle_manifest.json").write_text(json.dumps(nv_m), encoding="utf-8")
+        assert train_tiny(root / "nli_base", no_val_b, root / "no_val_out", "--eval-steps", "99") == 0
+
+        # 10. `leakage_texts` handles list-of-dict states + empty batch loss/rdrop guards
+        lt = leakage_texts({"state": [{"b": 1, "a": 2}]})
+        assert lt == {'[{"b":1,"a":2}]', '[{"a":2,"b":1}]'}, lt
+        assert compute_batch_task_losses(torch.empty((0, 3)), []).shape == (0,)
+        assert float(compute_batch_rdrop_kl([], []).item()) == 0.0
+        assert float(compute_batch_rdrop_kl(torch.empty((0, 3)), torch.empty((0, 3))).item()) == 0.0
+
+        # 11. Concurrent PreTrainedTokenizerFast calls serialized by lock never raise PyO3 borrow error
+        from transformers import AutoTokenizer
+
+        tok_c = AutoTokenizer.from_pretrained(str(root / "nli_base"), local_files_only=True)
+        tok_c_lock = threading.Lock()
+        tok_errs: list[BaseException] = []
+
+        def _tok_worker(tid: int) -> None:
+            try:
+                for step_i in range(40):
+                    with tok_c_lock:
+                        out = tok_c(
+                            [f"billing text {tid} {step_i}", f"other text {step_i}"],
+                            add_special_tokens=False,
+                            truncation=(step_i % 2 == 0),
+                            max_length=16 if step_i % 2 == 0 else None,
+                        )
+                    assert len(out["input_ids"]) == 2
+            except BaseException as e:
+                tok_errs.append(e)
+
+        t_threads = [threading.Thread(target=_tok_worker, args=(t,)) for t in range(4)]
+        for th in t_threads:
+            th.start()
+        for th in t_threads:
+            th.join()
+        assert not tok_errs, tok_errs
+
+        # 12. On CUDA: exercise real `_prefetch_loop` + mid-epoch `eval_steps=1` AND coalesced OOM
+        # recovery when `batch_size=1, grad_accum=4` un-coalesces instead of crashing.
+        if torch.cuda.is_available():
+            pref_b = root / "cuda_pref_bundle"
+            write_tiny_bundle(pref_b, "laya_joint_decision", epochs=1, batch_size=2, grad_accum=1)
+            out_pref = root / "cuda_pref_out"
+            argv_p = [
+                "--device", "cuda", "--local-base-dir", str(root / "laya_base"),
+                "--bundle-dir", str(pref_b), "--artifacts-dir", str(out_pref / "artifacts"),
+                "--checkpoints-dir", str(out_pref / "checkpoints"),
+                "--eval-steps", "1", "--patience", "99", "--no-save-every-eval", "--save-every-mins", "0",
+            ]
+            assert run_training(build_arg_parser().parse_args(argv_p), StopAtStep(0)) == 0
+
+            # Coalesced OOM backoff with batch_size=1, grad_accum=4: probe passes (3 forwards at bs=4),
+            # then step 1's coalesced pass (4th forward at bs=4) triggers OOM -> un-coalesces to bs=1!
+            coal_b = root / "cuda_coal_bundle"
+            write_tiny_bundle(coal_b, "laya_joint_decision", epochs=1, batch_size=1, grad_accum=4)
+            out_coal = root / "cuda_coal_out"
+            argv_c = [
+                "--device", "cuda", "--local-base-dir", str(root / "laya_base"),
+                "--bundle-dir", str(coal_b), "--artifacts-dir", str(out_coal / "artifacts"),
+                "--checkpoints-dir", str(out_coal / "checkpoints"),
+                "--eval-steps", "99", "--patience", "99", "--no-save-every-eval", "--save-every-mins", "0",
+            ]
+            big_seen = [0]
+
+            def _oom_coalesced(mod: Any, inp: Any) -> None:
+                if isinstance(mod, torch.nn.Embedding) and inp and isinstance(inp[0], torch.Tensor) and inp[0].dim() == 2:
+                    if int(inp[0].size(0)) >= 4:
+                        big_seen[0] += 1
+                        if big_seen[0] >= 4:
+                            raise torch.OutOfMemoryError("CUDA out of memory: simulated coalesced OOM")
+
+            h_coal = hooks.register_module_forward_pre_hook(_oom_coalesced)
+            try:
+                assert run_training(build_arg_parser().parse_args(argv_c), StopAtStep(0)) == 0
+            finally:
+                h_coal.remove()
+            oom_evs = [ev for ev in read_events(out_coal) if ev["event"] == "oom_backoff"]
+            assert oom_evs and oom_evs[0]["batch_size"] == 1 and oom_evs[0]["grad_accum"] == 4, oom_evs
+
+    print(
+        f"Streaming self-test OK: 9-type CPU loss parity (max loss diff={max_diff_seen:.2e}, "
+        f"grad diff={max_grad_diff_seen:.2e} < 1e-5), out_proj LoRA, val ECE, rank chunking, "
+        "exact mid-epoch resume (30x3 rows), streaming index, Windows fallback, and --batch-size"
+    )
+    return 0
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Self-bootstrapping Lemmata System 1 GPU fine-tuning runner"
@@ -4640,7 +6432,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--grad-checkpointing",
         choices=("auto", "on", "off"),
         default=None,
-        help="Activation checkpointing (default: the bundle's; auto = on past 1024 tokens or on a <=24 GB GPU)",
+        help="Activation checkpointing (default: the bundle's; auto = on when sampled p95 > 768 "
+        "tokens, > 512 on a <=16 GB GPU, or > 384 for full fine-tuning on a <=24 GB GPU)",
     )
     p.add_argument(
         "--check-cuda",
@@ -4655,6 +6448,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Learning rate of the decision heads (default: the bundle's)",
+    )
+    p.add_argument(
+        "--batch-size",
+        default=None,
+        help="Micro-batch size (positive integer, or 'auto' to auto-fit to GPU VRAM; default: bundle's)",
+    )
+    p.add_argument(
+        "--grad-accum",
+        type=int,
+        default=None,
+        help="Gradient accumulation steps (default: the bundle's, or auto when --batch-size auto)",
+    )
+    p.add_argument(
+        "--no-compile",
+        action="store_true",
+        help="Disable per-layer torch.compile on CUDA (default: enabled automatically for large runs)",
     )
     p.add_argument(
         "--save-every-mins",
@@ -4759,6 +6568,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Check on tiny CPU runs that a reused directory keeps no earlier run's files, then exit",
     )
+    p.add_argument(
+        "--self-test-streaming",
+        action="store_true",
+        help="Check CPU 1e-5 batched-loss parity, streaming index, mid-epoch resume row counts, "
+        "out_proj LoRA, val ECE, rank chunking, and --batch-size, then exit",
+    )
     return p
 
 
@@ -4826,6 +6641,8 @@ def main() -> int:
         self_tests.append(self_test_download)
     if args.self_test_foreign_code:
         self_tests.append(self_test_foreign_code)
+    if args.self_test_streaming:
+        self_tests.append(self_test_streaming)
     if self_tests:
         return max([check() for check in self_tests])
     if args.check_cuda:
