@@ -323,24 +323,9 @@ fn write_sample_csv(dir: &Path) {
 /// Static scan: zero emoji and zero `comfy_table` imports remain in any E1-owned
 /// source file under `src/` (excluding E2's files and unit test fixtures).
 #[test]
-fn static_scan_zero_emoji_and_zero_comfy_table_in_owned_src() {
+fn static_scan_zero_emoji_and_zero_comfy_table_in_all_src() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let src_dir = manifest_dir.join("src");
-
-    let e2_excluded: &[&str] = &[
-        "src/cli.rs",
-        "src/main.rs",
-        "src/engine/guide.rs",
-        "src/commands/guide.rs",
-        "src/ui/progress.rs",
-        "src/commands/models.rs",
-        "src/model/downloader.rs",
-        "src/model/registry.rs",
-        "src/commands/climb.rs",
-        "src/engine/climb.rs",
-        "src/engine/climb/bench.rs",
-        "src/engine/climb/remote.rs",
-    ];
 
     let mut stack = vec![src_dir];
     let mut emoji_hits = Vec::new();
@@ -361,9 +346,6 @@ fn static_scan_zero_emoji_and_zero_comfy_table_in_owned_src() {
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            if e2_excluded.contains(&rel.as_str()) {
-                continue;
-            }
             let text = std::fs::read_to_string(&path).unwrap();
             // Strip `#[cfg(test)]` tail so UTF-8 emoji unit-test fixtures (e.g. span.rs) stay valid.
             let prod_code = text.split("\n#[cfg(test)]").next().unwrap_or(&text);

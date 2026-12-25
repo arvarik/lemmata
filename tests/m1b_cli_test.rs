@@ -339,8 +339,8 @@ fn eval_has_what_test_and_report_had() {
             "mock:convaiinnovations/laya accuracy=0.7500 ",
             false,
         ),
-        ("", "🔬 Evaluating 4 items", false),
-        ("--iterations 1", "🔬 Evaluating 4 items", true),
+        ("", "✓ 75.0 % right", false),
+        ("--iterations 1", "✓ 75.0 % right", true),
     ] {
         let (code, stdout, stderr) = eval(flags);
         assert!(
