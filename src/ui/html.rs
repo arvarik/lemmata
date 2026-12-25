@@ -790,6 +790,47 @@ pub fn bdi(s: &str) -> String {
     format!("<bdi>{}</bdi>", escape(s))
 }
 
+/// Returns true if `s` contains any right-to-left script character (Arabic, Hebrew, etc.).
+fn has_rtl(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}'
+        )
+    })
+}
+
+/// Escapes an identifier with `<wbr/>` break hints and isolates any RTL text in `<bdi>` so mixed
+/// RTL names + ASCII `_hash` suffixes and ` · `-separated provenance entries never scramble.
+fn ident_bidi(s: &str) -> String {
+    if !has_rtl(s) {
+        return ident(s);
+    }
+    let format_seg = |seg: &str| -> String {
+        if !has_rtl(seg) {
+            return ident(seg);
+        }
+        // Keep trailing `_<ascii-alnum>` (e.g. `_998877665544` run-ID hash) in outer LTR order
+        // after the isolated RTL name so digits never jump to the visual left of Arabic text.
+        if let Some((head, tail)) = seg.rsplit_once('_')
+            && has_rtl(head)
+            && !tail.is_empty()
+            && tail.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return format!("<bdi>{}</bdi>_<wbr/>{}", ident(head), ident(tail));
+        }
+        format!("<bdi>{}</bdi>", ident(seg))
+    };
+    if s.contains(" · ") {
+        s.split(" · ")
+            .map(format_seg)
+            .collect::<Vec<_>>()
+            .join(" · ")
+    } else {
+        format_seg(s)
+    }
+}
+
 fn insert_long_wbr(tok: &str) -> String {
     if tok.chars().count() <= 20 {
         return tok.to_string();
@@ -880,7 +921,12 @@ pub fn prose(s: &str) -> String {
             i += 2;
             continue;
         }
-        out.push_str(&insert_long_wbr(tokens[i]));
+        let wrapped = insert_long_wbr(tokens[i]);
+        if has_rtl(tokens[i]) {
+            let _ = write!(out, "<bdi>{wrapped}</bdi>");
+        } else {
+            out.push_str(&wrapped);
+        }
         i += 1;
     }
     out
@@ -1706,7 +1752,7 @@ pub fn data_table(
                     Some(d) => format!("<span class=\"sub-desc\">{}</span>", escape(d)),
                     None => String::new(),
                 };
-                let _ = write!(out, "<th scope=\"row\">{}{desc}</th>", ident(text));
+                let _ = write!(out, "<th scope=\"row\">{}{desc}</th>", ident_bidi(text));
             } else {
                 let mut cls = String::new();
                 if col.numeric {
@@ -1731,7 +1777,7 @@ pub fn data_table(
                 let content = if col.numeric {
                     escape(text)
                 } else {
-                    ident(text)
+                    ident_bidi(text)
                 };
                 let _ = write!(out, "<td{cls_attr}{label_attr}>{content}</td>");
             }
@@ -1752,11 +1798,11 @@ pub fn kv_table(rows: &[(String, String, bool)]) -> String {
     let mut out = String::from("<table class=\"kv\">\n<tbody>\n");
     for (k, v, as_code) in rows {
         let val = if *as_code {
-            format!("<code>{}</code>", ident(v))
+            format!("<code>{}</code>", ident_bidi(v))
         } else {
-            ident(v)
+            ident_bidi(v)
         };
-        let _ = writeln!(out, "<tr><td>{}</td><td>{val}</td></tr>", ident(k));
+        let _ = writeln!(out, "<tr><td>{}</td><td>{val}</td></tr>", ident_bidi(k));
     }
     out.push_str("</tbody>\n</table>\n");
     out
@@ -2412,6 +2458,7 @@ pub fn thin_points(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
 
 fn char_width_est(c: char) -> f64 {
     match c {
+        '\u{200e}' | '\u{200f}' => 0.0,
         '\u{1100}'.. => 12.5,
         c if c.is_uppercase() => 8.2,
         _ => 6.8,
@@ -2451,6 +2498,11 @@ fn fit_svg_text(s: &str, max_px: f64) -> String {
         return String::new();
     }
     out.push('…');
+    // Append Right-to-Left Mark so the neutral ellipsis stays at the visual left (truncated end)
+    // of RTL SVG `<text>` instead of jumping to the visual start in an LTR SVG context.
+    if has_rtl(&out) {
+        out.push('\u{200f}');
+    }
     out
 }
 
@@ -3243,8 +3295,9 @@ pub fn scatter_chart(chart: &ScatterChart) -> Option<String> {
         );
     }
 
-    // Reserve every dot's bounding box before placing visible labels so text never covers a dot.
-    taken.extend_from_slice(&dot_boxes);
+    // Keep dot bounding boxes separate from text-label boxes so labels clear every dot by >=2 px
+    // AND clear every other text label vertically by >=4.5 px (preventing descender/cap collision).
+    let mut text_taken: Vec<[f64; 4]> = taken.clone();
     let hits_frontier = |area: [f64; 4]| -> bool {
         frontier_px.windows(2).any(|seg| {
             let ((x1, y1), (x2, y2)) = (seg[0], seg[1]);
@@ -3266,7 +3319,7 @@ pub fn scatter_chart(chart: &ScatterChart) -> Option<String> {
         .chain(valid.iter().filter(|p| p.style == PointStyle::BaseDot))
     {
         let (px, py, _, r, lbl_cls) = point_meta(p);
-        let try_place = |max_px: f64| -> Option<(f64, f64, &'static str, String)> {
+        let try_place = |max_px: f64| -> Option<(f64, f64, &'static str, [f64; 4], String)> {
             let fitted = fit_svg_text(&p.label, max_px);
             if fitted.is_empty() {
                 return None;
@@ -3287,6 +3340,20 @@ pub fn scatter_chart(chart: &ScatterChart) -> Option<String> {
                     "start",
                     px + r + 6.0,
                     px + r + 6.0 + w,
+                ),
+                (
+                    px + r + 6.0,
+                    py - 3.5,
+                    "start",
+                    px + r + 6.0,
+                    px + r + 6.0 + w,
+                ),
+                (
+                    px - r - 6.0,
+                    py - 3.5,
+                    "end",
+                    px - r - 6.0 - w,
+                    px - r - 6.0,
                 ),
                 (px, py + r + 15.0, "middle", px - w / 2.0, px + w / 2.0),
                 (
@@ -3322,18 +3389,24 @@ pub fn scatter_chart(chart: &ScatterChart) -> Option<String> {
                 if lx < left || rx > width - 2.0 || ty < top + 10.0 || ty > bottom - 2.0 {
                     return None;
                 }
-                let area = [lx - 2.0, ty - 10.0, rx + 2.0, ty + 2.0];
-                (!svg_box_overlaps(area, &taken)).then_some((tx, ty, anchor, area))
+                let dot_area = [lx - 2.0, ty - 10.0, rx + 2.0, ty + 2.0];
+                let lbl_area = [lx - 3.0, ty - 12.0, rx + 3.0, ty + 4.5];
+                (!svg_box_overlaps(dot_area, &dot_boxes)
+                    && !svg_box_overlaps(lbl_area, &text_taken))
+                .then_some((tx, ty, anchor, dot_area, lbl_area))
             };
             candidates
                 .iter()
                 .filter_map(valid_slot)
-                .find(|&(_, _, _, area)| !hits_frontier(area))
+                .find(|&(_, _, _, dot_area, _)| !hits_frontier(dot_area))
                 .or_else(|| candidates.iter().filter_map(valid_slot).next())
-                .map(|(tx, ty, anchor, _)| (tx, ty, anchor, fitted))
+                .map(|(tx, ty, anchor, _, lbl_area)| (tx, ty, anchor, lbl_area, fitted))
         };
-        if let Some((tx, ty, anchor, fitted)) = try_place(base_max_px).or_else(|| try_place(96.0)) {
+        if let Some((tx, ty, anchor, lbl_area, fitted)) =
+            try_place(base_max_px).or_else(|| try_place(96.0))
+        {
             push_text(&mut out, &mut taken, tx, ty, anchor, lbl_cls, &fitted);
+            text_taken.push(lbl_area);
         }
     }
     out.push_str("</svg>");
@@ -3959,6 +4032,15 @@ mod tests {
         let hostile = prose("<script>alert('x')</script> 95.0 %");
         assert!(!hostile.contains("<script"));
         assert!(hostile.contains("<span class=\"nu\">95.0 %</span>"));
+        assert_eq!(
+            ident_bidi("تصنيف_التذاكر_العربية_لورا_9988aabb5544 · multilingual"),
+            "<bdi>تصنيف_التذاكر_العربية_لورا</bdi>_<wbr/>9988aabb5544 · multilingual"
+        );
+        let rtl_trunc = fit_svg_text("تصنيف_التذاكر_العربية_لورا", 100.0);
+        assert!(
+            rtl_trunc.ends_with("…\u{200f}"),
+            "RTL SVG truncation should append RLM after ellipsis: {rtl_trunc:?}"
+        );
     }
 
     #[test]

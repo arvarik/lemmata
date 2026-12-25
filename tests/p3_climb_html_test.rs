@@ -1366,7 +1366,7 @@ fn stress_long_rtl_scatter_labels_prose_wrapping_and_shared_kit_polish() {
     let long_best_cand = "lora_multilingual_r16_lr3e4_headtail_4096_classweights_auto_seed42";
     let long_best_id = format!("{long_best_cand}_112233445566");
     let rtl_cand = "تصنيف_التذاكر_العربية_لورا";
-    let rtl_id = format!("{rtl_cand}_998877665544");
+    let rtl_id = format!("{rtl_cand}_9988aabb5544");
     let long_base_cand = "deberta_v3_zeroshot_baseline_extended_context_window_512_tokens_v2";
     let long_base_id = format!("{long_base_cand}_aabbccddeeff");
 
@@ -1458,8 +1458,12 @@ fn stress_long_rtl_scatter_labels_prose_wrapping_and_shared_kit_polish() {
         "missing best dot label in scatter SVG"
     );
     assert!(
-        scatter_svg.contains("تصنيف_التذاكر"),
-        "missing Arabic RTL Pareto dot label in scatter SVG: {scatter_svg}"
+        scatter_svg.contains("تصنيف_التذاكر") && scatter_svg.contains("…\u{200f}"),
+        "missing Arabic RTL Pareto dot label with RLM ellipsis in scatter SVG: {scatter_svg}"
+    );
+    assert!(
+        html.contains("<bdi>تصنيف_التذاكر_العربية_لورا</bdi>_<wbr/>9988aabb5544"),
+        "expected isolated <bdi> around Arabic run ID before ASCII hash suffix"
     );
     assert!(
         scatter_svg.contains("deberta_v3"),
