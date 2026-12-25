@@ -410,11 +410,16 @@ fn a_promotion_is_corrected_for_the_number_of_candidates() {
     }
     let table = PairedExperimentRunner::format_table(&among[0]);
     let markdown = PairedExperimentRunner::format_markdown(&among[0]);
-    for text in [table, markdown] {
-        assert!(text.contains("one of 5 candidates"), "{text}");
-        let interval = text.contains("Delta [90% CI]") && !text.contains("95%");
-        assert!(interval, "{text}");
-    }
+    assert!(table.contains("one of 5 candidates"), "{table}");
+    assert!(
+        table.contains("90 % interval") && !table.contains("95%"),
+        "{table}"
+    );
+    assert!(markdown.contains("one of 5 candidates"), "{markdown}");
+    assert!(
+        markdown.contains("Delta [90% CI]") && !markdown.contains("95%"),
+        "{markdown}"
+    );
 
     let worse = judge(&rows(10, 0, 4.0), &rows(10, 8, 4.0), 4);
     assert_eq!(worse.verdict, ExperimentVerdict::Regressed);

@@ -412,7 +412,7 @@ impl StatsEngine {
         };
 
         format!(
-            "⚡ SPEED: {:.2}ms p50 (p95: {:.2}ms, avg: {:.2}ms) | 🚀 PERF: {:.1} items/s ({:.1} dec/s, {:.1}% head) | 🎯 {} | 🛡️ RISK: {} escalate (conf: {:.1}%)",
+            "SPEED: {:.2}ms p50 (p95: {:.2}ms, avg: {:.2}ms) | PERF: {:.1} items/s ({:.1} dec/s, {:.1}% head) | {} | RISK: {} escalate (conf: {:.1}%)",
             report.speed.latency_p50_ms,
             report.speed.latency_p95_ms,
             report.speed.latency_avg_ms,

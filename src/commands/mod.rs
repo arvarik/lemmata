@@ -82,12 +82,8 @@ pub fn removal_notice(error: &clap::Error) -> Option<&'static str> {
     })
 }
 
-fn log_status(quiet: bool, msg: impl std::fmt::Display) {
-    if quiet {
-        eprintln!("{msg}");
-    } else {
-        println!("{msg}");
-    }
+fn log_status(_quiet: bool, msg: impl std::fmt::Display) {
+    let _ = lemmata::ui::term::eprint_status(&msg.to_string());
 }
 
 fn parse_checkpoint(s: &str) -> Result<Checkpoint> {
@@ -348,10 +344,10 @@ fn apply_calibrated_config(
     let val: serde_json::Value = serde_json::from_reader(file).with_context(cannot_read)?;
     let model = config.recorded_model();
     if let Some(fitted) = val["checkpoint"].as_str().filter(|fitted| *fitted != model) {
-        eprintln!(
-            "⚠️  {} was fitted for {fitted}, not {model}. Its temperatures may not fit this model.",
+        lemmata::ui::warn(&format!(
+            "{} was fitted for {fitted}, not {model}. Its temperatures may not fit this model.",
             cfg_path.display()
-        );
+        ));
     }
     let malformed = |key: &str| format!("{}: malformed `{key}`", cfg_path.display());
     let numbers = |key: &str| -> Result<std::collections::BTreeMap<String, f64>> {

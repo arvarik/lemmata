@@ -64,9 +64,9 @@ impl DecisionCache {
     /// user states its revision.
     pub fn open(classifier: &LayaClassifier) -> Result<Self> {
         if let Some(remote) = unpinned(classifier) {
-            eprintln!(
-                "⚠️  Decisions are not saved: {remote} does not say which weights it runs, and a later run could reuse the answers of others. If you know their revision, name it: -c '{remote}|<revision>'."
-            );
+            crate::ui::warn(&format!(
+                "Decisions are not saved: {remote} does not say which weights it runs, and a later run could reuse the answers of others. If you know their revision, name it: -c '{remote}|<revision>'."
+            ));
             return Ok(Self::in_memory());
         }
         let dir = cache_dir();
@@ -254,10 +254,10 @@ fn unpinned(classifier: &LayaClassifier) -> Option<&RemoteSpec> {
 fn read_entries(path: &Path) -> Result<HashMap<String, DecisionResult>> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            eprintln!(
-                "⚠️  Ignoring the corrupt cache file {} ({e}): its decisions run again",
+            crate::ui::warn(&format!(
+                "Ignoring the corrupt cache file {} ({e}): its decisions run again",
                 path.display()
-            );
+            ));
             HashMap::new()
         })),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),

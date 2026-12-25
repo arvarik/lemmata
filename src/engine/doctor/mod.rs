@@ -20,7 +20,6 @@ use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use comfy_table::{Cell, Color, ContentArrangement, Table};
 use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -3348,203 +3347,291 @@ pub fn format_json(report: &DoctorReport) -> Result<String> {
     Ok(serde_json::to_string_pretty(report)?)
 }
 
-fn table(header: &[&str]) -> Table {
-    let mut table = Table::new();
-    table
-        .load_style(comfy_table::presets::UTF8_FULL)
-        .set_content_arrangement(ContentArrangement::Dynamic)
-        .set_header(header.iter().map(|h| Cell::new(h).fg(Color::Cyan)));
-    table
-}
-
 /// The report for a terminal: findings, label mappings, suspects, drift, and the files.
 pub fn format_table(report: &DoctorReport) -> String {
+    use crate::ui::term::{self, Cell, ColorMode, Column, Report, Table, Verdict, WarningBag};
+
     const SUSPECTS_SHOWN: usize = 10;
     let count = |s: CheckSeverity| report.findings.iter().filter(|f| f.severity == s).count();
-    let mut out = format!(
-        "\n🩺 Lemmata Data Doctor: {}, {} rows (failures: {}, warnings: {})\n",
-        report.input.path,
-        report.input.rows,
-        count(Fail),
-        count(Warn)
-    );
-    if report.findings.is_empty() {
-        out.push_str("\n✨ Nothing to repair and nothing to report.\n");
-    } else {
-        let mut t = table(&["Severity", "Finding", "Rows", "What, and what to do"]);
-        for f in &report.findings {
-            let severity = match f.severity {
-                Fail => Cell::new("FAIL").fg(Color::Red),
-                Warn => Cell::new("WARN").fg(Color::Yellow),
-                Pass => Cell::new("PASS").fg(Color::Green),
-            };
-            let mut what = clean(&f.message);
-            if !f.sample_ids.is_empty() {
-                let _ = write!(what, " [{}]", clean(&f.sample_ids.join(", ")));
-            }
-            if let Some(remedy) = &f.remedy {
-                let how = match (f.fixed, f.fixable) {
-                    (true, _) => "✓ Fixed",
-                    (false, true) => "→ With --fix",
-                    (false, false) => "→ To do",
-                };
-                let _ = write!(what, "\n{how}: {}", clean(remedy));
-            }
-            let rows = if f.rows > 0 {
-                f.rows.to_string()
+    let fails = count(Fail);
+    let warns = count(Warn);
+    let suspects_count = report.label_errors.as_ref().map_or(0, |e| e.suspects.len());
+
+    let (verdict, tag, headline) = if let Some(o) = &report.output {
+        let mut parts = vec![format!(
+            "{} repairs",
+            term::fmt_count(report.repairs.len() as u64)
+        )];
+        if suspects_count > 0 {
+            parts.push(format!(
+                "{} suspects",
+                term::fmt_count(suspects_count as u64)
+            ));
+        }
+        (
+            if fails == 0 {
+                Verdict::Pass
             } else {
-                "-".into()
+                Verdict::Warn
+            },
+            if fails == 0 { "READY" } else { "REVIEW" },
+            format!(
+                "Cleaned {} rows into {} usable rows ({}).",
+                term::fmt_count(report.input.rows as u64),
+                term::fmt_count(o.rows as u64),
+                parts.join(", ")
+            ),
+        )
+    } else if fails > 0 {
+        (
+            Verdict::Fail,
+            "FIX NEEDED",
+            format!(
+                "{} rows checked ({fails} fails, {warns} warnings).",
+                term::fmt_count(report.input.rows as u64)
+            ),
+        )
+    } else if warns > 0 || !report.repairs.is_empty() {
+        (
+            Verdict::Warn,
+            "CHECK",
+            format!(
+                "{} rows checked ({warns} warnings, {} fixable).",
+                term::fmt_count(report.input.rows as u64),
+                term::fmt_count(report.repairs.len() as u64)
+            ),
+        )
+    } else {
+        (
+            Verdict::Pass,
+            "READY",
+            format!(
+                "{} rows checked: nothing to repair.",
+                term::fmt_count(report.input.rows as u64)
+            ),
+        )
+    };
+
+    let mut rep = Report::verdict(verdict, tag, headline);
+
+    if !report.findings.is_empty() {
+        let mut t = Table::new([
+            Column::left("Finding"),
+            Column::right("Rows"),
+            Column::left("Status"),
+            Column::left("Action"),
+        ]);
+        for f in &report.findings {
+            let status = if f.fixed {
+                Cell::status(Verdict::Pass, "fixed")
+            } else if f.severity == Fail {
+                Cell::status(Verdict::Fail, if f.fixable { "fix" } else { "fail" })
+            } else if f.severity == Warn {
+                Cell::status(Verdict::Warn, if f.fixable { "fix" } else { "check" })
+            } else {
+                Cell::status(Verdict::Pass, "pass")
             };
-            t.add_row(vec![
-                severity,
-                Cell::new(&f.code),
-                Cell::new(rows),
-                Cell::new(what),
+            let rows = if f.rows > 0 {
+                term::fmt_count(f.rows as u64)
+            } else {
+                term::DASH.into()
+            };
+            let action = f
+                .remedy
+                .as_deref()
+                .map(clean)
+                .unwrap_or_else(|| clean(&f.message));
+            t.row([
+                Cell::text(clean(&f.code)),
+                Cell::text(rows),
+                status,
+                Cell::text(action),
             ]);
         }
-        let _ = writeln!(out, "\n{t}");
+        rep = rep.table(t);
     }
+
     if !report.label_mappings.is_empty() {
-        let mut t = table(&["Question", "Label", "Option", "Rule", "Rows"]);
+        let mut t = Table::new([
+            Column::left("Question"),
+            Column::left("Label"),
+            Column::left("Option"),
+            Column::left("Rule"),
+            Column::right("Rows"),
+        ]);
         for m in &report.label_mappings {
-            t.add_row(vec![
+            t.row([
                 m.question.clone(),
                 clean(&m.from.to_string()),
                 m.to.to_string(),
                 m.rule.clone(),
-                m.rows.to_string(),
+                term::fmt_count(m.rows as u64),
             ]);
         }
-        let _ = writeln!(out, "\n🏷️  Labels read as an option\n{t}");
+        rep = rep.table(t);
     }
+
     if let Some(a) = &report.truncation {
-        let rooms: Vec<String> = a
+        let trunc_total: usize = a.questions.values().map(|r| r.truncated_rows).sum();
+        let min_room = a
             .questions
-            .iter()
-            .map(|(qid, r)| format!("{qid}: {} tokens, {} rows cut", r.tokens, r.truncated_rows))
-            .collect();
-        let _ = writeln!(
-            out,
-            "\n📏 {} reads {} tokens ({}). Text tokens: p50={}, p95={}, max={}. Room for the text: {}",
-            a.model,
-            a.max_len,
-            a.chunk_strategy,
-            a.text_tokens_p50,
-            a.text_tokens_p95,
-            a.text_tokens_max,
-            rooms.join("; ")
-        );
+            .values()
+            .map(|r| r.tokens)
+            .min()
+            .unwrap_or(a.max_len);
+        rep = rep.note(format!(
+            "Text lengths ({}): median {}, p95 {}, max {} tokens (limit {}, {} truncated).",
+            a.model, a.text_tokens_p50, a.text_tokens_p95, a.text_tokens_max, min_room, trunc_total
+        ));
     }
+
     if let Some(a) = &report.trajectories {
-        let _ = writeln!(
-            out,
-            "\n🧭 {} rows are agent trajectories. Turns per row: p50={}, p95={}, max={}. Tool output is {:.1}% of the tokens, and {:.1}% of the turns have an error",
-            a.rows,
+        rep = rep.note(format!(
+            "{} agent trajectories: turns p50 {}, p95 {}, max {}; tool output {:.1} %, turn errors {:.1} %.",
+            term::fmt_count(a.rows as u64),
             a.turns_p50,
             a.turns_p95,
             a.turns_max,
             100.0 * a.tool_output_share,
             100.0 * a.error_rate
-        );
+        ));
     }
+
     if let Some(e) = &report.label_errors {
-        let mut t = table(&[
-            "Question",
-            "Rows",
-            "Clusters",
-            "Out-of-fold accuracy",
-            "Estimated label errors",
-            "Suspects",
+        let mut t = Table::new([
+            Column::left("Question"),
+            Column::right("Rows"),
+            Column::right("Clusters"),
+            Column::right("OOF Acc"),
+            Column::right("Err Rate"),
+            Column::right("Suspects"),
         ]);
         for q in &e.questions {
-            t.add_row(vec![
+            t.row([
                 q.question.clone(),
-                q.rows.to_string(),
-                q.clusters.to_string(),
-                format!("{:.1}%", 100.0 * q.accuracy),
-                format!("{:.1}%", 100.0 * q.error_rate),
-                q.suspects.to_string(),
+                term::fmt_count(q.rows as u64),
+                term::fmt_count(q.clusters as u64),
+                term::fmt_pct(q.accuracy),
+                term::fmt_pct(q.error_rate),
+                term::fmt_count(q.suspects as u64),
             ]);
         }
-        let _ = writeln!(
-            out,
-            "\n🔎 Label errors, by a probe on {} that never saw a row's near duplicates ({} folds)\n{t}",
-            e.model, e.folds
-        );
+        rep = rep.table(t);
         if let Some(note) = &e.sample_note {
-            let _ = writeln!(out, "  • {}", clean(note));
+            rep = rep.note(clean(note));
         }
         for note in e.questions.iter().flat_map(|q| &q.notes) {
-            let _ = writeln!(out, "  • {}", clean(note));
+            rep = rep.note(clean(note));
         }
         if !e.suspects.is_empty() {
-            let mut t = table(&["Row", "Question", "Given", "Suggested", "Quality", "Text"]);
+            let mut st = Table::new([
+                Column::left("Row"),
+                Column::left("Question"),
+                Column::left("Given"),
+                Column::left("Suggested"),
+                Column::right("Qual"),
+            ]);
             for s in e.suspects.iter().take(SUSPECTS_SHOWN) {
-                t.add_row(vec![
+                st.row([
                     clean(&s.id),
                     s.question.clone(),
-                    format!("{} ({:.2})", s.given_label, s.self_confidence),
-                    format!("{} ({:.2})", s.suggested_label, s.suggested_prob),
+                    s.given_label.clone(),
+                    s.suggested_label.clone(),
                     format!("{:.2}", s.label_quality_score),
-                    clean(&s.text).chars().take(120).collect(),
                 ]);
             }
-            let _ = writeln!(
-                out,
-                "\nMost suspect first, {} of {}:\n{t}",
+            rep = rep.table(st).note(format!(
+                "Showing top {} of {} suspect labels (full list in suspected_mislabels.jsonl).",
                 e.suspects.len().min(SUSPECTS_SHOWN),
-                e.suspects.len()
-            );
+                term::fmt_count(e.suspects.len() as u64)
+            ));
         }
     }
+
     if let Some(d) = &report.drift {
-        let mut t = table(&["Measure", "Value", "p", "Shift", "What it means"]);
+        let mut t = Table::new([
+            Column::left("Measure"),
+            Column::right("Value"),
+            Column::right("p"),
+            Column::left("Shift"),
+            Column::left("Meaning"),
+        ]);
         for m in &d.measures {
-            t.add_row(vec![
-                Cell::new(clean(&m.name)),
-                Cell::new(format!("{:.3}", m.value)),
-                Cell::new(m.p_value.map_or("-".into(), |p| format!("{p:.3}"))),
+            t.row([
+                Cell::text(clean(&m.name)),
+                Cell::text(term::fmt_score(m.value)),
+                Cell::text(
+                    m.p_value
+                        .map_or_else(|| term::DASH.into(), term::fmt_p_value),
+                ),
                 if m.shifted {
-                    Cell::new("YES").fg(Color::Red)
+                    Cell::status(Verdict::Fail, "yes")
                 } else {
-                    Cell::new("no").fg(Color::Green)
+                    Cell::status(Verdict::Pass, "no")
                 },
-                Cell::new(clean(&m.meaning)),
+                Cell::text(clean(&m.meaning)),
             ]);
         }
-        let _ = writeln!(
-            out,
-            "\n📈 Drift from {} ({} rows) to {} ({} rows)\n{t}",
-            report.input.path, d.reference_rows, d.other.path, d.other.rows
-        );
+        rep = rep.table(t).note(format!(
+            "Drift from {} ({} rows) to {} ({} rows).",
+            report.input.path,
+            term::fmt_count(d.reference_rows as u64),
+            d.other.path,
+            term::fmt_count(d.other.rows as u64)
+        ));
         for note in &d.notes {
-            let _ = writeln!(out, "  • {}", clean(note));
+            rep = rep.note(clean(note));
         }
     }
+
+    let mut warnings = WarningBag::new();
     for note in &report.notes {
-        let _ = writeln!(out, "\nℹ️  {}", clean(note));
+        warnings.push(clean(note));
     }
+
     match &report.output {
         Some(o) => {
-            let _ = writeln!(
-                out,
-                "\n✅ {} repairs. {} rows are in {}",
-                report.repairs.len(),
-                o.rows,
-                o.path
-            );
+            rep = rep.note(format!(
+                "Wrote {} rows to {} ({} repairs).",
+                term::fmt_count(o.rows as u64),
+                o.path,
+                term::fmt_count(report.repairs.len() as u64)
+            ));
         }
         None if !report.repairs.is_empty() => {
-            let _ = writeln!(
-                out,
-                "\nNothing was changed. `--fix --out <clean.jsonl>` makes these {} repairs.",
-                report.repairs.len()
-            );
+            rep = rep.note(format!(
+                "Nothing was changed. Re-run with --fix --out clean.jsonl to apply {} repairs.",
+                term::fmt_count(report.repairs.len() as u64)
+            ));
         }
         None => {}
     }
     for file in &report.review_files {
-        let _ = writeln!(out, "📝 {} rows to look at are in {}", file.rows, file.path);
+        rep = rep.note(format!(
+            "{} rows to review written to {}.",
+            term::fmt_count(file.rows as u64),
+            file.path
+        ));
+    }
+
+    let color = ColorMode::for_stdout();
+    let mut out = rep.warnings(warnings).render(color);
+    let mut detail_lines = Vec::new();
+    for f in &report.findings {
+        let mut detail = clean(&f.message);
+        if !f.sample_ids.is_empty() {
+            let _ = write!(detail, " [{}]", clean(&f.sample_ids.join(", ")));
+        }
+        if !detail.is_empty() && !detail_lines.contains(&detail) {
+            detail_lines.push(detail);
+        }
+    }
+    if !detail_lines.is_empty() {
+        out.push('\n');
+        for d in detail_lines {
+            out.push_str(&term::warn(&d, color));
+            out.push('\n');
+        }
     }
     out
 }

@@ -221,7 +221,7 @@ pub(super) fn find_sampled(
     let (total_rows_opt, sampled_rows_opt, sample_seed, sample_note) =
         sample_metadata(total_rows, sampled_items.len(), opts.seed);
     if let Some(ref note) = sample_note {
-        eprintln!("ℹ️  {note}");
+        let _ = crate::ui::term::eprint_status(note);
     }
     Ok(LabelErrorReport {
         model: spec.display_model_id(),
@@ -565,7 +565,8 @@ fn out_of_fold(
         .map(|p| (p.qid.clone(), questions[p.qid].clone()))
         .collect();
     for fold in 0..folds {
-        eprintln!("🔎 Label errors: fold {} of {folds}", fold + 1);
+        let _ =
+            crate::ui::term::eprint_status(&format!("Label errors: fold {} of {folds}", fold + 1));
         let labelled = (0..items.len()).filter(|&i| plans.iter().any(|p| p.given[i].is_some()));
         let (held, train): (Vec<usize>, Vec<usize>) = labelled.partition(|&i| fold_of[i] == fold);
         let copy = |rows: &[usize]| rows.iter().map(|&i| items[i].clone()).collect::<Vec<_>>();

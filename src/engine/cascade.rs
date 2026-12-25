@@ -37,8 +37,8 @@ pub enum SystemTier {
 impl SystemTier {
     pub fn badge(&self) -> &'static str {
         match self {
-            Self::System1Fast => "⚡ KEEP (System 1)",
-            Self::System2Deliberative => "🧠 DEFER (System 2)",
+            Self::System1Fast => "KEEP (System 1)",
+            Self::System2Deliberative => "DEFER (System 2)",
         }
     }
 }
@@ -81,7 +81,7 @@ impl CascadeDecision {
     /// Where the item goes, and in a word why.
     pub fn badge(&self) -> &'static str {
         match self.abstained {
-            true => "🤷 ABSTAIN (System 2)",
+            true => "ABSTAIN (System 2)",
             false => self.tier.badge(),
         }
     }
@@ -327,7 +327,7 @@ impl CascadeRouter {
         let predictions = Predictions::from_results(classifier, items, questions, &results, None)?;
         let (judged, invalid) = predictions.judged()?;
         if let Some(warning) = label_warning(&invalid) {
-            eprintln!("⚠️  {warning}");
+            crate::ui::warn(&warning);
         }
         let raw_samples = defer_samples(&predictions, &judged);
         let samples: Vec<(&str, f64, bool)> = predictions

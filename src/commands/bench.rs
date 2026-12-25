@@ -40,7 +40,9 @@ pub fn handle_bench(args: BenchArgs) -> Result<()> {
     .read_items_for(&questions)?;
 
     if items.is_empty() {
-        eprintln!("⚠️  No items found to benchmark. Please supply items in data/ or via --file.");
+        lemmata::ui::warn(
+            "No items found to benchmark. Please supply items in data/ or via --file.",
+        );
         return Ok(());
     }
 
@@ -48,15 +50,15 @@ pub fn handle_bench(args: BenchArgs) -> Result<()> {
     let asks_server = cfg.asks_server();
     let gpu_batch = (native::runs_on_gpu() && !asks_server).then(native::batch_size);
     if batched && gpu_batch == Some(1) {
-        eprintln!(
-            "⚠️  --gpu-batch is 1, so the GPU scores one item at a time. Set it, for example --gpu-batch 16."
+        lemmata::ui::warn(
+            "--gpu-batch is 1, so the GPU scores one item at a time. Set it, for example --gpu-batch 16.",
         );
     }
     let (model, device) = (model_name(&cfg), cfg.device());
     log_status(
         args.json,
         format!(
-            "🚀 Timing {} items and {} questions with {model} on {device}...",
+            "Timing {} items and {} questions with {model} on {device}...",
             items.len(),
             questions.len(),
         ),
@@ -114,15 +116,66 @@ pub fn handle_bench(args: BenchArgs) -> Result<()> {
         });
         println!("{}", serde_json::to_string_pretty(&json)?);
     } else {
-        println!("{}", report.to_table());
+        use lemmata::ui::term::{self, ColorMode, Column, Report, Table, Verdict};
+        let model_short = model.rsplit('/').next().unwrap_or(&model);
+        let head = if batched {
+            format!(
+                "{:.1} items/s ({:.1} answers/s)  {model_short} ({device})",
+                report.throughput_items_per_sec, report.throughput_questions_per_sec
+            )
+        } else {
+            format!(
+                "{} p50 ({} p95, {:.1} it/s)  {model_short} ({device})",
+                term::fmt_ms(report.speed.latency_p50_ms),
+                term::fmt_ms(report.speed.latency_p95_ms),
+                report.throughput_items_per_sec
+            )
+        };
+        let mut table = Table::new([Column::left("Metric"), Column::right("Value")]);
+        table
+            .row([
+                "Items per second",
+                &format!("{:.1}", report.throughput_items_per_sec),
+            ])
+            .row([
+                "Answers per second",
+                &format!("{:.1}", report.throughput_questions_per_sec),
+            ])
+            .row([
+                "Tokens per second",
+                &term::fmt_count(report.throughput_tokens_per_sec.round() as u64),
+            ]);
+        if !batched {
+            let s = &report.speed;
+            table
+                .row(["Latency p50", &term::fmt_ms(s.latency_p50_ms)])
+                .row(["Latency p90", &term::fmt_ms(s.latency_p90_ms)])
+                .row(["Latency p95", &term::fmt_ms(s.latency_p95_ms)])
+                .row(["Latency p99", &term::fmt_ms(s.latency_p99_ms)])
+                .row(["Latency mean", &term::fmt_ms(s.latency_avg_ms)]);
+        }
+        table.row([
+            "First answer (cold load)",
+            &term::fmt_ms(report.cold_load_ms),
+        ]);
+
+        let mut rep = Report::status(Verdict::Pass, head)
+            .table(table)
+            .note(format!(
+                "{} items, {} answers in {}.",
+                term::fmt_count(report.total_items as u64),
+                term::fmt_count(report.total_questions as u64),
+                term::fmt_secs(report.speed.total_elapsed_secs)
+            ));
         let mib = |v: Option<f64>| v.map_or("N/A".to_string(), |v| format!("{v:.0} MiB"));
         if !asks_server {
-            println!(
-                "Peak memory: {} of RAM, {} on the GPU.",
+            rep = rep.note(format!(
+                "Peak memory: {} RAM, {} GPU.",
                 mib(peak_rss_mib),
                 mib(peak_vram_mib)
-            );
+            ));
         }
+        print!("{}", rep.render(ColorMode::for_stdout()));
     }
     Ok(())
 }

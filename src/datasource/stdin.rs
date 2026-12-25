@@ -44,10 +44,10 @@ fn read_lines(
         file.rows.push((idx + 1, record));
     }
     if let Some(first) = broken.first() {
-        eprintln!(
-            "⚠️  stdin: {} line(s) start with `{{` and are not JSON, so all of the line is the text. The first is line {first}",
+        crate::ui::warn(&format!(
+            "stdin: {} line(s) start with `{{` and are not JSON, so all of the line is the text. The first is line {first}",
             broken.len()
-        );
+        ));
     }
     let config = ImportConfig::reading(questions);
     let mut loader = Loader::new(&config, false);

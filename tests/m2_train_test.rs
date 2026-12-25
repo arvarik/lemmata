@@ -120,9 +120,10 @@ fn the_flags_of_train_py_reach_the_bundles_command_and_the_run() {
     let uv_run = "uv run --with wandb --with tensorboard";
 
     let said = finetune("prepare", &asked);
+    let unwrapped = said.replace(" \\\n    ", " ");
     let here = "LEMMATA_STARTED_IN=\"$OLDPWD\"";
-    let next = format!("run `(cd prepare/bundle && {here} {uv_run} train.py {given})`");
-    assert!(said.contains(&next), "{said}");
+    let next = format!("(cd prepare/bundle && {here} {uv_run} train.py {given})");
+    assert!(unwrapped.contains(&next), "{said}");
     let run_md = read("prepare/bundle/RUN.md");
     for command in [
         format!("bundle && {uv_run} train.py {given}\n"),
@@ -138,7 +139,7 @@ fn the_flags_of_train_py_reach_the_bundles_command_and_the_run() {
     let want =
         format!("run --with wandb --with tensorboard | --patience 4 {flags} --no-save-every-eval ");
     assert!(args().starts_with(&want), "{}\n{said}", args());
-    assert!(said.contains("⚠️  No download record"), "{said}");
+    assert!(said.contains("! No download record"), "{said}");
     assert!(!dir.join("run/artifacts/events.jsonl").exists());
     for bundle in ["prepare", "run"] {
         let manifest = read(&format!("{bundle}/bundle/bundle_manifest.json"));

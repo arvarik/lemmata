@@ -159,11 +159,21 @@ pub fn handle_serve(args: ServeArgs) -> Result<()> {
     let schema_hint = args
         .schema
         .as_ref()
-        .map(|p| format!(" --schema {}", p.display()))
+        .map(|p| format!(" --schema {}", lemmata::ui::term::shell_path(p)))
         .unwrap_or_default();
-    eprintln!(
-        "Next: lemmata eval -c \"http://{addr}|{eval_model_arg}\" --file data/customer_support.jsonl{schema_hint}"
-    );
+    let sample_file = if std::path::Path::new("splits/test.jsonl").exists() {
+        "splits/test.jsonl"
+    } else {
+        "data/customer_support.jsonl"
+    };
+    lemmata::ui::term::eprint_next(&[
+        format!(
+            "curl -s http://{addr}/v1/systemone -H 'Content-Type: application/json' -d '{{\"state\":{{\"text\":\"...\"}}}}'"
+        ),
+        format!(
+            "lemmata eval -c \"http://{addr}|{eval_model_arg}\" --file {sample_file}{schema_hint}"
+        ),
+    ]);
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let _signal_guard = signals::install(Arc::clone(&shutdown));

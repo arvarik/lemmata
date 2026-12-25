@@ -1,10 +1,10 @@
 //! `lemmata ood`.
 
 use anyhow::{Result, bail};
-use comfy_table::Table;
 
 use lemmata::engine::{LayaClassifier, OodDetector};
 use lemmata::ui::clean;
+use lemmata::ui::term::{self, Cell, Column, Report, Table, Verdict};
 use lemmata::{load_questions_from_file, resolve_data_source};
 
 use super::{ensure_parent_dir, guard_fit, keep_inputs, resolve_model_spec, write_output};
@@ -44,14 +44,46 @@ pub fn handle_ood(args: lemmata::cli::OodArgs) -> Result<()> {
             let profile = OodDetector::fit(name, &items, &classifier, &questions, &qid, a.fpr)?;
             ensure_parent_dir(&a.output)?;
             profile.save(&a.output)?;
-            println!(
-                "🛰️  OOD profile for '{qid}' on {} from {} items ({} classes). It flags about {:.1}% of new items like them. Saved to {}",
-                profile.model,
-                profile.items,
-                profile.space.centroids.len(),
-                a.fpr * 100.0,
-                a.output.display()
-            );
+
+            let mut table = Table::new([Column::left("Field"), Column::left("Value")]);
+            table
+                .row(["Question", &qid])
+                .row(["Model", &profile.model])
+                .row(["Items", &term::fmt_count(profile.items as u64)])
+                .row(["Classes", &profile.space.centroids.len().to_string()])
+                .row(["Target FPR", &term::fmt_pct(a.fpr)])
+                .row(["Output", &a.output.display().to_string()]);
+
+            let model_flag = match &a.adapter {
+                Some(ad) => format!(
+                    "-c {} --adapter {}",
+                    term::shell_quote(&a.checkpoint),
+                    term::shell_path(ad)
+                ),
+                None => format!("-c {}", term::shell_quote(&a.checkpoint)),
+            };
+            let score_file = a
+                .file
+                .parent()
+                .map(|d| d.join("test.jsonl"))
+                .filter(|p| p.exists())
+                .unwrap_or_else(|| a.file.clone());
+            Report::status(
+                Verdict::Pass,
+                format!(
+                    "Fitted OOD profile for '{qid}' ({} items, {} classes) -> {}.",
+                    term::fmt_count(profile.items as u64),
+                    profile.space.centroids.len(),
+                    a.output.display()
+                ),
+            )
+            .table(table)
+            .next_cmd(format!(
+                "lemmata ood score {model_flag} --file {} --profile {}",
+                term::shell_path(&score_file),
+                term::shell_path(&a.output)
+            ))
+            .print()?;
         }
         lemmata::cli::OodCommands::Score(a) => {
             let inputs = [("--file", Some(&*a.file)), ("--profile", Some(&*a.profile))];
@@ -79,32 +111,45 @@ pub fn handle_ood(args: lemmata::cli::OodArgs) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&out)?);
                 return Ok(());
             }
-            let mut table = Table::new();
-            table.set_header(vec![
-                "Item",
-                "OOD",
-                "Energy z",
-                "Distance z",
-                "Anomaly",
-                "Closest",
-                "Action",
+            let mut table = Table::new([
+                Column::left("Item"),
+                Column::left("OOD"),
+                Column::right("Energy z"),
+                Column::right("Dist z"),
+                Column::right("Score"),
+                Column::left("Closest"),
+                Column::left("Action"),
             ]);
             for e in &evals {
-                table.add_row(vec![
-                    clean(&e.item_id),
-                    if e.is_ood { "yes" } else { "no" }.to_string(),
-                    format!("{:.2}", e.energy_z_score),
-                    format!("{:.2}", e.distance_z_score),
-                    format!("{:.2}", e.anomaly_score),
-                    e.closest_class.clone(),
-                    format!("{:?}", e.action),
+                let ood_cell = if e.is_ood {
+                    Cell::status(Verdict::Warn, "yes")
+                } else {
+                    Cell::text("no")
+                };
+                table.row([
+                    Cell::text(clean(&e.item_id)),
+                    ood_cell,
+                    Cell::text(format!("{:.2}", e.energy_z_score)),
+                    Cell::text(format!("{:.2}", e.distance_z_score)),
+                    Cell::text(format!("{:.2}", e.anomaly_score)),
+                    Cell::text(&e.closest_class),
+                    Cell::text(format!("{:?}", e.action)),
                 ]);
             }
-            println!("{table}");
-            println!(
-                "🛰️  {ood_count} of {} items are out of distribution.",
-                evals.len()
-            );
+            Report::status(
+                if ood_count > 0 {
+                    Verdict::Warn
+                } else {
+                    Verdict::Pass
+                },
+                format!(
+                    "{} of {} items flagged as out of distribution.",
+                    term::fmt_count(ood_count as u64),
+                    term::fmt_count(evals.len() as u64)
+                ),
+            )
+            .table(table)
+            .print()?;
         }
     }
     Ok(())

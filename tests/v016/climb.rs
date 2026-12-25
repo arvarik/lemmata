@@ -519,7 +519,7 @@ fn a_corrupt_cache_does_not_stop_a_run() {
     std::fs::write(&file, "{\"torn").unwrap();
     let out = run(&dir, &args);
     let said = ok(&out);
-    assert!(said.contains("1 misses") && said.contains("⚠️"), "{said}");
+    assert!(said.contains("1 misses") && said.contains("! "), "{said}");
     let answers = |o: &Output| stdout_json(o)[0][1]["answers"].clone();
     assert_eq!(answers(&out), answers(&first));
     // The run replaced it.

@@ -10,6 +10,7 @@ use lemmata::engine::{
     StatsEngine, SystemStatsReport, check_gates, write_predictions,
 };
 use lemmata::resolve_data_source_filtered;
+use lemmata::ui::term;
 
 use super::{
     apply_calibrated_config, chunk_strategy_arg, ensure_parent_dir, guard_leakage, keep_data_dir,
@@ -100,7 +101,7 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
         log_status(
             quiet,
             format!(
-                "🔬 Evaluating {} items against ground truth with checkpoint {}...",
+                "Evaluating {} items against ground truth with {}...",
                 items.len(),
                 model_name(&cfg)
             ),
@@ -141,7 +142,7 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
         let (rows, path) = (evaluation.predictions.rows.len(), path.display());
         log_status(
             quiet,
-            format!("💾 Wrote the answers to {rows} items to: {path}"),
+            format!("Wrote the answers to {rows} items to: {path}"),
         );
     }
     // The tables and the Markdown have this as a note.
@@ -149,7 +150,7 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
     if let Some(warning) = &warning
         && !matches!(format, ReportFormat::Table | ReportFormat::Md)
     {
-        eprintln!("⚠️  {warning}");
+        lemmata::ui::warn(warning);
     }
     // Items without a gold label can still be timed.
     if report.overall.sample_count == 0 && !timed {
@@ -202,7 +203,7 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
     for (path, text) in files {
         ensure_parent_dir(path)?;
         write_output(path, text)?;
-        log_status(quiet, format!("💾 Report written to: {}", path.display()));
+        log_status(quiet, format!("Report written to: {}", path.display()));
     }
     print!("{}", text(format)?);
 
@@ -221,7 +222,13 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
     if let Some(path) = &args.save_baseline {
         write_json_file(path, report)?;
         let path = path.display();
-        log_status(quiet, format!("💾 Saved baseline metrics to: {path}"));
+        log_status(quiet, format!("Saved baseline metrics to: {path}"));
+    }
+    if format == ReportFormat::Table && !as_report {
+        let cmds = eval_terminal_next_cmds(&args);
+        if !cmds.is_empty() {
+            term::print_next(&cmds);
+        }
     }
     Ok(())
 }
@@ -244,9 +251,15 @@ fn render(
         (ReportFormat::Table, _) => {
             let mut text = speed.map_or_else(|| report.to_table(), StatsEngine::format_table);
             if !verdict.rows.is_empty() {
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
                 text += &format!("\n{}", verdict.to_table());
             }
-            text + "\n"
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text
         }
         (ReportFormat::Md, _) => {
             let mut text = speed.map_or_else(|| report.to_markdown(), StatsEngine::format_markdown);
@@ -368,6 +381,47 @@ fn eval_rerun_with_examples_cmd(args: &EvalArgs, html_path: &std::path::Path) ->
     parts.push(shell_arg(&html_path.display().to_string()));
     parts.push("--html-examples".to_string());
     parts.join(" ")
+}
+
+fn eval_terminal_next_cmds(args: &EvalArgs) -> Vec<String> {
+    let mut cmds = Vec::new();
+    let model = match (&args.ensemble, &args.adapter) {
+        (Some(ens), _) => format!("--ensemble {}", shell_arg(&ens.display().to_string())),
+        (None, Some(adapter)) => format!(
+            "-c {} --adapter {}",
+            shell_arg(&args.checkpoint),
+            shell_arg(&adapter.display().to_string())
+        ),
+        (None, None) => format!("-c {}", shell_arg(&args.checkpoint)),
+    };
+    let schema_flag = args
+        .schema
+        .as_ref()
+        .map(|s| format!(" --schema {}", shell_arg(&s.display().to_string())))
+        .unwrap_or_default();
+
+    if let Some(primary) = eval_next_cmd(args) {
+        let with_html =
+            if primary.starts_with("lemmata compare ") && !primary.contains("--html-out") {
+                format!("{primary} --html-out compare.html")
+            } else {
+                primary
+            };
+        cmds.push(with_html);
+    }
+    // Offer direct serving for local models (skip remote URLs).
+    let is_remote = args.ensemble.is_none()
+        && lemmata::model::remote::RemoteSpec::parse(&args.checkpoint)
+            .ok()
+            .flatten()
+            .is_some();
+    if !is_remote {
+        let serve_cmd = format!("lemmata serve {model}{schema_flag} --port 8080");
+        if !cmds.contains(&serve_cmd) {
+            cmds.push(serve_cmd);
+        }
+    }
+    cmds
 }
 
 fn eval_next_cmd(args: &EvalArgs) -> Option<String> {

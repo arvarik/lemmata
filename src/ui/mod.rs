@@ -28,7 +28,7 @@ pub fn clean(s: &str) -> String {
 
 /// Prints a warning as one line of plain text: it can quote an id or a text from a data file.
 pub fn warn(warning: &str) {
-    eprintln!("⚠️  {}", clean(warning));
+    term::eprint_warn(warning);
 }
 
 /// `s` in at most `max` characters. The middle goes, because the names in a sweep often differ

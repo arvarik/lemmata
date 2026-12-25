@@ -126,7 +126,9 @@ pub fn device() -> Result<Device> {
         DeviceChoice::Auto => metal().or_else(|_| cuda_device()).unwrap_or_else(|e| {
             // A CUDA build whose GPU does not open, for example because it is full.
             if candle_core::utils::cuda_is_available() {
-                eprintln!("⚠️  lemmata runs on the CPU, which is much slower: {e:#}");
+                crate::ui::warn(&format!(
+                    "lemmata runs on the CPU, which is much slower: {e:#}"
+                ));
             }
             Device::Cpu
         }),
@@ -212,7 +214,9 @@ pub(super) fn window_len(
     limit: usize,
 ) -> usize {
     if let Some(n) = asked.filter(|&n| n > limit) {
-        eprintln!("⚠️  --max-len {n} is past this model's {limit} positions; it reads {limit}");
+        crate::ui::warn(&format!(
+            "--max-len {n} is past this model's {limit} positions; it reads {limit}"
+        ));
     }
     asked.or(trained).unwrap_or(default).min(limit)
 }
@@ -383,9 +387,9 @@ pub(crate) fn warn_simulated(ckpt: Checkpoint, dir: &Path) {
         } else {
             "lemmata has no native implementation for it".to_string()
         };
-        eprintln!(
-            "⚠️  {ckpt}: {why}. Its decisions are simulated by the keyword mock (model id mock:{ckpt})."
-        );
+        crate::ui::warn(&format!(
+            "{ckpt}: {why}. Its decisions are simulated by the keyword mock (model id mock:{ckpt})."
+        ));
     }
 }
 
@@ -533,17 +537,21 @@ pub fn shared_with_adapter(
     }
     .map_err(|e| load_error(e, ckpt, dir, adapter_dir))?;
     match adapter_dir {
-        Some(adir) => eprintln!(
-            "🔧 Loaded {} + adapter {} in {:.0} ms",
-            dir.display(),
-            adir.display(),
-            started.elapsed().as_secs_f64() * 1000.0
-        ),
-        None => eprintln!(
-            "🔧 Loaded {} in {:.0} ms",
-            dir.display(),
-            started.elapsed().as_secs_f64() * 1000.0
-        ),
+        Some(adir) => {
+            let _ = crate::ui::term::eprint_status(&format!(
+                "Loaded {} + adapter {} in {:.0} ms",
+                dir.display(),
+                adir.display(),
+                started.elapsed().as_secs_f64() * 1000.0
+            ));
+        }
+        None => {
+            let _ = crate::ui::term::eprint_status(&format!(
+                "Loaded {} in {:.0} ms",
+                dir.display(),
+                started.elapsed().as_secs_f64() * 1000.0
+            ));
+        }
     }
     let model = Arc::new(model);
     models.insert(key, model.clone());

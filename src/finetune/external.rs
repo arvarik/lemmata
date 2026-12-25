@@ -1375,7 +1375,7 @@ pub fn run_external(
     let prepared = prepare_external(prepare, ext)?;
     drop(lock);
     for warning in &prepared.warnings {
-        println!("⚠️  {warning}");
+        crate::ui::warn(warning);
     }
     let run_dir = std::path::absolute(&prepared.out_dir)?;
     // The events of an earlier run are read now, and never shown as this one's.
@@ -1408,7 +1408,7 @@ pub fn run_external(
         );
     }
     for warning in finish_external(&run_dir)? {
-        println!("⚠️  {warning}");
+        crate::ui::warn(&warning);
     }
     verify_run(prepare)
 }

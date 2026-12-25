@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use crate::datasource::DataItem;
 use crate::engine::classifier::{ClassifierConfig, LayaClassifier};
-use crate::engine::eval::{InvalidLabel, QuestionJudge, number};
+use crate::engine::eval::{InvalidLabel, QuestionJudge};
 use crate::engine::metrics::{
     P_FLOOR, calculate_ece, label_warning, resolve_ground_truth_for_question,
 };
@@ -47,8 +47,6 @@ impl std::str::FromStr for CalibrationLoss {
         }
     }
 }
-
-use comfy_table::Table;
 
 /// A single validation instance used for temperature optimization.
 #[derive(Debug, Clone)]
@@ -345,12 +343,12 @@ impl CalibrationTuner {
             }
         }
         if let Some(warning) = label_warning(&invalid) {
-            eprintln!("⚠️  {warning}");
+            crate::ui::warn(&warning);
         }
         if sets > 0 {
-            eprintln!(
-                "⚠️  {sets} gold labels are sets of labels. This model gives one label, so the fit leaves them out."
-            );
+            crate::ui::warn(&format!(
+                "{sets} gold labels are sets of labels. This model gives one label, so the fit leaves them out."
+            ));
         }
         if labelled.is_empty() {
             bail!(
@@ -534,10 +532,10 @@ impl CalibrationTuner {
                 }
                 (best_t, iters)
             } else {
-                eprintln!(
-                    "⚠️  Bucket {bucket_name} has {} labeled samples (minimum {}). It keeps its prior temperature.",
+                crate::ui::warn(&format!(
+                    "Bucket {bucket_name} has {} labeled samples (minimum {}). It keeps its prior temperature.",
                     bucket.answers, self.min_bucket_samples
-                );
+                ));
                 (prior_t, 0)
             };
 
@@ -672,52 +670,63 @@ impl CalibrationTuner {
         Ok((report, config, label_bias_fit))
     }
 
-    /// Format calibration report as a readable ASCII table.
+    /// Format calibration report as a frameless `<= 80`-column table.
     pub fn format_table(report: &CalibrationReport, export_path: Option<&Path>) -> String {
-        let mut out = format!(
-            "\n🌡️  Lemmata Temperature Calibration Tuner\nDataset:       {} ({} samples)\nLoss Function: {:?} Loss ({:.1}ms)\n\n",
-            report.dataset_name,
-            report.total_samples,
-            report.loss_function,
-            report.tuning_duration_ms
-        );
+        use crate::ui::term::{self, ColorMode, Column, Report, Table, Verdict};
 
-        let mut table = Table::new();
-        table.set_header(vec![
-            "Bucket",
-            "Samples",
-            "Fitted Temp (T*)",
-            "Raw NLL",
-            "Calibrated NLL",
-            "Raw ECE",
-            "Calibrated ECE",
-            "ECE Improvement",
+        let mut table = Table::new([
+            Column::left("Bucket"),
+            Column::right("Rows"),
+            Column::right("Temp"),
+            Column::right("Raw NLL"),
+            Column::right("Cal NLL"),
+            Column::right("Raw ECE"),
+            Column::right("Cal ECE"),
         ]);
-        let percent = |v: Option<f64>| v.map_or("N/A".to_string(), |v| format!("{v:+.1}%"));
         for b in &report.buckets {
-            table.add_row(vec![
+            table.row([
                 b.bucket.clone(),
-                b.sample_count.to_string(),
+                term::fmt_count(b.sample_count as u64),
                 format!("{:.3}", b.optimal_temperature),
-                format!("{:.4}", b.raw_nll),
-                format!("{:.4}", b.calibrated_nll),
-                number(b.raw_ece),
-                number(b.calibrated_ece),
-                percent(b.ece_improvement_pct),
+                term::fmt_score(b.raw_nll),
+                term::fmt_score(b.calibrated_nll),
+                term::fmt_score_opt(b.raw_ece),
+                term::fmt_score_opt(b.calibrated_ece),
             ]);
         }
-        table.add_row(vec![
+        table.row([
             "Average".to_string(),
-            report.total_samples.to_string(),
-            "-".to_string(),
-            "-".to_string(),
-            "-".to_string(),
-            number(report.average_raw_ece),
-            number(report.average_calibrated_ece),
-            percent(report.overall_improvement_pct),
+            term::fmt_count(report.total_samples as u64),
+            term::DASH.into(),
+            term::DASH.into(),
+            term::DASH.into(),
+            term::fmt_score_opt(report.average_raw_ece),
+            term::fmt_score_opt(report.average_calibrated_ece),
         ]);
-        out.push_str(&table.to_string());
-        out.push('\n');
+
+        let headline = match (report.average_raw_ece, report.average_calibrated_ece) {
+            (Some(raw), Some(cal)) => format!(
+                "Temperature calibration ({}): ECE {} -> {} ({} samples).",
+                report.dataset_name,
+                term::fmt_score(raw),
+                term::fmt_score(cal),
+                term::fmt_count(report.total_samples as u64)
+            ),
+            _ => format!(
+                "Temperature calibration ({}): {} samples ({:?} loss).",
+                report.dataset_name,
+                term::fmt_count(report.total_samples as u64),
+                report.loss_function
+            ),
+        };
+
+        let mut rep = Report::status(Verdict::Pass, headline)
+            .table(table)
+            .note(format!(
+                "Loss: {:?} ({}).",
+                report.loss_function,
+                term::fmt_ms(report.tuning_duration_ms)
+            ));
 
         if !report.cost_weights.is_empty() {
             let weights_str: Vec<String> = report
@@ -725,24 +734,20 @@ impl CalibrationTuner {
                 .iter()
                 .map(|(k, v)| format!("{k}={v:.2}x"))
                 .collect();
-            out.push_str(&format!(
-                "\n⚖️  Asymmetric Cost-Sensitive Threshold Optimization:\n   • Class Cost Weights:      {}\n   • Raw Expected Risk:       {:.4}\n   • Calibrated Bayes Risk:   {:.4} ({:+.1}% cost reduction)\n",
+            rep = rep.note(format!(
+                "Cost weights ({}): risk {} -> {} ({:+.1} %).",
                 weights_str.join(", "),
-                report.raw_expected_cost,
-                report.calibrated_expected_cost,
+                term::fmt_score(report.raw_expected_cost),
+                term::fmt_score(report.calibrated_expected_cost),
                 report.cost_reduction_pct
             ));
         }
 
         if let Some(path) = export_path {
-            out.push_str(&format!(
-                "\n✅ Saved calibrated configuration to {}\nUse with: lemmata classify --config {}\n",
-                path.display(),
-                path.display()
-            ));
+            rep = rep.note(format!("Saved calibrated config to {}.", path.display()));
         }
 
-        out
+        rep.render(ColorMode::for_stdout())
     }
 
     /// Format calibration report as JSON string.
@@ -976,9 +981,9 @@ fn record_label_bias_question(
     for (label, b) in labels.iter().zip(&bias) {
         let key = label.to_lowercase();
         if fit.weights.contains_key(&key) {
-            eprintln!(
-                "⚠️  Label '{label}' appears in more than one choice question. Its bias comes from the first one."
-            );
+            crate::ui::warn(&format!(
+                "Label '{label}' appears in more than one choice question. Its bias comes from the first one."
+            ));
             continue;
         }
         fit.weights.insert(key, b.exp());

@@ -15,6 +15,7 @@ use lemmata::engine::{
     infer_base_checkpoint_from_artifact, read_dataset_items,
 };
 use lemmata::model::{Checkpoint, ChunkStrategy, ModelSpec, QuestionType};
+use lemmata::ui::term;
 use lemmata::{load_questions_from_file, resolve_data_source};
 
 use super::{
@@ -110,7 +111,7 @@ pub fn handle_compare(args: CompareArgs) -> Result<()> {
         );
         ensure_parent_dir(path)?;
         write_output(path, html)?;
-        eprintln!("HTML report written to: {}", path.display());
+        let _ = term::eprint_status(&format!("HTML report written to: {}", path.display()));
         anyhow::Ok(())
     });
 
@@ -120,6 +121,21 @@ pub fn handle_compare(args: CompareArgs) -> Result<()> {
         ExperimentRunner::print_arena_report(&report);
         if let Some(matrix) = &report.slice_matrix {
             lemmata::engine::print_arena_slice_matrix(&matrix.slices, &matrix.rows);
+        }
+        if let Some(file) = &args.file {
+            let schema_flag = args
+                .schema
+                .as_ref()
+                .map(|s| format!(" --schema {}", term::shell_path(s)))
+                .unwrap_or_default();
+            if report.models.len() >= 2 {
+                term::print_next(&[format!(
+                    "lemmata compare --paired --base {} --candidate {} --file {}{schema_flag} --html-out compare.html",
+                    term::shell_quote(&report.models[0].checkpoint),
+                    term::shell_quote(&report.models[1].checkpoint),
+                    term::shell_path(file)
+                )]);
+            }
         }
     }
     html_written.transpose()?;
@@ -434,7 +450,7 @@ pub fn handle_experiment(args: ExperimentArgs) -> Result<()> {
         PairedExperimentRunner::export_reports(&reports, path)?;
         log_status(
             want_json,
-            format!("💾 Experiment report written to: {}", path.display()),
+            format!("Experiment report written to: {}", path.display()),
         );
         anyhow::Ok(())
     });
@@ -466,7 +482,7 @@ pub fn handle_experiment(args: ExperimentArgs) -> Result<()> {
         let html = render_paired_reports_html(&reports, &html_opts);
         ensure_parent_dir(path)?;
         write_output(path, html)?;
-        eprintln!("HTML report written to: {}", path.display());
+        let _ = term::eprint_status(&format!("HTML report written to: {}", path.display()));
         anyhow::Ok(())
     });
     if want_json {
@@ -484,6 +500,17 @@ pub fn handle_experiment(args: ExperimentArgs) -> Result<()> {
     } else {
         for r in &reports {
             print!("{}", PairedExperimentRunner::format_table(r));
+        }
+        let next = paired_next_cmds(
+            &args,
+            &reports,
+            &candidate_serve_flags,
+            resolved_schema_path.as_deref(),
+            &test_path,
+            cal_path.as_deref(),
+        );
+        if !next.is_empty() {
+            term::print_next(&next);
         }
     }
     written.transpose()?;
@@ -590,6 +617,50 @@ fn quote_cli_arg(s: &str) -> String {
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
     }
+}
+
+fn paired_next_cmds(
+    args: &ExperimentArgs,
+    reports: &[lemmata::engine::PairedExperimentReport],
+    candidate_serve_flags: &[String],
+    schema_path: Option<&Path>,
+    test_path: &Path,
+    cal_path: Option<&Path>,
+) -> Vec<String> {
+    let schema_flag = schema_path
+        .map(|s| format!(" --schema {}", term::shell_path(s)))
+        .unwrap_or_default();
+    let mut cmds = Vec::new();
+    let promoted = reports.iter().enumerate().find(|(_, r)| {
+        matches!(
+            r.verdict,
+            ExperimentVerdict::Promote | ExperimentVerdict::PromoteWithCalibration
+        )
+    });
+    if let Some((idx, _)) = promoted {
+        let flags = candidate_serve_flags
+            .get(idx)
+            .map(String::as_str)
+            .unwrap_or("-c multilingual");
+        cmds.push(format!("lemmata serve {flags}{schema_flag} --port 8080"));
+        let defer_data = cal_path.unwrap_or(test_path);
+        cmds.push(format!(
+            "lemmata defer fit {flags} --val-data {}{schema_flag} --export-policy policy.json --html-out defer.html",
+            term::shell_path(defer_data)
+        ));
+    } else {
+        if args.html_out.is_none() {
+            let base_cmd = build_paired_command_line(args, test_path, cal_path);
+            cmds.push(format!("{base_cmd} --html-out compare.html"));
+        }
+        if let Some(flags) = candidate_serve_flags.first() {
+            cmds.push(format!(
+                "lemmata eval {flags} --file {}{schema_flag} --html-out eval.html --html-examples",
+                term::shell_path(test_path)
+            ));
+        }
+    }
+    cmds
 }
 
 fn resolved_candidate_serve_flags(raw_c: &str, spec: &ModelSpec, is_ensemble: bool) -> String {

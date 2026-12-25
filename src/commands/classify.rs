@@ -1,7 +1,6 @@
 //! `lemmata classify`.
 
 use anyhow::{Result, bail};
-use comfy_table::{Cell, Color, Table};
 use std::io::Write;
 
 use lemmata::cli::OutputFormat;
@@ -12,6 +11,7 @@ use lemmata::engine::{
     deciding_answers,
 };
 use lemmata::ui::clean;
+use lemmata::ui::term::{self, Cell, ColorMode, Column, Report, Table, Verdict};
 use lemmata::{create_inline_question, load_questions_from_file, resolve_data_source_filtered};
 
 use super::{
@@ -116,7 +116,7 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
         items.truncate(limit);
     }
     if items.is_empty() {
-        eprintln!("⚠️  No data items found to classify. Check input path or data/ folder.");
+        lemmata::ui::warn("No data items found to classify. Check input path or data/ folder.");
         return Ok(());
     }
 
@@ -216,17 +216,17 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
     if let Some(c) = &cache {
         // The answers are paid for: print them even when they cannot be saved.
         if let Err(e) = c.save() {
-            eprintln!("⚠️  The decision cache was not saved: {e:#}");
+            lemmata::ui::warn(&format!("The decision cache was not saved: {e:#}"));
         }
         if args.cache_stats {
             let stats = c.stats();
-            eprintln!(
-                "\n📊 Decision cache: {} hits, {} misses ({:.1}% hit rate), {} decisions saved",
+            let _ = term::eprint_status(&format!(
+                "Decision cache: {} hits, {} misses ({:.1}% hit rate), {} decisions saved",
                 stats.hits,
                 stats.misses,
                 stats.hit_rate() * 100.0,
                 c.len()
-            );
+            ));
         }
     }
 
@@ -240,11 +240,11 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
             &questions,
             args.escalate_threshold,
         )?;
-        eprintln!(
-            "🔏 Appended {} signed receipts to {}",
+        let _ = term::eprint_status(&format!(
+            "Appended {} signed receipts to {}",
             raw_results.len(),
             path.display()
-        );
+        ));
     }
 
     // The labels in the set of each answer, by item and question.
@@ -343,59 +343,145 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
             }
         }
         OutputFormat::Table => {
-            let mut table = Table::new();
-            let header = [
-                Cell::new("Item ID").fg(Color::Cyan),
-                Cell::new("Input Snippet").fg(Color::White),
-                Cell::new("Question").fg(Color::Blue),
-                Cell::new("Prediction").fg(Color::Green),
-                Cell::new("Confidence").fg(Color::Yellow),
-                Cell::new("Escalate?").fg(Color::DarkGrey),
-                Cell::new("Latency").fg(Color::DarkGrey),
-            ];
-            let set = sets.is_some().then(|| Cell::new("Prediction Set"));
-            table.set_header(header.into_iter().chain(set));
-
-            for (orig_idx, (id, res)) in &indexed_results {
-                let snippet = items
-                    .get(*orig_idx)
-                    .map(|it| clean(&it.preview_text(40)))
-                    .unwrap_or_default();
+            let color = if args.output.is_some() {
+                ColorMode::Never
+            } else {
+                ColorMode::for_stdout()
+            };
+            let model_full = model_name(classifier.config());
+            let model_short = model_full.rsplit('/').next().unwrap_or(&model_full);
+            let mut report = if indexed_results.len() == 1 {
+                let (orig_idx, (_, res)) = &indexed_results[0];
+                let mut cols = vec![
+                    Column::left("Question"),
+                    Column::left("Answer"),
+                    Column::right("Confidence"),
+                    Column::left("Runner-up"),
+                ];
+                if sets.is_some() {
+                    cols.push(Column::left("Set"));
+                }
+                let mut table = Table::new(cols);
                 for (qid, ans) in &res.answers {
                     let pred_str = match ans.noul {
-                        Some(n) => format!("true: {:.2}%", n * 100.0),
+                        Some(n) => format!("true ({})", term::fmt_pct(n)),
                         None => format_answer_value(ans, ", "),
                     };
-                    let esc_str = if ans.escalates(args.escalate_threshold) {
-                        "YES (⚠️)"
-                    } else {
-                        "no"
-                    };
-                    let row = [
-                        Cell::new(clean(id)),
-                        Cell::new(&snippet),
-                        Cell::new(qid),
-                        Cell::new(pred_str),
-                        Cell::new(format!("{:.1}%", ans.confidence * 100.0)),
-                        Cell::new(esc_str),
-                        Cell::new(format!("{:.1}ms", res.latency_ms)),
+                    let runner_up = runner_up_text(ans);
+                    let mut row = vec![
+                        Cell::text(qid),
+                        Cell::text(pred_str),
+                        Cell::text(term::fmt_pct(ans.confidence)),
+                        Cell::text(runner_up),
                     ];
-                    let set = set_of(*orig_idx, qid, ", ").map(Cell::new);
-                    table.add_row(row.into_iter().chain(set));
+                    if let Some(s) = set_of(*orig_idx, qid, ", ") {
+                        row.push(Cell::text(s));
+                    }
+                    table.row(row);
+                }
+                Report::status(
+                    Verdict::Pass,
+                    format!(
+                        "Classified 1 item in {}  {model_short}",
+                        term::fmt_ms(res.latency_ms)
+                    ),
+                )
+                .table(table)
+            } else {
+                let mut cols = vec![
+                    Column::left("Item"),
+                    Column::left("Question"),
+                    Column::left("Answer"),
+                    Column::right("Conf"),
+                    Column::left("Esc"),
+                    Column::right("Time"),
+                ];
+                if sets.is_some() {
+                    cols.push(Column::left("Set"));
+                }
+                let mut table = Table::new(cols);
+                for (orig_idx, (id, res)) in &indexed_results {
+                    for (qid, ans) in &res.answers {
+                        let pred_str = match ans.noul {
+                            Some(n) => format!("true ({})", term::fmt_pct(n)),
+                            None => format_answer_value(ans, ", "),
+                        };
+                        let esc_cell = if ans.escalates(args.escalate_threshold) {
+                            Cell::status(Verdict::Warn, "yes")
+                        } else {
+                            Cell::text("no")
+                        };
+                        let mut row = vec![
+                            Cell::text(clean(id)),
+                            Cell::text(qid),
+                            Cell::text(pred_str),
+                            Cell::text(term::fmt_pct(ans.confidence)),
+                            esc_cell,
+                            Cell::text(term::fmt_ms(res.latency_ms)),
+                        ];
+                        if let Some(s) = set_of(*orig_idx, qid, ", ") {
+                            row.push(Cell::text(s));
+                        }
+                        table.row(row);
+                    }
+                }
+                Report::status(
+                    Verdict::Pass,
+                    format!(
+                        "Classified {} items across {} questions  {model_short}",
+                        term::fmt_count(indexed_results.len() as u64),
+                        questions.len()
+                    ),
+                )
+                .table(table)
+            };
+
+            if args.output.is_none() {
+                let model_flag = match (&args.ensemble, &args.adapter) {
+                    (Some(ens), _) => format!("--ensemble {}", term::shell_path(ens)),
+                    (None, Some(ad)) => format!(
+                        "-c {} --adapter {}",
+                        term::shell_quote(&args.checkpoint),
+                        term::shell_path(ad)
+                    ),
+                    (None, None) => format!("-c {}", term::shell_quote(&args.checkpoint)),
+                };
+                let schema_flag = args
+                    .schema
+                    .as_ref()
+                    .map(|s| format!(" --schema {}", term::shell_path(s)))
+                    .unwrap_or_default();
+                if let Some(txt) = inline_text {
+                    report = report.next_cmd(format!(
+                        "lemmata explain {model_flag}{schema_flag} {}",
+                        term::shell_quote(txt)
+                    ));
+                }
+                let is_remote = args.ensemble.is_none()
+                    && lemmata::model::remote::RemoteSpec::parse(&args.checkpoint)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                if !is_remote {
+                    report = report.next_cmd(format!(
+                        "lemmata serve {model_flag}{schema_flag} --port 8080"
+                    ));
                 }
             }
-
-            writeln!(
-                out_writer,
-                "\n{table}\n\nClassified {} items across {} questions using {} checkpoint.\n",
-                indexed_results.len(),
-                questions.len(),
-                model_name(classifier.config())
-            )?;
+            write!(out_writer, "{}", report.render(color))?;
         }
     }
 
     failure.map_or(Ok(()), Err)
+}
+
+fn runner_up_text(ans: &lemmata::model::DecisionAnswer) -> String {
+    let mut ranked: Vec<(&String, f64)> = ans.probabilities.iter().map(|(k, &v)| (k, v)).collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    match ranked.get(1) {
+        Some((label, prob)) => format!("{label} ({})", term::fmt_pct(*prob)),
+        None => term::DASH.into(),
+    }
 }
 
 pub(super) fn format_answer_value(ans: &lemmata::model::DecisionAnswer, sep: &str) -> String {

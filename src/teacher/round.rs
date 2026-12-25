@@ -264,8 +264,8 @@ pub fn run_with_trainer(
     let start_spec = ModelSpec::locate(&a.checkpoint, adapter)?;
     let aws_min_launch_usd = if a.remote.on.provider == Some(ProviderName::Aws) {
         if a.tier == Tier::One {
-            eprintln!(
-                "⚠️  --provider aws applies to Tier 2 fine-tuning; pass --tier 2 or --tier both to train on AWS."
+            crate::ui::warn(
+                "--provider aws applies to Tier 2 fine-tuning; pass --tier 2 or --tier both to train on AWS.",
             );
             None
         } else if a.rounds > 0 {
@@ -453,7 +453,7 @@ impl Flywheel<'_> {
         if remaining + 1e-9 < min_launch_usd {
             if spent_aws > 0.0 {
                 println!(
-                    "⏹  The AWS training budget is spent: ${spent_aws:.4} of ${max_aws} (${remaining:.2} left, need at least ${min_launch_usd:.2} for another launch)"
+                    "! The AWS training budget is spent: ${spent_aws:.4} of ${max_aws} (${remaining:.2} left, need at least ${min_launch_usd:.2} for another launch)"
                 );
                 return Ok(None);
             }
@@ -479,12 +479,14 @@ impl Flywheel<'_> {
         let prev = done.last().context("round 0 comes first")?;
         let mut r = match self.load(k)? {
             Some(r) if r.done(a.tier) => {
-                println!("⏭  Round {k} is complete: skipped");
+                let _ = crate::ui::term::eprint_status(&format!("Round {k} is complete: skipped"));
                 return Ok(ControlFlow::Continue(Some(r)));
             }
             Some(mut r) => {
                 if r.complete {
-                    println!("🔁 Round {k} never ran this --tier: it goes on with the rows it has");
+                    let _ = crate::ui::term::eprint_status(&format!(
+                        "Round {k} never ran this --tier: continuing with existing rows"
+                    ));
                     r.complete = false;
                 }
                 r.rebase(prev, drop, rise);
@@ -495,7 +497,9 @@ impl Flywheel<'_> {
                 if let Some(max) = a.max_teacher_usd
                     && spent >= max
                 {
-                    println!("⏹  The teacher budget is spent: ${spent:.4} of ${max}");
+                    let _ = crate::ui::term::eprint_status(&format!(
+                        "Teacher budget spent: ${spent:.4} of ${max}"
+                    ));
                     return Ok(ControlFlow::Continue(None));
                 }
                 if self.aws_min_launch_usd.is_some()
@@ -513,16 +517,16 @@ impl Flywheel<'_> {
                 let (start, now) = (&done[0].system, &prev.system);
                 let ood = (a.ood.clone()).filter(|_| now.model == start.model);
                 if a.ood.is_some() && ood.is_none() {
-                    println!(
-                        "⚠️  Round {k} selects without --ood: the profile fits the starting model, and tier 2 has replaced it"
-                    );
+                    crate::ui::warn(&format!(
+                        "Round {k} selects without --ood: the profile fits the starting model, and tier 2 has replaced it"
+                    ));
                 }
                 let conformal = (a.conformal.clone())
                     .filter(|_| (&now.model, &now.probe) == (&start.model, &start.probe));
                 if a.conformal.is_some() && conformal.is_none() {
-                    println!(
-                        "⚠️  Round {k} selects without --conformal: the profile fits the starting system, and an earlier round has replaced it"
-                    );
+                    crate::ui::warn(&format!(
+                        "Round {k} selects without --conformal: the profile fits the starting system, and an earlier round has replaced it"
+                    ));
                 }
                 let earlier = std::fs::read_to_string(queue.with_extension("summary.json")).ok();
                 let earlier = earlier.map(|text| serde_json::from_str::<SelectSummary>(&text));
@@ -549,7 +553,9 @@ impl Flywheel<'_> {
                 };
                 if selected.queued == 0 {
                     let flagged = if a.only_flagged { "flagged " } else { "" };
-                    println!("⏹  Round {k}: no {flagged}pool row is left to queue");
+                    let _ = crate::ui::term::eprint_status(&format!(
+                        "Round {k}: no {flagged}pool row is left to queue"
+                    ));
                     return Ok(ControlFlow::Continue(None));
                 }
                 // 2. Label. The val audit runs once: later rounds read its cached result. Label
@@ -574,15 +580,19 @@ impl Flywheel<'_> {
                     &a.ledger,
                     &LedgerRecord::from_teacher_label(&labelled, &queue, k)?,
                 );
-                println!(
-                    "🧑‍🏫 Round {k}: {} of {} queued rows labelled, ${:.4}",
-                    labelled.accepted, selected.queued, labelled.cost_usd
-                );
+                let _ = crate::ui::term::eprint_status(&format!(
+                    "Round {k}: {} of {} queued rows labelled, {}",
+                    labelled.accepted,
+                    selected.queued,
+                    crate::ui::term::fmt_cost_usd(labelled.cost_usd)
+                ));
                 // The teacher stops before the budget, not past it: what is left can be too little
                 // for one more answer, and then there is nothing new to train on.
                 if labelled.accepted == 0 && labelled.rejected_by_reason.contains_key("over_budget")
                 {
-                    println!("⏹  The teacher budget is spent: what is left buys no answer");
+                    let _ = crate::ui::term::eprint_status(
+                        "Teacher budget spent: remaining budget buys no answer",
+                    );
                     return Ok(ControlFlow::Continue(None));
                 }
                 // 3. Merge: gold rows, then every teacher row so far whose state no gold row has.
@@ -681,7 +691,8 @@ impl Flywheel<'_> {
                 &a.ledger,
                 &LedgerRecord::from_refresh(&report, &r.system.model, &a.split_dir, &out)?,
             );
-            println!("🧭 Round {k}, tier 1: {}", report.reason);
+            let _ =
+                crate::ui::term::eprint_status(&format!("Round {k}, tier 1: {}", report.reason));
             if report.promoted {
                 r.system.probe = Some(bundle);
                 r.val = report.candidate.clone();
@@ -737,7 +748,7 @@ impl Flywheel<'_> {
             let clf = classifier(&ModelSpec::resolve(&model, None)?, None, None);
             let (candidate, _) = val_metrics(&clf, &self.val, &self.questions)?;
             let (promoted, reason) = val_gate(&r.val, &candidate, drop, rise, "system");
-            println!("🎓 Round {k}, tier 2: {reason}");
+            let _ = crate::ui::term::eprint_status(&format!("Round {k}, tier 2: {reason}"));
             r.training = LedgerRecord::from_finetune("", &model, &artifacts, &self.rates)?.training;
             if let (Some(usd), Some(training)) = (billed_usd, r.training.as_mut()) {
                 training.estimated_train_cost_usd = usd;
@@ -901,35 +912,36 @@ fn operating_point(fit: &DeferFit, target: f64, r: &Rates) -> LedgerCascade {
 
 /// The flywheel table of spec §4, one row per round from R0.
 pub fn flywheel_table(rounds: &[Round], target: Option<f64>) -> String {
+    use crate::ui::term::{self, ColorMode, Column, Table};
+
     let coverage = match target {
-        Some(t) => format!("Certified S1 coverage ({:.0}% target)", t * 100.0),
-        None => "Certified S1 coverage".to_string(),
+        Some(t) => format!("S1 cov ({:.0}%)", t * 100.0),
+        None => "S1 cov".to_string(),
     };
-    let mut table = comfy_table::Table::new();
-    table.set_header(vec![
-        "Round",
-        "Gold + Teacher rows",
-        "Student val acc",
-        &coverage,
-        "Deferral rate",
-        "Total $/1k correct",
+    let mut table = Table::new([
+        Column::left("Round"),
+        Column::right("Gold + Teach"),
+        Column::right("Val acc"),
+        Column::right(coverage),
+        Column::right("Defer"),
+        Column::right("$/1k ok"),
     ]);
-    let pct = |v: f64| format!("{:.1}%", v * 100.0);
     for r in rounds {
         // Without a target, System 1 keeps every item and nothing is certified.
         let certified = r.cascade.as_ref().filter(|c| c.target_accuracy > 0.0);
-        table.add_row(vec![
+        table.row([
             format!("R{} ({})", r.round, r.label()),
             format!("{} + {}", r.gold_rows, r.teacher_rows),
-            pct(r.val.accuracy),
-            certified.map_or("-".into(), |c| pct(c.coverage_s1)),
-            certified.map_or("-".into(), |c| pct(c.deferral_rate)),
-            r.cascade
-                .as_ref()
-                .map_or("-".into(), |c| format!("${:.4}", c.cost_per_1k_correct_usd)),
+            term::fmt_pct(r.val.accuracy),
+            certified.map_or_else(|| term::DASH.into(), |c| term::fmt_pct(c.coverage_s1)),
+            certified.map_or_else(|| term::DASH.into(), |c| term::fmt_pct(c.deferral_rate)),
+            r.cascade.as_ref().map_or_else(
+                || term::DASH.into(),
+                |c| term::fmt_cost_per_1k(c.cost_per_1k_correct_usd),
+            ),
         ]);
     }
-    table.to_string()
+    table.render(ColorMode::for_stdout())
 }
 
 /// Tier 2 retrains the way the starting `--adapter` was trained, as its `training_manifest.json`

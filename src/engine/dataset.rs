@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
-use comfy_table::{Cell, Color, ContentArrangement, Table};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -1459,60 +1458,82 @@ impl DatasetImporter {
     }
 
     pub fn format_table(report: &ImportReport) -> String {
-        let mut table = Table::new();
-        table
-            .load_style(comfy_table::presets::UTF8_FULL)
-            .set_content_arrangement(ContentArrangement::Dynamic)
-            .set_header(vec![
-                Cell::new("Import Metric").fg(Color::Cyan),
-                Cell::new("Value").fg(Color::Green),
-            ]);
-        table.add_row(vec!["Source", &report.source_description]);
+        use crate::ui::term::{self, ColorMode, Column, Report, Table, Verdict};
+
+        let mut table = Table::new([Column::left("Field"), Column::left("Value")]);
+        table.row(["Source", &report.source_description]);
         if let Some(cmd) = &report.dry_run_command {
-            table.add_row(vec!["Dry-Run Command", cmd]);
-            return format!("\n📥 Dataset Import (Dry Run)\n{table}\n");
+            table.row(["Dry-run command", cmd]);
+            return Report::status(Verdict::Pass, "Dataset import (dry run).")
+                .table(table)
+                .render(ColorMode::for_stdout());
         }
-        table.add_row(vec!["Rows Read", &report.total_rows_read.to_string()]);
-        table.add_row(vec![
-            "Canonical Items Imported",
-            &report.imported_items.to_string(),
+        table.row(["Rows read", &term::fmt_count(report.total_rows_read as u64)]);
+        table.row([
+            "Imported items",
+            &term::fmt_count(report.imported_items as u64),
         ]);
-        table.add_row(vec!["Labeled Items", &report.labeled_items.to_string()]);
+        table.row([
+            "Labeled items",
+            &term::fmt_count(report.labeled_items as u64),
+        ]);
         if report.dropped_empty > 0 {
-            table.add_row(vec![
-                "Dropped Empty States",
-                &report.dropped_empty.to_string(),
+            table.row([
+                "Dropped empty",
+                &term::fmt_count(report.dropped_empty as u64),
             ]);
         }
         if report.skipped_malformed > 0 {
-            table.add_row(vec![
-                "Skipped Malformed Rows",
-                &report.skipped_malformed.to_string(),
+            table.row([
+                "Skipped malformed",
+                &term::fmt_count(report.skipped_malformed as u64),
             ]);
         }
         if report.deduplicated_ids > 0 {
-            table.add_row(vec![
-                "Re-keyed Duplicate IDs",
-                &report.deduplicated_ids.to_string(),
+            table.row([
+                "Re-keyed duplicates",
+                &term::fmt_count(report.deduplicated_ids as u64),
             ]);
         }
-        table.add_row(vec!["Item-Set Digest", &report.item_set_digest]);
+        let digest_short: String = report.item_set_digest.chars().take(16).collect();
+        table.row(["Digest", &digest_short]);
         if !report.split_outputs.is_empty() {
             for (split, info) in &report.split_outputs {
                 let target = info.output_path.as_deref().unwrap_or("(in-memory)");
-                table.add_row(vec![
+                table.row([
                     format!("Split ({split})"),
-                    format!("{} items -> {target}", info.items),
+                    format!("{} items -> {target}", term::fmt_count(info.items as u64)),
                 ]);
             }
         } else if let Some(out) = &report.output_path {
-            table.add_row(vec!["Output File", out]);
+            table.row(["Output", out]);
         }
-        let mut out = format!("\n📥 Lemmata Dataset Import Summary\n{table}\n");
+
+        let headline = match &report.output_path {
+            Some(out) => format!(
+                "Imported {} items ({} labeled) -> {out}.",
+                term::fmt_count(report.imported_items as u64),
+                term::fmt_count(report.labeled_items as u64)
+            ),
+            None => format!(
+                "Imported {} items ({} labeled).",
+                term::fmt_count(report.imported_items as u64),
+                term::fmt_count(report.labeled_items as u64)
+            ),
+        };
+        let color = ColorMode::for_stdout();
+        let mut out = Report::status(Verdict::Pass, headline)
+            .table(table)
+            .render(color);
         if !report.warnings.is_empty() {
-            out.push_str("\nWarnings:\n");
+            out.push('\n');
+            let mut seen = BTreeSet::new();
             for w in &report.warnings {
-                out.push_str(&format!("  ⚠️  {}\n", clean(w)));
+                let cleaned = clean(w);
+                if seen.insert(cleaned.clone()) {
+                    out.push_str(&term::warn(&cleaned, color));
+                    out.push('\n');
+                }
             }
         }
         out
@@ -6331,44 +6352,67 @@ impl DatasetSplitter {
     }
 
     pub fn format_table(manifest: &DatasetManifest) -> String {
-        let mut table = Table::new();
-        table
-            .load_style(comfy_table::presets::UTF8_FULL)
-            .set_content_arrangement(ContentArrangement::Dynamic)
-            .set_header(vec![
-                Cell::new("Split").fg(Color::Cyan),
-                Cell::new("File").fg(Color::White),
-                Cell::new("Items").fg(Color::Green),
-                Cell::new("Groups").fg(Color::Yellow),
-                Cell::new("Item-Set SHA-256 Prefix").fg(Color::DarkGrey),
-            ]);
+        use crate::ui::term::{self, ColorMode, Column, Report, Table, Verdict};
+
+        let total_items: usize = ["train", "val", "cal", "test"]
+            .iter()
+            .filter_map(|name| manifest.splits.get(*name))
+            .map(|m| m.items)
+            .sum();
+        let file_count = ["train", "val", "cal", "test"]
+            .iter()
+            .filter(|name| manifest.splits.contains_key(**name))
+            .count();
+
+        let mut table = Table::new([
+            Column::left("Split"),
+            Column::left("File"),
+            Column::right("Items"),
+            Column::right("Groups"),
+            Column::right("Share"),
+        ]);
         for name in ["train", "val", "cal", "test"] {
             if let Some(meta) = manifest.splits.get(name) {
-                table.add_row(vec![
+                let share = if total_items > 0 {
+                    meta.items as f64 / total_items as f64
+                } else {
+                    0.0
+                };
+                table.row([
                     name.to_string(),
                     meta.file.clone(),
-                    meta.items.to_string(),
-                    meta.groups.to_string(),
-                    meta.item_set_digest.chars().take(16).collect(),
+                    term::fmt_count(meta.items as u64),
+                    term::fmt_count(meta.groups as u64),
+                    term::fmt_pct(share),
                 ]);
             }
         }
-        let cuts = manifest.time_cuts.as_ref().map_or(String::new(), |cuts| {
-            let start = |name: &str| Some(format!(", {name} from {}", cuts.starts.get(name)?));
+
+        let mut report = Report::status(
+            Verdict::Pass,
+            format!(
+                "Split {} rows into {file_count} leakage-safe files (seed {}).",
+                term::fmt_count(total_items as u64),
+                manifest.seed
+            ),
+        )
+        .table(table)
+        .note(format!(
+            "Grouped {} near-duplicate clusters ({} items, max cluster {}).",
+            term::fmt_count(manifest.dedup.clusters_found as u64),
+            term::fmt_count(manifest.dedup.grouped_items as u64),
+            manifest.dedup.max_cluster_size
+        ));
+
+        if let Some(cuts) = &manifest.time_cuts {
             let starts: String = ["val", "cal", "test"]
                 .into_iter()
-                .filter_map(start)
+                .filter_map(|name| Some(format!(", {name} from {}", cuts.starts.get(name)?)))
                 .collect();
-            format!("Split by `{}`: train first{starts}\n", cuts.column)
-        });
-        format!(
-            "\n✂️  Dataset Split Manifest ({}, seed={})\nNear-duplicate clusters grouped: {} ({} items, max cluster={})\n{cuts}{table}\n",
-            manifest.split_id,
-            manifest.seed,
-            manifest.dedup.clusters_found,
-            manifest.dedup.grouped_items,
-            manifest.dedup.max_cluster_size
-        )
+            report = report.note(format!("Split by `{}`: train first{starts}.", cuts.column));
+        }
+
+        report.render(ColorMode::for_stdout())
     }
 }
 
@@ -8681,29 +8725,30 @@ impl DatasetVerifier {
     }
 
     pub fn format_table(report: &DatasetVerifyReport) -> String {
-        let badge = if report.ready {
-            "✅ READY"
-        } else {
-            "❌ FAILED PREFLIGHT"
-        };
-        let mut out = format!(
-            "\n🛡️  Lemmata Dataset Preflight Verification — {badge} (Fails: {}, Warnings: {})\n",
-            report.fail_count, report.warn_count
-        );
+        use crate::ui::term::{self, ColorMode, Column, Report, Table, Verdict, WarningBag};
 
-        let mut q_table = Table::new();
-        q_table
-            .load_style(comfy_table::presets::UTF8_FULL)
-            .set_content_arrangement(ContentArrangement::Dynamic)
-            .set_header(vec![
-                Cell::new("Question").fg(Color::Cyan),
-                Cell::new("Type").fg(Color::White),
-                Cell::new("Labeled").fg(Color::Green),
-                Cell::new("Imbalance (IR)").fg(Color::Yellow),
-                Cell::new("Entropy H~").fg(Color::White),
-                Cell::new("Bayes Ceiling").fg(Color::Magenta),
-                Cell::new("State Room").fg(Color::Blue),
-            ]);
+        let (verdict, tag) = if report.ready {
+            (Verdict::Pass, "READY")
+        } else {
+            (Verdict::Fail, "FAILED PREFLIGHT")
+        };
+
+        let max_rows = report
+            .questions
+            .values()
+            .map(|q| q.labeled_count)
+            .max()
+            .unwrap_or(0);
+
+        let mut q_table = Table::new([
+            Column::left("Question"),
+            Column::left("Type"),
+            Column::right("Rows"),
+            Column::right("Imbalance"),
+            Column::right("Entropy"),
+            Column::right("Room"),
+            Column::right("Bayes"),
+        ]);
         for (qid, qs) in &report.questions {
             let room = report
                 .tokenizer
@@ -8711,74 +8756,91 @@ impl DatasetVerifier {
                 .get(qid)
                 .copied()
                 .unwrap_or(report.tokenizer.min_state_room);
-            q_table.add_row(vec![
+            q_table.row([
                 qid.clone(),
                 qs.question_type.clone(),
-                qs.labeled_count.to_string(),
+                term::fmt_count(qs.labeled_count as u64),
                 format!("{:.1}:1", qs.imbalance_ratio),
-                format!("{:.3}", qs.normalized_entropy),
-                format!("{:.2}%", qs.empirical_bayes_ceiling * 100.0),
+                term::fmt_score(qs.normalized_entropy),
                 format!("{room} tok"),
+                term::fmt_pct(qs.empirical_bayes_ceiling),
             ]);
         }
-        out.push_str(&q_table.to_string());
-        out.push('\n');
 
         let t = &report.tokenizer;
-        out.push_str(&format!(
-            "\n📏 Tokenizer Audit ({} via `{}`): max_len={}, head_budget={}, min_state_room={}\n   State tokens p50={} | p90={} | p95={} | p99={} | max={} | truncated={} ({:.1}%) | collisions={}\n",
-            t.checkpoint,
-            t.tokenizer_mode,
+        let tok_note = format!(
+            "State tokens (max_len {}, {}): p50 {}, p95 {}, max {}, {} truncated ({:.1} %), {} collisions.",
             t.max_len,
-            t.head_max_len,
-            t.min_state_room,
+            t.tokenizer_mode,
             t.state_tokens_p50,
-            t.state_tokens_p90,
             t.state_tokens_p95,
-            t.state_tokens_p99,
             t.state_tokens_max,
             t.truncated_items,
             t.truncated_pct,
             t.truncation_label_collisions
-        ));
+        );
 
-        if report.findings.is_empty() {
-            out.push_str("\n✨ All 5 preflight stages passed with zero warnings.\n");
-        } else {
-            let mut f_table = Table::new();
-            f_table
-                .load_style(comfy_table::presets::UTF8_FULL)
-                .set_content_arrangement(ContentArrangement::Dynamic)
-                .set_header(vec![
-                    Cell::new("Severity").fg(Color::Cyan),
-                    Cell::new("Stage / Code").fg(Color::White),
-                    Cell::new("Finding & Remediation").fg(Color::Yellow),
-                ]);
-            for f in &report.findings {
-                let sev_cell = match f.severity {
-                    CheckSeverity::Fail => Cell::new("FAIL").fg(Color::Red),
-                    CheckSeverity::Warn => Cell::new("WARN").fg(Color::Yellow),
-                    CheckSeverity::Pass => Cell::new("PASS").fg(Color::Green),
-                };
-                let mut detail = clean(&f.message);
-                if !f.sample_ids.is_empty() {
-                    let ids = clean(&f.sample_ids.join(", "));
-                    detail.push_str(&format!(" [samples: {ids}]"));
-                }
-                if let Some(rem) = &f.remediation {
-                    detail.push_str(&format!("\n→ Fix: {rem}"));
-                }
-                f_table.add_row(vec![
-                    sev_cell,
-                    Cell::new(format!("{}\n{}", f.stage, f.code)),
-                    Cell::new(detail),
-                ]);
+        let mut warnings = WarningBag::new();
+        let mut fail_notes = Vec::new();
+        for f in &report.findings {
+            let mut detail = clean(&f.message);
+            if !f.sample_ids.is_empty() {
+                let ids = clean(&f.sample_ids.join(", "));
+                detail.push_str(&format!(" [samples: {ids}]"));
             }
-            out.push('\n');
-            out.push_str(&f_table.to_string());
-            out.push('\n');
+            if let Some(rem) = &f.remediation {
+                detail.push_str(&format!(" Fix: {}", clean(rem)));
+            }
+            match f.severity {
+                CheckSeverity::Fail => {
+                    fail_notes.push(format!("{} [{}] {detail}", term::FAIL, f.code));
+                }
+                CheckSeverity::Warn => {
+                    let tpl = match f.code.as_str() {
+                        "TRAIN_CLASS_LOW_SUPPORT" => {
+                            "{n} classes have low training support (< 20)."
+                        }
+                        "VAL_CLASS_LOW_SUPPORT" => "{n} classes have low validation support (< 5).",
+                        "CAL_BUCKET_UNDER_30" => {
+                            "{n} calibration buckets have < 30 labeled decisions (will keep prior temp)."
+                        }
+                        "MODERATE_CLASS_IMBALANCE" | "SEVERE_CLASS_IMBALANCE" => {
+                            "{n} questions show class imbalance."
+                        }
+                        _ => "",
+                    };
+                    if !tpl.is_empty() {
+                        warnings.push_group(&f.code, tpl, detail);
+                    } else {
+                        warnings.push(detail);
+                    }
+                }
+                CheckSeverity::Pass => {}
+            }
         }
-        out
+
+        let mut rep = Report::verdict(
+            verdict,
+            tag,
+            format!(
+                "{} rows across {} questions verified ({} fails, {} warnings).",
+                term::fmt_count(max_rows as u64),
+                report.questions.len(),
+                report.fail_count,
+                report.warn_count
+            ),
+        );
+        if !q_table.is_empty() {
+            rep = rep.table(q_table);
+        }
+        rep = rep.note(tok_note);
+        for note in fail_notes {
+            rep = rep.note(note);
+        }
+        if report.findings.is_empty() {
+            rep = rep.note("All 5 preflight stages passed with zero warnings.");
+        }
+        rep.warnings(warnings).render(ColorMode::for_stdout())
     }
 
     pub fn format_json(report: &DatasetVerifyReport) -> Result<String> {

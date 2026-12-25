@@ -1,7 +1,6 @@
 //! `lemmata conformal`.
 
 use anyhow::{Result, bail};
-use comfy_table::{Cell, Color, Table};
 use serde_json::json;
 use std::path::Path;
 
@@ -11,6 +10,7 @@ use lemmata::cli::{
 };
 use lemmata::engine::{ConformalEngine, ConformalProfile, LayaClassifier, read_dataset_items};
 use lemmata::model::ModelSpec;
+use lemmata::ui::term::{self, Cell, Column, Report, Table, Verdict};
 use lemmata::ui::{clean, warn};
 use lemmata::{load_questions_from_file, resolve_data_source};
 
@@ -66,21 +66,42 @@ fn handle_fit(args: ConformalFitArgs) -> Result<()> {
     let profile = ConformalProfile::fit(&classifier, &items, &questions, args.alpha)?;
     write_json_file(&args.output, &profile)?;
 
-    let mut table = Table::new();
-    table.set_header(vec!["Question", "Labelled items", "q̂"]);
+    let mut table = Table::new([
+        Column::left("Question"),
+        Column::right("Items"),
+        Column::right("Quantile"),
+    ]);
     for (qid, q_hat) in &profile.q_hat {
         let labelled = match profile.labelled_groups.get(qid) {
-            Some(groups) => format!("{} ({groups} groups)", profile.labelled_items[qid]),
-            None => profile.labelled_items[qid].to_string(),
+            Some(groups) => format!("{} ({groups} grp)", profile.labelled_items[qid]),
+            None => term::fmt_count(profile.labelled_items[qid] as u64),
         };
-        table.add_row(vec![qid.clone(), labelled, format!("{q_hat:.4}")]);
+        table.row([qid.clone(), labelled, term::fmt_score(*q_hat)]);
     }
-    println!(
-        "🛡️  Prediction sets of {} that hold the right label for {:.1}% of new items like those in {shown}:\n{table}\nSaved to {}. Measure the sets on other labelled items with `lemmata conformal eval`.",
-        profile.model,
-        (1.0 - profile.alpha) * 100.0,
-        args.output.display()
-    );
+    let test_file = args
+        .file
+        .parent()
+        .map(|d| d.join("test.jsonl"))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| args.file.clone());
+    let model_flag = conformal_model_flags(&args.model);
+    Report::status(
+        Verdict::Pass,
+        format!(
+            "Fitted conformal profile for {} ({} target coverage) -> {}.",
+            profile.model,
+            term::fmt_pct(1.0 - profile.alpha),
+            args.output.display()
+        ),
+    )
+    .table(table)
+    .note(format!("Calibrated on {shown}."))
+    .next_cmd(format!(
+        "lemmata conformal eval {model_flag} --file {} --profile {}",
+        term::shell_path(&test_file),
+        term::shell_path(&args.output)
+    ))
+    .print()?;
     Ok(())
 }
 
@@ -126,49 +147,62 @@ fn handle_eval(args: ConformalEvalArgs) -> Result<()> {
         return Ok(());
     }
 
-    let percent = |share: f64| format!("{:.1}%", share * 100.0);
-    let mut table = Table::new();
-    table.set_header(vec![
-        Cell::new("Question").fg(Color::Cyan),
-        Cell::new("Labelled items").fg(Color::White),
-        Cell::new("Coverage (95% interval)").fg(Color::Green),
-        Cell::new("Mean set size").fg(Color::Yellow),
-        Cell::new("One label").fg(Color::White),
-        Cell::new("No label").fg(Color::DarkGrey),
+    let mut table = Table::new([
+        Column::left("Question"),
+        Column::right("Items"),
+        Column::right("Coverage"),
+        Column::right("95 % CI"),
+        Column::right("Size"),
+        Column::right("Single"),
     ]);
     for (qid, q) in &eval.questions {
-        let coverage = match (q.coverage, q.coverage_ci95) {
+        let (cov_cell, ci_cell) = match (q.coverage, q.coverage_ci95) {
             (Some(share), Some([low, high])) => {
-                let mark = if q.below_target { " ⚠️" } else { "" };
-                let (low, high) = (percent(low), percent(high));
-                format!("{} ({low} to {high}){mark}", percent(share))
+                let cov_txt = term::fmt_pct(share);
+                let cell = if q.below_target {
+                    Cell::status(Verdict::Warn, cov_txt)
+                } else {
+                    Cell::text(cov_txt)
+                };
+                (cell, Cell::text(term::fmt_pct_interval(low, high)))
             }
-            _ => "N/A".to_string(),
+            _ => (Cell::text(term::DASH), Cell::text(term::DASH)),
         };
         let labelled = match q.labelled_groups {
-            Some(groups) => format!("{} ({groups} groups)", q.labelled_items),
-            None => q.labelled_items.to_string(),
+            Some(groups) => format!("{} ({groups}g)", q.labelled_items),
+            None => term::fmt_count(q.labelled_items as u64),
         };
-        table.add_row(vec![
-            Cell::new(qid),
-            Cell::new(labelled),
-            Cell::new(coverage),
-            Cell::new(format!("{:.2}", q.mean_set_size)),
-            Cell::new(percent(q.singleton_rate)),
-            Cell::new(percent(q.empty_rate)),
+        table.row([
+            Cell::text(qid),
+            Cell::text(labelled),
+            cov_cell,
+            ci_cell,
+            Cell::text(format!("{:.2}", q.mean_set_size)),
+            Cell::text(term::fmt_pct(q.singleton_rate)),
         ]);
     }
-    println!(
-        "🛡️  Prediction sets of {} on {} items of {shown}. The target coverage is {}.\n{table}",
-        eval.model,
-        items.len(),
-        percent(eval.target_coverage)
-    );
-    if eval.questions.values().any(|q| q.below_target) {
-        println!(
-            "⚠️  Chance does not explain a coverage this far under the target. These items differ from the calibration items: fit the profile on labelled items like them."
+    let any_below = eval.questions.values().any(|q| q.below_target);
+    let mut rep = Report::status(
+        if any_below {
+            Verdict::Warn
+        } else {
+            Verdict::Pass
+        },
+        format!(
+            "Conformal sets of {} on {} items (target {} coverage).",
+            eval.model,
+            term::fmt_count(items.len() as u64),
+            term::fmt_pct(eval.target_coverage)
+        ),
+    )
+    .table(table)
+    .note(format!("Evaluated on {shown}."));
+    if any_below {
+        rep = rep.warning(
+            "Chance does not explain a coverage this far under the target. These items differ from the calibration items: fit the profile on labelled items like them.",
         );
     }
+    rep.print()?;
     Ok(())
 }
 
@@ -217,33 +251,58 @@ fn handle_predict(args: ConformalPredictArgs) -> Result<()> {
         );
         return Ok(());
     }
-    let mut table = Table::new();
-    table.set_header(vec![
-        Cell::new("Item ID").fg(Color::Cyan),
-        Cell::new("Question").fg(Color::Blue),
-        Cell::new("Prediction set").fg(Color::Yellow),
-        Cell::new("Action").fg(Color::Green),
+    let mut table = Table::new([
+        Column::left("Item"),
+        Column::left("Question"),
+        Column::left("Prediction set"),
+        Column::left("Action"),
     ]);
     for (item, sets) in items.iter().zip(&sets) {
         for (qid, set) in sets {
             let action = match set.len() {
-                0 => "REJECT / OOD",
-                1 => "AUTO-EXECUTE",
-                _ => "ESCALATE TO REVIEW",
+                0 => Cell::status(Verdict::Fail, "reject / OOD"),
+                1 => Cell::status(Verdict::Pass, "auto-execute"),
+                _ => Cell::status(Verdict::Warn, "escalate"),
             };
-            table.add_row(vec![
-                Cell::new(clean(&item.id)),
-                Cell::new(qid),
-                Cell::new(set.join(", ")),
-                Cell::new(action),
+            table.row([
+                Cell::text(clean(&item.id)),
+                Cell::text(qid),
+                Cell::text(set.join(", ")),
+                action,
             ]);
         }
     }
-    println!(
-        "{table}\nFor {:.1}% of new items, the set of a question holds the right label.",
-        (1.0 - profile.alpha) * 100.0
-    );
+    Report::status(
+        Verdict::Pass,
+        format!(
+            "Built conformal prediction sets for {} items ({} target coverage).",
+            term::fmt_count(items.len() as u64),
+            term::fmt_pct(1.0 - profile.alpha)
+        ),
+    )
+    .table(table)
+    .print()?;
     Ok(())
+}
+
+fn conformal_model_flags(args: &ConformalModelArgs) -> String {
+    let mut parts = Vec::new();
+    if let Some(ens) = &args.ensemble {
+        parts.push("--ensemble".to_string());
+        parts.push(term::shell_path(ens));
+    } else {
+        parts.push("-c".to_string());
+        parts.push(term::shell_quote(&args.checkpoint));
+        if let Some(ad) = &args.adapter {
+            parts.push("--adapter".to_string());
+            parts.push(term::shell_path(ad));
+        }
+    }
+    if let Some(probe) = &args.probe {
+        parts.push("--probe".to_string());
+        parts.push(term::shell_path(probe));
+    }
+    parts.join(" ")
 }
 
 fn handle_one_file(args: ConformalOneFileArgs) -> Result<()> {

@@ -3,7 +3,6 @@
 //! writes a [`ConformalProfile`], and every command that builds sets builds them here.
 
 use anyhow::{Context, Result, bail};
-use comfy_table::{Cell, Color, Table};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -345,7 +344,7 @@ fn read_answers(
     }
     let (judged, invalid) = predictions.judged()?;
     if let Some(warning) = label_warning(&invalid) {
-        eprintln!("⚠️  {warning}");
+        crate::ui::warn(&warning);
     }
     let mut label_sets: BTreeMap<&str, usize> = BTreeMap::new();
     for answer in &judged {
@@ -357,9 +356,9 @@ fn read_answers(
         }
     }
     for (qid, n) in label_sets {
-        eprintln!(
-            "⚠️  {n} items have a set of labels for '{qid}'. The coverage is about one true label, so they count as unlabelled."
-        );
+        crate::ui::warn(&format!(
+            "{n} items have a set of labels for '{qid}'. The coverage is about one true label, so they count as unlabelled."
+        ));
     }
     Ok(answers)
 }
@@ -387,12 +386,14 @@ impl ConformalProfile {
             let scores: Vec<(&String, f64)> = scores.filter_map(|(g, s)| Some((g, s?))).collect();
             let n = scores.len();
             if n == 0 {
-                eprintln!("⚠️  No item has a usable label for '{qid}', so it gets no sets.");
+                crate::ui::warn(&format!(
+                    "No item has a usable label for '{qid}', so it gets no sets."
+                ));
                 continue;
             }
             let distinct = scores.iter().map(|s| s.0).collect::<BTreeSet<_>>().len();
             if let Some(warning) = too_few_groups(&qid, &scores, alpha) {
-                eprintln!("⚠️  {warning}");
+                crate::ui::warn(&warning);
             }
             q_hat.insert(qid.clone(), conformal_quantile(scores, alpha));
             if distinct < n {
@@ -614,81 +615,86 @@ impl ConformalEngine {
     }
 
     pub fn print_report(report: &ConformalReport, items: &[ConformalPredictionItem]) {
-        println!("\n🛡️  Conformal Prediction & Risk-Controlled Decision Sets");
-        println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+        use crate::ui::term::{self, Cell, ColorMode, Column, Report, Table, Verdict};
 
-        let mut table = Table::new();
-        table.set_header(vec![
-            Cell::new("Conformal Metric").fg(Color::Cyan),
-            Cell::new("Observed Value").fg(Color::Green),
-            Cell::new("Operational Interpretation").fg(Color::DarkGrey),
+        let ok = report.empirical_coverage_pct >= report.target_coverage_pct - 5.0;
+        let mut table = Table::new([
+            Column::left("Metric"),
+            Column::right("Value"),
+            Column::left("Meaning"),
         ]);
+        table
+            .row([
+                "Target coverage",
+                &format!("{:.1} %", report.target_coverage_pct),
+                &format!("alpha = {:.2}", report.alpha),
+            ])
+            .row([
+                "Observed coverage",
+                &format!("{:.1} %", report.empirical_coverage_pct),
+                if ok {
+                    "meets coverage bound"
+                } else {
+                    "below target bound"
+                },
+            ])
+            .row([
+                "Quantile (q_hat)",
+                &term::fmt_score(report.quantile_threshold),
+                "probability inclusion cutoff",
+            ])
+            .row([
+                "Mean set size",
+                &format!("{:.2}", report.average_set_size),
+                "labels per item (1.0 is sharpest)",
+            ])
+            .row([
+                "Singleton rate",
+                &format!("{:.1} %", report.singleton_rate_pct),
+                "safe to auto-execute",
+            ])
+            .row([
+                "Ambiguous rate",
+                &format!("{:.1} %", report.multi_label_rate_pct),
+                "escalate for review",
+            ]);
 
-        table.add_row(vec![
-            Cell::new("Target Coverage Guarantee (1 - α)"),
-            Cell::new(format!("{:.1}%", report.target_coverage_pct)),
-            Cell::new(format!("Significance level α = {:.2}", report.alpha)),
+        let mut sample_table = Table::new([
+            Column::left("Item"),
+            Column::left("Prediction set"),
+            Column::right("Size"),
+            Column::left("Action"),
         ]);
-        let cov_status = if report.empirical_coverage_pct >= report.target_coverage_pct - 5.0 {
-            "Satisfies formal non-asymptotic coverage bounds ✅"
-        } else {
-            "Below target coverage bound (recalibrate or increase sample size) ⚠️"
-        };
-        table.add_row(vec![
-            Cell::new("Empirical Coverage Observed"),
-            Cell::new(format!("{:.1}%", report.empirical_coverage_pct)),
-            Cell::new(cov_status),
-        ]);
-        table.add_row(vec![
-            Cell::new("Calibrated Quantile (q̂)"),
-            Cell::new(format!("{:.4}", report.quantile_threshold)),
-            Cell::new("Cumulative probability threshold for set inclusion"),
-        ]);
-        table.add_row(vec![
-            Cell::new("Average Prediction Set Size"),
-            Cell::new(format!("{:.2} labels", report.average_set_size)),
-            Cell::new("Efficiency metric (1.0 = perfect sharpness)"),
-        ]);
-        table.add_row(vec![
-            Cell::new("Singleton Rate (|C(X)| = 1)"),
-            Cell::new(format!("{:.1}%", report.singleton_rate_pct)),
-            Cell::new("High-confidence decisions safe to auto-execute"),
-        ]);
-        table.add_row(vec![
-            Cell::new("Multi-Label Ambiguous Rate (|C(X)| > 1)"),
-            Cell::new(format!("{:.1}%", report.multi_label_rate_pct)),
-            Cell::new("Candidates requiring supervisor escalation"),
-        ]);
-
-        println!("{table}\n");
-
-        println!("Sample Conformal Prediction Sets:");
-        let mut sample_table = Table::new();
-        sample_table.set_header(vec![
-            Cell::new("Item ID").fg(Color::Cyan),
-            Cell::new("Prediction Set C(X)").fg(Color::Yellow),
-            Cell::new("Size").fg(Color::White),
-            Cell::new("Action Policy").fg(Color::Green),
-        ]);
-
         for item in items.iter().take(6) {
-            let policy = if item.is_singleton {
-                "AUTO-EXECUTE"
+            let action = if item.is_singleton {
+                Cell::status(Verdict::Pass, "auto-execute")
             } else if item.set_size > 1 {
-                "ESCALATE TO REVIEW"
+                Cell::status(Verdict::Warn, "escalate")
             } else {
-                "REJECT / OOD"
+                Cell::status(Verdict::Fail, "reject / OOD")
             };
-
-            sample_table.add_row(vec![
-                Cell::new(clean(&item.id)),
-                Cell::new(format!("{:?}", item.prediction_set)),
-                Cell::new(format!("{}", item.set_size)),
-                Cell::new(policy),
+            sample_table.row([
+                Cell::text(clean(&item.id)),
+                Cell::text(item.prediction_set.join(", ")),
+                Cell::text(item.set_size.to_string()),
+                action,
             ]);
         }
 
-        println!("{sample_table}\n");
+        let mut rep = Report::status(
+            if ok { Verdict::Pass } else { Verdict::Warn },
+            format!(
+                "Conformal coverage {:.1} % (target {:.1} %, {} items).",
+                report.empirical_coverage_pct,
+                report.target_coverage_pct,
+                term::fmt_count(report.total_evaluated as u64)
+            ),
+        )
+        .table(table);
+        if !sample_table.is_empty() {
+            rep = rep.table(sample_table);
+        }
+        print!("{}", rep.render(ColorMode::for_stdout()));
     }
 }
 

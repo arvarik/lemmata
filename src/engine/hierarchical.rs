@@ -507,24 +507,25 @@ impl HierarchicalRouter {
         })
     }
 
-    /// Format results as an ASCII table.
+    /// Format results as a frameless `<= 80`-column table.
     pub fn format_table(results: &[HierarchicalDecisionResult]) -> String {
-        let mut table = comfy_table::Table::new();
-        table.set_header(vec![
-            "#",
-            "Input Snippet",
-            "Coarse Intent",
-            "Branch Intent",
-            "Path Score",
-            "Status",
-            "Latency",
+        use crate::ui::term::{self, ColorMode, Column, Table};
+
+        let mut table = Table::new([
+            Column::right("#"),
+            Column::left("Input Snippet"),
+            Column::left("Coarse Intent"),
+            Column::left("Branch Intent"),
+            Column::right("Score"),
+            Column::left("Status"),
+            Column::right("Time"),
         ]);
 
         for (i, r) in results.iter().enumerate() {
             let text = crate::ui::clean(&r.input_text);
-            let snippet: String = text.chars().take(26).collect();
-            let snippet = if text.chars().count() > 26 {
-                format!("{snippet}..")
+            let snippet: String = text.chars().take(20).collect();
+            let snippet = if text.chars().count() > 20 {
+                format!("{snippet}…")
             } else {
                 snippet
             };
@@ -537,7 +538,7 @@ impl HierarchicalRouter {
                         .first()
                         .map(|p| format!("{p}:{:.2}", r.coarse_confidence))
                 })
-                .unwrap_or_else(|| "-".into());
+                .unwrap_or_else(|| term::DASH.into());
             let fine = r
                 .steps
                 .get(1)
@@ -550,20 +551,20 @@ impl HierarchicalRouter {
                         )
                     })
                 })
-                .unwrap_or_else(|| "-".into());
+                .unwrap_or_else(|| term::DASH.into());
 
-            table.add_row(vec![
+            table.row([
                 (i + 1).to_string(),
                 snippet,
                 coarse,
                 fine,
-                format!("{:.3}", r.path_score),
+                term::fmt_score(r.path_score),
                 r.status.clone(),
-                format!("{:.1}ms", r.total_latency_ms),
+                term::fmt_ms(r.total_latency_ms),
             ]);
         }
 
-        table.to_string()
+        table.render(ColorMode::for_stdout())
     }
 
     /// Format results as CSV string.

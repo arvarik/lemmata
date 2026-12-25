@@ -1,7 +1,6 @@
 //! `lemmata provider`, and training on a provider's machines.
 
 use anyhow::{Context, Result, bail};
-use comfy_table::Table;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,6 +22,7 @@ use lemmata::provider::{
     worst_case_usd,
 };
 use lemmata::ui::progress::{Dashboard, ProgressMode};
+use lemmata::ui::term::{self, Column, Report, Table, Verdict};
 
 use super::finetune::{PostTrain, finish_trained_run};
 
@@ -103,35 +103,46 @@ fn handle_aws(args: ProviderAwsArgs) -> Result<()> {
                 return print_json(&active);
             }
             if active.is_empty() {
-                println!("No instances of lemmata in {}.", aws.region());
+                println!(
+                    "{}",
+                    term::pass(
+                        &format!("No instances of lemmata in {}.", aws.region()),
+                        term::ColorMode::for_stdout()
+                    )
+                );
                 return Ok(());
             }
-            let mut table = Table::new();
-            table.set_header([
-                "Instance",
-                "Type",
-                "State",
-                "Jobs",
-                "Up",
-                "Cost",
-                "Time left",
+            let count = active.len();
+            let mut table = Table::new([
+                Column::left("Instance"),
+                Column::left("Type"),
+                Column::left("Jobs"),
+                Column::right("Up"),
+                Column::right("Cost"),
+                Column::right("Left"),
             ]);
             for i in active {
                 let kind = if i.spot { "Spot" } else { "On-Demand" };
-                table.add_row([
+                let jobs = if i.job_ids.is_empty() {
+                    term::DASH.to_string()
+                } else {
+                    i.job_ids.join(", ")
+                };
+                table.row([
                     i.instance_id,
                     format!("{} {kind}", i.instance_type),
-                    i.state,
-                    match i.job_ids.is_empty() {
-                        true => "none: not started for a job".to_string(),
-                        false => i.job_ids.join("\n"),
-                    },
+                    jobs,
                     minutes(i.uptime_secs as i64),
                     usd(i.estimated_usd),
-                    i.ttl_remaining_secs.map_or("no limit".into(), minutes),
+                    i.ttl_remaining_secs.map_or("none".into(), minutes),
                 ]);
             }
-            println!("{table}");
+            Report::status(
+                Verdict::Pass,
+                format!("{count} active lemmata instance(s) in {}.", aws.region()),
+            )
+            .table(table)
+            .print()?;
         }
         AwsCommands::Logs { job_id, follow } => print_log(&aws, &job_id, follow)?,
         AwsCommands::Attach {
@@ -378,8 +389,8 @@ fn attach_detached_job(
     let hf_token = if detached.send_hf_token {
         let token = Secret::from_env("HF_TOKEN");
         if token.is_none() {
-            eprintln!(
-                "⚠️  HF_TOKEN is not set; if this job needs Spot recovery, set HF_TOKEN before attaching."
+            lemmata::ui::warn(
+                "HF_TOKEN is not set; if this job needs Spot recovery, set HF_TOKEN before attaching.",
             );
         }
         token
@@ -452,7 +463,7 @@ fn attach_detached_job(
         JobState::Completed => {
             if detached.out_dir.join("bundle/external.json").exists() {
                 for warning in lemmata::finetune::external::finish_external(&detached.out_dir)? {
-                    println!("⚠️  {warning}");
+                    lemmata::ui::warn(&warning);
                 }
             }
             let artifacts = detached.out_dir.join("artifacts");
@@ -491,9 +502,12 @@ fn attach_detached_job(
             finish_trained_run(&post, artifacts, report, Some(usd))
         }
         JobState::Interrupted => {
-            println!(
-                "\n⏸  The training on the rented machine stopped. Attach again to resume from its last checkpoint:\n  lemmata provider aws attach {latest_job}"
-            );
+            let _ = Report::status(
+                Verdict::Warn,
+                "Training on the rented machine stopped. Attach again to resume from its last checkpoint.",
+            )
+            .next_cmd(format!("lemmata provider aws attach {latest_job}"))
+            .print();
             std::process::exit(lemmata::finetune::EXIT_INTERRUPTED)
         }
         JobState::Refused => {
@@ -567,7 +581,7 @@ fn print_json(report: &impl serde::Serialize) -> Result<()> {
 
 fn warn(warnings: &[String]) {
     for w in warnings {
-        eprintln!("⚠️  {w}");
+        lemmata::ui::warn(w);
     }
 }
 

@@ -115,26 +115,26 @@ impl TaxonomyMetrics {
     pub fn to_table(&self) -> String {
         let mut paths = Section::new(
             "Paths through the taxonomy",
-            &[
-                "Items",
-                "Hierarchical F1",
-                "Hierarchical precision",
-                "Hierarchical recall",
-                "Exact path",
-                "Path score",
-                "Escalated",
-                "Accuracy of the others",
+            &["Metric", "Value"],
+            vec![
+                vec!["Items".to_string(), self.items.to_string()],
+                vec!["Hierarchical F1".to_string(), number(self.hierarchical_f1)],
+                vec![
+                    "Hierarchical precision".to_string(),
+                    number(self.hierarchical_precision),
+                ],
+                vec![
+                    "Hierarchical recall".to_string(),
+                    number(self.hierarchical_recall),
+                ],
+                vec!["Exact path".to_string(), number(self.exact_match)],
+                vec!["Path score".to_string(), number(self.avg_path_score)],
+                vec!["Escalated".to_string(), number(self.escalation_rate)],
+                vec![
+                    "Accuracy of the others".to_string(),
+                    number(self.kept_accuracy),
+                ],
             ],
-            vec![vec![
-                self.items.to_string(),
-                number(self.hierarchical_f1),
-                number(self.hierarchical_precision),
-                number(self.hierarchical_recall),
-                number(self.exact_match),
-                number(self.avg_path_score),
-                number(self.escalation_rate),
-                number(self.kept_accuracy),
-            ]],
         );
         paths.notes.push(format!(
             "An item is escalated when its path score is below {}, or when its path ends in an abstention.",

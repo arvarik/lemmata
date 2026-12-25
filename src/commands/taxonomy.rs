@@ -9,6 +9,7 @@ use lemmata::datasource::{DataItem, DataSource};
 use lemmata::engine::{ClassifierConfig, DecisionCache, HierarchicalRouter, LayaClassifier};
 use lemmata::model::{HierarchicalSchema, ModelSpec};
 use lemmata::resolve_data_source;
+use lemmata::ui::term::{self, ColorMode, Column, Report, Table, Verdict, WarningBag};
 
 use super::{
     guard_leakage, keep_data_dir, keep_inputs, log_status, parse_checkpoint, resolve_model_spec,
@@ -35,7 +36,7 @@ fn run_taxonomy_classification(
     let schema = HierarchicalSchema::load_from_file(schema_path)?;
     let items = read_items(source.as_ref(), &schema)?;
     if items.is_empty() {
-        eprintln!("⚠️  No data items found to classify.");
+        lemmata::ui::warn("No data items found to classify.");
         return Ok(());
     }
 
@@ -60,7 +61,7 @@ fn run_taxonomy_classification(
         && let Ok(c) = cache.lock()
         && let Err(e) = c.save()
     {
-        eprintln!("⚠️  The decision cache was not saved: {e:#}");
+        lemmata::ui::warn(&format!("The decision cache was not saved: {e:#}"));
     }
     if escalate_only {
         results.retain(|r| r.escalated);
@@ -77,9 +78,15 @@ fn run_taxonomy_classification(
     if let Some(out_path) = output {
         write_output(out_path, rendered)?;
         println!(
-            "💾 Successfully wrote {} hierarchical decision(s) to {}",
-            results.len(),
-            out_path.display()
+            "{}",
+            term::pass(
+                &format!(
+                    "Wrote {} hierarchical decisions to {}.",
+                    results.len(),
+                    out_path.display()
+                ),
+                ColorMode::for_stdout()
+            )
         );
     } else if !rendered.is_empty() {
         // JSONL and CSV end their last line themselves, and an empty line is no row.
@@ -123,9 +130,15 @@ pub fn handle_taxonomy(args: lemmata::cli::TaxonomyArgs) -> Result<()> {
             let schema = HierarchicalSchema::load_from_file(&tree_args.schema)?;
             let budget = checkpoint.head_budget();
             println!(
-                "\n🌲 Hierarchical Decision Tree Visualization ({})\n{}\n\n{}",
-                checkpoint.repo_id(),
-                "=".repeat(65),
+                "{}\n\n{}",
+                term::pass(
+                    &format!(
+                        "Taxonomy tree for {} (budget {} tok)",
+                        checkpoint.repo_id(),
+                        budget
+                    ),
+                    ColorMode::for_stdout()
+                ),
                 schema.render_ascii_tree(budget)
             );
             Ok(())
@@ -134,36 +147,55 @@ pub fn handle_taxonomy(args: lemmata::cli::TaxonomyArgs) -> Result<()> {
             let checkpoint = parse_checkpoint(&val_args.checkpoint)?;
             let schema = HierarchicalSchema::load_from_file(&val_args.schema)?;
             let budget = checkpoint.head_budget();
-            println!(
-                "\n🔍 Validating Hierarchical Schema against {} (Head Budget: {} tokens)\n{}\n",
-                checkpoint.repo_id(),
-                budget,
-                "=".repeat(75)
-            );
             match schema.validate(budget) {
                 Ok(report) => {
-                    println!(
-                        "✅ Hierarchical schema is structurally VALID!\n   • Root coarse tokens:      ~{} tokens\n   • Max branch tokens:       ~{} tokens\n   • Coarse branches count:   {}\n   • Total leaf classes:      {}\n   • Tree depth:              {} levels",
-                        report.root_tokens,
-                        report.max_branch_tokens,
-                        report.branch_count,
-                        report.total_leaf_classes,
-                        schema.max_depth()
-                    );
+                    let mut table = Table::new([Column::left("Metric"), Column::right("Value")]);
+                    table
+                        .row([
+                            "Root coarse tokens",
+                            &format!("~{} tok", report.root_tokens),
+                        ])
+                        .row([
+                            "Max branch tokens",
+                            &format!("~{} tok", report.max_branch_tokens),
+                        ])
+                        .row(["Coarse branches", &report.branch_count.to_string()])
+                        .row(["Leaf classes", &report.total_leaf_classes.to_string()])
+                        .row(["Tree depth", &format!("{} levels", schema.max_depth())]);
+                    let mut warnings = WarningBag::new();
+                    warnings.extend(&report.warnings);
+                    let mut rep = Report::status(
+                        if warnings.is_empty() {
+                            Verdict::Pass
+                        } else {
+                            Verdict::Warn
+                        },
+                        format!(
+                            "Taxonomy {} is valid for {} (budget {} tok, {} warnings).",
+                            val_args.schema.display(),
+                            checkpoint.short_name(),
+                            budget,
+                            warnings.len()
+                        ),
+                    )
+                    .table(table)
+                    .warnings(warnings);
                     if report.warnings.is_empty() {
-                        println!(
-                            "\n✨ Zero warnings: all coarse and fine nodes comfortably fit inside token budget!"
-                        );
-                    } else {
-                        println!("\n⚠️  Warnings encountered ({}):", report.warnings.len());
-                        for w in report.warnings {
-                            println!("   - {}", w);
-                        }
+                        rep = rep.note("All coarse and fine nodes fit within the token budget.");
                     }
+                    rep.print()?;
                     Ok(())
                 }
                 Err(err) => {
-                    eprintln!("❌ Schema validation FAILED:\n   {}", err);
+                    let _ = term::eprint_error(
+                        "Hierarchical schema validation failed.",
+                        &err.to_string(),
+                        &[format!(
+                            "lemmata taxonomy show {} -c {}",
+                            term::shell_path(&val_args.schema),
+                            term::shell_quote(&val_args.checkpoint)
+                        )],
+                    );
                     bail!("Hierarchical schema validation failed");
                 }
             }
@@ -185,7 +217,7 @@ pub fn handle_taxonomy(args: lemmata::cli::TaxonomyArgs) -> Result<()> {
             log_status(
                 args.json,
                 format!(
-                    "🔬 Evaluating {} items against their paths with {}...",
+                    "Evaluating {} items against taxonomy paths with {}...",
                     items.len(),
                     spec.display_model_id()
                 ),
@@ -233,37 +265,56 @@ pub fn handle_taxonomy(args: lemmata::cli::TaxonomyArgs) -> Result<()> {
             .with_path_threshold(bench_args.path_threshold)
             .with_raw_path_product(bench_args.raw_path_product);
 
-            if !bench_args.json {
-                println!(
-                    "\n⚡ Benchmarking Taxonomy Router...\n   Checkpoint: {} | Samples: {} | Iterations: {}\n{}\n",
-                    spec.display_model_id(),
-                    items.len(),
-                    bench_args.iterations,
-                    "=".repeat(70)
-                );
-            } else {
-                eprintln!(
-                    "⚡ Benchmarking Taxonomy Router ({}, {} samples)...",
-                    spec.display_model_id(),
-                    items.len()
-                );
-            }
+            let _ = term::eprint_status(&format!(
+                "Benchmarking taxonomy router ({}, {} samples, {} iterations)...",
+                spec.display_model_id(),
+                items.len(),
+                bench_args.iterations
+            ));
 
             let bench_res = router.benchmark(&items, bench_args.iterations)?;
             if bench_args.json {
                 println!("{}", serde_json::to_string_pretty(&bench_res)?);
             } else {
-                println!(
-                    "📊 Benchmark Results:\n   • Total Evaluated:       {} decisions\n   • Avg Coarse Latency:    {:.2} ms\n   • Avg Fine Latency:      {:.2} ms\n   • Avg Total Latency:     {:.2} ms\n   • Escalation Rate:        {:.1}%\n   • Completion Rate:       {:.1}%\n   • Avg Compound Conf:     {:.3}\n   • Throughput:            {:.1} requests/sec",
-                    bench_res.total_samples,
-                    bench_res.avg_coarse_latency_ms,
-                    bench_res.avg_fine_latency_ms,
-                    bench_res.avg_total_latency_ms,
-                    bench_res.escalation_rate * 100.0,
-                    bench_res.completion_rate * 100.0,
-                    bench_res.avg_compound_confidence,
-                    bench_res.throughput_qps
-                );
+                let mut table = Table::new([Column::left("Metric"), Column::right("Value")]);
+                table
+                    .row([
+                        "Decisions",
+                        &term::fmt_count(bench_res.total_samples as u64),
+                    ])
+                    .row([
+                        "Avg coarse latency",
+                        &term::fmt_ms(bench_res.avg_coarse_latency_ms),
+                    ])
+                    .row([
+                        "Avg fine latency",
+                        &term::fmt_ms(bench_res.avg_fine_latency_ms),
+                    ])
+                    .row([
+                        "Avg total latency",
+                        &term::fmt_ms(bench_res.avg_total_latency_ms),
+                    ])
+                    .row(["Escalation rate", &term::fmt_pct(bench_res.escalation_rate)])
+                    .row(["Completion rate", &term::fmt_pct(bench_res.completion_rate)])
+                    .row([
+                        "Avg confidence",
+                        &term::fmt_score(bench_res.avg_compound_confidence),
+                    ])
+                    .row([
+                        "Throughput",
+                        &format!("{:.1} req/s", bench_res.throughput_qps),
+                    ]);
+                Report::status(
+                    Verdict::Pass,
+                    format!(
+                        "Taxonomy bench: {} avg ({:.1} req/s)  {}",
+                        term::fmt_ms(bench_res.avg_total_latency_ms),
+                        bench_res.throughput_qps,
+                        spec.display_model_id()
+                    ),
+                )
+                .table(table)
+                .print()?;
             }
             Ok(())
         }

@@ -1,7 +1,6 @@
 //! `lemmata defer`.
 
 use anyhow::{Context, Result, bail};
-use comfy_table::{Cell, Color, Table};
 
 use lemmata::cli::{DeferArgs, DeferCommands, OutputFormat};
 use lemmata::datasource::trajectory::prepare_file_items;
@@ -12,11 +11,12 @@ use lemmata::engine::{
     CascadeConfig, CascadeRouter, LayaClassifier, file_sha256_hex, model_provenance_id,
 };
 use lemmata::ui::clean;
+use lemmata::ui::term::{self, Cell, Column, Report, Table, Verdict};
 use lemmata::{load_questions_from_file, resolve_data_source};
 
 use super::{
-    ensure_parent_dir, guard_fit, keep_inputs, load_questions_or_inline, log_status, model_name,
-    scored_on, scoring_model, use_probe, write_json_file, write_output,
+    ensure_parent_dir, guard_fit, keep_inputs, load_questions_or_inline, model_name, scored_on,
+    scoring_model, use_probe, write_json_file, write_output,
 };
 
 fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
@@ -53,15 +53,6 @@ fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
     let mut config = config;
     use_probe(&mut config, args.probe.as_deref())?;
     let classifier = LayaClassifier::new(config);
-    log_status(
-        args.json,
-        format!(
-            "📈 Fitting a deferral threshold on {} items (target {:.1}% accuracy at {:.0}% confidence)...",
-            items.len(),
-            args.target_accuracy * 100.0,
-            args.confidence * 100.0
-        ),
-    );
     let (fit, deferred_examples) = CascadeRouter::fit_with_examples(
         &items,
         &questions,
@@ -74,10 +65,6 @@ fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
 
     if let (Some(path), Some(policy)) = (&args.export_policy, &fit.policy) {
         write_json_file(path, policy)?;
-        log_status(
-            args.json,
-            format!("💾 Policy written to: {}", path.display()),
-        );
     }
 
     if let Some(html_path) = &args.html_out {
@@ -105,74 +92,103 @@ fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
         let html = render_defer_html(&fit, &ctx);
         ensure_parent_dir(html_path)?;
         write_output(html_path, html)?;
-        log_status(
-            args.json,
-            format!("💾 Report written to: {}", html_path.display()),
-        );
     }
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&fit)?);
     } else {
-        let mut table = Table::new();
-        table.set_header(vec![
-            Cell::new("Risk τ").fg(Color::Cyan),
-            Cell::new("Kept").fg(Color::White),
-            Cell::new("Coverage").fg(Color::Green),
-            Cell::new("Kept Accuracy").fg(Color::White),
-            Cell::new("Lower Bound").fg(Color::Yellow),
-            Cell::new("Cost / 1k").fg(Color::Blue),
-            Cell::new("Status").fg(Color::Green),
-        ]);
         let chosen = fit.policy.as_ref().map(|p| p.threshold);
+        let mut table = Table::new([
+            Column::left("Risk limit"),
+            Column::right("Kept"),
+            Column::right("Coverage"),
+            Column::right("Accuracy"),
+            Column::right("Bound"),
+            Column::right("S2 $/1k"),
+            Column::left("Status"),
+        ]);
         for p in &fit.points {
-            let status = if chosen == Some(p.threshold) {
-                "⭐ Chosen"
-            } else if p.certified {
-                "✅ Reaches target"
+            let is_chosen = chosen == Some(p.threshold);
+            let risk = if is_chosen {
+                format!("{:.3} *", p.threshold)
             } else {
-                ""
+                format!("{:.3}", p.threshold)
             };
-            table.add_row(vec![
-                Cell::new(format!("{:.3}", p.threshold)),
-                Cell::new(p.kept),
-                Cell::new(format!("{:.1}%", p.coverage * 100.0)),
-                Cell::new(
-                    p.kept_accuracy
-                        .map_or("N/A".into(), |a| format!("{:.1}%", a * 100.0)),
-                ),
-                Cell::new(format!("{:.1}%", p.accuracy_lower_bound * 100.0)),
-                Cell::new(format!("${:.2}", p.deferral_cost_per_1000)),
-                Cell::new(status),
+            let status = if is_chosen {
+                Cell::status(Verdict::Pass, "chosen")
+            } else if p.certified {
+                Cell::status(Verdict::Pass, "pass")
+            } else {
+                Cell::text(term::DASH)
+            };
+            table.row([
+                Cell::text(risk),
+                Cell::text(format!("{}/{}", p.kept, fit.labelled_items)),
+                Cell::text(term::fmt_pct(p.coverage)),
+                Cell::text(term::fmt_pct_opt(p.kept_accuracy)),
+                Cell::text(term::fmt_pct(p.accuracy_lower_bound)),
+                Cell::text(term::fmt_cost_usd(p.deferral_cost_per_1000)),
+                status,
             ]);
         }
+
+        let mut rep = if let Some(p) = &fit.policy {
+            Report::verdict(
+                Verdict::Pass,
+                "CERTIFIED",
+                format!(
+                    "Answer {} of items alone ({} bound >= {}).",
+                    term::fmt_pct(p.coverage),
+                    term::fmt_pct(p.accuracy_lower_bound),
+                    term::fmt_pct(args.target_accuracy)
+                ),
+            )
+        } else {
+            Report::verdict(
+                Verdict::Fail,
+                "NOT CERTIFIED",
+                format!(
+                    "No threshold reaches {} accuracy at {:.0} % confidence.",
+                    term::fmt_pct(args.target_accuracy),
+                    args.confidence * 100.0
+                ),
+            )
+        };
+        rep = rep.table(table);
+
         let groups = fit
             .labelled_groups
-            .map_or(String::new(), |g| format!(" ({g} groups)"));
-        println!(
-            "\n⚖️  Deferral thresholds on {} labelled items{groups}:\n{table}",
-            fit.labelled_items
-        );
-        if let Some(p) = &fit.policy {
-            println!(
-                "\nChosen τ = {:.3}: System 1 keeps {:.1}% of items. With {:.0}% confidence, their accuracy is at least {:.1}%. {:.1}% go to System 2.",
-                p.threshold,
-                p.coverage * 100.0,
-                p.confidence * 100.0,
-                p.accuracy_lower_bound * 100.0,
-                (1.0 - p.coverage) * 100.0
-            );
+            .map_or(String::new(), |g| format!(", {g} groups"));
+        rep = rep.note(format!(
+            "Fitted on {} ({} items{groups}) at {:.0} % confidence.",
+            args.val_data.display(),
+            term::fmt_count(fit.labelled_items as u64),
+            args.confidence * 100.0
+        ));
+        if let (Some(path), Some(_)) = (&args.export_policy, &fit.policy) {
+            rep = rep.note(format!("Policy written: {}.", path.display()));
+        }
+        if let Some(html_path) = &args.html_out {
+            rep = rep.note(format!("Report written: {}.", html_path.display()));
         }
         if fit.abstain_rate > 0.0 {
-            let deferred = fit.policy.as_ref().map(|p| p.deferral_rate * 100.0);
-            println!(
-                "The model abstained on {:.1}% of the items{}.",
-                fit.abstain_rate * 100.0,
-                deferred.map_or(String::new(), |d| format!(
-                    ", and the threshold defers {d:.1}%"
-                ))
-            );
+            let deferred = fit.policy.as_ref().map(|p| term::fmt_pct(p.deferral_rate));
+            rep = rep.note(format!(
+                "Abstained on {} of items{}.",
+                term::fmt_pct(fit.abstain_rate),
+                deferred.map_or(String::new(), |d| format!(", threshold defers {d}"))
+            ));
         }
+
+        rep = rep.next_cmd(defer_next_cmd(&args, &fit));
+        if fit.policy.is_some() {
+            let model = defer_model_flags(&args);
+            rep = rep.next_cmd(format!(
+                "lemmata serve {model} --schema {} --port 8080",
+                shell_arg(&args.schema.display().to_string())
+            ));
+        }
+        rep.print()?;
     }
     let rates = Rates {
         gpu_hourly_usd: args.ledger.gpu_hourly_usd,
@@ -235,9 +251,9 @@ pub fn handle_defer(args: DeferArgs) -> Result<()> {
                         }
                     };
                     if !is_same {
-                        eprintln!(
-                            "⚠️  The policy was fitted for {fitted_for}, not {name}. Its accuracy bound does not carry over."
-                        );
+                        lemmata::ui::warn(&format!(
+                            "The policy was fitted for {fitted_for}, not {name}. Its accuracy bound does not carry over."
+                        ));
                     }
                     policy.threshold
                 }
@@ -308,23 +324,43 @@ pub fn handle_defer(args: DeferArgs) -> Result<()> {
                         }
                     }
                     _ => {
-                        let mut table = Table::new();
-                        table.set_header(vec![
-                            Cell::new("Item ID").fg(Color::Cyan),
-                            Cell::new("Decision").fg(Color::Green),
-                            Cell::new("Risk").fg(Color::Yellow),
-                            Cell::new("Cost ($)").fg(Color::Magenta),
+                        let mut table = Table::new([
+                            Column::left("Item"),
+                            Column::left("Decision"),
+                            Column::right("Risk"),
+                            Column::right("Cost"),
                         ]);
                         for dec in &decisions {
-                            table.add_row(vec![
-                                Cell::new(clean(&dec.item_id)),
-                                Cell::new(dec.badge()),
-                                Cell::new(format!("{:.4}", dec.risk)),
-                                Cell::new(format!("${:.4}", dec.cost_usd)),
+                            let badge_cell = if dec.abstained
+                                || dec.tier == lemmata::engine::SystemTier::System2Deliberative
+                            {
+                                Cell::warn(dec.badge())
+                            } else {
+                                Cell::pass(dec.badge())
+                            };
+                            table.row([
+                                Cell::text(clean(&dec.item_id)),
+                                badge_cell,
+                                Cell::text(term::fmt_score(dec.risk)),
+                                Cell::text(term::fmt_cost_usd(dec.cost_usd)),
                             ]);
                         }
-                        println!("{table}");
-                        println!("Risk threshold τ = {risk_threshold:.3}");
+                        let kept_n = decisions
+                            .iter()
+                            .filter(|d| {
+                                !d.abstained && d.tier == lemmata::engine::SystemTier::System1Fast
+                            })
+                            .count();
+                        Report::status(
+                            Verdict::Pass,
+                            format!(
+                                "Routed {} items ({kept_n} kept, risk limit {:.3}).",
+                                term::fmt_count(decisions.len() as u64),
+                                risk_threshold
+                            ),
+                        )
+                        .table(table)
+                        .print()?;
                     }
                 }
             }

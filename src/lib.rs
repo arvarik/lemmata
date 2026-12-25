@@ -32,10 +32,10 @@ pub fn load_questions_from_file(path: &Path) -> Result<BTreeMap<String, Question
     match serde_json::from_str(&text) {
         Ok(questions) => {
             if is_taxonomy(&questions) {
-                eprintln!(
-                    "ℹ️  {} is read as a taxonomy, because an option of `coarse` is the name of another question. A label of that question counts only where `coarse` has this option.",
+                let _ = crate::ui::term::eprint_status(&format!(
+                    "{} is read as a taxonomy, because an option of `coarse` is the name of another question. A label of that question counts only where `coarse` has this option.",
                     path.display()
-                );
+                ));
             }
             Ok(questions)
         }

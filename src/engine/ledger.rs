@@ -513,8 +513,14 @@ pub fn record_run(args: &crate::cli::LedgerArgs, rec: &LedgerRecord) {
         return;
     }
     match append(&args.ledger, rec) {
-        Ok(()) => eprintln!("📒 Recorded {} in {}", rec.run_id, args.ledger.display()),
-        Err(e) => eprintln!("⚠️  Not recorded in {}: {e}", args.ledger.display()),
+        Ok(()) => {
+            let _ = crate::ui::term::eprint_status(&format!(
+                "Recorded {} in {}",
+                rec.run_id,
+                args.ledger.display()
+            ));
+        }
+        Err(e) => crate::ui::warn(&format!("Not recorded in {}: {e}", args.ledger.display())),
     }
 }
 
@@ -538,11 +544,11 @@ pub fn read(path: &Path) -> Result<Vec<LedgerRecord>> {
         }
         match serde_json::from_str(line) {
             Ok(r) => records.push(r),
-            Err(e) => eprintln!(
-                "⚠️  {}:{}: skipped a line that is not a whole record ({e})",
+            Err(e) => crate::ui::warn(&format!(
+                "{}:{}: skipped a line that is not a whole record ({e})",
                 path.display(),
                 n + 1
-            ),
+            )),
         }
     }
     Ok(records)
@@ -1019,18 +1025,131 @@ pub fn board_markdown(records: &[LedgerRecord], objective: Metric) -> String {
     out
 }
 
-/// The board as terminal tables.
+/// The board as frameless `<= 80`-column terminal tables matching
+/// `design/cli/climb-board.txt`.
 pub fn board_table(records: &[LedgerRecord], objective: Metric) -> String {
+    use crate::ui::term::{self, ColorMode, Column, Table};
+
     let mut out = Vec::new();
     for (title, rows) in sections(records) {
-        let mut table = comfy_table::Table::new();
-        table.set_header(board_header(objective));
-        for r in rows {
-            table.add_row(board_cells(r, objective));
+        let is_cascade_section = !title.is_empty();
+        let extra = extra_column(objective);
+        let mut cols = if is_cascade_section {
+            vec![
+                Column::left("Run").truncate_middle(),
+                Column::left("Kind"),
+                Column::right("Acc"),
+                Column::right("Cov"),
+                Column::right("With S2"),
+                Column::right("p95 ms"),
+                Column::right("Train $"),
+            ]
+        } else {
+            vec![
+                Column::left("Run").truncate_middle(),
+                Column::left("Kind"),
+                Column::right("Acc"),
+                Column::right("F1"),
+                Column::right("NLL"),
+                Column::right("ECE"),
+                Column::right("p95 ms"),
+                Column::right("Train $"),
+            ]
+        };
+        if let Some(m) = extra {
+            cols.insert(2, Column::right(m.to_string()));
         }
+        let mut table = Table::new(cols);
+        for r in rows {
+            let trained = r.seeds.as_ref().map_or(1, |s| s.run_ids.len());
+            let mut name = r.run_id.clone();
+            match r.config["seeds"].as_u64() {
+                Some(planned) if planned > trained as u64 => {
+                    name += &format!(" ({trained} of {planned} seeds)");
+                }
+                _ if trained > 1 => name += &format!(" ({trained} seeds)"),
+                _ => {}
+            }
+            if r.is_in_sample() {
+                name += " (in-sample)";
+            }
+            if !r.breaks.is_empty() {
+                name += &format!(" ! {}", r.breaks.join(", "));
+            }
+            let kind = match r.kind.as_str() {
+                "finetune" => "ft",
+                "baseline" => "base",
+                "climb_final" => "final",
+                other => other,
+            };
+            let fmt_m = |m: Metric| -> String {
+                // Keep ± std dev on Accuracy (and the objective if custom) so multi-seed
+                // tables stay readable within 80 columns without crushing the Run column.
+                let show_spread = m == Metric::Accuracy || Some(m) == extra;
+                let spread = show_spread
+                    .then(|| r.seeds.as_ref().and_then(|s| s.metrics.get(&m)))
+                    .flatten();
+                match m.of(r) {
+                    Some(v) => {
+                        let base = match m {
+                            Metric::Accuracy => {
+                                if spread.is_some() {
+                                    format!("{:.1}%", v * 100.0)
+                                } else {
+                                    term::fmt_pct(v)
+                                }
+                            }
+                            Metric::MacroF1 | Metric::Nll | Metric::Ece => term::fmt_score(v),
+                            Metric::P95Ms => format!("{v:.1}"),
+                            Metric::CostPer1kCorrect => term::fmt_cost_per_1k(v),
+                            _ => m.show(v),
+                        };
+                        match spread {
+                            Some(s) => format!("{base} ± {}", m.show(s.std)),
+                            None => base,
+                        }
+                    }
+                    None => term::DASH.to_string(),
+                }
+            };
+            let train_usd = r.training.as_ref().map_or_else(
+                || term::DASH.to_string(),
+                |t| term::fmt_cost_usd(t.estimated_train_cost_usd),
+            );
+            let mut cells = vec![name, kind.to_string()];
+            if let Some(m) = extra {
+                cells.push(fmt_m(m));
+            }
+            if is_cascade_section {
+                let cov = r.cascade.as_ref().map_or_else(
+                    || term::DASH.to_string(),
+                    |c| format!("{:.1}%", c.coverage_s1 * 100.0),
+                );
+                let eff = effective_accuracy(r)
+                    .map_or_else(|| term::DASH.to_string(), |a| format!("{:.1}%", a * 100.0));
+                cells.extend([
+                    fmt_m(Metric::Accuracy),
+                    cov,
+                    eff,
+                    fmt_m(Metric::P95Ms),
+                    train_usd,
+                ]);
+            } else {
+                cells.extend([
+                    fmt_m(Metric::Accuracy),
+                    fmt_m(Metric::MacroF1),
+                    fmt_m(Metric::Nll),
+                    fmt_m(Metric::Ece),
+                    fmt_m(Metric::P95Ms),
+                    train_usd,
+                ]);
+            }
+            table.row(cells);
+        }
+        let rendered = table.render(ColorMode::for_stdout());
         out.push(match title {
-            "" => table.to_string(),
-            _ => format!("\n{title}\n{table}"),
+            "" => rendered,
+            _ => format!("\n{title}\n{rendered}"),
         });
     }
     out.join("\n")
@@ -1090,7 +1209,7 @@ fn board_cells(r: &LedgerRecord, objective: Metric) -> Vec<String> {
         _ => {}
     }
     if !r.breaks.is_empty() {
-        name += &format!(" ⚠️ breaks {}", r.breaks.join(", "));
+        name += &format!(" ! breaks {}", r.breaks.join(", "));
     }
     let mut cells = vec![
         name,
@@ -1413,7 +1532,7 @@ mod tests {
         let bound = ["p95_ms<=45".parse().unwrap()];
         let rows = board_rows(records, Metric::Accuracy, &bound, false);
         let table = board_markdown(&rows, Metric::Accuracy);
-        assert!(table.contains("| slow ⚠️ breaks p95_ms<=45 |"), "{table}");
+        assert!(table.contains("| slow ! breaks p95_ms<=45 |"), "{table}");
         assert!(table.contains("| fast (1 of 3 seeds) |"), "{table}");
     }
 

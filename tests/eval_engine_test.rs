@@ -564,7 +564,7 @@ fn what_does_not_apply_is_null() {
     }
     assert_eq!(json["avg_latency_ms"], 1.0);
     assert_eq!(json["act_escalate_rate"], Value::Null);
-    assert!(report.to_table().contains("N/A"), "{}", report.to_table());
+    assert!(report.to_table().contains(" -"), "{}", report.to_table());
 
     // One item: no cluster to resample, and an interval that says how little 1 of 1 means.
     let m = evaluate(&q, &[(json!("a"), a)]).report.overall;
