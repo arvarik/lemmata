@@ -2234,22 +2234,16 @@ $ lemmata why refund --labels billing,technical --json
 exit 0
 
 $ lemmata info -m english
+✓ System 1 Decision Model Registry (device: none (mock backend))
 
-🧠 System 1 Decision Model Registry
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Device: none (mock backend)
-+-+-+-+-+-+-+
-| Checkpoint | Backbone | Params | Context | Local | Key Strengths / Domain |
-+=+
-| convaiinnovations/laya | ModernBERT-large | #M | # tok | ☁️ Remote | English text classification, email triage, toxicity guardrails (~#ms) |
-+-+-+-+-+-+-+
+ Checkpoint Backbone Params Ctx State
+ convaiinnovations/laya ModernBERT-large 421M 512 -
 
-Local Cache Inspection (models/laya):
- Status: Incomplete or missing files:
- • missing: config.json
- • missing: model.safetensors
- • missing: tokenizer.json
-
+Local cache (models/laya):
+ ! Incomplete or missing files:
+ - missing: config.json
+ - missing: model.safetensors
+ - missing: tokenizer.json
 exit 0
 
 $ lemmata info --checkpoint neobert --json
@@ -2275,43 +2269,31 @@ $ lemmata info --checkpoint neobert --json
 exit 0
 
 $ lemmata info --inventory
-+-+-+-+-+-+-+-+-+
-| Model ID | Type / Arch | Paradigm | Dims (L×H×A) | Context | Params | Disk | Status |
-+=+
-+-+-+-+-+-+-+-+-+
+ Model Type Ctx Params Size State
 exit 0
 
 $ lemmata download --verify-only
-🔍 Verifying checkpoint convaiinnovations/laya in models/laya
+Verifying checkpoint convaiinnovations/laya in models/laya
 exit 1
 
 $ lemmata pull -m multilingual --verify-only
-🔍 Verifying checkpoint convaiinnovations/laya-multilingual in models/laya/multilingual
+Verifying checkpoint convaiinnovations/laya-multilingual in models/laya/multilingual
 exit 1
 
 $ lemmata inspect --file one.safetensors
-🔍 Inspecting Safetensors weights: one.safetensors
+Inspecting Safetensors weights: one.safetensors
 
-+-+-+-+
-| Inspection Property | Observed Value | Verification Details |
-+=+
-| Detected Architecture | Pretrained Transformer Encoder | Inferred from Safetensors weight hierarchy |
-|-+-+-|
-| Total Tensors | 1 | Number of distinct weight arrays |
-|-+-+-|
-| Total Parameters | 0.00M (1 elements) | Exact parameter count across all tensors |
-|-+-+-|
-| File Size | 0.00 MB | Header JSON size: 54 bytes |
-|-+-+-|
-| Dtype Distribution | {"F32": 1} | Precision format (F16 / BF16 / F32) |
-|-+-+-|
-| Classification / MLM Head | BACKBONE ONLY (⚠️) | Laya native: false, Act head: false, Mask Scorer: false |
-+-+-+-+
+ Property Value
+ Architecture Pretrained Transformer Encoder
+ Tensors 1
+ Parameters 0.00M (1)
+ File size 66 B (header 54 B)
+ Dtypes {"F32": 1}
+ Task head ! backbone only
 
-Sample Tensor Shapes:
- • x [1]
+Sample tensor shapes:
+ - x [1]
  ... and 0 more tensors.
-
 exit 0
 
 $ lemmata inspect -f one.safetensors --json
@@ -2332,7 +2314,7 @@ $ lemmata inspect -f one.safetensors --json
 exit 0
 
 $ lemmata inspect
-🔍 Inspecting Safetensors weights: models/laya/model.safetensors
+Inspecting Safetensors weights: models/laya/model.safetensors
 exit 1
 
 $ lemmata experiment --base english --file rows.jsonl

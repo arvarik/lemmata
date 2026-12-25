@@ -536,17 +536,23 @@ fn interactive_download_prompt_guards_and_parser_work_cleanly() {
         Some("614 MB")
     ));
 
-    // Non-TTY error carries what, why, exact `lemmata models download <name>`, and zero emoji.
+    // Non-TTY error carries what, why, exact `lemmata models download <name>`, and zero emoji,
+    // and never splits commands or hints across lines even when `$HOME` is very long.
+    let long_path = Path::new(
+        "/opt/dlami/nvme/very/long/home/directory/path/.cache/lemmata/models/hf/acme--never-downloaded/config.json",
+    );
     let err = missing_model_error(
-        "english",
-        Path::new("/tmp/models/laya/model.safetensors"),
+        "hf:acme/never-downloaded",
+        long_path,
         true,
-        "",
+        "lemmata does not take the copy in models/hf/vllm-sr--d3-edge by this name: untrusted.",
     )
     .to_string();
     assert_no_emoji("missing_model_error", &err);
-    assert!(err.contains("Model \"english\" is not installed locally."));
-    assert!(err.contains("lemmata models download english"));
+    assert!(err.contains("Model \"hf:acme/never-downloaded\" is not installed locally."));
+    assert!(err.contains("Run `lemmata models download hf:acme/never-downloaded`"));
+    assert!(err.contains("`--backend mock`"));
+    assert!(err.contains("the copy in models/hf/vllm-sr--d3-edge by this name"));
     assert!(err.contains("Next:"));
 }
 
@@ -637,6 +643,41 @@ fn dashboard_plain_mode_formats_readable_lines_within_80_columns() {
             term::display_width(line)
         );
     }
+
+    // Forwarded trainer errors and `EventKind::Failed` keep long file paths untruncated while
+    // still stripping ANSI escapes and CRs.
+    let err_buf = PlainBuf::default();
+    let mut err_dash = Dashboard::with_plain("finetune err", Box::new(err_buf.clone()));
+    let long_log = "Refusing /opt/dlami/nvme/tmp/lemmata_round_planted_12345/flywheel/round_1/tier2/checkpoints/last/trainer_state.pt: untrusted pickle unless you trust the source of the checkpoint.";
+    err_dash.log(&format!("\x1b[31m{long_log}\x1b[0m"));
+    let ev_fail = Event::parse(
+        r#"{"event":"failed","step":3,"error":"Refusing /opt/dlami/nvme/tmp/checkpoints/last/trainer_state.pt: untrusted pickle"}"#,
+    )
+    .unwrap();
+    err_dash.event("tier2", &ev_fail);
+    err_dash.state(
+        "tier2",
+        JobState::Failed,
+        "trainer failed on /opt/dlami/nvme/tmp/checkpoints/last/trainer_state.pt",
+    );
+    drop(err_dash);
+    let err_text = String::from_utf8(err_buf.0.lock().unwrap().clone()).unwrap();
+    assert!(!err_text.contains('\x1b') && !err_text.contains('\r'));
+    assert!(
+        err_text.contains(long_log),
+        "long trainer stderr line must not be truncated:\n{err_text}"
+    );
+    assert!(
+        err_text.contains("checkpoints/last/trainer_state.pt: untrusted pickle"),
+        "failed event error must not be truncated:\n{err_text}"
+    );
+    assert!(
+        err_text.contains("✗ [tier2] failed")
+            && err_text.contains(
+                "trainer failed on /opt/dlami/nvme/tmp/checkpoints/last/trainer_state.pt"
+            ),
+        "failed job summary must preserve full failure note:\n{err_text}"
+    );
 }
 
 #[cfg(unix)]

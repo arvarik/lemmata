@@ -200,32 +200,50 @@ fn is_interactive_download_allowed() -> bool {
 }
 
 /// Formats a clean U3 actionable error when model weights are missing locally.
+///
+/// Keeps paths, backticked commands, and extra hints unwrapped so long `$HOME` paths never
+/// split a copy-pasteable command or diagnostic sentence across lines.
 pub fn missing_model_error(
     name: &str,
     missing_path: &Path,
     allow_mock_hint: bool,
     extra_hint: &str,
 ) -> anyhow::Error {
-    let what = format!("Model \"{name}\" is not installed locally.");
-    let mock_part = if allow_mock_hint {
-        ", or pass `--backend mock` to simulate it"
+    let mode = if ColorMode::for_stderr().enabled_for_stderr() {
+        ColorMode::Always
     } else {
-        ""
+        ColorMode::Never
     };
-    let mut why = format!(
-        "{} was not found. Run `lemmata models download {name}` first{mock_part}.",
-        missing_path.display()
+    let cross = term::paint(term::FAIL, term::Tone::Fail, mode);
+    let next_label = term::paint("Next:", term::Tone::Dim, mode);
+    let safe_name = term::sanitize(name);
+    let safe_dir = term::sanitize(
+        &missing_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(missing_path)
+            .display()
+            .to_string(),
     );
-    let trimmed_extra = extra_hint.trim();
-    if !trimmed_extra.is_empty() {
-        why.push(' ');
-        why.push_str(trimmed_extra);
+    let file_part = missing_path
+        .file_name()
+        .map(|f| format!(" ({} was not found)", term::sanitize(&f.to_string_lossy())))
+        .unwrap_or_default();
+    let mut out = format!(
+        "{cross} Model \"{safe_name}\" is not installed locally.\n  Why: {safe_name} is not in {safe_dir}{file_part}.\n  Run `lemmata models download {safe_name}` first."
+    );
+    if allow_mock_hint {
+        out.push_str("\n  Or pass `--backend mock` to simulate it.");
     }
-    let fix = format!("lemmata models download {name}");
-    anyhow!(
-        "{}",
-        term::format_error(&what, &why, &[fix], ColorMode::for_stderr())
-    )
+    let trimmed_extra = term::sanitize(extra_hint.trim());
+    if !trimmed_extra.is_empty() {
+        out.push_str("\n  ");
+        out.push_str(&trimmed_extra);
+    }
+    out.push_str(&format!(
+        "\n\n  {next_label}\n    lemmata models download {safe_name}"
+    ));
+    anyhow!("{out}")
 }
 
 /// Ensures local weights for built-in checkpoint `ckpt` exist in `dir`.

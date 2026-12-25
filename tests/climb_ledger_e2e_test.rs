@@ -937,7 +937,7 @@ fn a_failed_fine_tune_still_counts_against_the_budget() {
     };
     let out = text(lemmata_env(&dir, &run, "PATH", &path));
     assert!(
-        out.contains("❌ eurobert_a") && out.contains("Stopped before eurobert_b"),
+        out.contains("✗ eurobert_a") && out.contains("Stopped before eurobert_b"),
         "{out}"
     );
     // The ledger keeps what the failed attempt cost, so --resume counts it too.

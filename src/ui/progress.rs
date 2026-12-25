@@ -759,11 +759,12 @@ impl Job {
             }
             EventKind::Failed => {
                 let at = ev.step.map_or(String::new(), |s| format!(" at step {s}"));
-                let mut parts = vec![(0u8, format!("✗ {name} failed{at}"))];
+                let mut line = format!("✗ {name} failed{at}");
                 if let Some(err) = ev.error.as_deref().filter(|s| !s.is_empty()) {
-                    parts.push((1, format!(" | {}", shorten(&plain(err), 36))));
+                    line.push_str(" | ");
+                    line.push_str(&term::sanitize(err));
                 }
-                fit(parts, PLAIN_COLS)
+                line
             }
             EventKind::Done => return None,
         };
@@ -1075,6 +1076,12 @@ impl Dashboard {
                 self.jobs[i].unlogged = None;
                 self.log_event(i, ev);
             }
+            (View::Plain { .. }, EventKind::Failed) => {
+                self.jobs[i].unlogged = None;
+                if let Some(line) = self.jobs[i].plain_event_line(ev, self.now) {
+                    self.write_plain_raw(&line);
+                }
+            }
             (View::Plain { .. }, _) => {
                 self.jobs[i].unlogged = None;
                 if let Some(line) = self.jobs[i].plain_event_line(ev, self.now) {
@@ -1153,7 +1160,9 @@ impl Dashboard {
         let line = clean(last.trim_end());
         match self.view {
             View::Lines { .. } => self.json(&json!({"event": "log", "message": line})),
-            View::Plain { .. } => self.write_plain_line(&shorten(&plain(&line), PLAIN_COLS)),
+            // Forward trainer/subprocess log lines untruncated so fatal error messages and
+            // file paths (e.g. `trainer_state.pt`) are never cut off by an ellipsis.
+            View::Plain { .. } => self.write_plain_raw(&line),
             _ => self.print(&line),
         }
     }
@@ -1199,6 +1208,14 @@ impl Dashboard {
         let _ = self.out.write_all(text.as_bytes());
     }
 
+    /// Writes a sanitized plain line without column truncation (used for forwarded trainer logs
+    /// and failure diagnostics whose full paths/messages must stay intact).
+    fn write_plain_raw(&mut self, line: &str) {
+        let mut text = term::sanitize(line);
+        text.push('\n');
+        let _ = self.out.write_all(text.as_bytes());
+    }
+
     fn log_state(&mut self, i: usize) {
         match &self.view {
             View::Lines { .. } => {
@@ -1225,10 +1242,15 @@ impl Dashboard {
             }
             View::Plain { .. } => {
                 let job = &self.jobs[i];
-                let line = match job.state {
-                    JobState::Queued | JobState::Running => return,
-                    JobState::Done | JobState::Failed | JobState::Pruned => {
-                        job.plain_summary(self.now)
+                match job.state {
+                    JobState::Queued | JobState::Running => {}
+                    JobState::Failed => {
+                        let line = job.summary(self.now);
+                        self.write_plain_raw(&line);
+                    }
+                    JobState::Done | JobState::Pruned => {
+                        let line = job.plain_summary(self.now);
+                        self.write_plain_line(&line);
                     }
                     JobState::Starting | JobState::Resumed | JobState::Interrupted => {
                         let prefix = if job.state == JobState::Interrupted {
@@ -1247,10 +1269,10 @@ impl Dashboard {
                         if let Some(why) = job.why() {
                             parts.push((1, format!(" | {}", shorten(&plain(why), 32))));
                         }
-                        fit(parts, PLAIN_COLS)
+                        let line = fit(parts, PLAIN_COLS);
+                        self.write_plain_line(&line);
                     }
-                };
-                self.write_plain_line(&line);
+                }
             }
             _ => {}
         }
