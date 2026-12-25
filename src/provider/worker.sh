@@ -194,7 +194,7 @@ for line in "${TABLE[@]}"; do
     resume_parts=1
     want_sum=''
     if get "$resume_meta" "$S/$job/resume.parts" 2>/dev/null && [ -s "$S/$job/resume.parts" ]; then
-      read -r resume_parts want_sum < "$S/$job/resume.parts"
+      read -r resume_parts want_sum < "$S/$job/resume.parts" || true
     fi
     if ! [[ "$resume_parts" =~ ^[1-9][0-9]*$ ]]; then
       echo "Invalid checkpoint part count for $job: $resume_parts" >&2

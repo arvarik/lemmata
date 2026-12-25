@@ -391,17 +391,20 @@ impl AwsCli {
                     self.program.display()
                 ))
             })?;
-        // Drain stdout/stderr and write stdin on background threads so large pipes never deadlock
-        // while we poll `try_wait` against the deadline.
+        // Drain stdout/stderr and write non-empty stdin on background threads so large pipes never
+        // deadlock while we poll `try_wait` against the deadline.
         let stdin_pipe = child.stdin.take();
-        let stdin_buf = stdin.to_vec();
-        let stdin_thread = std::thread::spawn(move || {
-            if let Some(mut pipe) = stdin_pipe
-                && !stdin_buf.is_empty()
-            {
-                let _ = pipe.write_all(&stdin_buf);
-            }
-        });
+        let stdin_thread = if stdin.is_empty() {
+            drop(stdin_pipe);
+            None
+        } else {
+            let stdin_buf = stdin.to_vec();
+            Some(std::thread::spawn(move || {
+                if let Some(mut pipe) = stdin_pipe {
+                    let _ = pipe.write_all(&stdin_buf);
+                }
+            }))
+        };
         let stdout_pipe = child.stdout.take();
         let stdout_thread = std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -428,7 +431,9 @@ impl AwsCli {
                     if now >= deadline {
                         kill_child_tree(&mut child);
                         let _ = child.wait();
-                        let _ = stdin_thread.join();
+                        if let Some(t) = stdin_thread {
+                            let _ = t.join();
+                        }
                         let _ = stdout_thread.join();
                         let _ = stderr_thread.join();
                         let secs = if limit >= Duration::from_secs(1) {
@@ -450,11 +455,18 @@ impl AwsCli {
                 Err(e) => {
                     kill_child_tree(&mut child);
                     let _ = child.wait();
+                    if let Some(t) = stdin_thread {
+                        let _ = t.join();
+                    }
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
                     return Err(failed(e.to_string()));
                 }
             }
         };
-        let _ = stdin_thread.join();
+        if let Some(t) = stdin_thread {
+            let _ = t.join();
+        }
         let stdout = stdout_thread.join().unwrap_or_default();
         let stderr_bytes = stderr_thread.join().unwrap_or_default();
         if status.success() {
@@ -697,7 +709,8 @@ fn is_valid_owner_id(s: &str) -> bool {
 }
 
 /// Loads the installation id beside `config_path`, or atomically generates and persists a new
-/// random 16-hex-char id on first use.
+/// random 16-hex-char id on first use under both a process mutex and an OS file lock so concurrent
+/// fresh processes never overwrite each other's owner id.
 fn load_or_create_owner_id(config_path: &Path) -> Result<String> {
     static LOCK: Mutex<()> = Mutex::new(());
     let dir = match config_path.parent() {
@@ -713,6 +726,22 @@ fn load_or_create_owner_id(config_path: &Path) -> Result<String> {
         }
     }
     std::fs::create_dir_all(dir).with_context(|| format!("Cannot create {}", dir.display()))?;
+    let lock_path = dir.join(".installation_id.lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("Cannot open {}", lock_path.display()))?;
+    lock.lock()
+        .with_context(|| format!("Cannot lock {}", lock_path.display()))?;
+    // Re-check after acquiring the cross-process lock.
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let id = text.trim();
+        if is_valid_owner_id(id) {
+            return Ok(id.to_string());
+        }
+    }
     let id = random_owner_id();
     crate::engine::cache::replace_file(&path, |out| {
         out.write_all(id.as_bytes())?;
@@ -1147,14 +1176,25 @@ impl AwsProvider {
         };
         let bytes = std::fs::read(&tmp.0)
             .with_context(|| format!("Cannot read downloaded range for {key}"))?;
-        // If a proxy ignored Range and sent from byte 0 while we asked for a later offset, slice
-        // cleanly using ContentRange when present.
-        if offset > 0
-            && let Some(cr) = meta["ContentRange"].as_str()
-            && cr.starts_with("bytes 0-")
-        {
-            let start = (offset as usize).min(bytes.len());
-            return Ok(Some(bytes[start..].to_vec()));
+        // Per RFC 9110 §14.4 / S3 GetObject:
+        // - HTTP 206 Partial Content carries `ContentRange: "bytes <start>-<end>/<total>"`.
+        // - HTTP 200 OK (e.g. a proxy ignoring Range) omits `ContentRange` and sends from byte 0.
+        let start = match meta["ContentRange"].as_str() {
+            Some(cr) => parse_content_range_start(cr).with_context(|| {
+                format!("Unexpected ContentRange {cr:?} when reading {key} from byte {offset}")
+            })?,
+            None => 0,
+        };
+        if start > offset {
+            bail!(
+                "S3 returned ContentRange starting at byte {start}, past requested offset {offset} for {key}."
+            );
+        }
+        let skip = usize::try_from(offset - start)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
+        if skip > 0 {
+            return Ok(Some(bytes[skip..].to_vec()));
         }
         Ok(Some(bytes))
     }
@@ -2704,6 +2744,19 @@ impl ComputeProvider for AwsProvider {
             .collect::<Result<_>>()?;
         sizing::pack_jobs(jobs, &types, mode)
     }
+}
+
+/// Parses `<start>` from an S3 `ContentRange` header such as `"bytes 11-21/22"`.
+fn parse_content_range_start(header: &str) -> Result<u64> {
+    let rest = header
+        .strip_prefix("bytes ")
+        .ok_or_else(|| anyhow!("missing `bytes ` prefix"))?;
+    let (start, _) = rest
+        .split_once('-')
+        .ok_or_else(|| anyhow!("missing `-` separator"))?;
+    start
+        .parse::<u64>()
+        .map_err(|e| anyhow!("invalid start offset: {e}"))
 }
 
 /// `$XDG_CONFIG_HOME/lemmata/providers.toml`, else `~/.config/lemmata/providers.toml`.

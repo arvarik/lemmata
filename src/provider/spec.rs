@@ -121,7 +121,7 @@ pub fn remote_run(run: &FinetuneRunArgs, max_len: Option<u32>) -> Result<RemoteR
 }
 
 #[derive(Debug)]
-struct DirLock(File);
+pub struct DirLock(File);
 
 impl Drop for DirLock {
     fn drop(&mut self) {
@@ -130,9 +130,9 @@ impl Drop for DirLock {
     }
 }
 
-/// Lets only one process train into `out`: a second one would start a second machine for the same
-/// run.
-fn lock_dir(out: &Path) -> Result<DirLock> {
+/// Lets only one process train or attach into `out`: a second one would race on `remote_job.json`,
+/// `artifacts/`, or start a second machine for the same run.
+pub fn lock_dir(out: &Path) -> Result<DirLock> {
     std::fs::create_dir_all(out).with_context(|| format!("Cannot create {}", out.display()))?;
     let path = out.join(".lock");
     let file = File::create(&path).with_context(|| format!("Cannot write {}", path.display()))?;

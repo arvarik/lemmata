@@ -15,11 +15,12 @@ use lemmata::finetune::{RunOutcome, VerifyArtifactOptions};
 use lemmata::provider::aws::{
     Attach, AwsConfig, AwsOptions, AwsProvider, InitOptions, KillTarget, LogCursor,
 };
-use lemmata::provider::spec::remote_run;
+use lemmata::provider::spec::{lock_dir, remote_run};
 use lemmata::provider::watch::{Watch, explain};
 use lemmata::provider::{
     ComputeProvider, DetachedJob, DispatchOpts, JobState, RemoteJobSpec, RunRequest, Secret,
-    launch_detached, load_detached_job, run_jobs, save_detached_job, worst_case_usd,
+    active_launch_id, launch_detached, load_detached_job, run_jobs, save_detached_job,
+    worst_case_usd,
 };
 use lemmata::ui::progress::{Dashboard, ProgressMode};
 
@@ -209,6 +210,20 @@ fn abs_path(p: &Path) -> PathBuf {
     std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// Spend already committed in `scope`, excluding the open reservation of an active launch we are
+/// taking over so the live dashboard does not count the active launch twice.
+fn spent_before_takeover(aws: &AwsProvider, scope: &str, out_dir: &Path) -> Result<f64> {
+    let active_launch = active_launch_id(out_dir, aws.name())?;
+    Ok(aws
+        .budget()
+        .reservations()?
+        .iter()
+        .filter(|r| r.scope == scope)
+        .filter(|r| !(r.is_open() && active_launch.as_deref() == Some(r.id.as_str())))
+        .map(|r| r.spent_usd.unwrap_or(r.reserved_usd))
+        .sum())
+}
+
 /// `finetune run --provider aws`: how it ended, and what it cost (or detached).
 pub fn train_on_aws(run: &FinetuneRunArgs, max_len: Option<u32>) -> Result<AwsTrainOutcome> {
     let aws = AwsProvider::open(run.remote.on.aws.options())?;
@@ -242,6 +257,7 @@ pub fn train_on_aws(run: &FinetuneRunArgs, max_len: Option<u32>) -> Result<AwsTr
             .join("model.safetensors")
             .exists()
             .then(|| abs_path(&base));
+        let cli_aws = &run.remote.on.aws;
         let detached = DetachedJob {
             version: 1,
             handle: handle.clone(),
@@ -257,6 +273,12 @@ pub fn train_on_aws(run: &FinetuneRunArgs, max_len: Option<u32>) -> Result<AwsTr
             spot: opts.spot,
             keep_warm: opts.keep_warm,
             send_hf_token: run.remote.on.send_hf_token,
+            aws_profile: cli_aws.aws_profile.clone(),
+            aws_region: cli_aws.aws_region.clone(),
+            aws_s3_bucket: cli_aws.aws_s3_bucket.clone(),
+            aws_subnet: cli_aws.aws_subnet.clone(),
+            aws_sg: cli_aws.aws_sg.clone(),
+            aws_hourly_usd: cli_aws.aws_hourly_usd.clone(),
             checkpoint: run.prepare.checkpoint.clone(),
             split_dir: prep.split_dir.as_deref().map(abs_path),
             forbid_test_file: prep.forbid_test_file.as_deref().map(abs_path),
@@ -296,7 +318,7 @@ pub fn train_on_aws(run: &FinetuneRunArgs, max_len: Option<u32>) -> Result<AwsTr
         );
         return Ok(AwsTrainOutcome::Detached);
     }
-    let before = aws.budget().committed_usd(&name)?;
+    let before = spent_before_takeover(&aws, &name, &remote.request.out_dir)?;
     let requests = [remote.request.clone()];
     let mut watch = Watch::new(
         Dashboard::new(run.progress, &format!("finetune {name}")),
@@ -327,9 +349,21 @@ fn attach_detached_job(
     detached: DetachedJob,
     progress: ProgressMode,
 ) -> Result<()> {
+    let _lock = lock_dir(&detached.out_dir)?;
+    let cli = aws_args.options();
     let aws_opts = AwsOptions {
+        profile: cli.profile.or_else(|| detached.aws_profile.clone()),
+        region: cli.region.or_else(|| detached.aws_region.clone()),
+        s3_bucket: cli.s3_bucket.or_else(|| detached.aws_s3_bucket.clone()),
+        subnet: cli.subnet.or_else(|| detached.aws_subnet.clone()),
+        security_group: cli.security_group.or_else(|| detached.aws_sg.clone()),
+        hourly_usd: if cli.hourly_usd.is_empty() {
+            detached.aws_hourly_usd.clone()
+        } else {
+            cli.hourly_usd
+        },
         budget_ledger: Some(detached.budget_ledger.clone()),
-        ..aws_args.options()
+        ..cli
     };
     let aws = AwsProvider::open(aws_opts)?;
     aws.identity()?;
@@ -342,7 +376,13 @@ fn attach_detached_job(
         );
     }
     let hf_token = if detached.send_hf_token {
-        Secret::from_env("HF_TOKEN")
+        let token = Secret::from_env("HF_TOKEN");
+        if token.is_none() {
+            eprintln!(
+                "⚠️  HF_TOKEN is not set; if this job needs Spot recovery, set HF_TOKEN before attaching."
+            );
+        }
+        token
     } else {
         None
     };
@@ -374,7 +414,7 @@ fn attach_detached_job(
         detached.out_dir.display(),
         aws.region()
     );
-    let before = aws.budget().committed_usd(&detached.budget_scope)?;
+    let before = spent_before_takeover(&aws, &detached.budget_scope, &detached.out_dir)?;
     let requests = [request];
     let mut watch = Watch::new(
         Dashboard::new(progress, &format!("finetune {name}")),

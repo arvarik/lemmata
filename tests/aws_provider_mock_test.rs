@@ -124,7 +124,7 @@ case "${0##*/}" in
         object="$dir/$bucket/$key"
         [ -f "$object" ] || fail 'An error occurred (NoSuchKey) when calling the GetObject operation: The specified key does not exist.'
         size=$(wc -c < "$object" | tr -d ' ')
-        if [ -n "$range" ]; then
+        if [ -n "$range" ] && [ ! -e "$dir/force-full-200" ]; then
           start=${range#bytes=}
           start=${start%-*}
           if [ "$size" -eq 0 ] || [ "$start" -ge "$size" ]; then
@@ -2997,10 +2997,13 @@ fn l5_incremental_event_log_reads_only_new_bytes() {
     let u1 = aws.poll_events(std::slice::from_ref(&h)).unwrap().remove(0);
     assert_eq!(u1.events, ["{\"step\":1}"]);
 
-    // Poll 2: second line completes.
+    // Poll 2: server ignores Range and sends HTTP 200 OK (full object, no ContentRange header).
+    // Must still emit ONLY the new line (no duplicates) and advance offset accurately to 22.
     let second = "{\"step\":1}\n{\"step\":2}\n";
     fake.store(&key, second);
+    std::fs::write(fake.dir.join("force-full-200"), "").unwrap();
     let u2 = aws.poll_events(std::slice::from_ref(&h)).unwrap().remove(0);
+    std::fs::remove_file(fake.dir.join("force-full-200")).unwrap();
     assert_eq!(u2.events, ["{\"step\":2}"]);
 
     // Poll 3: unchanged file (416 InvalidRange) yields no events and no error.
@@ -3335,21 +3338,28 @@ fn l5_sizing_prints_rationale_on_finetune_launch() {
     let fake = Fake::new("l5_sizing_cli");
     let aws = fake.provider();
 
-    // Verify 1 GB dataset upgrades a 0.3B encoder from g6.xlarge to g6e.2xlarge in submit().
+    // Verify 1 GB dataset upgrades a 0.3B encoder from g6.xlarge to g6.2xlarge (fitting $8/8h!)
+    // in submit(), while a 7B model already on g6e.xlarge upgrades to g6e.2xlarge.
     let mut big = fake.job("one_gb");
     big.hardware.dataset_bytes = Some(1_024 * 1024 * 1024);
     big.hardware.dataset_rows = Some(2_200_000);
     big.hardware.estimated_tokens = Some(250_000_000);
     let (chosen, why) = aws.explain_instance(&big.hardware).unwrap();
-    assert_eq!(chosen, "g6e.2xlarge");
+    assert_eq!(chosen, "g6.2xlarge");
     assert!(
-        why.contains("upgraded from g6.xlarge") && why.contains("1.00 GB"),
+        why.contains("upgraded from g6.xlarge") && why.contains("32 GB") && why.contains("1.00 GB"),
         "{why}"
     );
+    let hourly = aws.estimate_hourly_usd(&big.hardware).unwrap();
+    let eight_h_worst = lemmata::provider::worst_case_usd(hourly, 8 * 3600);
+    assert!(
+        eight_h_worst <= 8.0,
+        "1 GB encoder on g6.2xlarge 8h worst-case (${eight_h_worst:.4}) must fit $8 budget"
+    );
     let h = aws.submit(&[big], &opts()).unwrap().remove(0);
-    assert_eq!(h.instance_type, "g6e.2xlarge");
+    assert_eq!(h.instance_type, "g6.2xlarge");
     let call = &fake.calls("ec2", "run-instances")[0];
-    assert_eq!(arg(call, "--instance-type"), "g6e.2xlarge");
+    assert_eq!(arg(call, "--instance-type"), "g6.2xlarge");
 
     // Verify CLI launch prints the one-line rationale.
     let mut args = fake.finetune();
@@ -3368,5 +3378,163 @@ fn l5_sizing_prints_rationale_on_finetune_launch() {
     assert!(
         stdout.contains("==> Machine: g6.xlarge") && stdout.contains("train data"),
         "expected machine selection rationale on stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn l5_launch_detached_polls_live_state_and_recovers_on_server_internal_error() {
+    use lemmata::provider::launch_detached;
+    let fake = Fake::new("l5_detached_poll");
+    let aws = fake.provider();
+    let req = RunRequest {
+        spec: fake.job("det"),
+        out_dir: fake.dir.join("run"),
+        fingerprint: "fp-det".into(),
+    };
+    let fast = DispatchOpts {
+        poll_every: Duration::ZERO,
+        ..opts()
+    };
+
+    // 1. First detached launch starts instance 1.
+    let (h1, already) = launch_detached(&aws, &req, &fast).unwrap();
+    assert!(!already);
+    assert_eq!(fake.calls("ec2", "run-instances").len(), 1);
+
+    // 2. While instance 1 is running, re-running launch_detached returns already_running=true.
+    let (h_same, already2) = launch_detached(&aws, &req, &fast).unwrap();
+    assert!(already2);
+    assert_eq!(h_same.job_id, h1.job_id);
+    assert_eq!(fake.calls("ec2", "run-instances").len(), 1);
+
+    // 3. When instance 1 completed, launch_detached refuses to relaunch and prints `attach`.
+    fake.heartbeat(&h1.job_id, "completed", 0);
+    let err = format!("{:#}", launch_detached(&aws, &req, &fast).unwrap_err());
+    assert!(
+        err.contains(&format!("lemmata provider aws attach {}", h1.job_id)),
+        "expected attach command on completed job: {err}"
+    );
+    assert_eq!(fake.calls("ec2", "run-instances").len(), 1);
+
+    // 4. When instance 1 dies from an explicit EC2 hardware failure (Server.InternalError ->
+    //    JobState::Lost with "The instance ended (...)"), both `launch_detached` and `run_jobs`
+    //    recognize it as ended (not invisible) and launch a replacement resuming from h1!
+    std::fs::remove_file(fake.dir.join(format!(
+        "my-bucket/runs/jobs/{}/live/status.json",
+        h1.job_id
+    )))
+    .unwrap();
+    fake.store(&format!("runs/checkpoints/{}/last.tar.00", h1.job_id), "x");
+    fake.end_instance(&h1.instance_id, "Server.InternalError");
+    let (h2, already3) = launch_detached(&aws, &req, &fast).unwrap();
+    assert!(!already3);
+    assert_ne!(h2.job_id, h1.job_id);
+    assert_eq!(fake.calls("ec2", "run-instances").len(), 2);
+    let w2 = fake.object(&format!("runs/launches/{}/worker.sh", h2.launch_id));
+    assert!(
+        w2.contains(&format!("runs/checkpoints/{}/last.tar.00", h1.job_id)),
+        "replacement detached job must resume from h1's checkpoint:\n{w2}"
+    );
+
+    // Also verify `run_jobs` recovers cleanly from `Server.InternalError` when taking over h2.
+    fake.end_instance(&h2.instance_id, "Server.InternalError");
+    let ends = run_jobs(&aws, &[req], &fast, &mut |u| {
+        if let Some(u) = u
+            && u.job_id != h2.job_id
+        {
+            return ControlFlow::Break(Stop::All);
+        }
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(fake.calls("ec2", "run-instances").len(), 3);
+    assert_eq!(ends[0].job_ids.len(), 2);
+    assert_eq!(ends[0].job_ids[0], h2.job_id);
+}
+
+#[test]
+fn l5_attach_preserves_aws_overrides_locks_dir_and_avoids_double_cost() {
+    let fake = Fake::new("l5_attach_opts_lock");
+    // Use an unpriced instance type (`p5.48xlarge`) whose price is supplied ONLY via
+    // `--aws-hourly-usd` at `--detach` launch time; `attach` (without CLI overrides) must reuse it.
+    let mut args = fake.finetune();
+    args.extend([
+        "--max-hours".into(),
+        "0.05".into(),
+        "--budget-usd".into(),
+        "20".into(),
+        "--instance-type".into(),
+        "p5.48xlarge".into(),
+        "--aws-hourly-usd".into(),
+        "p5.48xlarge=60".into(),
+        "--aws-s3-bucket".into(),
+        "my-bucket".into(),
+        "--detach".into(),
+    ]);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let launch = fake.lemmata(&arg_refs).output().unwrap();
+    let stdout = String::from_utf8_lossy(&launch.stdout);
+    let stderr = String::from_utf8_lossy(&launch.stderr);
+    assert_eq!(launch.status.code(), Some(0), "{stdout}\n{stderr}");
+    let job_id = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("Next: lemmata provider aws attach "))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Verify non-secret CLI overrides were persisted in DetachedJob JSON.
+    let meta_path = fake
+        .dir
+        .join("config/lemmata/jobs")
+        .join(format!("{job_id}.json"));
+    let meta: Value = serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+    assert_eq!(meta["aws_s3_bucket"], "my-bucket");
+    assert_eq!(meta["aws_hourly_usd"], json!([["p5.48xlarge", 60.0]]));
+
+    // While `<out_dir>/.lock` is held, `provider aws attach` must refuse rather than racing.
+    let lock = lemmata::provider::spec::lock_dir(&fake.dir.join("run")).unwrap();
+    let blocked = fake
+        .lemmata(&["provider", "aws", "attach", &job_id, "--progress", "none"])
+        .output()
+        .unwrap();
+    let blocked_err = String::from_utf8_lossy(&blocked.stderr);
+    assert_eq!(blocked.status.code(), Some(1), "{blocked_err}");
+    assert!(
+        blocked_err.contains("Another lemmata process trains into"),
+        "expected lock refusal: {blocked_err}"
+    );
+    drop(lock);
+
+    // Terminate instance 1 and refuse launch 2 at EC2 so `attach` (with NO `--aws-hourly-usd` flag)
+    // proves: (1) it reused `p5.48xlarge=60` from DetachedJob to reach `run-instances` #2, and
+    // (2) the live dashboard `cost` event did NOT double-count launch 1's $5.00 reservation!
+    fake.end_instance(&id("i", 1), "Client.UserInitiatedShutdown");
+    fake.refuse("ec2.run-instances.2", "DryRunOperation");
+    let attach = fake
+        .lemmata(&["provider", "aws", "attach", &job_id, "--progress", "jsonl"])
+        .output()
+        .unwrap();
+    let jsonl = String::from_utf8_lossy(&attach.stderr);
+    // Launch 2 must have reached EC2 `run-instances` for `p5.48xlarge` (not failed on unknown price).
+    let launches = fake.calls("ec2", "run-instances");
+    assert_eq!(
+        launches.len(),
+        2,
+        "attach should reuse saved --aws-hourly-usd for replacement launch:\n{jsonl}"
+    );
+    assert_eq!(arg(&launches[1], "--instance-type"), "p5.48xlarge");
+    let cost_events: Vec<Value> = jsonl
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["event"] == "cost")
+        .collect();
+    assert!(!cost_events.is_empty(), "expected cost events:\n{jsonl}");
+    // Launch 1 reserved ~$5.00 (5 mins at $60/h), while actual uptime is ~0s: first `spent_usd`
+    // must NOT include the $5.00 open reservation on top of live cost.
+    let first_spent = cost_events[0]["cost"]["spent_usd"].as_f64().unwrap();
+    assert!(
+        first_spent < 1.0,
+        "live dashboard double-counted open reservation in spent_usd: {first_spent} ({cost_events:?})"
     );
 }

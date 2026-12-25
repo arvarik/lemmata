@@ -112,37 +112,23 @@ fn instance_specs(instance_type: &str) -> &'static str {
     }
 }
 
-fn upgrade_for_data(base: &'static str, tier: DataTier) -> Option<(&'static str, &'static str)> {
+fn upgrade_for_data(base: &str, tier: DataTier) -> Option<(&'static str, &'static str)> {
     match (base, tier) {
         ("g6.xlarge", DataTier::Medium) => Some((
             "g6.2xlarge",
             "needs 32 GB host RAM and 8 vCPUs for medium-large training data",
         )),
-        ("g5.xlarge", DataTier::Medium) => Some((
-            "g5.2xlarge",
-            "needs 32 GB host RAM and 8 vCPUs for medium-large training data",
-        )),
-        ("g6.xlarge" | "g6.2xlarge" | "g6e.xlarge", DataTier::Large) => Some((
-            "g6e.2xlarge",
-            "needs 64 GB host RAM and faster L40S GPU throughput for large (~1 GB) training data",
-        )),
-        _ => None,
-    }
-}
-
-fn upgrade_default_for_data(base: &str, tier: DataTier) -> Option<(&'static str, &'static str)> {
-    match (base, tier) {
-        ("g6.xlarge", DataTier::Medium) => Some((
+        ("g6.xlarge", DataTier::Large) => Some((
             "g6.2xlarge",
-            "needs 32 GB host RAM and 8 vCPUs for medium-large training data",
+            "needs 32 GB host RAM and 8 vCPUs on L4 for large (~1 GB) training data while staying within an $8/8h budget (pass --instance-type g6e.2xlarge for faster L40S throughput)",
         )),
-        ("g5.xlarge", DataTier::Medium) => Some((
+        ("g5.xlarge", DataTier::Medium | DataTier::Large) => Some((
             "g5.2xlarge",
-            "needs 32 GB host RAM and 8 vCPUs for medium-large training data",
+            "needs 32 GB host RAM and 8 vCPUs for medium/large training data",
         )),
-        ("g6.xlarge" | "g6.2xlarge" | "g6e.xlarge", DataTier::Large) => Some((
+        ("g6e.xlarge", DataTier::Large) => Some((
             "g6e.2xlarge",
-            "needs 64 GB host RAM and faster L40S GPU throughput for large (~1 GB) training data",
+            "needs 64 GB host RAM and 8 vCPUs on L40S for large (~1 GB) training data",
         )),
         _ => None,
     }
@@ -247,7 +233,7 @@ pub fn explain_choice(
     }
     let tier = data_tier(spec);
     let data = data_summary(spec);
-    if let Some((upgraded, why)) = upgrade_default_for_data(default_instance_type, tier) {
+    if let Some((upgraded, why)) = upgrade_for_data(default_instance_type, tier) {
         let data_desc = data.as_deref().unwrap_or("large dataset");
         Ok((
             upgraded.to_string(),
@@ -396,13 +382,54 @@ mod tests {
             ..spec(ModelKind::Encoder, 0.3, false, None)
         };
         let got_large = advise(&one_gb).unwrap();
-        assert_eq!(got_large.instance_type, "g6e.2xlarge");
+        assert_eq!(got_large.instance_type, "g6.2xlarge");
         assert!(
             got_large.rationale.contains("upgraded from g6.xlarge")
-                && got_large.rationale.contains("L40S")
+                && got_large.rationale.contains("32 GB")
                 && got_large.rationale.contains("1.00 GB"),
             "{}",
             got_large.rationale
+        );
+        // 8h worst-case on g6.2xlarge ($0.9776/h + EBS/IPv4 + 2m boot) fits within an $8 budget.
+        let eight_hour_worst = crate::provider::worst_case_usd(0.9776, 8 * 3600);
+        assert!(
+            eight_hour_worst <= 8.0,
+            "g6.2xlarge 8h worst-case (${eight_hour_worst:.4}) must fit $8 budget"
+        );
+
+        // Larger models already on L40S (g6e.xlarge) upgrade to g6e.2xlarge (64 GB RAM) at 1 GB.
+        let big_model_one_gb = JobHardwareSpec {
+            dataset_bytes: Some(1_024 * 1024 * 1024),
+            ..spec(ModelKind::Decision, 7.0, false, None)
+        };
+        assert_eq!(
+            advise(&big_model_one_gb).unwrap().instance_type,
+            "g6e.2xlarge"
+        );
+
+        // Monotonic default upgrades on g5.xlarge: Small -> g5.xlarge, Medium/Large -> g5.2xlarge.
+        let no_params = |bytes| JobHardwareSpec {
+            params_billion: None,
+            dataset_bytes: bytes,
+            ..spec(ModelKind::Encoder, 0.3, false, None)
+        };
+        assert_eq!(
+            explain_choice(&no_params(Some(1024)), "g5.xlarge")
+                .unwrap()
+                .0,
+            "g5.xlarge"
+        );
+        assert_eq!(
+            explain_choice(&no_params(Some(200 * 1024 * 1024)), "g5.xlarge")
+                .unwrap()
+                .0,
+            "g5.2xlarge"
+        );
+        assert_eq!(
+            explain_choice(&no_params(Some(1_024 * 1024 * 1024)), "g5.xlarge")
+                .unwrap()
+                .0,
+            "g5.2xlarge"
         );
 
         // Explicit --instance-type always wins and says why.

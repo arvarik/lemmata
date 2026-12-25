@@ -585,13 +585,52 @@ pub fn launch_detached(
     let mut spec = request.spec.clone();
     if let Some(earlier) = earlier_launch(provider, request)? {
         if earlier.may_run() {
-            return Ok((earlier.handle, true));
+            // Confirm live state with the provider instead of trusting the local clock alone.
+            let update = provider
+                .poll_events(std::slice::from_ref(&earlier.handle))?
+                .into_iter()
+                .next()
+                .context("The provider returned no status for the earlier job")?;
+            if !update.state.is_final() {
+                return Ok((earlier.handle, true));
+            }
+            let not_found = update
+                .reason
+                .as_deref()
+                .is_none_or(|w| w.starts_with("The instance is gone"));
+            if update.state == JobState::Lost && not_found {
+                bail!(
+                    "Job {0} of an earlier process cannot be found ({1}), but it may still run. Look with the region and the account that started it. To train from the start, run `lemmata provider {2} kill {0}` and delete {3}.",
+                    earlier.handle.job_id,
+                    update.reason.unwrap_or_default(),
+                    provider.name(),
+                    request.out_dir.join(LAUNCHED_FILE).display()
+                );
+            }
+            if update.state == JobState::Completed {
+                bail!(
+                    "Job {0} already finished. Download and verify its artifacts with:\n  lemmata provider {1} attach {0}",
+                    earlier.handle.job_id,
+                    provider.name()
+                );
+            }
+            // Terminated, interrupted, or failed: settle/cancel its instance and relaunch.
+            let _ = provider.cancel(&earlier.handle);
+            let start_over = update.reason.as_deref() == Some("train_error");
+            if !start_over {
+                let mut from = earlier.resume_from;
+                if from.first() != Some(&earlier.handle.job_id) {
+                    from.insert(0, earlier.handle.job_id);
+                }
+                spec.resume_from = from;
+            }
+        } else {
+            let mut from = earlier.resume_from;
+            if from.first() != Some(&earlier.handle.job_id) {
+                from.insert(0, earlier.handle.job_id);
+            }
+            spec.resume_from = from;
         }
-        let mut from = earlier.resume_from;
-        if from.first() != Some(&earlier.handle.job_id) {
-            from.insert(0, earlier.handle.job_id);
-        }
-        spec.resume_from = from;
     }
     let handle = provider
         .submit(std::slice::from_ref(&spec), opts)?
@@ -606,6 +645,14 @@ pub fn launch_detached(
     };
     write_launched(&request.out_dir, &launched)?;
     Ok((handle, false))
+}
+
+/// The launch id of an earlier job in `out_dir` that has not yet been stopped locally, used to
+/// avoid double-counting its open reservation in live dashboard spend when taking it over.
+pub fn active_launch_id(out_dir: &Path, provider: &str) -> Result<Option<String>> {
+    Ok(last_launch(out_dir, provider)?
+        .filter(|l| !l.stopped)
+        .map(|l| l.handle.launch_id))
 }
 
 /// Metadata persisted atomically on `--detach` so `provider aws attach <job-id>` can stream live
@@ -628,6 +675,19 @@ pub struct DetachedJob {
     /// Whether the launch requested `--send-hf-token` (the token itself is never persisted).
     #[serde(default)]
     pub send_hf_token: bool,
+    /// Non-secret `--aws-*` CLI overrides from launch time so `attach <job-id>` reuses them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_s3_bucket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_subnet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_sg: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aws_hourly_usd: Vec<(String, f64)>,
     pub checkpoint: String,
     pub split_dir: Option<PathBuf>,
     pub forbid_test_file: Option<PathBuf>,
