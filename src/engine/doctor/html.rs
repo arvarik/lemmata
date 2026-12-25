@@ -27,11 +27,11 @@ const MAX_SUSPECT_EXAMPLES: usize = 500;
 /// Number of top suspicious-label rows shown visibly before folding the rest into `<details>`.
 const VISIBLE_SUSPECT_EXAMPLES: usize = 3;
 /// Maximum character count for visible lead suspicious-label rows to keep the page compact.
-const MAX_VISIBLE_SUSPECT_CHARS: usize = 240;
+const MAX_VISIBLE_SUSPECT_CHARS: usize = 140;
 /// Maximum character count per embedded user text row so 500 examples stay well under 2 MB.
 const MAX_EXAMPLE_TEXT_CHARS: usize = 420;
 /// Maximum concrete before/after repair examples shown in the visible lead section.
-const MAX_VISIBLE_REPAIR_EXAMPLES: usize = 2;
+const MAX_VISIBLE_REPAIR_EXAMPLES: usize = 1;
 /// Maximum repair log entries embedded inside folded `All numbers` when `--html-examples` is on.
 const MAX_FOLDED_REPAIRS: usize = 100;
 /// Questions with more than this many labels show top 3 + rarest 3 visibly and fold all N labels.
@@ -197,7 +197,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
             break;
         }
     }
-    while end > 0 && chars[end - 1].is_whitespace() {
+    while end > 0 && (chars[end - 1].is_whitespace() || chars[end - 1] == '.') {
         end -= 1;
     }
     let mut out: String = chars[..end].iter().collect();
@@ -419,12 +419,11 @@ fn build_lead_note(report: &DoctorReport, opts: &DoctorHtmlOptions) -> String {
             .iter()
             .map(|f| basename(&f.path))
             .collect();
-        parts.push(format!("Review files written: {}.", names.join(", ")));
+        parts.push(format!("Review files: {}.", names.join(", ")));
     }
     if opts.include_examples && has_user_text_content(report) {
         parts.push(
-            "Row text examples are included via --html-examples; omit that flag to share without user data."
-                .to_string(),
+            "Row text included (--html-examples); omit to share without user data.".to_string(),
         );
     }
     parts.join(" ")
@@ -523,6 +522,8 @@ fn finding_title(f: &DoctorFinding) -> String {
         "TRAIN_CLASS_LOW_SUPPORT" => "Low class support",
         "DEAD_SCHEMA_OPTION" => "Unused schema options",
         "UNSEEN_EVAL_CLASS" => "Eval class missing from train",
+        "MODERATE_CLASS_IMBALANCE" => "Uneven label counts",
+        "SEVERE_CLASS_IMBALANCE" => "Severe label imbalance",
         "CAL_CONFORMAL_TRIVIAL_FLOOR" => "Calibration split below conformal floor",
         "CAL_DEFER_UNCERTIFIABLE" => "Calibration split below defer floor",
         "HEAD_BUDGET_TOURNAMENT_FALLBACK" => "Many options scored in rounds",
@@ -600,17 +601,16 @@ fn format_head_budget_action(msg: &str) -> String {
             .collect();
         if nums.len() >= 3 {
             return format!(
-                "Options use {} tokens + {} header tokens (above the {}-token single-pass limit), \
-                 so scoring runs in rounds — shorten option labels with lemmata schema optimize, \
-                 or use a pairwise checkpoint for > 20 options",
+                "Options use {} + {} header tokens (> {}-token limit), scored in rounds — \
+                 shorten labels with lemmata schema optimize or use a pairwise checkpoint",
                 fmt_count(nums[0]),
                 fmt_count(nums[1]),
                 fmt_count(nums[2]),
             );
         }
     }
-    "Options exceed the single-pass token limit and will be scored in rounds — shorten option \
-     labels with lemmata schema optimize, or use a pairwise checkpoint for > 20 options"
+    "Options exceed the single-pass token limit and are scored in rounds — shorten labels with \
+     lemmata schema optimize or use a pairwise checkpoint"
         .to_string()
 }
 
@@ -703,10 +703,24 @@ fn finding_action(f: &DoctorFinding, report: &DoctorReport) -> String {
             "Almost the same text has different labels. Rows stay; pass --fix or --report-dir to list them in conflicts.jsonl".to_string()
         };
     }
-    if f.code == "LABEL_LIKE_KEY_IN_STATE"
-        && let Some(remedy) = &f.remedy
-    {
-        return strip_markdown_ticks(remedy);
+    if matches!(
+        f.code.as_str(),
+        "MODERATE_CLASS_IMBALANCE" | "SEVERE_CLASS_IMBALANCE"
+    ) {
+        if f.message.contains("1.0:1") {
+            return "Only one label appears — add examples for the remaining options".to_string();
+        }
+        return "Label counts are uneven — check per-label accuracy during evaluation".to_string();
+    }
+    if f.code == "TRAIN_CLASS_UNDER_2" {
+        return plain_class_remedy(&f.code, f.remedy.as_deref());
+    }
+    if f.code == "DEAD_SCHEMA_OPTION" {
+        return plain_class_remedy(&f.code, f.remedy.as_deref());
+    }
+    if f.code == "LABEL_LIKE_KEY_IN_STATE" {
+        return "Ignore if input; otherwise re-import with --label-map <question>=<column>"
+            .to_string();
     }
     if f.code == "EXACT_DUPLICATES"
         && let Some(remedy) = &f.remedy
@@ -1152,7 +1166,9 @@ fn build_before_after_examples(report: &DoctorReport, opts: &DoctorHtmlOptions) 
     }
 
     let mut out = String::new();
-    if !rendered_items.is_empty() {
+    if rendered_items.len() == 1 {
+        out.push_str("<h3>Example repair</h3>\n");
+    } else if !rendered_items.is_empty() {
         out.push_str("<h3>Before and after examples</h3>\n");
     }
     if !opts.include_examples && has_text_repair {
@@ -1572,11 +1588,7 @@ fn build_lengths_section(report: &DoctorReport, tl: &TextLengthSummary) -> (&'st
     } else {
         "estimated tokens"
     };
-    let axis_unit = if tl.unit == "tokens" {
-        "tokens"
-    } else {
-        "est. tokens"
-    };
+    let axis_unit = "tokens";
 
     let mut out = String::new();
     let bins: Vec<HistogramBin> = tl
