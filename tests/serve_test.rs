@@ -333,6 +333,50 @@ fn non_loopback_bind_requires_api_key_in_env_and_refuses_bad_env_name() {
         "invalid env var name must be refused"
     );
 
+    // Whitespace-only API key env var must fail closed even on loopback.
+    let out3b = Command::new(BIN)
+        .args([
+            "--backend",
+            "mock",
+            "serve",
+            "-c",
+            "english",
+            "--bind",
+            "127.0.0.1:0",
+        ])
+        .env("LEMMATA_SERVE_API_KEY", "   \t ")
+        .output()
+        .unwrap();
+    assert!(
+        !out3b.status.success(),
+        "whitespace-only LEMMATA_SERVE_API_KEY must fail closed"
+    );
+
+    // Explicitly passing a custom --api-key-env that is unset must fail closed even on loopback.
+    let out3c = Command::new(BIN)
+        .args([
+            "--backend",
+            "mock",
+            "serve",
+            "-c",
+            "english",
+            "--bind",
+            "127.0.0.1:0",
+            "--api-key-env",
+            "EXPLICIT_UNSET_SERVE_KEY",
+        ])
+        .env_remove("EXPLICIT_UNSET_SERVE_KEY")
+        .output()
+        .unwrap();
+    assert!(
+        !out3c.status.success(),
+        "unset explicit --api-key-env must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&out3c.stderr).contains("EXPLICIT_UNSET_SERVE_KEY"),
+        "expected error naming EXPLICIT_UNSET_SERVE_KEY"
+    );
+
     // Refuses serving a remote URL (no accidental open proxy).
     let out4 = Command::new(BIN)
         .args([
@@ -695,56 +739,85 @@ fn security_refusals_timeouts_auth_and_private_logging() {
     let auth_hdr = format!("Bearer {secret}");
     let valid_body = r#"{"state":"CANARY_PRIVATE_INPUT_TEXT_77491 billing invoice refund"}"#;
 
-    // 1. Missing / wrong / bad-scheme API key -> 401
+    // 1. Missing / wrong / empty / extra-whitespace / bad-scheme API key -> 401
     let (status, _, _) = post_json(&srv.addr, "/v1/systemone", valid_body, &[]).unwrap();
     assert_eq!(status, 401);
-    let (status, _, _) = post_json(
-        &srv.addr,
-        "/v1/systemone",
-        valid_body,
-        &[("Authorization", "Bearer CANARY_WRONG_KEY_55129")],
-    )
-    .unwrap();
-    assert_eq!(status, 401);
-    let (status, _, _) = post_json(
-        &srv.addr,
-        "/v1/systemone",
-        valid_body,
-        &[("Authorization", "Basic dXNlcjpwYXNz")],
-    )
-    .unwrap();
-    assert_eq!(status, 401);
+    let extra_ws_auth = format!("Bearer {secret} extra");
+    for bad_auth in [
+        "Bearer CANARY_WRONG_KEY_55129",
+        "Bearer ",
+        "Bearer",
+        extra_ws_auth.as_str(),
+        "Basic dXNlcjpwYXNz",
+    ] {
+        let (status, _, _) = post_json(
+            &srv.addr,
+            "/v1/systemone",
+            valid_body,
+            &[("Authorization", bad_auth)],
+        )
+        .unwrap();
+        assert_eq!(status, 401, "expected 401 for auth header");
+    }
 
-    // Valid Bearer key -> 200
-    let (status, _, body) = post_json(
-        &srv.addr,
-        "/v1/systemone",
-        valid_body,
-        &[("Authorization", &auth_hdr)],
-    )
-    .unwrap();
-    assert_eq!(status, 200, "valid authorized POST failed: {body}");
+    // Valid Bearer key (case-insensitive scheme per RFC 9110/6750) -> 200
+    for ok_auth in [
+        format!("Bearer {secret}"),
+        format!("bearer {secret}"),
+        format!("BEARER   {secret}"),
+    ] {
+        let (status, _, body) = post_json(
+            &srv.addr,
+            "/v1/systemone",
+            valid_body,
+            &[("Authorization", &ok_auth)],
+        )
+        .unwrap();
+        assert_eq!(status, 200, "valid authorized POST failed: {body}");
+    }
 
-    // 2. Host header DNS rebinding protection
+    // 2. Host header DNS rebinding protection (malformed -> 400, valid-but-disallowed -> 403)
     let (status, _, _) = raw_http(
         &srv.addr,
         "GET /healthz HTTP/1.1\r\nConnection: close\r\n\r\n",
     )
     .unwrap();
     assert_eq!(status, 400, "missing Host must be 400");
-    let (status, _, _) = raw_http(
-        &srv.addr,
-        "GET /healthz HTTP/1.1\r\nHost: evil.example:8080\r\nConnection: close\r\n\r\n",
-    )
-    .unwrap();
-    assert_eq!(status, 403, "wrong Host must be 403");
-    let (status, _, _) = raw_http(
-        &srv.addr,
-        "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:9999\r\nConnection: close\r\n\r\n",
-    )
-    .unwrap();
-    assert_eq!(status, 403, "wrong port Host must be 403");
+    for malformed_host in [
+        "[::1",
+        "127.0.0.1:notaport",
+        "127.0.0.1:99999",
+        ":8080",
+        "127.0.0.1:80:80",
+        "::1:8080",
+    ] {
+        let (status, _, _) = raw_http(
+            &srv.addr,
+            &format!(
+                "GET /healthz HTTP/1.1\r\nHost: {malformed_host}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            status, 400,
+            "malformed Host '{malformed_host}' must be 400, not 403"
+        );
+    }
     let port = srv.addr.rsplit(':').next().unwrap();
+    let v6_host = format!("[::1]:{port}");
+    for disallowed_host in ["evil.example:8080", "127.0.0.1:9999", v6_host.as_str()] {
+        let (status, _, _) = raw_http(
+            &srv.addr,
+            &format!(
+                "GET /healthz HTTP/1.1\r\nHost: {disallowed_host}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            status, 403,
+            "disallowed Host '{disallowed_host}' must be 403"
+        );
+    }
     let (status, _, _) = raw_http(
         &srv.addr,
         &format!("GET /healthz HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"),
@@ -752,8 +825,16 @@ fn security_refusals_timeouts_auth_and_private_logging() {
     .unwrap();
     assert_eq!(status, 200, "localhost:<port> must be allowed");
 
-    // 3. Cross-origin CSRF protection on POST /v1/systemone
-    for bad_origin in ["https://evil.example", "http://127.0.0.1:9999", "null"] {
+    // 3. Cross-origin and Origin/Host-mismatch CSRF protection on POST /v1/systemone
+    let mismatch_localhost = format!("http://localhost:{port}");
+    let mismatch_ipv6 = format!("http://[::1]:{port}");
+    for bad_origin in [
+        "https://evil.example",
+        "http://127.0.0.1:9999",
+        "null",
+        mismatch_localhost.as_str(),
+        mismatch_ipv6.as_str(),
+    ] {
         let (status, _, _) = post_json(
             &srv.addr,
             "/v1/systemone",
@@ -761,7 +842,10 @@ fn security_refusals_timeouts_auth_and_private_logging() {
             &[("Authorization", &auth_hdr), ("Origin", bad_origin)],
         )
         .unwrap();
-        assert_eq!(status, 403, "cross-origin {bad_origin} must be 403");
+        assert_eq!(
+            status, 403,
+            "cross-origin/mismatch {bad_origin} must be 403"
+        );
     }
     let same_origin = format!("http://{}", srv.addr);
     let (status, _, _) = post_json(
@@ -773,7 +857,7 @@ fn security_refusals_timeouts_auth_and_private_logging() {
     .unwrap();
     assert_eq!(status, 200, "same-origin POST must succeed");
 
-    // 4. Oversized body -> 413 (both real large body and huge Content-Length)
+    // 4. Oversized body -> 413 (both real large body and huge Content-Length; 13 digits avoids hygiene 12-digit rule)
     let big = format!(r#"{{"state":"{}"}}"#, "a".repeat(3000));
     let (status, _, _) = post_json(
         &srv.addr,
@@ -786,7 +870,7 @@ fn security_refusals_timeouts_auth_and_private_logging() {
     let (status, _, _) = raw_http(
         &srv.addr,
         &format!(
-            "POST /v1/systemone HTTP/1.1\r\nHost: {}\r\nAuthorization: {auth_hdr}\r\nContent-Type: application/json\r\nContent-Length: 999999999999\r\nConnection: close\r\n\r\n",
+            "POST /v1/systemone HTTP/1.1\r\nHost: {}\r\nAuthorization: {auth_hdr}\r\nContent-Type: application/json\r\nContent-Length: 9999999999999\r\nConnection: close\r\n\r\n",
             srv.addr
         ),
     )
@@ -802,13 +886,39 @@ fn security_refusals_timeouts_auth_and_private_logging() {
     let (status, _, _) = raw_http(&srv.addr, &many_hdrs).unwrap();
     assert_eq!(status, 431, "too many headers must be 431");
 
-    // 6. Broken JSON / missing fields / invalid schema -> 400
+    // 6. Broken JSON / missing fields / invalid schema / template-expansion bomb -> 400
+    let tpl_bomb = json!({
+        "state": "hi",
+        "questions": {
+            "q": {
+                "type": "choice",
+                "instructions": "?",
+                "criteria": ["a", "b"],
+                "hypothesis_template": "{description}".repeat(10)
+            }
+        }
+    })
+    .to_string();
+    let tpl_long = json!({
+        "state": "hi",
+        "questions": {
+            "q": {
+                "type": "choice",
+                "instructions": "?",
+                "criteria": ["a", "b"],
+                "hypothesis_template": "x".repeat(1200)
+            }
+        }
+    })
+    .to_string();
     for bad_json in [
         "{CANARY_MALFORMED_TEXT_88213",
         r#"{"questions":{"q":{"type":"noul","instructions":"x"}}}"#,
         r#"{"state":123}"#,
         r#"{"state":"hi","questions":{}}"#,
         r#"{"state":"hi","questions":{"q":{"type":"choice","instructions":"?","criteria":["only_one"]}}}"#,
+        tpl_bomb.as_str(),
+        tpl_long.as_str(),
     ] {
         let (status, _, _) = post_json(
             &srv.addr,
@@ -817,7 +927,7 @@ fn security_refusals_timeouts_auth_and_private_logging() {
             &[("Authorization", &auth_hdr)],
         )
         .unwrap();
-        assert_eq!(status, 400, "bad body {bad_json} must be 400");
+        assert_eq!(status, 400, "bad body must be 400");
     }
 
     // 7. Wrong Content-Type -> 415, wrong method -> 405, unknown path -> 404
@@ -881,10 +991,12 @@ fn security_refusals_timeouts_auth_and_private_logging() {
 
     let mut slow_resp = Vec::new();
     let _ = slow.read_to_end(&mut slow_resp);
-    if !slow_resp.is_empty() {
-        let (slow_status, _, _) = parse_http_response(&slow_resp).unwrap();
-        assert_eq!(slow_status, 408, "slowloris must get 408 Request Timeout");
-    }
+    assert!(
+        !slow_resp.is_empty(),
+        "stalled Slowloris client must receive an HTTP 408 response, not a silent drop"
+    );
+    let (slow_status, _, _) = parse_http_response(&slow_resp).unwrap();
+    assert_eq!(slow_status, 408, "slowloris must get 408 Request Timeout");
 
     // 9. GET / HTML page: exact CSP SHA-256, security headers, zero secret leakage
     let (status, headers, html) = raw_http(
@@ -1112,22 +1224,78 @@ fn remote_client_with_api_key_allow_abstain_and_smuggling_checks() {
     );
 
     // Drip-feeding Slowloris client (1 byte every 250ms) still hits total 1s deadline -> 408!
+    // Check for the server's 408 response between drips so we read it cleanly before extra writes
+    // can trigger a TCP RST on a half-closed socket.
     let mut drip = TcpStream::connect(&srv.addr).unwrap();
-    drip.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    drip.set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
     drip.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
     let _ = drip.flush();
-    for _ in 0..8 {
-        std::thread::sleep(Duration::from_millis(250));
-        if drip.write_all(b"X").is_err() {
-            break;
-        }
-        let _ = drip.flush();
-    }
     let mut resp = Vec::new();
-    let _ = drip.read_to_end(&mut resp);
-    if !resp.is_empty() {
-        let (st, _, _) = parse_http_response(&resp).unwrap();
-        assert_eq!(st, 408, "drip-feeding Slowloris must time out with 408");
+    let mut buf = [0u8; 1024];
+    for _ in 0..10 {
+        match drip.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                resp.extend_from_slice(&buf[..n]);
+                let _ = drip.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = drip.read_to_end(&mut resp);
+                break;
+            }
+            Err(_) => {
+                // Read timed out (~250ms elapsed): send one more header byte to simulate Slowloris drip.
+                if drip.write_all(b"X").is_err() {
+                    let _ = drip.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = drip.read_to_end(&mut resp);
+                    break;
+                }
+                let _ = drip.flush();
+            }
+        }
+    }
+    assert!(
+        !resp.is_empty(),
+        "drip-feeding Slowloris client must receive an explicit HTTP 408 response"
+    );
+    let (st, _, _) = parse_http_response(&resp).unwrap();
+    assert_eq!(st, 408, "drip-feeding Slowloris must time out with 408");
+
+    // IPv6 loopback bind: accepts [::1]:<port> AND expanded [0:0:0:0:0:0:0:1]:<port>, rejects IPv4 127.0.0.1!
+    if std::net::TcpListener::bind("[::1]:0").is_ok() {
+        let srv6 = RunningServer::start(
+            &[
+                "--backend",
+                "mock",
+                "serve",
+                "-c",
+                "english",
+                "--bind",
+                "[::1]:0",
+            ],
+            &[],
+            &["LEMMATA_SERVE_API_KEY"],
+        );
+        let p6 = srv6.addr.rsplit(':').next().unwrap();
+        let (st1, _, _) = raw_http(
+            &srv6.addr,
+            &format!("GET /healthz HTTP/1.1\r\nHost: [::1]:{p6}\r\nConnection: close\r\n\r\n"),
+        )
+        .unwrap();
+        assert_eq!(st1, 200, "IPv6 [::1]:<port> must be allowed");
+        let (st2, _, _) = raw_http(
+            &srv6.addr,
+            &format!(
+                "GET /healthz HTTP/1.1\r\nHost: [0:0:0:0:0:0:0:1]:{p6}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(st2, 200, "expanded IPv6 loopback must normalize to [::1]");
+        let (st3, _, _) = raw_http(
+            &srv6.addr,
+            &format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{p6}\r\nConnection: close\r\n\r\n"),
+        )
+        .unwrap();
+        assert_eq!(st3, 403, "IPv4 Host on IPv6-only bind must be 403");
     }
 
     // Also verify default inline question works when server started without --schema.

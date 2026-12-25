@@ -5,7 +5,7 @@
 //! `Origin` CSRF checks, constant-time Bearer auth, and privacy-safe access logging.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -418,7 +418,7 @@ fn read_and_dispatch(
         );
     }
 
-    // Validate Host header on every request to prevent DNS rebinding.
+    // Validate Host header structurally on every request to prevent DNS rebinding.
     let Some(host_val) = host.filter(|h| !h.is_empty()) else {
         return respond(
             &method,
@@ -429,7 +429,7 @@ fn read_and_dispatch(
             Some("missing_host"),
         );
     };
-    if !is_valid_host_syntax(&host_val) {
+    let Some(parsed_host) = parse_host(&host_val) else {
         return respond(
             &method,
             "<host>",
@@ -438,8 +438,8 @@ fn read_and_dispatch(
             None,
             Some("malformed_host"),
         );
-    }
-    if !is_allowed_host(&host_val, local_addr, &state.config) {
+    };
+    if !is_allowed_parsed_host(&parsed_host, local_addr, &state.config) {
         return respond(
             &method,
             "<host>",
@@ -542,9 +542,10 @@ fn read_and_dispatch(
                 );
             }
 
-            // CSRF check: if Origin is sent by a browser, require exact same-origin match.
+            // CSRF check: if Origin is sent by a browser, require exact same-origin match with the
+            // validated request Host (and scheme/allow-host rules).
             if let Some(ref origin_val) = origin
-                && !is_allowed_origin(origin_val, local_addr, &state.config)
+                && !is_allowed_origin_for_host(origin_val, &parsed_host, local_addr, &state.config)
             {
                 return respond(
                     &method,
@@ -556,12 +557,12 @@ fn read_and_dispatch(
                 );
             }
 
-            // Bearer API key check (constant-time HMAC verification).
+            // Bearer API key check (RFC 9110/6750 case-insensitive scheme, constant-time HMAC).
             if let Some(ref api_key) = state.config.api_key {
                 let authorized = authorization
                     .as_deref()
-                    .and_then(|v| v.strip_prefix("Bearer "))
-                    .is_some_and(|token| !token.is_empty() && api_key.verify(token));
+                    .and_then(parse_bearer_token)
+                    .is_some_and(|token| api_key.verify(token));
                 if !authorized {
                     return respond(
                         &method,
@@ -605,8 +606,9 @@ fn read_and_dispatch(
                 );
             };
 
-            // Honor Expect: 100-continue only after all security, auth, and size checks pass.
-            if expect_100 {
+            // Honor Expect: 100-continue on HTTP/1.1 only (RFC 9110 §10.1.1) and only after all
+            // security, auth, and size checks pass.
+            if expect_100 && parsed.version == Some(1) {
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                 if stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
                     return DispatchOutcome::EmptyClose;
@@ -691,83 +693,241 @@ fn read_exact_body(
     Ok(body)
 }
 
-fn is_valid_host_syntax(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() <= 255
-        && !host.bytes().any(|b| {
+/// Parses an HTTP `Authorization` header with the `Bearer` scheme (RFC 9110 §11.1 / RFC 6750 §2.1:
+/// case-insensitive scheme followed by `1*SP` and a single non-empty token without whitespace).
+pub(crate) fn parse_bearer_token(header: &str) -> Option<&str> {
+    let (scheme, rest) = header.split_once([' ', '\t'])?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim_start_matches([' ', '\t']);
+    if token.is_empty()
+        || token
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    Some(token)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostName {
+    Ip(IpAddr),
+    RegName(String),
+}
+
+/// Structurally parsed RFC 9110 `Host` value (`host [ ":" port ]`), with IPv6 normalized to
+/// [`IpAddr`] and reg-names lowercased.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedHost {
+    name: HostName,
+    port: Option<u16>,
+}
+
+impl ParsedHost {
+    fn effective_port(&self, default_port: u16) -> u16 {
+        self.port.unwrap_or(default_port)
+    }
+
+    fn normalized_name_eq(&self, other: &Self) -> bool {
+        match (&self.name, &other.name) {
+            (HostName::Ip(a), HostName::Ip(b)) => canonical_ip(*a) == canonical_ip(*b),
+            (HostName::RegName(a), HostName::RegName(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+fn parse_port(raw: &str) -> Option<u16> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = raw.parse().ok()?;
+    (port > 0).then_some(port)
+}
+
+fn is_valid_reg_name(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if trimmed.is_empty() {
+        return false;
+    }
+    for label in trimmed.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Structurally parses an RFC 9110 `Host` header (`IPv4`, bracketed `[IPv6]`, or DNS hostname,
+/// plus optional `:port`). Returns `None` for any malformed syntax.
+pub(crate) fn parse_host(raw: &str) -> Option<ParsedHost> {
+    if raw.is_empty()
+        || raw.len() > 255
+        || raw.bytes().any(|b| {
             b.is_ascii_whitespace()
                 || b.is_ascii_control()
                 || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#')
         })
-}
-
-fn format_ip_host(ip: IpAddr, port: u16, include_port: bool) -> String {
-    match (ip, include_port) {
-        (IpAddr::V4(v4), true) => format!("{v4}:{port}"),
-        (IpAddr::V4(v4), false) => v4.to_string(),
-        (IpAddr::V6(v6), true) => format!("[{v6}]:{port}"),
-        (IpAddr::V6(v6), false) => format!("[{v6}]"),
+    {
+        return None;
     }
-}
 
-/// Returns whether `host` matches this server's bound/socket address, loopback aliases (when
-/// bound to loopback or unspecified), or an explicitly configured `--allow-host`.
-pub fn is_allowed_host(host: &str, local_addr: SocketAddr, config: &ServerConfig) -> bool {
-    if !is_valid_host_syntax(host) {
-        return false;
+    if let Some(after_open) = raw.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let ip_str = &after_open[..close];
+        let v6: Ipv6Addr = ip_str.parse().ok()?;
+        let rest = &after_open[close + 1..];
+        let port = if rest.is_empty() {
+            None
+        } else {
+            let p = rest.strip_prefix(':')?;
+            Some(parse_port(p)?)
+        };
+        return Some(ParsedHost {
+            name: HostName::Ip(IpAddr::V6(v6)),
+            port,
+        });
     }
-    let h = host.to_ascii_lowercase();
-    let port = local_addr.port();
 
-    let matches_addr = |ip: IpAddr| -> bool {
-        if h == format_ip_host(ip, port, true) {
-            return true;
+    if raw.contains(']') {
+        return None;
+    }
+
+    // Without brackets, at most one `:` (for `:port`) is legal; unbracketed IPv6 fails here.
+    let (host_part, port) = match raw.split_once(':') {
+        Some((h, p)) => {
+            if p.contains(':') {
+                return None;
+            }
+            (h, Some(parse_port(p)?))
         }
-        if port == 80 && h == format_ip_host(ip, port, false) {
-            return true;
-        }
-        if let IpAddr::V6(v6) = ip
-            && let Some(v4) = v6.to_ipv4_mapped()
-            && (h == format!("{v4}:{port}") || (port == 80 && h == v4.to_string()))
-        {
-            return true;
-        }
-        false
+        None => (raw, None),
     };
+    if host_part.is_empty() {
+        return None;
+    }
+    if let Ok(v4) = host_part.parse::<Ipv4Addr>() {
+        return Some(ParsedHost {
+            name: HostName::Ip(IpAddr::V4(v4)),
+            port,
+        });
+    }
+    if is_valid_reg_name(host_part) {
+        return Some(ParsedHost {
+            name: HostName::RegName(host_part.to_ascii_lowercase()),
+            port,
+        });
+    }
+    None
+}
 
-    if matches_addr(local_addr.ip()) {
-        return true;
-    }
-    if !config.bind.ip().is_unspecified() && matches_addr(config.bind.ip()) {
-        return true;
-    }
-    if config.bind.ip().is_loopback() || config.bind.ip().is_unspecified() {
-        for name in ["127.0.0.1", "localhost", "[::1]"] {
-            if h == format!("{name}:{port}") || (port == 80 && h == name) {
-                return true;
+/// Returns whether `host` matches this server's bound/socket address, address-family-appropriate
+/// loopback aliases, or an explicitly configured `--allow-host`.
+pub fn is_allowed_host(host: &str, local_addr: SocketAddr, config: &ServerConfig) -> bool {
+    let Some(parsed) = parse_host(host) else {
+        return false;
+    };
+    is_allowed_parsed_host(&parsed, local_addr, config)
+}
+
+fn is_allowed_parsed_host(
+    parsed: &ParsedHost,
+    local_addr: SocketAddr,
+    config: &ServerConfig,
+) -> bool {
+    let server_port = local_addr.port();
+    let host_port = parsed.effective_port(80);
+
+    if host_port == server_port {
+        match &parsed.name {
+            HostName::Ip(ip) => {
+                let canon = canonical_ip(*ip);
+                if canon == canonical_ip(local_addr.ip()) {
+                    return true;
+                }
+                if !config.bind.ip().is_unspecified() && canon == canonical_ip(config.bind.ip()) {
+                    return true;
+                }
+                // Only allow `127.0.0.1` for IPv4/dual-stack binds, and `[::1]` for IPv6 binds
+                // (never allow `[::1]` on an IPv4-only bind, where another process can bind `[::1]`).
+                match config.bind.ip() {
+                    IpAddr::V4(v4)
+                        if (v4.is_loopback() || v4.is_unspecified())
+                            && canon == IpAddr::V4(Ipv4Addr::LOCALHOST) =>
+                    {
+                        return true;
+                    }
+                    IpAddr::V6(v6)
+                        if v6.is_loopback() && canon == IpAddr::V6(Ipv6Addr::LOCALHOST) =>
+                    {
+                        return true;
+                    }
+                    IpAddr::V6(v6)
+                        if v6.is_unspecified()
+                            && (canon == IpAddr::V6(Ipv6Addr::LOCALHOST)
+                                || canon == IpAddr::V4(Ipv4Addr::LOCALHOST)) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            HostName::RegName(name) => {
+                if name == "localhost"
+                    && (config.bind.ip().is_loopback() || config.bind.ip().is_unspecified())
+                {
+                    return true;
+                }
             }
         }
     }
-    matches_extra_allow_host(&h, port, &config.allow_hosts)
+
+    matches_extra_allow_host(parsed, server_port, 80, &config.allow_hosts)
 }
 
-fn matches_extra_allow_host(host_lower: &str, port: u16, allow_hosts: &[String]) -> bool {
-    for allowed in allow_hosts {
-        let a = allowed.trim().to_ascii_lowercase();
-        if a.is_empty() {
+fn matches_extra_allow_host(
+    parsed: &ParsedHost,
+    server_port: u16,
+    default_port: u16,
+    allow_hosts: &[String],
+) -> bool {
+    for raw in allow_hosts {
+        let Some(allowed) = parse_host(raw.trim()) else {
+            continue;
+        };
+        if !parsed.normalized_name_eq(&allowed) {
             continue;
         }
-        if host_lower == a {
-            return true;
-        }
-        // If `--allow-host` gave a bare hostname without a port, allow `<host>:<port>` too.
-        let has_port = if a.starts_with('[') {
-            a.contains("]:")
-        } else {
-            a.contains(':')
-        };
-        if !has_port && host_lower == format!("{a}:{port}") {
-            return true;
+        match allowed.port {
+            Some(ap) => {
+                if parsed.effective_port(default_port) == ap {
+                    return true;
+                }
+            }
+            None => {
+                if parsed.port.is_none() || parsed.port == Some(server_port) {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -780,18 +940,47 @@ pub fn is_allowed_origin(origin: &str, local_addr: SocketAddr, config: &ServerCo
         return false;
     }
     if let Some(rest) = origin.strip_prefix("http://") {
-        return is_allowed_host(rest, local_addr, config);
+        let Some(origin_host) = parse_host(rest) else {
+            return false;
+        };
+        return is_allowed_parsed_host(&origin_host, local_addr, config);
     }
     if let Some(rest) = origin.strip_prefix("https://") {
-        // HTTPS origin is allowed only for explicit reverse-proxy `--allow-host` names.
-        if !is_valid_host_syntax(rest) {
+        let Some(origin_host) = parse_host(rest) else {
             return false;
-        }
-        return matches_extra_allow_host(
-            &rest.to_ascii_lowercase(),
-            local_addr.port(),
-            &config.allow_hosts,
-        );
+        };
+        return matches_extra_allow_host(&origin_host, local_addr.port(), 443, &config.allow_hosts);
+    }
+    false
+}
+
+/// Validates `Origin` strictly against BOTH the server's allowed hosts AND the current request's
+/// validated `Host` header so cross-interface origins (e.g. `http://[::1]:port` against
+/// `Host: 127.0.0.1:port`) are refused.
+fn is_allowed_origin_for_host(
+    origin: &str,
+    request_host: &ParsedHost,
+    local_addr: SocketAddr,
+    config: &ServerConfig,
+) -> bool {
+    let origin = origin.trim();
+    if origin.is_empty() || origin.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    if let Some(rest) = origin.strip_prefix("http://") {
+        let Some(origin_host) = parse_host(rest) else {
+            return false;
+        };
+        return origin_host.normalized_name_eq(request_host)
+            && origin_host.effective_port(80) == request_host.effective_port(80)
+            && is_allowed_parsed_host(&origin_host, local_addr, config);
+    }
+    if let Some(rest) = origin.strip_prefix("https://") {
+        let Some(origin_host) = parse_host(rest) else {
+            return false;
+        };
+        return origin_host.normalized_name_eq(request_host)
+            && matches_extra_allow_host(&origin_host, local_addr.port(), 443, &config.allow_hosts);
     }
     false
 }

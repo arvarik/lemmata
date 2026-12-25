@@ -34,6 +34,10 @@ use self::http::{ConcurrencyLimiter, Response, handle_connection, reject_busy};
 const MAX_QUESTIONS_PER_REQUEST: usize = 64;
 /// Maximum candidate options accepted per question in a single request.
 const MAX_OPTIONS_PER_QUESTION: usize = 256;
+/// Maximum byte length of a per-question `hypothesis_template` (prevents expansion memory DoS).
+const MAX_HYPOTHESIS_TEMPLATE_BYTES: usize = 1024;
+/// Maximum placeholder substitutions allowed in a `hypothesis_template`.
+const MAX_TEMPLATE_PLACEHOLDERS: usize = 4;
 
 /// Constant-time API key verifier backed by per-process salted HMAC-SHA256.
 ///
@@ -259,8 +263,10 @@ impl ModelServer {
             "lemmata serve requires at least one default question"
         );
 
-        // Pre-warm native weights so missing or corrupt models fail immediately at startup.
+        // Pre-warm native weights and verify any probe fingerprints once at startup so missing or
+        // mismatched artifacts fail immediately and are never re-hashed from disk per request.
         prewarm_model(&classifier)?;
+        verify_startup_probes(&classifier)?;
 
         let listener = TcpListener::bind(config.bind)
             .with_context(|| format!("Failed to bind {}", config.bind))?;
@@ -390,6 +396,37 @@ fn prewarm_model(classifier: &LayaClassifier) -> Result<()> {
     let adir = adapter_dir(cfg, ckpt);
     if native::uses_native(ckpt, &dir) {
         native::shared_with_adapter(ckpt, &dir, adir)?;
+    }
+    Ok(())
+}
+
+/// Validates every configured probe's model fingerprint once at server startup so per-request
+/// inference never re-hashes weights or adapters from disk.
+fn verify_startup_probes(classifier: &LayaClassifier) -> Result<()> {
+    let cfg = classifier.config();
+    let Some(ref bundle) = cfg.probe else {
+        return Ok(());
+    };
+    let spec = cfg.model_spec();
+    let mut checked = HashSet::new();
+    for probe in bundle.probes.values() {
+        if let Some(ref expected_fp) = probe.model_fingerprint
+            && checked.insert(expected_fp.clone())
+        {
+            let same = spec.is_recorded_as(expected_fp).with_context(|| {
+                format!(
+                    "Cannot verify probe '{}' against active model",
+                    probe.question_id
+                )
+            })?;
+            ensure!(
+                same,
+                "Probe '{}' was fitted on weights/adapter fingerprint {}, which differs from the active model ({}). Refit the probe with `lemmata probe fit`.",
+                probe.question_id,
+                &expected_fp[..expected_fp.len().min(12)],
+                spec.display_model_id()
+            );
+        }
     }
     Ok(())
 }
@@ -545,6 +582,8 @@ pub(crate) fn handle_systemone(
             } else {
                 let msg = format!("{err:#}");
                 let is_client_err = msg.contains("direct classifier has no head")
+                    || msg.contains("direct-classifier head")
+                    || msg.contains("has the same options")
                     || msg.contains("do not match the schema")
                     || msg.contains("must specify at least")
                     || msg.contains("requires at least");
@@ -604,6 +643,21 @@ fn validate_questions(questions: &BTreeMap<String, Question>) -> Result<(), Stri
             return Err("question id must be 1..=200 non-whitespace characters".to_string());
         }
         q.validate(qid, usize::MAX)?;
+        if let Some(ref tpl) = q.hypothesis_template {
+            if tpl.len() > MAX_HYPOTHESIS_TEMPLATE_BYTES {
+                return Err(format!(
+                    "question '{qid}' hypothesis_template exceeds {MAX_HYPOTHESIS_TEMPLATE_BYTES} bytes"
+                ));
+            }
+            let placeholders = tpl.matches("{label}").count()
+                + tpl.matches("{description}").count()
+                + tpl.matches("{}").count();
+            if placeholders > MAX_TEMPLATE_PLACEHOLDERS {
+                return Err(format!(
+                    "question '{qid}' hypothesis_template has {placeholders} placeholders (maximum is {MAX_TEMPLATE_PLACEHOLDERS})"
+                ));
+            }
+        }
         let labels = probe_labels(q);
         if labels.len() > MAX_OPTIONS_PER_QUESTION {
             return Err(format!(
@@ -730,7 +784,7 @@ fn score_native_exact(
                 options: &options_list[i],
                 strategy: cfg.chunk_strategy,
                 hypothesis_template: cfg.hypothesis_template.as_deref(),
-                multi_label: false,
+                multi_label: cfg.multi_label,
             });
         }
     }
@@ -753,7 +807,7 @@ fn score_native_exact(
 
         let scored = match (probe, batched[i].take()) {
             (Some(p), zero_shot) => {
-                validate_probe(p, q, active_ckpt, cfg)?;
+                validate_probe(p, q, active_ckpt)?;
                 let emb = match embedding.as_ref() {
                     Some(e) => e,
                     None => {
@@ -816,12 +870,9 @@ fn score_native_exact(
     Ok((answers, total_tokens))
 }
 
-fn validate_probe(
-    probe: &Probe,
-    q: &Question,
-    active_ckpt: Checkpoint,
-    cfg: &crate::engine::ClassifierConfig,
-) -> Result<()> {
+/// Per-request in-memory probe compatibility check (model fingerprint is verified once at
+/// server startup in [`verify_startup_probes`]).
+fn validate_probe(probe: &Probe, q: &Question, active_ckpt: Checkpoint) -> Result<()> {
     ensure!(
         probe.checkpoint == active_ckpt,
         "probe for '{}' was fitted on {}, not {active_ckpt}",
@@ -833,14 +884,6 @@ fn validate_probe(
         "probe for '{}' labels/type do not match the schema",
         probe.question_id
     );
-    if let Some(ref expected_fp) = probe.model_fingerprint {
-        let same = cfg.model_spec().is_recorded_as(expected_fp)?;
-        ensure!(
-            same,
-            "probe for '{}' fingerprint differs from active model",
-            probe.question_id
-        );
-    }
     Ok(())
 }
 

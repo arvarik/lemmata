@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 
 use crate::engine::probe::probe_labels;
 use crate::model::Question;
-use crate::ui::html::{Page, csp_for_script, escape, fmt_bytes, ident, kv_table, multiline};
+use crate::ui::html::{DASH, Page, csp_for_script, escape, fmt_bytes, ident, kv_table, multiline};
 
 /// Default sample text pre-populated in the try-it textarea so one click works immediately.
 const SAMPLE_TEXT: &str = "Production is down and customers are calling. The dashboard only shows numbers from last week. Our order number is 33202.";
@@ -103,16 +103,18 @@ pub const SERVE_SCRIPT: &str = r##"(() => {
       const block = document.createElement('div');
       block.className = 'q-block';
       const h3 = document.createElement('h3');
-      h3.textContent = q;
+      h3.dir = 'auto';
+      h3.textContent = q.replace(/_/g, '_\u200B');
       block.appendChild(h3);
 
-      const shown = entries.slice(0, 15);
+      const shown = entries.length > 12 ? entries.slice(0, 10) : entries;
       shown.forEach((pair, idx) => {
         const row = document.createElement('div');
         row.className = 'bar-row';
         const name = document.createElement('span');
         name.className = idx === 0 ? 'bar-lbl top' : 'bar-lbl';
-        name.textContent = pair[0];
+        name.dir = 'auto';
+        name.textContent = pair[0].replace(/_/g, '_\u200B');
         const track = document.createElement('div');
         track.className = 'bar-track';
         const fill = document.createElement('div');
@@ -137,7 +139,9 @@ pub const SERVE_SCRIPT: &str = r##"(() => {
       resultsEl.appendChild(block);
     });
     if (parts.length > 0) {
-      answerEl.textContent = parts.join(' \u00b7 ') + '.';
+      answerEl.dir = 'auto';
+      const isolated = parts.map((p) => '\u2068' + p.replace(/_/g, '_\u200B') + '\u2069');
+      answerEl.textContent = isolated.join(' \u00b7 ') + '.';
     }
     rawEl.textContent = JSON.stringify(data, null, 2);
   }
@@ -235,15 +239,12 @@ pub fn render_serve_page(info: &ServePageInfo) -> String {
         "questions"
     };
     let headline = format!("Classify text live with {}.", info.display_model);
-    let lead_note = format!(
-        "Serving {q_count} default {q_word} on {}. Input texts and keys are never logged.",
-        info.bind_display
-    );
+    let lead_note = format!("{q_count} default {q_word}. Input texts and keys are never logged.");
 
     let input_section = render_input_section(info, &endpoint);
     let answers_section = render_initial_answers(&info.questions);
     let curl_section = render_curl_section(info, &endpoint);
-    let raw_json_details = "<pre class=\"code-block\"><code id=\"raw-json\">Submit text above to inspect the System One JSON response.</code></pre>\n";
+    let raw_json_details = "<pre class=\"code-block\" style=\"border-top:0;border-bottom:0;padding-top:4px\"><code id=\"raw-json\">Submit text above to inspect the System One JSON response.</code></pre>\n";
     let settings_details = render_settings_table(info);
 
     let schema_flag = info
@@ -302,21 +303,13 @@ fn render_input_section(info: &ServePageInfo, endpoint: &str) -> String {
             escape(&info.api_key_env)
         );
     }
-    let scope_note = if info.is_loopback {
-        format!(
-            "Texts are scored locally on {} and are never logged.",
-            escape(&info.bind_display)
-        )
-    } else {
-        "Texts are scored on this server and are never logged.".to_string()
-    };
     let _ = writeln!(
         out,
         "<label class=\"input-label\" for=\"text-input\">Text to classify (Ctrl+Enter or Cmd+Enter to submit)</label>\n\
          <textarea id=\"text-input\" name=\"text\" dir=\"auto\">{}</textarea>\n\
          <div class=\"form-actions\">\n\
            <button type=\"submit\">Classify</button>\n\
-           <span class=\"note\" id=\"status-line\" aria-live=\"polite\">{scope_note}</span>\n\
+           <span class=\"note\" id=\"status-line\" aria-live=\"polite\">Ready.</span>\n\
          </div>\n\
          </form>",
         multiline(SAMPLE_TEXT)
@@ -328,15 +321,19 @@ fn render_initial_answers(questions: &BTreeMap<String, Question>) -> String {
     let mut out = String::from("<div id=\"results-list\" class=\"results-grid\">\n");
     for (qid, q) in questions {
         let labels = probe_labels(q);
-        let _ = writeln!(out, "<div class=\"q-block\">\n<h3>{}</h3>", ident(qid));
-        let limit = 10usize;
+        let _ = writeln!(
+            out,
+            "<div class=\"q-block\">\n<h3 dir=\"auto\">{}</h3>",
+            ident(qid)
+        );
+        let limit = if labels.len() > 12 { 10 } else { labels.len() };
         for lbl in labels.iter().take(limit) {
             let _ = writeln!(
                 out,
                 "<div class=\"bar-row\">\
-                 <span class=\"bar-lbl\">{}</span>\
+                 <span class=\"bar-lbl\" dir=\"auto\">{}</span>\
                  <div class=\"bar-track\"><div class=\"bar-fill\" style=\"width:0.0%\"></div></div>\
-                 <span class=\"bar-pct\">0.0 %</span>\
+                 <span class=\"bar-pct\">{DASH}</span>\
                  </div>",
                 ident(lbl)
             );
@@ -344,7 +341,7 @@ fn render_initial_answers(questions: &BTreeMap<String, Question>) -> String {
         if labels.len() > limit {
             let _ = writeln!(
                 out,
-                "<p class=\"note\">{} labels configured; top probabilities appear after scoring.</p>",
+                "<p class=\"note\">Showing {limit} of {} labels; top probabilities appear after scoring.</p>",
                 labels.len()
             );
         }
@@ -390,7 +387,7 @@ fn render_curl_section(info: &ServePageInfo, endpoint: &str) -> String {
     lines.push(format!("  -d '{body}'"));
     let curl = lines.join("\n");
     format!(
-        "<pre class=\"code-block\"><code id=\"curl-cmd\">{}</code></pre>\n",
+        "<pre class=\"code-block\" style=\"border-bottom:0\"><code id=\"curl-cmd\">{}</code></pre>\n",
         multiline(&curl)
     )
 }

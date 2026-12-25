@@ -21,12 +21,38 @@ pub fn handle_serve(args: ServeArgs) -> Result<()> {
     let bind = resolve_bind_addr(args.bind.as_deref(), &args.host, args.port)?;
 
     // Read API key from the configured environment variable only (never from a CLI flag value).
+    // Fail closed if the variable is non-UTF-8, set to empty/whitespace, or explicitly named via
+    // `--api-key-env` while unset.
     let api_key = match std::env::var(&args.api_key_env) {
-        Ok(val) if !val.trim().is_empty() => Some(
-            ApiKey::new(&val)
-                .with_context(|| format!("Invalid API key in {}", args.api_key_env))?,
-        ),
-        _ => None,
+        Ok(val) => {
+            if val.trim().is_empty() {
+                bail!(
+                    "{} is set but empty or whitespace. Provide a non-empty API key, or unset {} for loopback-only access.",
+                    args.api_key_env,
+                    args.api_key_env
+                );
+            }
+            Some(
+                ApiKey::new(&val)
+                    .with_context(|| format!("Invalid API key in {}", args.api_key_env))?,
+            )
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!(
+                "{} contains non-UTF-8 bytes and cannot be used as an HTTP Bearer API key.",
+                args.api_key_env
+            );
+        }
+        Err(std::env::VarError::NotPresent) => {
+            if args.api_key_env != "LEMMATA_SERVE_API_KEY" {
+                bail!(
+                    "--api-key-env {} was specified, but {} is not set in the environment.",
+                    args.api_key_env,
+                    args.api_key_env
+                );
+            }
+            None
+        }
     };
     ensure_non_loopback_has_key(bind, api_key.as_ref(), &args.api_key_env)?;
 
