@@ -2006,3 +2006,92 @@ fn r2_cli_default_schema_keep_inputs_guard() {
         "fallback schema/questions.json must not be clobbered"
     );
 }
+
+#[test]
+fn r3_no_main_body_hashes_distinct_hold_next_cmd_and_nowrap_settings_cmd() {
+    // Hold with discordant pairs, privacy default, schema-digest provenance warning, and command_line.
+    let (mut report, _) = build_synthetic_paired(
+        20,
+        CalibrationMode::Raw,
+        "r3 canary",
+        |i, q| (i + q) % 2 == 0,
+        |i, q| (i + q) % 2 == 0 || (i == 1 && q == 0),
+    );
+    report.verdict = ExperimentVerdict::Inconclusive;
+    report.verdict_reasons = vec![
+        "Observed differences are within statistical noise: Accuracy 0.4286 -> 0.5455 (+0.1169)"
+            .to_string(),
+    ];
+    report.provenance.warnings.push(
+        "Question schema digest differs from dataset_manifest.json (0a1a12dc9361 vs 876ef468a71e)"
+            .to_string(),
+    );
+
+    let html = render_paired_html(
+        &report,
+        &CompareHtmlOptions {
+            include_examples: false,
+            test_path: Some(PathBuf::from("banking77_77.jsonl")),
+            schema_path: Some(PathBuf::from("banking77_schema.json")),
+            base_arg: Some("minilm-nli".to_string()),
+            candidate_args: vec!["multilingual".to_string()],
+            calibration_mode: Some(CalibrationMode::Raw),
+            html_out_path: Some(PathBuf::from("compare-77.html")),
+            command_line: Some(
+                "lemmata compare --paired --base minilm-nli --candidate multilingual \
+                 --file banking77_77.jsonl --schema banking77_schema.json --calibration-mode raw \
+                 --html-out compare-77.html"
+                    .to_string(),
+            ),
+            ..Default::default()
+        },
+    );
+    validate_page(&html);
+
+    let main_before_details = html.split("<div class=\"folded\">").next().unwrap_or("");
+    let folded_and_footer = html.split("<div class=\"folded\">").nth(1).unwrap_or("");
+    let footer_next = html
+        .split("<footer class=\"next-step\">")
+        .nth(1)
+        .unwrap_or("");
+
+    // Q4: Raw hex digests stripped from main-body warning, preserved inside folded Settings and fingerprints.
+    assert!(
+        main_before_details
+            .contains("! Question schema digest differs from dataset_<wbr/>manifest.json."),
+        "main body should keep clean plain-English warning"
+    );
+    assert!(
+        !main_before_details.contains("0a1a12dc9361")
+            && !main_before_details.contains("876ef468a71e"),
+        "main body must never display raw hex hashes"
+    );
+    assert!(
+        folded_and_footer.contains("0a1a12dc9361") && folded_and_footer.contains("876ef468a71e"),
+        "full hex digests should remain inside folded Settings and fingerprints"
+    );
+
+    // Q7: Hold + private mode emits distinct diagnostic `lemmata eval` in Next:, never duplicating Changed answers rerun cmd.
+    assert!(
+        main_before_details.contains("compare-77.html")
+            && main_before_details.contains("--html-examples"),
+        "Changed answers privacy block should show exact compare rerun command"
+    );
+    assert!(
+        footer_next.contains("lemmata eval") && !footer_next.contains("lemmata compare"),
+        "Next: on Hold must suggest a distinct next step (lemmata eval), not repeat the compare rerun command"
+    );
+
+    // Q9: Settings and fingerprints -> Command wraps flags in <span class="nw"> and Verdict gate uses →.
+    assert!(
+        folded_and_footer.contains(
+            "<td>Command</td><td><code>lemmata compare <span class=\"nw\">--paired</span>"
+        ) && folded_and_footer.contains("<span class=\"nw\">--schema</span> banking77_schema.json"),
+        "Settings and fingerprints Command must wrap CLI flags in <span class=\"nw\">"
+    );
+    assert!(
+        folded_and_footer.contains("0.4286 → 0.5455")
+            && !folded_and_footer.contains("0.4286 -&gt; 0.5455"),
+        "Verdict gate should use typographic arrow → instead of split-prone ->"
+    );
+}

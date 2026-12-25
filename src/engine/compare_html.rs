@@ -1254,8 +1254,11 @@ fn group_warnings(report: &PairedExperimentReport, opts: &CompareHtmlOptions) ->
         }
         if let Some(parsed) = parse_conformal_warning(w) {
             *conformal_groups.entry(parsed).or_insert(0) += 1;
-        } else if !others.contains(w) {
-            others.push(w.clone());
+        } else {
+            let cleaned = strip_main_body_hashes(w);
+            if !others.contains(&cleaned) {
+                others.push(cleaned);
+            }
         }
     }
 
@@ -2314,19 +2317,45 @@ fn build_settings_details(report: &PairedExperimentReport, opts: &CompareHtmlOpt
     }
 
     if !report.verdict_reasons.is_empty() {
+        let gate = report
+            .verdict_reasons
+            .iter()
+            .map(|r| r.replace(" -> ", " → "))
+            .collect::<Vec<_>>()
+            .join("; ");
+        rows.push(("Verdict gate".to_string(), gate, false));
+    }
+    let provenance_hashes: Vec<&str> = report
+        .provenance
+        .warnings
+        .iter()
+        .filter(|w| !w.starts_with("LEAKAGE OVERRIDDEN:") && parse_conformal_warning(w).is_none())
+        .filter(|w| strip_main_body_hashes(w) != w.as_str())
+        .map(String::as_str)
+        .collect();
+    if !provenance_hashes.is_empty() {
         rows.push((
-            "Verdict gate".to_string(),
-            report.verdict_reasons.join("; "),
+            "Provenance details".to_string(),
+            provenance_hashes.join("; "),
             false,
         ));
     }
+
+    let mut out = kv_table(&rows);
     if let Some(cmd) = &opts.command_line
         && !cmd.is_empty()
     {
-        rows.push(("Command".to_string(), cmd.clone(), true));
+        let cmd_row = format!(
+            "<tr><td>Command</td><td><code>{}</code></td></tr>\n",
+            format_cmd_nowrap_flags_html(cmd)
+        );
+        if let Some(pos) = out.rfind("</tbody>") {
+            out.insert_str(pos, &cmd_row);
+        } else {
+            out = format!("<table class=\"kv\">\n<tbody>\n{cmd_row}</tbody>\n</table>\n");
+        }
     }
-
-    kv_table(&rows)
+    out
 }
 
 // ============================================================================
@@ -2502,12 +2531,7 @@ fn build_next_commands(report: &PairedExperimentReport, opts: &CompareHtmlOption
             cmds.push(format!("lemmata serve {model_flags}{schema_flag}"));
         }
         ExperimentVerdict::Regressed => {
-            if !opts.include_examples
-                && report.primary.overall_mcnemar.n10_broken > 0
-                && let Some(rerun) = build_rerun_with_examples_cmd(report, opts)
-            {
-                cmds.push(rerun);
-            } else if let Some(tp) = test_path {
+            if let Some(tp) = test_path {
                 cmds.push(format!(
                     "lemmata eval {model_flags} --file {}{schema_flag} --html-out eval.html --html-examples",
                     shell_arg(&tp)
@@ -2519,12 +2543,7 @@ fn build_next_commands(report: &PairedExperimentReport, opts: &CompareHtmlOption
             }
         }
         ExperimentVerdict::Inconclusive => {
-            if !opts.include_examples
-                && report.primary.overall_mcnemar.discordant_pairs > 0
-                && let Some(rerun) = build_rerun_with_examples_cmd(report, opts)
-            {
-                cmds.push(rerun);
-            } else if let Some(tp) = test_path {
+            if let Some(tp) = test_path {
                 cmds.push(format!(
                     "lemmata eval {model_flags} --file {}{schema_flag} --html-out eval.html --html-examples",
                     shell_arg(&tp)
@@ -2614,6 +2633,52 @@ fn best_candidate_index(reports: &[PairedExperimentReport]) -> usize {
                 .then_with(|| ib.cmp(ia))
         })
         .map_or(0, |(i, _)| i)
+}
+
+fn format_cmd_nowrap_flags_html(cmd: &str) -> String {
+    let mut out = String::with_capacity(cmd.len() + 32);
+    for (idx, tok) in cmd.split(' ').enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if tok.starts_with('-') && tok.len() <= 20 && tok.len() >= 2 {
+            let _ = write!(out, "<span class=\"nw\">{}</span>", escape(tok));
+        } else {
+            out.push_str(&escape(tok));
+        }
+    }
+    out
+}
+
+/// Removes trailing parenthesized raw hex digest clauses (e.g. `(0a1a12dc9361 vs 876ef468a71e)`)
+/// from main-body provenance warning lines so raw hashes stay inside closed `Settings and fingerprints`.
+fn strip_main_body_hashes(w: &str) -> String {
+    let trimmed = w.trim();
+    let without_dot = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if let Some(body) = without_dot.strip_suffix(')')
+        && let Some((head, paren)) = body.rsplit_once(" (")
+    {
+        let mut saw_hex = false;
+        let all_hash_tokens = paren.split_whitespace().all(|tok| {
+            let clean_tok = tok.trim_matches(|c: char| matches!(c, ',' | ';' | ':'));
+            if clean_tok.eq_ignore_ascii_case("vs") {
+                return true;
+            }
+            let is_hex = clean_tok.len() >= 8 && clean_tok.bytes().all(|b| b.is_ascii_hexdigit());
+            if is_hex {
+                saw_hex = true;
+            }
+            is_hex
+        });
+        if saw_hex && all_hash_tokens {
+            let clean_head = head.trim_end();
+            if clean_head.ends_with('.') {
+                return clean_head.to_string();
+            }
+            return format!("{clean_head}.");
+        }
+    }
+    w.to_string()
 }
 
 fn display_label(label: &str) -> &str {
