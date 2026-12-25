@@ -68,9 +68,8 @@ pub const SERVE_SCRIPT: &str = r##"(() => {
     return payload;
   }
 
-  function updateCurl() {
-    const body = JSON.stringify(buildPayload());
-    const safe = body.replace(/'/g, "'\\''");
+  function appendCurl(endpoint, authRequired, authEnv, payload) {
+    while (curlEl.firstChild) curlEl.removeChild(curlEl.firstChild);
     const lines = [
       'curl -sS -X POST ' + endpoint + ' \\',
       "  -H 'Content-Type: application/json' \\"
@@ -78,43 +77,89 @@ pub const SERVE_SCRIPT: &str = r##"(() => {
     if (authRequired) {
       lines.push('  -H "Authorization: Bearer ${' + authEnv + '}" \\');
     }
-    lines.push("  -d '" + safe + "'");
-    curlEl.textContent = lines.join('\n');
+    const rawState = typeof payload.state === 'string' ? payload.state : '';
+    const innerState = JSON.stringify(rawState).slice(1, -1).replace(/'/g, "'\\''");
+    let tail = '"}';
+    if (payload.questions) {
+      const qJson = JSON.stringify(payload.questions).replace(/'/g, "'\\''");
+      tail = '","questions":' + qJson + '}';
+    }
+    curlEl.appendChild(document.createTextNode(lines.join('\n') + "\n  -d '{\"state\":\""));
+    const bdi = document.createElement('bdi');
+    bdi.dir = 'auto';
+    bdi.textContent = innerState;
+    curlEl.appendChild(bdi);
+    curlEl.appendChild(document.createTextNode(tail + "'"));
+  }
+
+  function updateCurl() {
+    appendCurl(endpoint, authRequired, authEnv, buildPayload());
+  }
+
+  function breakable(text) {
+    return text.replace(/_/g, '_\u200B');
   }
 
   function renderAnswers(data) {
     while (resultsEl.firstChild) resultsEl.removeChild(resultsEl.firstChild);
     const parts = [];
     const answers = data && data.answers ? data.answers : {};
-    Object.keys(answers).forEach((q) => {
+    const qNames = Object.keys(answers);
+    let anyWide = false;
+    const prepared = qNames.map((q) => {
       const a = answers[q];
       const probs = a && a.probabilities ? a.probabilities : {};
       const entries = Object.keys(probs)
         .map((k) => [k, Number(probs[k])])
         .sort((x, y) => y[1] - x[1]);
+      const shown = entries.length > 12 ? entries.slice(0, 10) : entries;
+      const maxLbl = shown.reduce((m, pair) => Math.max(m, pair[0].length), 0);
+      if (maxLbl > 18 || entries.length > 12) anyWide = true;
+      return { q, a, entries, shown, maxLbl };
+    });
+
+    if (anyWide) {
+      resultsEl.style.gridTemplateColumns = '1fr';
+      resultsEl.style.maxWidth = '72ch';
+    } else {
+      resultsEl.style.gridTemplateColumns = '';
+      resultsEl.style.maxWidth = '';
+    }
+
+    prepared.forEach(({ q, a, entries, shown, maxLbl }) => {
       if (a && a.type === 'choice' && typeof a.choice === 'string') {
-        parts.push(q + ': ' + a.choice);
+        parts.push([q, a.choice]);
       } else if (a && a.type === 'noul' && typeof a.noul === 'number') {
-        parts.push(q + ': ' + (a.noul >= 0.5 ? 'true' : 'false'));
+        parts.push([q, a.noul >= 0.5 ? 'true' : 'false']);
       } else if (entries.length > 0) {
-        parts.push(q + ': ' + entries[0][0]);
+        parts.push([q, entries[0][0]]);
       }
 
       const block = document.createElement('div');
       block.className = 'q-block';
       const h3 = document.createElement('h3');
-      h3.dir = 'auto';
-      h3.textContent = q.replace(/_/g, '_\u200B');
+      const h3Bdi = document.createElement('bdi');
+      h3Bdi.textContent = breakable(q);
+      h3.appendChild(h3Bdi);
       block.appendChild(h3);
 
-      const shown = entries.length > 12 ? entries.slice(0, 10) : entries;
+      const stacked = maxLbl > 16;
       shown.forEach((pair, idx) => {
         const row = document.createElement('div');
         row.className = 'bar-row';
+        if (stacked) {
+          row.style.gridTemplateColumns = 'minmax(0, 1fr) 54px';
+          row.style.gap = '4px 12px';
+        }
         const name = document.createElement('span');
         name.className = idx === 0 ? 'bar-lbl top' : 'bar-lbl';
-        name.dir = 'auto';
-        name.textContent = pair[0].replace(/_/g, '_\u200B');
+        if (stacked) {
+          name.style.gridColumn = '1 / -1';
+          name.style.overflowWrap = 'break-word';
+        }
+        const nameBdi = document.createElement('bdi');
+        nameBdi.textContent = breakable(pair[0]);
+        name.appendChild(nameBdi);
         const track = document.createElement('div');
         track.className = 'bar-track';
         const fill = document.createElement('div');
@@ -139,9 +184,17 @@ pub const SERVE_SCRIPT: &str = r##"(() => {
       resultsEl.appendChild(block);
     });
     if (parts.length > 0) {
-      answerEl.dir = 'auto';
-      const isolated = parts.map((p) => '\u2068' + p.replace(/_/g, '_\u200B') + '\u2069');
-      answerEl.textContent = isolated.join(' \u00b7 ') + '.';
+      while (answerEl.firstChild) answerEl.removeChild(answerEl.firstChild);
+      parts.forEach((pair, idx) => {
+        if (idx > 0) answerEl.appendChild(document.createTextNode(' \u00b7 '));
+        const qBdi = document.createElement('bdi');
+        qBdi.textContent = breakable(pair[0]);
+        const vBdi = document.createElement('bdi');
+        vBdi.textContent = breakable(pair[1]);
+        answerEl.appendChild(qBdi);
+        answerEl.appendChild(document.createTextNode(': '));
+        answerEl.appendChild(vBdi);
+      });
     }
     rawEl.textContent = JSON.stringify(data, null, 2);
   }
@@ -318,20 +371,40 @@ fn render_input_section(info: &ServePageInfo, endpoint: &str) -> String {
 }
 
 fn render_initial_answers(questions: &BTreeMap<String, Question>) -> String {
-    let mut out = String::from("<div id=\"results-list\" class=\"results-grid\">\n");
+    let any_wide = questions.values().any(|q| {
+        let labels = probe_labels(q);
+        labels.len() > 12 || labels.iter().any(|l| l.chars().count() > 18)
+    });
+    let grid_style = if any_wide {
+        " style=\"grid-template-columns:1fr;max-width:72ch\""
+    } else {
+        ""
+    };
+    let mut out = format!("<div id=\"results-list\" class=\"results-grid\"{grid_style}>\n");
     for (qid, q) in questions {
         let labels = probe_labels(q);
+        let limit = if labels.len() > 12 { 10 } else { labels.len() };
+        let stacked = labels.iter().take(limit).any(|l| l.chars().count() > 16);
+        let row_style = if stacked {
+            " style=\"grid-template-columns:minmax(0,1fr) 54px;gap:4px 12px\""
+        } else {
+            ""
+        };
+        let lbl_style = if stacked {
+            " style=\"grid-column:1 / -1;overflow-wrap:break-word\""
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
-            "<div class=\"q-block\">\n<h3 dir=\"auto\">{}</h3>",
+            "<div class=\"q-block\">\n<h3><bdi>{}</bdi></h3>",
             ident(qid)
         );
-        let limit = if labels.len() > 12 { 10 } else { labels.len() };
         for lbl in labels.iter().take(limit) {
             let _ = writeln!(
                 out,
-                "<div class=\"bar-row\">\
-                 <span class=\"bar-lbl\" dir=\"auto\">{}</span>\
+                "<div class=\"bar-row\"{row_style}>\
+                 <span class=\"bar-lbl\"{lbl_style}><bdi>{}</bdi></span>\
                  <div class=\"bar-track\"><div class=\"bar-fill\" style=\"width:0.0%\"></div></div>\
                  <span class=\"bar-pct\">{DASH}</span>\
                  </div>",
