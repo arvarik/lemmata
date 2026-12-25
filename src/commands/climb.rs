@@ -106,13 +106,29 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
             format,
             slice_by,
             plan,
+            html_out,
+            html_examples,
         } => {
+            super::keep_inputs(
+                &[("--html-out", html_out.as_deref())],
+                &[
+                    ("--ledger", Some(ledger.as_path())),
+                    ("--plan", Some(plan.as_path())),
+                ],
+            )?;
+            use lemmata::engine::climb_html::{ClimbBoardHtmlOptions, render_board_html};
             use lemmata::engine::ledger as l;
             let all = l::read(&ledger)?;
             let spend = l::training_spend(&all);
-            let (objective, constraints) = climb::ranking(&plan);
+            let loaded_plan = std::fs::read_to_string(&plan)
+                .ok()
+                .and_then(|text| serde_json::from_str::<climb::ClimbPlan>(&text).ok());
+            let (objective, constraints) = loaded_plan
+                .as_ref()
+                .map(|p| (p.objective, p.constraints.clone()))
+                .unwrap_or_default();
             let sort = sort.unwrap_or(objective);
-            let records = l::board_rows(all, sort, &constraints, pareto);
+            let records = l::board_rows(all.clone(), sort, &constraints, pareto);
             let files = l::val_files(&records);
             if files > 1 {
                 eprintln!(
@@ -123,12 +139,33 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
                 .map(|by| by.parse::<lemmata::engine::SliceBy>())
                 .transpose()
                 .map_err(|e| anyhow::anyhow!(e))?;
+            let slices = slice_by
+                .as_ref()
+                .filter(|_| format == ExperimentFormat::Json || html_out.is_some())
+                .map(|by| climb::champion_slices(&plan, by))
+                .transpose()?;
+            if let Some(path) = &html_out {
+                let html = render_board_html(&ClimbBoardHtmlOptions {
+                    all_records: &all,
+                    board_rows: &records,
+                    sort,
+                    constraints: &constraints,
+                    pareto_only: pareto,
+                    ledger_path: &ledger,
+                    plan_path: Some(&plan),
+                    plan: loaded_plan.as_ref(),
+                    champion_slices: slices.as_ref(),
+                    include_examples: html_examples,
+                });
+                super::ensure_parent_dir(path)?;
+                lemmata::engine::cache::write_output(path, html)?;
+                eprintln!("Wrote HTML board to {}", path.display());
+            }
             match (format, slice_by) {
                 (ExperimentFormat::Json, None) => {
                     println!("{}", serde_json::to_string_pretty(&records)?)
                 }
-                (ExperimentFormat::Json, Some(by)) => {
-                    let slices = climb::champion_slices(&plan, &by)?;
+                (ExperimentFormat::Json, Some(_)) => {
                     let board = serde_json::json!({"runs": records, "champion_slices": slices});
                     println!("{}", serde_json::to_string_pretty(&board)?);
                 }

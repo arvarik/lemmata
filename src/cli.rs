@@ -2973,6 +2973,12 @@ pub enum ClimbCommands {
         /// Plan whose objective orders the board and whose val split `--slice-by` uses
         #[arg(long, default_value = "climb.json")]
         plan: PathBuf,
+        /// Write the board as one standalone offline HTML page
+        #[arg(long, value_name = "FILE")]
+        html_out: Option<PathBuf>,
+        /// Include user data rows (champion val mistakes) in the HTML page (off by default)
+        #[arg(long)]
+        html_examples: bool,
     },
     /// Paired comparison of two runs on the val split: flips, McNemar, bootstrap CIs
     Diff {
