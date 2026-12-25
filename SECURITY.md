@@ -6,13 +6,13 @@ Only the latest release version of `lemmata` receives security updates and patch
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.1.x   | :white_check_mark: |
+| 0.2.x   | :white_check_mark: |
 
 ## Reporting a Vulnerability
 
-Please **do not** report security vulnerabilities through public GitHub issues.
+Please **do not** include vulnerability details, proof-of-concept exploits, or reproduction steps in a public GitHub issue.
 
-Instead, report them privately via [GitHub Private Vulnerability Reporting](https://github.com/arvarik/lemmata/security/advisories/new). You will receive an acknowledgment within 48 hours and a timeline for remediation once triaged.
+Instead, open a [GitHub issue](https://github.com/arvarik/lemmata/issues/new) without vulnerability details and ask for a private contact to share the report. You will receive an acknowledgment within 48 hours and a timeline for remediation once triaged.
 
 ## Security Model
 

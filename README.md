@@ -128,7 +128,7 @@ Installs the pre-built binary for your platform and verifies its SHA-256 checksu
 ```bash
 curl -fsSL https://raw.githubusercontent.com/arvarik/lemmata/main/install.sh | sh
 ```
-Pin a release with `VERSION=v0.1.1`, pick the install directory with `BIN_DIR=~/bin`, or a build with `LEMMATA_TARGET=x86_64-unknown-linux-gnu` (set them on the `sh` side of the pipe).
+Pin a release with `VERSION=v0.2.0`, pick the install directory with `BIN_DIR=~/bin`, or a build with `LEMMATA_TARGET=x86_64-unknown-linux-gnu` (set them on the `sh` side of the pipe).
 The glibc build needs glibc 2.18 or newer, and on x86_64 it runs CPU inference about 12% faster than the musl build:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/arvarik/lemmata/main/install.sh | LEMMATA_TARGET="$(uname -m)-unknown-linux-gnu" sh
@@ -139,7 +139,7 @@ curl -fsSL https://raw.githubusercontent.com/arvarik/lemmata/main/install.sh | L
 ```
 
 ### 2. Via `cargo binstall` (Fast Prebuilt Binary)
-The crates.io name `lemmata` belongs to an unrelated project, so point binstall at this repository:
+crates.io holds only an older `0.1.0` release, so point `cargo binstall` at this GitHub repository for the latest binaries:
 ```bash
 cargo binstall --git https://github.com/arvarik/lemmata lemmata
 ```
