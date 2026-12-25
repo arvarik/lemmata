@@ -927,6 +927,77 @@ fn training_html_matches_u1_layout_json_parity_and_handles_edge_cases() {
         String::from_utf8_lossy(&detach_clash.stderr)
     );
 
+    // Rev-P5 R2 #1: an existing `--ledger` file must NOT self-collide when `--html-out` is a
+    // distinct file, while `--html-out == --ledger` and `--html-out == --metrics-out` MUST fail.
+    let existing_ledger = root.join("existing_ledger.jsonl");
+    std::fs::write(&existing_ledger, "").unwrap();
+    let clash_ledger = Command::new(env!("CARGO_BIN_EXE_lemmata"))
+        .args([
+            "finetune",
+            "run",
+            "--schema",
+            guard_schema.to_str().unwrap(),
+            "--out",
+            guard_out.to_str().unwrap(),
+            "--ledger",
+            existing_ledger.to_str().unwrap(),
+            "--html-out",
+            existing_ledger.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !clash_ledger.status.success()
+            && String::from_utf8_lossy(&clash_ledger.stderr).contains("would replace"),
+        "expected clash refusal on --html-out == --ledger: {:?}",
+        String::from_utf8_lossy(&clash_ledger.stderr)
+    );
+
+    let ok_distinct_ledger = Command::new(env!("CARGO_BIN_EXE_lemmata"))
+        .args([
+            "finetune",
+            "run",
+            "--schema",
+            guard_schema.to_str().unwrap(),
+            "--out",
+            guard_out.to_str().unwrap(),
+            "--ledger",
+            existing_ledger.to_str().unwrap(),
+            "--html-out",
+            root.join("distinct_report.html").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let distinct_err = String::from_utf8_lossy(&ok_distinct_ledger.stderr);
+    assert!(
+        !distinct_err.contains("would replace"),
+        "existing --ledger must not self-collide when --html-out is distinct:\n{distinct_err}"
+    );
+
+    let metrics_path = root.join("train_metrics.json");
+    let clash_metrics = Command::new(env!("CARGO_BIN_EXE_lemmata"))
+        .args([
+            "finetune",
+            "run",
+            "--schema",
+            guard_schema.to_str().unwrap(),
+            "--out",
+            guard_out.to_str().unwrap(),
+            "--metrics-out",
+            metrics_path.to_str().unwrap(),
+            "--html-out",
+            metrics_path.to_str().unwrap(),
+            "--no-ledger",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !clash_metrics.status.success()
+            && String::from_utf8_lossy(&clash_metrics.stderr).contains("would replace"),
+        "expected clash refusal on --html-out == --metrics-out: {:?}",
+        String::from_utf8_lossy(&clash_metrics.stderr)
+    );
+
     std::fs::remove_dir_all(&root).unwrap();
 }
 

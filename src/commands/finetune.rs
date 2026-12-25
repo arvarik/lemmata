@@ -239,9 +239,6 @@ fn validate_html_out(run: &lemmata::cli::FinetuneRunArgs) -> Result<()> {
     for p in &split_paths {
         inputs.push(("--split-dir", Some(p.as_path())));
     }
-    if !run.ledger.no_ledger {
-        inputs.push(("--ledger", Some(run.ledger.ledger.as_path())));
-    }
     let art_dir = prep.out.join("artifacts");
     let protected_outputs = [
         (
@@ -264,6 +261,9 @@ fn validate_html_out(run: &lemmata::cli::FinetuneRunArgs) -> Result<()> {
         .iter()
         .map(|(lbl, p)| (*lbl, Some(p.as_path())))
         .collect();
+    if let Some(m_out) = prep.trainer.metrics_out.as_deref() {
+        outputs.push(("--metrics-out", Some(m_out)));
+    }
     if !run.ledger.no_ledger {
         outputs.push(("--ledger", Some(run.ledger.ledger.as_path())));
     }

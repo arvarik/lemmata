@@ -331,7 +331,6 @@ td.heat.zero { color: var(--muted); }
 .charts-2 > div > figure, .multiples-3 > div > figure { margin-top: auto; }
 .time-panel-solo { max-width: 680px; }
 .time-bar .bar-track { height: 8px; border-radius: 1px; }
-.time-bar .bar-fill { width: calc(var(--share, 0) * 100%); }
 .nw { white-space: nowrap; }
 .curve-fig { max-width: 680px; }
 .chart-solo { max-width: 520px; }
@@ -510,7 +509,7 @@ button[type="submit"]:hover { opacity: 0.9; }
 .bar-lbl { color: var(--muted); overflow-wrap: anywhere; }
 .bar-lbl.top { color: var(--ink); font-weight: 600; }
 .bar-track { height: 8px; background: var(--rule); border-radius: 1px; overflow: hidden; }
-.bar-fill { height: 100%; background: var(--base); }
+.bar-fill { height: 100%; width: calc(var(--share, 0) * 100%); background: var(--base); }
 .bar-fill.top { background: var(--new); }
 .bar-pct { text-align: right; color: var(--muted); white-space: nowrap; }
 .bar-pct.top { color: var(--ink); font-weight: 600; }
