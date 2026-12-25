@@ -1157,7 +1157,10 @@ fn build_pareto_scatter(
             let min_dist = dot_coords
                 .iter()
                 .filter(|&&(j, _, _, _)| j != i)
-                .map(|&(_, ox, oy, _)| (px - ox).hypot(py - oy))
+                .map(|&(_, ox, oy, _)| {
+                    let (dx, dy) = (px - ox, py - oy);
+                    (dx * dx + dy * dy).sqrt()
+                })
                 .fold(f64::INFINITY, f64::min);
             if min_dist < 28.0 {
                 continue;
@@ -1292,10 +1295,15 @@ fn build_pareto_scatter(
                 if !is_key {
                     let cx = (lx + rx) * 0.5;
                     let cy = ty - 4.0;
-                    let own_d = (cx - px).hypot(cy - py);
-                    let nearer_other = dot_coords
-                        .iter()
-                        .any(|&(j, ox, oy, _)| j != i && (cx - ox).hypot(cy - oy) + 2.0 < own_d);
+                    let (dx, dy) = (cx - px, cy - py);
+                    let own_d = (dx * dx + dy * dy).sqrt();
+                    let nearer_other = dot_coords.iter().any(|&(j, ox, oy, _)| {
+                        if j == i {
+                            return false;
+                        }
+                        let (odx, ody) = (cx - ox, cy - oy);
+                        (odx * odx + ody * ody).sqrt() + 2.0 < own_d
+                    });
                     if nearer_other {
                         continue;
                     }
