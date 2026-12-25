@@ -70,7 +70,7 @@ pub fn handle_teacher(args: lemmata::cli::TeacherArgs, max_len: Option<u32>) -> 
                 summary.flagged
             ))
             .next_cmd(format!(
-                "lemmata teacher label --queue {} --schema {} --output labeled.jsonl",
+                "lemmata teacher label --queue {} --schema {} --teacher openai:gpt-4o-mini --output labeled.jsonl",
                 term::shell_path(&summary.output),
                 term::shell_path(&schema_path)
             ))

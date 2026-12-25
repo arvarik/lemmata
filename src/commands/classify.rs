@@ -451,17 +451,23 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
                     .as_ref()
                     .map(|s| format!(" --schema {}", term::shell_path(s)))
                     .unwrap_or_default();
-                if let Some(txt) = inline_text {
-                    report = report.next_cmd(format!(
-                        "lemmata explain {model_flag}{schema_flag} {}",
-                        term::shell_quote(txt)
-                    ));
-                }
                 let is_remote = args.ensemble.is_none()
                     && lemmata::model::remote::RemoteSpec::parse(&args.checkpoint)
                         .ok()
                         .flatten()
                         .is_some();
+                if args.ensemble.is_none()
+                    && let Some(txt) = inline_text
+                {
+                    let text_arg = if txt.starts_with('-') {
+                        format!("--text={}", term::shell_quote(txt))
+                    } else {
+                        format!("--text {}", term::shell_quote(txt))
+                    };
+                    report = report.next_cmd(format!(
+                        "lemmata explain {model_flag}{schema_flag} {text_arg}"
+                    ));
+                }
                 if !is_remote {
                     report = report.next_cmd(format!(
                         "lemmata serve {model_flag}{schema_flag} --port 8080"

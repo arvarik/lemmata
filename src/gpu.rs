@@ -297,7 +297,7 @@ pub fn doctor() -> Doctor {
 }
 
 pub fn print_doctor(d: &Doctor) {
-    use crate::ui::term::{Cell, ColorMode, Column, Report, Table, Verdict, WarningBag};
+    use crate::ui::term::{Cell, Column, Report, Table, Verdict, WarningBag};
 
     let mut table = Table::new([
         Column::left("Check"),
@@ -457,7 +457,7 @@ pub fn print_doctor(d: &Doctor) {
             a.train_batch_size
         ));
     }
-    print!("{}", rep.render(ColorMode::for_stdout()));
+    let _ = rep.print();
 }
 
 pub struct SetupOptions {

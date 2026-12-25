@@ -8,7 +8,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use lemmata::ui::term::{display_width, strip_ansi};
+use clap::CommandFactory;
+use lemmata::cli::Cli;
+use lemmata::ui::term::{ColorMode, display_width, render_next, shell_quote, strip_ansi};
 use serde_json::Value;
 
 struct TempDir(PathBuf);
@@ -176,6 +178,116 @@ fn run_cli(dir: &Path, args: &[&str]) -> (i32, String, String) {
     )
 }
 
+/// Extracts full commands from any `Next:` footer block (joining ` \` line continuations).
+fn extract_next_commands(output: &str) -> Vec<String> {
+    let mut cmds = Vec::new();
+    let lines: Vec<&str> = output.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim() == "Next:" {
+            i += 1;
+            let mut cur = String::new();
+            while i < lines.len() {
+                let raw = lines[i];
+                if raw.trim().is_empty() || !raw.starts_with("  ") {
+                    break;
+                }
+                let trimmed = raw.trim();
+                if let Some(prefix) = trimmed.strip_suffix(" \\") {
+                    if !cur.is_empty() {
+                        cur.push(' ');
+                    }
+                    cur.push_str(prefix);
+                } else {
+                    if !cur.is_empty() {
+                        cur.push(' ');
+                    }
+                    cur.push_str(trimmed);
+                    cmds.push(std::mem::take(&mut cur));
+                }
+                i += 1;
+            }
+            if !cur.is_empty() {
+                cmds.push(cur);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    cmds
+}
+
+/// Splits a POSIX shell command into argv words (supporting single and double quotes).
+fn split_posix_words(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => {
+                if in_token {
+                    out.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            '\'' => {
+                in_token = true;
+                for sc in chars.by_ref() {
+                    if sc == '\'' {
+                        break;
+                    }
+                    cur.push(sc);
+                }
+            }
+            '"' => {
+                in_token = true;
+                while let Some(dc) = chars.next() {
+                    if dc == '"' {
+                        break;
+                    }
+                    if dc == '\\' {
+                        if let Some(next) = chars.next() {
+                            cur.push(next);
+                        }
+                    } else {
+                        cur.push(dc);
+                    }
+                }
+            }
+            '\\' => {
+                in_token = true;
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            _ => {
+                in_token = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_token {
+        out.push(cur);
+    }
+    out
+}
+
+fn assert_next_commands_parse(context: &str, text: &str) {
+    for cmd in extract_next_commands(text) {
+        if !cmd.starts_with("lemmata ") {
+            continue;
+        }
+        let argv = split_posix_words(&cmd);
+        let parsed = Cli::command().try_get_matches_from(&argv);
+        assert!(
+            parsed.is_ok(),
+            "{context}: emitted Next: command failed to parse with Cli:\n  cmd: {cmd}\n  argv: {argv:?}\n  err: {}",
+            parsed.unwrap_err()
+        );
+    }
+}
+
 fn assert_clean_terminal_output(cmd: &str, stdout: &str, stderr: &str) {
     assert!(
         !contains_emoji(stdout),
@@ -198,11 +310,6 @@ fn assert_clean_terminal_output(cmd: &str, stdout: &str, stderr: &str) {
         "{cmd}: box-drawing border or heavy rule found in stdout:\n{stdout}"
     );
     for (idx, line) in stdout.lines().enumerate() {
-        // Single-line `!` warnings intentionally avoid mid-token wrapping so file paths
-        // and diagnostics stay copyable; every table, headline, note, and Next: line fits <= 80.
-        if line.starts_with("! ") {
-            continue;
-        }
         let w = display_width(&strip_ansi(line));
         assert!(
             w <= 80,
@@ -210,6 +317,8 @@ fn assert_clean_terminal_output(cmd: &str, stdout: &str, stderr: &str) {
             idx + 1
         );
     }
+    assert_next_commands_parse(cmd, stdout);
+    assert_next_commands_parse(cmd, stderr);
 }
 
 fn write_sample_csv(dir: &Path) {
@@ -665,7 +774,7 @@ fn csv_to_serve_next_chain_and_terminal_style() {
             break;
         }
         banner.push_str(&line);
-        if banner.contains("curl -s http://127.0.0.1:") {
+        if banner.contains("lemmata eval -c ") {
             break;
         }
     }
@@ -677,10 +786,11 @@ fn csv_to_serve_next_chain_and_terminal_style() {
     assert!(
         banner.contains("http://127.0.0.1:")
             && banner.contains("Next:")
-            && banner.contains("curl -s http://127.0.0.1:")
-            && banner.contains("/v1/systemone"),
-        "serve banner missing listening URL or curl Next: command:\n{banner}"
+            && banner.contains("curl -s 'http://127.0.0.1:")
+            && banner.contains("/v1/systemone'"),
+        "serve banner missing listening URL or quoted curl Next: command:\n{banner}"
     );
+    assert_next_commands_parse("serve", &banner);
 }
 
 /// All other core commands follow the unified style (zero emoji, zero box borders,
@@ -1118,7 +1228,8 @@ fn remaining_commands_terminal_style_and_json_purity() {
     }
 
     // Grouped conformal warning check: on a tiny cal split (10 items < 19),
-    // compare --paired collapses all 3 per-question conformal notices into 1 grouped `!` line.
+    // compare --paired collapses all 3 per-question conformal notices into 1 grouped `!` line
+    // on stderr (results stay on stdout), pointing to `--json` (not nonexistent `--verbose`).
     let small_cal: String = std::fs::read_to_string(dir.join("splits/cal.jsonl"))
         .unwrap()
         .lines()
@@ -1146,7 +1257,230 @@ fn remaining_commands_terminal_style_and_json_purity() {
     assert_eq!(code, 0, "compare small cal failed:\n{out}\n{err}");
     assert_clean_terminal_output("compare small cal", &out, &err);
     assert!(
-        out.contains("Prediction sets of 3 questions are not reliable"),
-        "expected grouped 3-question conformal warning:\n{out}"
+        err.contains("Prediction sets of 3 questions are not reliable")
+            && err.contains("--json")
+            && !err.contains("--verbose"),
+        "expected grouped 3-question conformal warning on stderr with --json hint:\nstderr:\n{err}\nstdout:\n{out}"
+    );
+    assert!(
+        !out.contains("Prediction sets of 3 questions are not reliable"),
+        "warning leaked to stdout instead of stderr:\n{out}"
+    );
+}
+
+/// Every emitted `Next:` command parses cleanly with `Cli::command().try_get_matches_from`,
+/// and hostile escape bytes cannot break out of POSIX single quotes.
+#[test]
+fn next_commands_parse_cleanly_and_quote_safely() {
+    // 1. Escape byte before closing quote cannot break shell quoting after render_next.
+    let raw = format!(
+        "lemmata eval --file {} --schema {}",
+        shell_quote("a\x1b"),
+        shell_quote(";echo PWNED;#")
+    );
+    let rendered = render_next(&[&raw], ColorMode::Never);
+    assert!(!rendered.contains('\x1b'), "{rendered}");
+    assert!(
+        rendered.contains("--file a --schema ';echo PWNED;#'"),
+        "expected safe quoting after sanitization:\n{rendered}"
+    );
+    let parsed_cmds = extract_next_commands(&rendered);
+    assert_eq!(parsed_cmds.len(), 1);
+    let words = split_posix_words(&parsed_cmds[0]);
+    assert_eq!(
+        words,
+        vec![
+            "lemmata",
+            "eval",
+            "--file",
+            "a",
+            "--schema",
+            ";echo PWNED;#"
+        ]
+    );
+
+    let tmp = TempDir::new("nextparse");
+    let dir = tmp.path();
+    write_sample_csv(dir);
+    assert_eq!(
+        run_cli(
+            dir,
+            &[
+                "schema",
+                "infer",
+                "--data",
+                "tickets.csv",
+                "--output",
+                "schema.json",
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_cli(
+            dir,
+            &[
+                "dataset",
+                "import",
+                "--file",
+                "tickets.csv",
+                "--schema",
+                "schema.json",
+                "--output",
+                "imported.jsonl",
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_cli(
+            dir,
+            &[
+                "dataset",
+                "split",
+                "--file",
+                "imported.jsonl",
+                "--schema",
+                "schema.json",
+                "--out-dir",
+                "splits",
+            ]
+        )
+        .0,
+        0
+    );
+
+    // 2. classify with leading-dash inline text uses `--text=...` so it parses cleanly.
+    let (code, out, err) = run_cli(
+        dir,
+        &[
+            "classify",
+            "-c",
+            "multilingual",
+            "--schema",
+            "schema.json",
+            "--",
+            "-not-a-flag refund issue",
+        ],
+    );
+    assert_eq!(code, 0, "classify leading dash failed:\n{out}\n{err}");
+    assert_clean_terminal_output("classify leading dash", &out, &err);
+    assert!(
+        out.contains("lemmata explain") && out.contains("--text='-not-a-flag refund issue'"),
+        "classify should emit `--text=...` for leading-dash inline text:\n{out}"
+    );
+
+    // 3. classify with --ensemble must NOT emit nonexistent `explain --ensemble`.
+    let (code, _, err) = run_cli(
+        dir,
+        &[
+            "ensemble",
+            "--checkpoints",
+            "english,multilingual",
+            "--schema",
+            "schema.json",
+            "--text",
+            "billing invoice",
+            "--export-ensemble",
+            "ens.json",
+        ],
+    );
+    assert_eq!(code, 0, "ensemble export failed:\n{err}");
+    let (code, out, err) = run_cli(
+        dir,
+        &[
+            "classify",
+            "--ensemble",
+            "ens.json",
+            "--schema",
+            "schema.json",
+            "--text",
+            "billing invoice",
+        ],
+    );
+    assert_eq!(code, 0, "classify --ensemble failed:\n{out}\n{err}");
+    assert_clean_terminal_output("classify --ensemble", &out, &err);
+    assert!(
+        !out.contains("lemmata explain"),
+        "classify --ensemble must not emit nonexistent `explain --ensemble`:\n{out}"
+    );
+
+    // 4. compare arena Next: passes real CLI checkpoint args and parses cleanly.
+    let (code, out, err) = run_cli(
+        dir,
+        &[
+            "compare",
+            "--checkpoints",
+            "english,multilingual",
+            "--file",
+            "splits/test.jsonl",
+            "--schema",
+            "schema.json",
+        ],
+    );
+    assert_eq!(code, 0, "compare arena failed:\n{out}\n{err}");
+    assert_clean_terminal_output("compare arena", &out, &err);
+    assert!(
+        out.contains("--base english --candidate multilingual"),
+        "compare arena Next: must use CLI checkpoint args, not display_model_id:\n{out}"
+    );
+
+    // 5. teacher select Next: includes --teacher so `teacher label` parses cleanly.
+    std::fs::write(
+        dir.join("fresh_pool.jsonl"),
+        "{\"id\":\"u1\",\"text\":\"brand new billing inquiry about invoice 999\"}\n\
+         {\"id\":\"u2\",\"text\":\"fresh outage report for webhook retries\"}\n",
+    )
+    .unwrap();
+    let (code, out, err) = run_cli(
+        dir,
+        &[
+            "teacher",
+            "select",
+            "-c",
+            "multilingual",
+            "--unlabeled",
+            "fresh_pool.jsonl",
+            "--split-dir",
+            "splits",
+            "--schema",
+            "schema.json",
+            "--max-queries",
+            "2",
+            "--output",
+            "queue.jsonl",
+        ],
+    );
+    assert_eq!(code, 0, "teacher select failed:\n{out}\n{err}");
+    assert_clean_terminal_output("teacher select", &out, &err);
+    assert!(
+        out.contains("lemmata teacher label") && out.contains("--teacher "),
+        "teacher select Next: must include --teacher:\n{out}"
+    );
+
+    // 6. taxonomy validate failure Next: includes `--schema` for `taxonomy show`.
+    std::fs::write(
+        dir.join("bad_tax.json"),
+        r#"{"coarse":{"type":"choice","instructions":"x","criteria":["a"]},"branches":{"missing":{"type":"choice","instructions":"y","criteria":["b"]}}}"#,
+    )
+    .unwrap();
+    let (code, out, err) = run_cli(
+        dir,
+        &[
+            "taxonomy",
+            "validate",
+            "--schema",
+            "bad_tax.json",
+            "-c",
+            "multilingual",
+        ],
+    );
+    assert_ne!(code, 0, "expected bad taxonomy to fail");
+    assert_next_commands_parse("taxonomy validate error", &err);
+    assert!(
+        err.contains("lemmata taxonomy show --schema bad_tax.json -c multilingual"),
+        "taxonomy validate error Next: missing --schema:\nstdout:\n{out}\nstderr:\n{err}"
     );
 }

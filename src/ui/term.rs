@@ -1441,17 +1441,17 @@ impl WarningBag {
                     Some(tpl) if !tpl.is_empty() => {
                         if tpl.contains("{n}") {
                             let expanded = tpl.replace("{n}", &count_str);
-                            if expanded.contains("--verbose") {
+                            if expanded.contains("--json") || expanded.contains("--verbose") {
                                 expanded
                             } else {
-                                format!("{expanded} Run with --verbose to see each.")
+                                format!("{expanded} Pass --json to see each.")
                             }
                         } else {
-                            format!("{tpl} ({count_str} occurrences; pass --verbose to list each)")
+                            format!("{tpl} ({count_str} occurrences; pass --json to list each)")
                         }
                     }
                     _ => format!(
-                        "{} ({count_str} occurrences; pass --verbose to list each)",
+                        "{} ({count_str} occurrences; pass --json to list each)",
                         group.details[0]
                     ),
                 };
@@ -1827,7 +1827,7 @@ fn split_prefix_by_width(s: &str, max_w: usize) -> (&str, &str) {
 /// 1. Verdict or status headline
 /// 2. Frameless table(s) (`<= 80` columns)
 /// 3. Concise notes (2-space indented, wrapped `<= 80` columns)
-/// 4. Grouped warnings (expanded with `--verbose`)
+/// 4. Grouped warnings (full detail available via `--json`)
 /// 5. `Next:` footer with exact commands
 ///
 /// Use [`Report::print`] or [`Report::write_split`] to keep results on `stdout`
@@ -2212,14 +2212,19 @@ pub fn eprint_next<S: AsRef<str>>(commands: &[S]) {
 
 /// Quotes one POSIX shell word only when needed, keeping clean paths and flags
 /// bare so copy-pasted `Next:` commands stay readable.
+///
+/// Sanitizes terminal escape sequences and control characters *before* quoting
+/// so a subsequent [`sanitize`] pass is a no-op and cannot eat a closing quote.
 pub fn shell_quote(word: &str) -> String {
+    let safe = sanitize(word);
     let plain = |c: char| {
-        c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':' | '=' | '@' | ',')
+        c.is_ascii_alphanumeric()
+            || matches!(c, '/' | '.' | '-' | '_' | ':' | '=' | '@' | ',' | '+')
     };
-    if !word.is_empty() && word.chars().all(plain) {
-        word.to_string()
+    if !safe.is_empty() && safe.chars().all(plain) {
+        safe
     } else {
-        format!("'{}'", word.replace('\'', "'\\''"))
+        format!("'{}'", safe.replace('\'', "'\\''"))
     }
 }
 
@@ -2253,6 +2258,25 @@ mod tests {
         assert!(safe.contains("red"));
         assert!(safe.contains("link"));
         assert!(safe.contains("rtl"));
+    }
+
+    #[test]
+    fn shell_quote_sanitizes_before_quoting_preventing_escape_breakout() {
+        let cmd = format!(
+            "lemmata eval --file {} --schema {}",
+            shell_quote("a\x1b"),
+            shell_quote(";echo PWNED;#")
+        );
+        let rendered = render_next(&[&cmd], ColorMode::Never);
+        assert!(!rendered.contains('\x1b'), "{rendered}");
+        assert!(
+            rendered.contains("--file a --schema ';echo PWNED;#'"),
+            "escape byte must not eat closing quote:\n{rendered}"
+        );
+        // Single-quoted argument containing a literal single quote + trailing ESC.
+        let tricky = shell_quote("o'brien\x1b");
+        assert_eq!(tricky, "'o'\\''brien'");
+        assert_eq!(sanitize(&tricky), tricky);
     }
 
     #[test]

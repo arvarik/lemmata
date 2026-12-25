@@ -1604,8 +1604,8 @@ impl PairedExperimentRunner {
 
     /// Render the paired experiment report as a frameless `<= 80`-column terminal report
     /// matching `design/cli/compare.txt`, with grouped conformal reliability warnings.
-    pub fn format_table(report: &PairedExperimentReport) -> String {
-        use crate::ui::term::{self, ColorMode, Column, Report, Table, Verdict, WarningBag};
+    fn build_table_report(report: &PairedExperimentReport) -> crate::ui::term::Report {
+        use crate::ui::term::{self, Column, Report, Table, Verdict, WarningBag};
 
         let p = &report.primary;
         let (verdict, tag) = match report.verdict {
@@ -1836,7 +1836,16 @@ impl PairedExperimentRunner {
             warnings.push(w);
         }
 
-        rep.warnings(warnings).render(ColorMode::for_stdout())
+        rep.warnings(warnings)
+    }
+
+    pub fn format_table(report: &PairedExperimentReport) -> String {
+        Self::build_table_report(report).render(crate::ui::term::ColorMode::for_stdout())
+    }
+
+    /// Prints results to `stdout` and grouped warnings to `stderr`.
+    pub fn print_table(report: &PairedExperimentReport) -> std::io::Result<()> {
+        Self::build_table_report(report).print()
     }
 
     /// Render the paired experiment report as GitHub-flavored Markdown (PR / model-card ready).

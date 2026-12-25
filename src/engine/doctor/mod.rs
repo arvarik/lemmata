@@ -3348,8 +3348,8 @@ pub fn format_json(report: &DoctorReport) -> Result<String> {
 }
 
 /// The report for a terminal: findings, label mappings, suspects, drift, and the files.
-pub fn format_table(report: &DoctorReport) -> String {
-    use crate::ui::term::{self, Cell, ColorMode, Column, Report, Table, Verdict, WarningBag};
+fn build_table_parts(report: &DoctorReport) -> (crate::ui::term::Report, Vec<String>) {
+    use crate::ui::term::{self, Cell, Column, Report, Table, Verdict, WarningBag};
 
     const SUSPECTS_SHOWN: usize = 10;
     let count = |s: CheckSeverity| report.findings.iter().filter(|f| f.severity == s).count();
@@ -3540,8 +3540,13 @@ pub fn format_table(report: &DoctorReport) -> String {
                     format!("{:.2}", s.label_quality_score),
                 ]);
             }
+            let suspects_path = report
+                .review_files
+                .iter()
+                .find(|f| f.path.ends_with(SUSPECTS_FILE))
+                .map_or(SUSPECTS_FILE, |f| f.path.as_str());
             rep = rep.table(st).note(format!(
-                "Showing top {} of {} suspect labels (full list in suspected_mislabels.jsonl).",
+                "Showing top {} of {} suspect labels (full list in {suspects_path}).",
                 e.suspects.len().min(SUSPECTS_SHOWN),
                 term::fmt_count(e.suspects.len() as u64)
             ));
@@ -3614,10 +3619,11 @@ pub fn format_table(report: &DoctorReport) -> String {
         ));
     }
 
-    let color = ColorMode::for_stdout();
-    let mut out = rep.warnings(warnings).render(color);
     let mut detail_lines = Vec::new();
     for f in &report.findings {
+        if f.fixed || matches!(f.severity, CheckSeverity::Pass) {
+            continue;
+        }
         let mut detail = clean(&f.message);
         if !f.sample_ids.is_empty() {
             let _ = write!(detail, " [{}]", clean(&f.sample_ids.join(", ")));
@@ -3626,14 +3632,32 @@ pub fn format_table(report: &DoctorReport) -> String {
             detail_lines.push(detail);
         }
     }
+    (rep.warnings(warnings), detail_lines)
+}
+
+/// The report for a terminal: findings, label mappings, suspects, drift, and the files.
+pub fn format_table(report: &DoctorReport) -> String {
+    let (rep, detail_lines) = build_table_parts(report);
+    let color = crate::ui::term::ColorMode::for_stdout();
+    let mut out = rep.render(color);
     if !detail_lines.is_empty() {
         out.push('\n');
         for d in detail_lines {
-            out.push_str(&term::warn(&d, color));
+            out.push_str(&crate::ui::term::warn(&d, color));
             out.push('\n');
         }
     }
     out
+}
+
+/// Prints results to `stdout` and unfixed warning details to `stderr`.
+pub fn print_table(report: &DoctorReport) -> std::io::Result<()> {
+    let (rep, detail_lines) = build_table_parts(report);
+    rep.print()?;
+    for d in detail_lines {
+        crate::ui::term::eprint_warn(&d);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------

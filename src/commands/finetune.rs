@@ -504,7 +504,7 @@ pub fn handle_finetune(args: FinetuneArgs, max_len: Option<u32>) -> Result<()> {
             if ver.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                print!("{}", lemmata::finetune::format_verification_table(&report));
+                lemmata::finetune::print_verification_table(&report)?;
             }
             let mut errors = report.errors;
             if ver.allow_leakage && !errors.is_empty() {
@@ -651,20 +651,31 @@ pub fn handle_finetune(args: FinetuneArgs, max_len: Option<u32>) -> Result<()> {
 }
 
 fn infer_base_cli_slug(artifact_dir: &std::path::Path, fallback: &str) -> String {
+    let normalize_repo = |raw: &str| -> String {
+        if raw.parse::<lemmata::model::Checkpoint>().is_ok()
+            || raw.starts_with("hf:")
+            || std::path::Path::new(raw).exists()
+            || !raw.contains('/')
+        {
+            raw.to_string()
+        } else {
+            format!("hf:{raw}")
+        }
+    };
     if let Some(m) = lemmata::model::TrainingManifest::load_opt(artifact_dir) {
         let slug = m.base_model.checkpoint_slug.trim();
         if !slug.is_empty() {
-            return slug.to_string();
+            return normalize_repo(slug);
         }
         let repo = m.base_model.repo_id.trim();
         if !repo.is_empty() {
-            return repo.to_string();
+            return normalize_repo(repo);
         }
     }
-    fallback
+    let first = fallback
         .split_whitespace()
         .next()
         .filter(|s| !s.is_empty())
-        .unwrap_or("multilingual")
-        .to_string()
+        .unwrap_or("multilingual");
+    normalize_repo(first)
 }

@@ -478,7 +478,7 @@ fn attach_detached_job(
                     .filter(|d| d.join("model.safetensors").exists())
                     .cloned(),
             })?;
-            print!("{}", lemmata::finetune::format_verification_table(&report));
+            lemmata::finetune::print_verification_table(&report)?;
             if !report.valid {
                 bail!(
                     "Fine-tuning artifact verification failed: {}",
@@ -506,15 +506,19 @@ fn attach_detached_job(
                 Verdict::Warn,
                 "Training on the rented machine stopped. Attach again to resume from its last checkpoint.",
             )
-            .next_cmd(format!("lemmata provider aws attach {latest_job}"))
+            .next_cmd(format!(
+                "lemmata provider aws attach {}",
+                term::shell_quote(latest_job)
+            ))
             .print();
             std::process::exit(lemmata::finetune::EXIT_INTERRUPTED)
         }
         JobState::Refused => {
             let reason = end.error.as_deref().map(explain).unwrap_or("over budget");
             bail!(
-                "{} was stopped, and not launched again. {reason}\nAttach again once budget is raised: lemmata provider aws attach {latest_job}",
-                end.name
+                "{} was stopped, and not launched again. {reason}\nAttach again once budget is raised: lemmata provider aws attach {}",
+                end.name,
+                term::shell_quote(latest_job)
             )
         }
         _ => {
@@ -524,8 +528,9 @@ fn attach_detached_job(
                 .map(explain)
                 .unwrap_or("no reason is known");
             bail!(
-                "{} has no model: {reason}\nIts log: lemmata provider aws logs {latest_job}",
-                end.name
+                "{} has no model: {reason}\nIts log: lemmata provider aws logs {}",
+                end.name,
+                term::shell_quote(latest_job)
             )
         }
     }

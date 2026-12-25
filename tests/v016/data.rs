@@ -572,8 +572,8 @@ fn unusable_rows_are_counted_and_named_by_line() {
     assert!(warnings.contains(named), "{report}");
     assert!(warnings.contains("noul target 7 for 'vip'"), "{report}");
     let out = lemmata(&import);
-    let table = String::from_utf8_lossy(&out.stdout);
-    assert!(table.contains(named), "{table}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(named), "{stderr}");
 
     let out = lemmata(&[&import[..], &["--strict"]].concat());
     let err = String::from_utf8_lossy(&out.stderr);

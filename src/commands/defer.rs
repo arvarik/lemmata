@@ -181,11 +181,16 @@ fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
         }
 
         rep = rep.next_cmd(defer_next_cmd(&args, &fit));
-        if fit.policy.is_some() {
+        let is_remote = args.ensemble.is_none()
+            && lemmata::model::remote::RemoteSpec::parse(&args.checkpoint)
+                .ok()
+                .flatten()
+                .is_some();
+        if fit.policy.is_some() && !is_remote {
             let model = defer_model_flags(&args);
             rep = rep.next_cmd(format!(
                 "lemmata serve {model} --schema {} --port 8080",
-                shell_arg(&args.schema.display().to_string())
+                term::shell_path(&args.schema)
             ));
         }
         rep.print()?;
@@ -384,33 +389,22 @@ pub fn handle_defer(args: DeferArgs) -> Result<()> {
     Ok(())
 }
 
-fn shell_arg(s: &str) -> String {
-    if !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':' | '='))
-    {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
-    }
-}
-
 fn defer_model_flags(args: &lemmata::cli::DeferFitArgs) -> String {
     let mut parts = Vec::new();
     if let Some(ens) = &args.ensemble {
         parts.push("--ensemble".to_string());
-        parts.push(shell_arg(&ens.display().to_string()));
+        parts.push(term::shell_path(ens));
     } else {
         parts.push("-c".to_string());
-        parts.push(shell_arg(&args.checkpoint));
+        parts.push(term::shell_quote(&args.checkpoint));
         if let Some(adapter) = &args.adapter {
             parts.push("--adapter".to_string());
-            parts.push(shell_arg(&adapter.display().to_string()));
+            parts.push(term::shell_path(adapter));
         }
     }
     if let Some(probe) = &args.probe {
         parts.push("--probe".to_string());
-        parts.push(shell_arg(&probe.display().to_string()));
+        parts.push(term::shell_path(probe));
     }
     parts.join(" ")
 }
@@ -430,30 +424,27 @@ fn defer_rerun_with_examples_cmd(
     let mut cmd = format!(
         "lemmata defer fit {} --val-data {} --schema {} --target-accuracy {} --confidence {}",
         defer_model_flags(args),
-        shell_arg(&args.val_data.display().to_string()),
-        shell_arg(&args.schema.display().to_string()),
+        term::shell_path(&args.val_data),
+        term::shell_path(&args.schema),
         fmt_cli_prob(args.target_accuracy),
         fmt_cli_prob(args.confidence)
     );
     if let Some(pol) = &args.export_policy {
-        cmd.push_str(&format!(
-            " --export-policy {}",
-            shell_arg(&pol.display().to_string())
-        ));
+        cmd.push_str(&format!(" --export-policy {}", term::shell_path(pol)));
     }
     cmd.push_str(&format!(
         " --html-out {} --html-examples",
-        shell_arg(&html_path.display().to_string())
+        term::shell_path(html_path)
     ));
     cmd
 }
 
 fn defer_next_cmd(args: &lemmata::cli::DeferFitArgs, fit: &lemmata::engine::DeferFit) -> String {
     let model = defer_model_flags(args);
-    let schema = shell_arg(&args.schema.display().to_string());
+    let schema = term::shell_path(&args.schema);
     if let Some(policy) = &fit.policy {
         let policy_flag = match &args.export_policy {
-            Some(path) => format!("--policy {}", shell_arg(&path.display().to_string())),
+            Some(path) => format!("--policy {}", term::shell_path(path)),
             None => format!("--risk-threshold {:.3}", policy.threshold),
         };
         let test_file = args
@@ -464,7 +455,7 @@ fn defer_next_cmd(args: &lemmata::cli::DeferFitArgs, fit: &lemmata::engine::Defe
             .unwrap_or_else(|| args.val_data.clone());
         format!(
             "lemmata defer run {model} --file {} --schema {schema} {policy_flag}",
-            shell_arg(&test_file.display().to_string())
+            term::shell_path(&test_file)
         )
     } else {
         let best_lb = fit
@@ -483,11 +474,11 @@ fn defer_next_cmd(args: &lemmata::cli::DeferFitArgs, fit: &lemmata::engine::Defe
         let html_flag = args
             .html_out
             .as_ref()
-            .map(|p| format!(" --html-out {}", shell_arg(&p.display().to_string())))
+            .map(|p| format!(" --html-out {}", term::shell_path(p)))
             .unwrap_or_default();
         format!(
             "lemmata defer fit {model} --val-data {} --schema {schema} --target-accuracy {suggested:.2}{html_flag}",
-            shell_arg(&args.val_data.display().to_string())
+            term::shell_path(&args.val_data)
         )
     }
 }

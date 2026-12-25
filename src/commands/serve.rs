@@ -168,10 +168,11 @@ pub fn handle_serve(args: ServeArgs) -> Result<()> {
     };
     lemmata::ui::term::eprint_next(&[
         format!(
-            "curl -s http://{addr}/v1/systemone -H 'Content-Type: application/json' -d '{{\"state\":{{\"text\":\"...\"}}}}'"
+            "curl -s 'http://{addr}/v1/systemone' -H 'Content-Type: application/json' -d '{{\"state\":{{\"text\":\"...\"}}}}'"
         ),
         format!(
-            "lemmata eval -c \"http://{addr}|{eval_model_arg}\" --file {sample_file}{schema_hint}"
+            "lemmata eval -c {} --file {sample_file}{schema_hint}",
+            lemmata::ui::term::shell_quote(&format!("http://{addr}|{eval_model_arg}"))
         ),
     ]);
 

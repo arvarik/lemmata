@@ -452,9 +452,9 @@ impl Flywheel<'_> {
         };
         if remaining + 1e-9 < min_launch_usd {
             if spent_aws > 0.0 {
-                println!(
-                    "! The AWS training budget is spent: ${spent_aws:.4} of ${max_aws} (${remaining:.2} left, need at least ${min_launch_usd:.2} for another launch)"
-                );
+                crate::ui::warn(&format!(
+                    "The AWS training budget is spent: ${spent_aws:.4} of ${max_aws} (${remaining:.2} left, need at least ${min_launch_usd:.2} for another launch)"
+                ));
                 return Ok(None);
             }
             bail!(

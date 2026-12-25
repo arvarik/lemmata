@@ -1642,10 +1642,10 @@ esac
             out
         });
         assert_ok(&out);
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stdout.contains("AWS training budget is spent"),
-            "expected clean cross-round AWS budget stop message:\n{stdout}"
+            stderr.contains("AWS training budget is spent"),
+            "expected clean cross-round AWS budget stop message on stderr:\n{stderr}"
         );
         assert_eq!(
             env.calls("ec2", "run-instances").len(),

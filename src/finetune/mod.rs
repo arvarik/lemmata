@@ -1549,12 +1549,7 @@ fn uv_with(train_args: &[String]) -> Vec<String> {
 
 /// `word` as one word of a POSIX shell command.
 pub fn shell_quote(word: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./=:@,+".contains(c);
-    if !word.is_empty() && word.chars().all(plain) {
-        word.to_string()
-    } else {
-        format!("'{}'", word.replace('\'', "'\\''"))
-    }
+    crate::ui::term::shell_quote(word)
 }
 
 fn dir_files_bytes_recursive(dir: &Path) -> u64 {
@@ -3116,8 +3111,8 @@ pub fn verified_summary(rep: &ArtifactVerificationReport) -> String {
 }
 
 /// Format an `ArtifactVerificationReport` as a frameless `<= 80`-column table.
-pub fn format_verification_table(rep: &ArtifactVerificationReport) -> String {
-    use crate::ui::term::{Cell, ColorMode, Column, Report, Table, Verdict, WarningBag};
+fn build_verification_report(rep: &ArtifactVerificationReport) -> crate::ui::term::Report {
+    use crate::ui::term::{Cell, Column, Report, Table, Verdict, WarningBag};
 
     let mut table = Table::new([
         Column::left("Verification Layer"),
@@ -3192,7 +3187,15 @@ pub fn format_verification_table(rep: &ArtifactVerificationReport) -> String {
     for e in &rep.errors {
         report = report.note(format!("{} {}", crate::ui::term::FAIL, clean(e)));
     }
-    report.warnings(warnings).render(ColorMode::for_stdout())
+    report.warnings(warnings)
+}
+
+pub fn format_verification_table(rep: &ArtifactVerificationReport) -> String {
+    build_verification_report(rep).render(crate::ui::term::ColorMode::for_stdout())
+}
+
+pub fn print_verification_table(rep: &ArtifactVerificationReport) -> std::io::Result<()> {
+    build_verification_report(rep).print()
 }
 
 /// Planned external shell command for `finetune push` or `finetune pull`.
@@ -3518,11 +3521,15 @@ fn run_with_controls(opts: &RunOptions, controls: &BundleControls) -> Result<Run
     // Held while the bundle, the checkpoints, and the events change.
     let lock = lock_artifacts(&opts.prepare.out_dir)?;
     let report = prepare_bundle_with_controls(&opts.prepare, controls)?;
-    for w in &report.warnings {
+    if !report.warnings.is_empty() {
         if opts.progress.emits_jsonl() {
-            println!("! {}", clean(w));
+            for w in &report.warnings {
+                println!("! {}", clean(w));
+            }
         } else {
-            crate::ui::warn(w);
+            let mut bag = crate::ui::term::WarningBag::new();
+            bag.extend(&report.warnings);
+            let _ = crate::ui::term::eprint_warnings(&bag, false);
         }
     }
     let out = &report.out_dir;
@@ -3667,7 +3674,7 @@ pub(crate) fn verify_run(prep: &PrepareOptions) -> Result<RunOutcome> {
         schema_path: Some(prep.out_dir.join("bundle/schema.json")),
         base_dir: base.join("model.safetensors").exists().then_some(base),
     })?;
-    print!("{}", format_verification_table(&report));
+    let _ = print_verification_table(&report);
     if !report.valid {
         bail!(
             "Fine-tuning artifact verification failed: {}",

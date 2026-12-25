@@ -1457,16 +1457,17 @@ impl DatasetImporter {
         Ok((all_items, report))
     }
 
-    pub fn format_table(report: &ImportReport) -> String {
-        use crate::ui::term::{self, ColorMode, Column, Report, Table, Verdict};
+    fn build_import_table(report: &ImportReport) -> (crate::ui::term::Report, Vec<String>) {
+        use crate::ui::term::{self, Column, Report, Table, Verdict};
 
         let mut table = Table::new([Column::left("Field"), Column::left("Value")]);
         table.row(["Source", &report.source_description]);
         if let Some(cmd) = &report.dry_run_command {
             table.row(["Dry-run command", cmd]);
-            return Report::status(Verdict::Pass, "Dataset import (dry run).")
-                .table(table)
-                .render(ColorMode::for_stdout());
+            return (
+                Report::status(Verdict::Pass, "Dataset import (dry run).").table(table),
+                Vec::new(),
+            );
         }
         table.row(["Rows read", &term::fmt_count(report.total_rows_read as u64)]);
         table.row([
@@ -1521,22 +1522,40 @@ impl DatasetImporter {
                 term::fmt_count(report.labeled_items as u64)
             ),
         };
-        let color = ColorMode::for_stdout();
-        let mut out = Report::status(Verdict::Pass, headline)
-            .table(table)
-            .render(color);
-        if !report.warnings.is_empty() {
+        let rep = Report::status(Verdict::Pass, headline).table(table);
+        let mut seen = BTreeSet::new();
+        let mut warnings = Vec::new();
+        for w in &report.warnings {
+            let cleaned = clean(w);
+            if seen.insert(cleaned.clone()) {
+                warnings.push(cleaned);
+            }
+        }
+        (rep, warnings)
+    }
+
+    pub fn format_table(report: &ImportReport) -> String {
+        let (rep, warnings) = Self::build_import_table(report);
+        let color = crate::ui::term::ColorMode::for_stdout();
+        let mut out = rep.render(color);
+        if !warnings.is_empty() {
             out.push('\n');
-            let mut seen = BTreeSet::new();
-            for w in &report.warnings {
-                let cleaned = clean(w);
-                if seen.insert(cleaned.clone()) {
-                    out.push_str(&term::warn(&cleaned, color));
-                    out.push('\n');
-                }
+            for w in warnings {
+                out.push_str(&crate::ui::term::warn(&w, color));
+                out.push('\n');
             }
         }
         out
+    }
+
+    /// Prints results to `stdout` and deduplicated warnings to `stderr`.
+    pub fn print_table(report: &ImportReport) -> std::io::Result<()> {
+        let (rep, warnings) = Self::build_import_table(report);
+        rep.print()?;
+        for w in warnings {
+            crate::ui::term::eprint_warn(&w);
+        }
+        Ok(())
     }
 }
 
@@ -8724,8 +8743,8 @@ impl DatasetVerifier {
         acc.finish(manifest_mismatches, Some(&lookup))
     }
 
-    pub fn format_table(report: &DatasetVerifyReport) -> String {
-        use crate::ui::term::{self, ColorMode, Column, Report, Table, Verdict, WarningBag};
+    fn build_verify_report(report: &DatasetVerifyReport) -> crate::ui::term::Report {
+        use crate::ui::term::{self, Column, Report, Table, Verdict, WarningBag};
 
         let (verdict, tag) = if report.ready {
             (Verdict::Pass, "READY")
@@ -8840,7 +8859,16 @@ impl DatasetVerifier {
         if report.findings.is_empty() {
             rep = rep.note("All 5 preflight stages passed with zero warnings.");
         }
-        rep.warnings(warnings).render(ColorMode::for_stdout())
+        rep.warnings(warnings)
+    }
+
+    pub fn format_table(report: &DatasetVerifyReport) -> String {
+        Self::build_verify_report(report).render(crate::ui::term::ColorMode::for_stdout())
+    }
+
+    /// Prints results to `stdout` and grouped warnings to `stderr`.
+    pub fn print_table(report: &DatasetVerifyReport) -> std::io::Result<()> {
+        Self::build_verify_report(report).print()
     }
 
     pub fn format_json(report: &DatasetVerifyReport) -> Result<String> {

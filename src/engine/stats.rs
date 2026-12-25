@@ -310,6 +310,16 @@ impl StatsEngine {
         sections.join("\n")
     }
 
+    /// The stdout-only terminal report (omitting warnings already sent to stderr).
+    pub fn format_table_stdout(report: &SystemStatsReport) -> String {
+        let evaluation = report.evaluation.iter().map(EvalReport::to_table_stdout);
+        let speed = Self::sections(report);
+        let sections: Vec<String> = evaluation
+            .chain(speed.iter().map(Section::to_table))
+            .collect();
+        sections.join("\n")
+    }
+
     /// The report as Markdown, for a PR description or a model card.
     pub fn format_markdown(report: &SystemStatsReport) -> String {
         let evaluation = report.evaluation.iter().map(EvalReport::to_markdown);

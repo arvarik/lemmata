@@ -88,7 +88,7 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
             if imp.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                print!("{}", DatasetImporter::format_table(&report));
+                DatasetImporter::print_table(&report)?;
                 if let Some(out) = &imp.output {
                     let next = match &imp.schema {
                         Some(schema_path) => format!(
@@ -183,7 +183,7 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
             if ver.json {
                 println!("{}", DatasetVerifier::format_json(&report)?);
             } else {
-                print!("{}", DatasetVerifier::format_table(&report));
+                DatasetVerifier::print_table(&report)?;
                 if report.ready {
                     let next = if let Some(sdir) = &ver.split_dir {
                         format!(
@@ -311,7 +311,7 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
             if d.json {
                 println!("{}", doctor::format_json(&report)?);
             } else {
-                print!("{}", doctor::format_table(&report));
+                doctor::print_table(&report)?;
                 let has_fixable = report.findings.iter().any(|f| f.fixable && !f.fixed)
                     || (!did_fix && !report.repairs.is_empty());
                 let next_cmds = if let Some(clean_path) = &out_file {

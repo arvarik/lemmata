@@ -77,7 +77,11 @@ impl Section {
                 .map(|(i, h)| {
                     if i == 0 {
                         Column::left(h)
-                    } else if self.rows.iter().all(|r| is_numeric_cell(&r[i])) {
+                    } else if self
+                        .rows
+                        .iter()
+                        .all(|r| r.get(i).is_none_or(|c| is_numeric_cell(c)))
+                    {
                         Column::right(h)
                     } else {
                         Column::left(h)
@@ -172,9 +176,9 @@ fn estimate(value: Option<f64>, interval: Option<Interval>) -> String {
 }
 
 impl EvalReport {
-    /// The report as a concise, frameless `<= 80`-column terminal report
+    /// The stdout-only terminal report (omitting warnings sent to stderr),
     /// matching `design/cli/eval.txt`.
-    pub fn to_table(&self) -> String {
+    pub fn to_table_stdout(&self) -> String {
         let m = &self.overall;
         let model_short = self.model.rsplit('/').next().unwrap_or(&self.model);
         let lat_part = self
@@ -344,11 +348,16 @@ impl EvalReport {
             rep = rep.note(format!("Escalated answers: {}.", term::fmt_pct(rate)));
         }
 
-        let color = ColorMode::for_stdout();
-        let mut out = rep.render(color);
+        rep.render(ColorMode::for_stdout())
+    }
+
+    /// Renders the terminal table including any invalid-label warning (for callers
+    /// that capture the whole report as one string, such as unit tests).
+    pub fn to_table(&self) -> String {
+        let mut out = self.to_table_stdout();
         if let Some(w) = self.label_warning() {
             out.push('\n');
-            out.push_str(&term::warn(&w, color));
+            out.push_str(&term::warn(&w, ColorMode::for_stdout()));
             out.push('\n');
         }
         out

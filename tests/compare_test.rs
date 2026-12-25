@@ -412,7 +412,7 @@ fn a_promotion_is_corrected_for_the_number_of_candidates() {
     let markdown = PairedExperimentRunner::format_markdown(&among[0]);
     assert!(table.contains("one of 5 candidates"), "{table}");
     assert!(
-        table.contains("90 % interval") && !table.contains("95%"),
+        table.contains("90 % interval") && !table.contains("95 %") && !table.contains("95%"),
         "{table}"
     );
     assert!(markdown.contains("one of 5 candidates"), "{markdown}");

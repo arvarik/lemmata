@@ -191,7 +191,7 @@ pub fn handle_taxonomy(args: lemmata::cli::TaxonomyArgs) -> Result<()> {
                         "Hierarchical schema validation failed.",
                         &err.to_string(),
                         &[format!(
-                            "lemmata taxonomy show {} -c {}",
+                            "lemmata taxonomy show --schema {} -c {}",
                             term::shell_path(&val_args.schema),
                             term::shell_quote(&val_args.checkpoint)
                         )],
