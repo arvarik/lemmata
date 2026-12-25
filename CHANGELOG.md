@@ -2,9 +2,9 @@
 
 All notable changes to lemmata are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-25
 
-0.2 so far: one evaluation engine for the commands that score answers, simpler command and model names, fine-tuning that survives a crash and runs in your own AWS account, `dataset doctor`, prediction sets with a coverage promise, and a `climb` that keeps to your bounds and your budget. Features that did not work on real data are gone.
+One evaluation engine for the commands that score answers, simpler command and model names, fine-tuning that survives a crash and runs in your own AWS account, `dataset doctor`, prediction sets with a coverage promise, a `climb` that keeps to your bounds and your budget, and broad fixes for silent wrong results, wasted GPU and API spend, and security. Features that did not work on real data are gone.
 
 ### Added
 - **`finetune run --provider aws`** trains on a GPU instance in your own AWS account, through the `aws` CLI, and verifies the result here. The instance powers itself off after `--max-hours`, `--budget-usd` refuses a launch that could cost more, and a Spot interruption continues from the last checkpoint on a new instance.
@@ -31,11 +31,12 @@ All notable changes to lemmata are listed here. The format follows [Keep a Chang
 - **Every command reads the same data files:** `.jsonl`, `.ndjson`, `.json`, `.csv`, `.tsv`, `.parquet`, and plain text, and all but Parquet also as `.gz` or `.zst`. Text in Windows-1252 is read with a warning. A cut archive is an error, and so is one that expands to more than 2 GiB.
 - **`dataset split --time-col created_at`** splits by time: train gets the earliest rows, and test the latest. Groups and near duplicates stay whole, in the split of their latest row, so train holds nothing from after its cut. The manifest records the cuts, and `dataset verify` checks them.
 - **`dataset import` can clean the texts.** `--strip-html` turns HTML into text, `--strip-invisible` takes out zero-width characters, control characters, and terminal codes such as `ESC[31m` as `dataset doctor --fix` does, and `--normalize-nfkc` also writes full-width letters and ligatures as plain ones. Clean the texts that the model reads later in the same way.
+- **`dataset import --strict`** also refuses rows whose label columns disagree, when no `--label-map` picks one.
 - **`dataset split --strict`** stops at a row or label that cannot be read, and at a split that gets no rows. Without it, both are warnings.
 - **`schema infer`** reads every data format too, and directories. **`--llm <provider>:<model>`** lets a language model write the instructions and the criteria from a few texts of each option, within `--max-llm-usd`.
 - **`schema optimize -c <model>`** counts with the tokenizer of the model, so the model must be downloaded. The options of a question now share the tokens that the model reads (`head_max_len`), and a short description leaves its room to a long one. It counted words before, and gave each option the same share. When a question cannot fit, a warning says why, and only the descriptions that the model would cut get shorter.
 - **`conformal fit`, `conformal eval`, and `conformal predict`.** `fit` writes a profile with the size of the prediction sets for every question, `eval` measures their coverage on other labelled items, and `predict` shows the sets. A profile is refused for another model, calibration, or probe, `eval` refuses the items of the fit, and `fit` those that a fine-tuned model was trained on. `classify --conformal` adds the sets to its answers, and `teacher select --conformal` reads the same file.
-- **`teacher round --retry-errors`** asks again for the items whose answer was an error, also those of earlier rounds.
+- **`teacher label --retry-errors`** and **`teacher round --retry-errors`** ask again for the items whose answer in the journal was an error, including those of earlier rounds.
 - teacher.py has the prices of Claude Opus 5.6 and Claude Sonnet 5.6.
 - **`taxonomy eval`** measures a labelled file: hierarchical precision, recall, and F1, whole paths, and the accuracy at each depth. A label is a path (`cards/lost_or_stolen`), or one label per level.
 - **A taxonomy file is a `--schema`** in every command but `schema optimize`, also in `dataset import`, `split`, `verify`, and `doctor`. Each node is a question of its own, and a row has a label only for the nodes on its path. `split` keeps the leaves in proportion.
@@ -51,6 +52,10 @@ All notable changes to lemmata are listed here. The format follows [Keep a Chang
 - **`schemas` in a stage of a climb plan** tries other words for the same questions and options, on stock models and on fine-tunes.
 - **`climb run --provider aws`** trains the fine-tunes of a stage at the same time on instances in your own AWS account, within one `--budget-usd`. `--max-parallel` and `--pack` say how many and on how many machines, and `--prune-after-epoch` gives up those that fall behind.
 - **`climb` keeps the answers of every run** in `runs/climb/preds`. `climb diff` no longer runs the models again. It shows the errors that the second run made with the highest confidence, and the items that it newly gets right.
+- **`climb finalize --baseline <run_id>`** names the run that the champion is compared with.
+- **`--min-eval-units`** (default 20) and **`--allow-calibration-only-promote`** on `compare --paired` (`experiment`), for the stricter promotion gate below.
+- **`--allow-base-mismatch`** loads an adapter on a base it was not trained on. Without it, that is now an error.
+- `train.py --self-test-resume` and `--self-test-stale-cleanup`. CI runs every Python self-test on Linux and macOS, audits the packages that `train.py` and `teacher.py` install, and refuses a commit that names a cloud account, key, profile, or bucket.
 
 ### Added: more models
 - **BERT, RoBERTa, XLM-R, ELECTRA, and DistilBERT run natively.** An NLI model of these families classifies without training. Any other one gets one linear head per question with `finetune run`. Embeddings, probes, and adapters work too: `lemmata models download hf:<org>/<repo>`, then `-c hf:<org>/<repo>`.
@@ -67,9 +72,9 @@ All notable changes to lemmata are listed here. The format follows [Keep a Chang
 - A model that computes something that is not a number, for example because its weights are damaged, gives an error that names the item and the model. It gave an answer with the confidence 0.25.
 
 ### Changed: commands with a new name
-The old names work until v0.3, with the same flags and exit codes. Each one prints one line on stderr that names the new command. The text tables are not those of 0.1.6, so a script must read the JSON.
+The old names work until v0.3, with the same flags and exit codes. Each one prints one line on stderr that names the new command. The text tables are not those of 0.1.5, so a script must read the JSON.
 
-| 0.1.6 | Now |
+| 0.1.5 | Now |
 |---|---|
 | `lemmata download -c MODEL`, `lemmata pull` | `lemmata models download MODEL` |
 | `lemmata download --verify-only -c MODEL` | `lemmata models inspect MODEL` |
@@ -84,20 +89,20 @@ The old names work until v0.3, with the same flags and exit codes. Each one prin
 
 - **`eval` is `test` and `report` in one command.** It has the flags, the text, and the gates of `test`, and `--format`, `--output`, and the timed passes of `report`. `--format json` gives the JSON of `test --json`, and `--iterations` adds `speed`, `uncertainty`, and `performance` to it. The JSON, CSV, and compact formats of `report` stay as they were only under that name. A path of `--output` that ends in `.html` gets a web page, also from `report`, which wrote JSON to it.
 - **`compare --paired`** takes every flag of `experiment`. Without `--paired`, `compare` ranks models side by side, as before.
-- **`lemmata models` lists the recommended models.** In 0.1.6 it was a second name of `info`, so a script that reads its output has to change. It has no `-c`, `--inventory`, `--inspect-dir`, or `--local-dir` any more, and the error names what replaces each one.
+- **`lemmata models` lists the recommended models.** In 0.1.5 it was a second name of `info`, so a script that reads its output has to change. It has no `-c`, `--inventory`, `--inspect-dir`, or `--local-dir` any more, and the error names what replaces each one.
 - **`finetune run --auto-eval` scores with `eval`.** `val_report.json` beside the artifacts is now the JSON of `eval`: the metrics are at the top level, and the timed passes are in `speed`. It was the JSON of `report`, so a script that reads the file has to change.
 
-### Changed: numbers that differ from 0.1.6
+### Changed: numbers that differ from 0.1.5
 - **`test` and `report` print the same number for the same metric.** They had two scoring loops with other rules. The table at the top of `tests/eval_golden_test.rs` holds the definition of every metric.
   - ECE and Brier are `null` in JSON and `N/A` in a table when they do not apply. They were 0.0, which reads as perfect.
   - The soft accuracy of a score question divides by the span of its own rubric, and not always by 5.
   - AURC gives equal confidences their average rank, so the order of the rows no longer changes it.
   - Macro-F1 is the mean over the questions of every type. NLL covers every type.
   - The Brier score of a yes/no question is 0 to 1, as documented. It was twice that.
-  - ECE leaves out score questions, whose level probabilities have no single right answer. A schema with only score questions has no ECE. **An old `--max-ece` gate on such a schema fails now, and says that ECE does not apply.** Remove the gate there. `test --baseline` compares only the accuracy of a baseline from 0.1.6, and asks you to save it again.
+  - ECE leaves out score questions, whose level probabilities have no single right answer. A schema with only score questions has no ECE. **An old `--max-ece` gate on such a schema fails now, and says that ECE does not apply.** Remove the gate there. `test --baseline` compares only the accuracy of a baseline from 0.1.5 or older, and asks you to save it again.
   - A gold label that the schema does not have is left out of the metrics, and a warning names it. It counted as a wrong answer. **With a gate or a `--baseline`, such a label fails `test`.**
   - `compare` follows the same rules, so its ECE and Brier columns change too.
-  - The ledger lines of 0.1.6 keep the old numbers. Start a new ledger before you compare NLL, macro-F1, or ECE between runs.
+  - The ledger lines of 0.1.5 and older keep the old numbers. Start a new ledger before you compare NLL, macro-F1, or ECE between runs.
 - **`experiment`, `defer`, `conformal`, and `calibrate` measure as `test` does.** Each had its own scoring loop, so the points above now hold for them too: Brier, AURC, macro-F1, and an ECE of `null` for scores and label sets.
   - **A verdict of `experiment` can change.** Macro-F1 now counts yes/no and score questions, so it is one of the verdict's tests for these schemas too, and the correction for several tests is stricter.
   - A gold label that the schema does not have is left out. It counted as wrong, which made a coverage or a certified accuracy look worse than it is. A label in a list of one, `["billing"]`, counts.
@@ -122,8 +127,10 @@ The old names work until v0.3, with the same flags and exit codes. Each one prin
 `dataset import`, `dataset split`, and the commands that run a model read the same file with different rules, so a row and its copy could get other texts and ids. One reader now serves all of them.
 
 - **A column with the bare name of a question is a label in every command**, and a notice says so. It was an input for all but `dataset import` and `dataset split`, so the model could read the answer. With `--label-map` it stays an input.
-- **Every command cleans a text as `dataset import` does**: a line ends with `\n`, and byte order marks and NUL characters are left out. So a model reads the same text at every step. A text that has such characters can get another answer than in 0.1.6, and the `char_span` of its `evidence` counts in the cleaned text.
-- **A label that nobody can read no longer drops its row.** The label is left out of the metrics, and a warning counts these labels. `test` and `experiment` judged other rows of the same file before. `dataset import --strict` stops.
+- **Every command cleans a text as `dataset import` does**: a line ends with `\n`, and byte order marks and NUL characters are left out. So a model reads the same text at every step. A text that has such characters can get another answer than in 0.1.5, and the `char_span` of its `evidence` counts in the cleaned text.
+- **A label that nobody can read no longer drops its row.** Null, empty, and unreadable labels (such as `0.2` for yes/no) are left out of the metrics, so `sample_count` can go down, and a warning counts them. `finetune prepare` leaves them out of the bundle too, and says how many. `test` and `experiment` judged other rows of the same file before. `dataset import --strict` stops.
+- **A split made again with the same seed gives other files**, because `dataset split` now balances every class of every question. Split files on disk stay valid, and the leakage checks still match their rows, whose keys 0.1.5 had sorted, with raw copies.
+- **A split written with `--preprocessor` or `--trajectory-format`** is read as it is, as a file or as a directory. Other flags than it was made with, or an edited split file, are refused.
 - `id` and `item_id`, in any case, never reach the model. A repeated id gets `#1`, `#2`, and so on in every command.
 - **`schema infer` gives a 1 to 5 rating five levels**, not six, and says how to move the labels to 0 to 4. The fields of the input beside `ground_truth` are no longer taken for questions.
 
@@ -131,26 +138,29 @@ The old names work until v0.3, with the same flags and exit codes. Each one prin
 - **`--max-teacher-usd` is a hard ceiling for `--teacher`.** teacher.py sets aside the most that a request can cost before it starts. Items in flight could overshoot the budget before. Up to one request's highest cost stays unspent, and replies of `openai:` and `gemini:` models are limited to 8192 tokens under a budget. A request whose reply is lost counts at its highest cost, also in later runs, because the provider can bill it.
 - **Ctrl-C keeps the answers in flight.** teacher.py finishes the items that it has begun and starts no other one. A second Ctrl-C kills it.
 - **An item that times out on every try gets an `error` line** when the provider answers other requests, so `teacher round` finishes its round. `--retry-errors` asks for it again.
-- **An answer journal names the prompt, and not the whole of teacher.py**, so a new version of lemmata goes on with an old journal while the prompt is the same. Journals from 0.1.5 and 0.1.6 stay valid. A val audit that was only in the cache is paid for once more.
+- **An answer journal names the prompt, and not the whole of teacher.py**, so a new version of lemmata goes on with an old journal while the prompt is the same. Journals from 0.1.5 stay valid. A val audit that was only in the cache is paid for once more.
 
 ### Changed: where models and temperatures are
 - **New downloads go to `~/.cache/lemmata/models`** (`$XDG_CACHE_HOME/lemmata/models`), so that every working directory finds them. A checkpoint that is already in `./models/` is still used, and is updated there.
 - **`lemmata download` gets only the checkpoint that you name.** `english` is 0.8 GB, not 2.2 GB. Its repository also has copies of `multilingual` and `typed-decisions`, so download these by name.
 - **An update of a model keeps the files that you changed.** A changed file moves to `<name>.before-update`, and a line names it. Your `lemmata_calibration.json` stays when the weights did not change.
 - **`calibrate --persist-to-model` on a read-only model** writes to `~/.config/lemmata/calibrations`. lemmata applies that file only to the same weights.
+- **An adapter calibrated by 0.1.5 now uses that calibration.** `calibrate --persist-to-model` had written it into a directory named `lemmata_calibration.json`, which nothing read. The next `calibrate` renames the old directory to `lemmata_calibration.json.v0.1.5`.
+- **Fingerprints cover `training_manifest.json`**, and the ids of fine-tunes look like `...@v2:2fe0baf9e`. Probes, profiles, ensembles, and policies that 0.1.5 wrote still match their model.
 - `gpu doctor` says whether it found a Hugging Face token. It does not ask the Hub about it.
 
 ### Changed: fine-tuning
 - **A fine-tune starts sooner.** Every new `--out` made its own Python environment, and Python compiled PyTorch again in each. Runs with the same `train.py` now share one, and `lemmata gpu setup` prepares it.
-- **A fine-tune of a Laya model loads its base in seconds.** It drew random numbers for all weights first, and then replaced them, which took a minute or more on a busy host. The same seed now starts with other LoRA weights, so its results differ a little from those of 0.1.6.
-- **The CUDA wheels and gradient checkpointing are no longer part of the run id**, so a run can go on with `--resume` on another GPU host. Every run id is therefore new, and **a checkpoint of 0.1.6 or older cannot be resumed**: finish such a run with the old version.
+- **A fine-tune of a Laya model loads its base in seconds.** It drew random numbers for all weights first, and then replaced them, which took a minute or more on a busy host. The same seed now starts with other LoRA weights, so its results differ a little from those of 0.1.5.
+- **The CUDA wheels and gradient checkpointing are no longer part of the run id**, so a run can go on with `--resume` on another GPU host. Every run id is therefore new, and **a checkpoint of 0.1.5 or older cannot be resumed**: finish such a run with the old version.
 - **The schema and the val and cal splits are part of the run id now.** Two runs that differed only there had one id, and so one remote folder and one name in the ledger.
 - `--resume` also refuses other base weights with the same shapes, and other values of the flags that change the model when `train.py` is started by hand.
 - **The run ledger has the val metrics of every fine-tune**, also without `--auto-eval`. `eval_source` says who measured them: `train_py_val` or `candle_val`.
 - `--lr` also moves the learning rate of the heads, which keeps its ratio to the encoder's. Give `--lr-head 1e-4` for the old rate.
-- A fine-tune in which no validation was better than the base model's says so at its end.
+- A fine-tune in which no validation was better than the base model's exports a model equal to the base, with `best_step: 0`, and says so at its end.
 - **New heads (`--direct-head`, or a base encoder without a task head) learn on small data sets.** They start with a learning rate of 1e-3 instead of 1e-4. The val loss that picks the best weights is now the loss after calibration, because new heads get too confident while they still learn. Early stopping waits for a third of the steps. The other heads train as before.
 - **`climb run --budget-usd` is one budget for all climbs with the same ledger.** Every edit of the schema, the splits, or `--max-len` opened a new one before.
+- **`climb`** refuses `ensemble_top_k` and `defer_targets` without a `cal.jsonl`; it fitted them on val before. A cascade's `metrics.accuracy` is System 1's own, and the accuracy with System 2 is in `cascade.effective_accuracy` and in the board column `With S2`. `climb board --slice-by --format json` prints one object, `{"runs", "champion_slices"}`. An interrupted fine-tune adds a `climb_interrupted` record to the ledger.
 
 ### Fixed
 - **A score label outside the levels of its question trained as the nearest level.** It is left out, and a warning counts such labels.
@@ -229,47 +239,6 @@ The old names work until v0.3, with the same flags and exit codes. Each one prin
 - **`experiment` checked only the candidate for training on the test split.** A fine-tuned `--base` that had trained on it looked better than it is. Both are checked now.
 - **`dataset doctor --find-label-errors`, `probe fit`, `probe refresh`, and `teacher round` fitted one probe after the other.** From about four labels, each small matrix product was also split over all threads, and waited for the slowest one. The fits run in parallel now, and the probes are the same, bit for bit.
 
-### Removed
-Each of these commands and flags ends with exit code 2, and the error names what replaces it.
-
-- **`lemmata learn`.** `lemmata guide` keeps the workflow recipes, and `guide --samples DIR` the sample files.
-- **`classify --taxonomy`**, with `--path-threshold` and `--beam`. `lemmata taxonomy run --schema FILE` gives the same answers. It has no `--stdin`, `--limit`, `--extensions`, or `--no-recursive`.
-- **`classify --url`.** It read a page with a home-made HTML parser, and could be pointed at local files. Extract the text yourself and pass it as one text: `lemmata classify "$(curl -s URL | your-html-to-text)" --labels billing,technical`. (`--stdin` reads one item per line.)
-- **`--shortlist-k`.** It dropped options by matching words against a fixed list of support-ticket synonyms, and could drop the right one. Schemas with many options run in rounds without it.
-- **`calibrate --adaptive` and `--adaptive-gamma`** (Q-ATS). The scaling read hashed words. Temperatures for each question type and `--fit-label-bias` stay.
-
-From the Rust library: the guardrail policy engine, the web page reader, the option shortlist, hashed word features, the MLM prompt renderer, `email_questions`, `compute_arena_slice_matrix` (`ExperimentRunner::run_arena` gives the same table), and the second `TrainedInputsFilter`.
-
-### Security
-- **`finetune run` with a built-in base could run Python code from the folder of the model**, when its `tokenizer_config.json` or `encoder/config.json` named some. So a `models/` folder in the project of another person could run code as you. No code of a base runs now. For NeoBERT, which needs two modules of its repository, `train.py` names their commit and their SHA-256. The versions 0.1.6 and older have this fault.
-- **An API key could reach the screen and the files of `teacher label`**, when a provider repeats it in an error, such as `Invalid token: Bearer <key>`. The answer journal and `<name>.rejected.jsonl` are files that people share. teacher.py now writes `***` for it. Look for your key in the files of earlier versions, and replace it if you find it.
-- **A Parquet file could run code from the folder that you were in.** lemmata reads Parquet with `python3` or `uv`, and started them there. Python then imported a planted `json.py` or `pyarrow.py`, and `uv` ran the Python of a planted `.venv` or installed pyarrow from the index that a planted `uv.toml` names. In 0.1.6 this was `dataset import`. Both now start in `/`.
-- **A warning could send an escape sequence from a data file to the terminal**, such as one in an id or a label. Warnings and tables show plain text now.
-- **The project of another person could choose what `uv` installs and runs for `finetune run`, the command of a bundle, and the teacher**: with a `.venv`, a `uv.toml`, a `pyproject.toml`, a `.python-version`, or a `train.py.lock`. `uv` looked for them in the folder that you were in and in the folders above it, and `uv run` started the Python of that `.venv`. It starts in lemmata's own folder now, beside empty ones. Your own `~/.config/uv/uv.toml` counts, so put the package index of your company there, or set `UV_DEFAULT_INDEX`.
-- **`train.py` ran a `json.py` that already was in the folder of its bundle**, such as `runs/ft_latest/bundle` in somebody's data. It imports nothing from there now. The Python processes that it starts import nothing from the folder that you are in, where a planted `multiprocessing.py` ran.
-
-## [0.1.6] - 2026-12-24
-
-This release fixes silent wrong results, wasted GPU and API money, and integrity gaps. No command, flag, or file format is removed.
-
-### Added
-- **`--min-eval-units`** (default 20) and **`--allow-calibration-only-promote`** on `experiment`, for the new promotion gate below.
-- **`--allow-base-mismatch`** loads an adapter on a base it was not trained on. Without it, that is now an error.
-- **`teacher label --retry-errors`** asks again for the items whose answer in the journal is an error.
-- **`climb finalize --baseline <run_id>`** names the run that the champion is compared with.
-- **`dataset import --strict`** also refuses rows whose label columns disagree, when no `--label-map` picks one.
-- `train.py --self-test-resume` and `--self-test-stale-cleanup`. CI runs every Python self-test on Linux and macOS, audits the packages that `train.py` and `teacher.py` install, and refuses a commit that names a cloud account, key, profile, or bucket.
-
-### Changed: what differs from 0.1.5
-- **A split made again with the same seed gives other files**, because `dataset split` now balances every class of every question. Split files on disk stay valid, and the leakage checks still match their rows, whose keys 0.1.5 had sorted, with raw copies.
-- **Labels that no metric can read are left out**: null, empty, and a yes/no label such as 0.2. `sample_count` can go down. `finetune prepare` leaves them out of the bundle too, and says how many.
-- **A column with the bare name of a question** stays in the input of every command but `dataset import` and `dataset split`, as before. A warning now names it, because it may hold the answer.
-- **`--resume` refuses a checkpoint from 0.1.5 or older**, and says how to continue. A fine-tune that never beats its base exports a model equal to the base, with `best_step: 0`.
-- **Fingerprints cover `training_manifest.json`**, and the ids of fine-tunes look like `...@v2:2fe0baf9e`. Probes, profiles, ensembles, and policies that 0.1.5 wrote still match their model.
-- **An adapter calibrated by 0.1.5 now uses that calibration.** `calibrate --persist-to-model` had written it into a directory named `lemmata_calibration.json`, which nothing read. The next `calibrate` renames the old directory to `lemmata_calibration.json.v0.1.5`.
-- **`climb`** refuses `ensemble_top_k` and `defer_targets` without a `cal.jsonl`; it fitted them on val before. A cascade's `metrics.accuracy` is System 1's own, and the accuracy with System 2 is in `cascade.effective_accuracy` and in the board column `With S2`. `climb board --slice-by --format json` prints one object, `{"runs", "champion_slices"}`. An interrupted fine-tune adds a `climb_interrupted` record to the ledger.
-- **A split written with `--preprocessor` or `--trajectory-format`** is read as it is, as a file or as a directory. Other flags than it was made with, or an edited split file, are refused.
-
 ### Fixed: wrong results without an error
 - **A full fine-tune into a used directory served the older adapter.** `train.py` now removes the model files of an earlier run before it exports, and refuses a directory with a model that no fine-tune wrote. lemmata refuses a directory whose weights are not the ones its `training_manifest.json` describes.
 - **Input columns such as `target_audience` vanished from the text the model reads.** `label_<x>` and `target_<x>` are labels only when the schema has a question `x`. A `gt_<x>` column is always a label. A row with both `ground_truth` and `label` no longer shows the second one to the model.
@@ -321,6 +290,25 @@ This release fixes silent wrong results, wasted GPU and API money, and integrity
 - **`finetune run` printed "train.py failed (exit None)"** when train.py was killed. It now names the signal, as in `signal: 9 (SIGKILL)`.
 - **`lemmata download` accepted a folder that held only another checkpoint**, and `lemmata info --inventory` left out `hf:` downloads. The login works with the older `huggingface-cli` too.
 - **The CUDA release build's glibc check passed** when `readelf` found no GLIBC_ versions at all.
+
+### Removed
+Each of these commands and flags ends with exit code 2, and the error names what replaces it.
+
+- **`lemmata learn`.** `lemmata guide` keeps the workflow recipes, and `guide --samples DIR` the sample files.
+- **`classify --taxonomy`**, with `--path-threshold` and `--beam`. `lemmata taxonomy run --schema FILE` gives the same answers. It has no `--stdin`, `--limit`, `--extensions`, or `--no-recursive`.
+- **`classify --url`.** It read a page with a home-made HTML parser, and could be pointed at local files. Extract the text yourself and pass it as one text: `lemmata classify "$(curl -s URL | your-html-to-text)" --labels billing,technical`. (`--stdin` reads one item per line.)
+- **`--shortlist-k`.** It dropped options by matching words against a fixed list of support-ticket synonyms, and could drop the right one. Schemas with many options run in rounds without it.
+- **`calibrate --adaptive` and `--adaptive-gamma`** (Q-ATS). The scaling read hashed words. Temperatures for each question type and `--fit-label-bias` stay.
+
+From the Rust library: the guardrail policy engine, the web page reader, the option shortlist, hashed word features, the MLM prompt renderer, `email_questions`, `compute_arena_slice_matrix` (`ExperimentRunner::run_arena` gives the same table), and the second `TrainedInputsFilter`.
+
+### Security
+- **`finetune run` with a built-in base could run Python code from the folder of the model**, when its `tokenizer_config.json` or `encoder/config.json` named some. So a `models/` folder in the project of another person could run code as you. No code of a base runs now. For NeoBERT, which needs two modules of its repository, `train.py` names their commit and their SHA-256. Versions 0.1.1 to 0.1.5 have this fault.
+- **An API key could reach the screen and the files of `teacher label`**, when a provider repeats it in an error, such as `Invalid token: Bearer <key>`. The answer journal and `<name>.rejected.jsonl` are files that people share. teacher.py now writes `***` for it. Look for your key in the files of earlier versions, and replace it if you find it.
+- **A Parquet file could run code from the folder that you were in.** lemmata reads Parquet with `python3` or `uv`, and started them there. Python then imported a planted `json.py` or `pyarrow.py`, and `uv` ran the Python of a planted `.venv` or installed pyarrow from the index that a planted `uv.toml` names. In 0.1.5 this was `dataset import`. Both now start in `/`.
+- **A warning could send an escape sequence from a data file to the terminal**, such as one in an id or a label. Warnings and tables show plain text now.
+- **The project of another person could choose what `uv` installs and runs for `finetune run`, the command of a bundle, and the teacher**: with a `.venv`, a `uv.toml`, a `pyproject.toml`, a `.python-version`, or a `train.py.lock`. `uv` looked for them in the folder that you were in and in the folders above it, and `uv run` started the Python of that `.venv`. It starts in lemmata's own folder now, beside empty ones. Your own `~/.config/uv/uv.toml` counts, so put the package index of your company there, or set `UV_DEFAULT_INDEX`.
+- **`train.py` ran a `json.py` that already was in the folder of its bundle**, such as `runs/ft_latest/bundle` in somebody's data. It imports nothing from there now. The Python processes that it starts import nothing from the folder that you are in, where a planted `multiprocessing.py` ran.
 
 ## [0.1.5] - 2026-12-17
 
@@ -461,7 +449,7 @@ The first release.
 - `learn` runs every lesson without model downloads, and `guide --samples` writes the sample data and schemas that the recipes use.
 - Prebuilt binaries for Linux (x86_64 glibc and musl, ARM64) and macOS (Intel and Apple Silicon) with build provenance attestations, and a container image on GHCR.
 
-[0.1.6]: https://github.com/arvarik/lemmata/releases/tag/v0.1.6
+[0.2.0]: https://github.com/arvarik/lemmata/releases/tag/v0.2.0
 [0.1.5]: https://github.com/arvarik/lemmata/releases/tag/v0.1.5
 [0.1.4]: https://github.com/arvarik/lemmata/releases/tag/v0.1.4
 [0.1.3]: https://github.com/arvarik/lemmata/releases/tag/v0.1.3
