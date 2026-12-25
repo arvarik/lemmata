@@ -635,6 +635,15 @@ pub struct CompareArgs {
     /// Print the report as JSON
     #[arg(long)]
     pub json: bool,
+
+    /// Write the comparison as one standalone offline HTML page
+    #[arg(long, value_name = "FILE")]
+    pub html_out: Option<PathBuf>,
+
+    /// Include user row text (changed answers) in the HTML report (off by default so reports are
+    /// safe to share)
+    #[arg(long, requires = "html_out")]
+    pub html_examples: bool,
 }
 
 #[derive(Args, Debug)]
@@ -3214,6 +3223,15 @@ pub struct ExperimentArgs {
     /// Emit paired experiment report as JSON to stdout
     #[arg(long)]
     pub json: bool,
+
+    /// Write the paired comparison as one standalone offline HTML page
+    #[arg(long, value_name = "FILE")]
+    pub html_out: Option<PathBuf>,
+
+    /// Include user row text (changed answers) in the HTML report (off by default so reports are
+    /// safe to share)
+    #[arg(long, requires = "html_out")]
+    pub html_examples: bool,
 }
 
 // ============================================================================
