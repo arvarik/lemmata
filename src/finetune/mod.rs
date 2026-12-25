@@ -665,31 +665,96 @@ pub struct TrainingPreview {
     pub warnings: Vec<String>,
 }
 
-/// Fast single-pass streaming scan of a dataset file: counts total rows and reservoir-samples up
-/// to 1,024 rows to estimate average and p95 state text length without loading `.jsonl` into RAM.
-fn scan_split_for_preview(path: &Path) -> Result<(usize, f64, f64)> {
-    let is_jsonl = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
-    if !is_jsonl {
-        let items = FileSource::new(path).read_items()?;
-        if items.is_empty() {
-            return Ok((0, 0.0, 0.0));
+/// Extract approximate character length of a streamed `RawRecord`'s text field.
+fn raw_record_text_len(rec: &serde_json::Map<String, serde_json::Value>) -> usize {
+    for key in ["state", "text", "input", "content", "prompt", "review"] {
+        if let Some(v) = rec.get(key)
+            && !v.is_null()
+        {
+            return match v.as_str() {
+                Some(s) => s.chars().count(),
+                None => v.to_string().chars().count(),
+            };
         }
-        let mut lens: Vec<usize> = items
-            .iter()
-            .map(|it| it.state_text().chars().count())
-            .collect();
-        let mean = lens.iter().sum::<usize>() as f64 / lens.len() as f64;
-        lens.sort_unstable();
-        let p95 = lens[((lens.len() as f64 * 0.95) as usize).min(lens.len() - 1)] as f64;
-        return Ok((items.len(), mean, p95));
     }
-    let f = File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
-    let reader = BufReader::new(f);
+    rec.values()
+        .filter_map(|v| v.as_str())
+        .map(|s| s.chars().count())
+        .max()
+        .unwrap_or(0)
+}
+
+/// Count rows in a split file without loading the file into RAM (streaming across `.jsonl`,
+/// `.jsonl.gz`, `.jsonl.zst`, `.ndjson`, `.csv`, `.tsv`, `.parquet`, `.json`, `.txt`).
+fn count_split_rows_streaming(path: &Path) -> Result<usize> {
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
+    {
+        return count_jsonl_rows(path);
+    }
+    let mut total = 0usize;
+    crate::engine::dataset::stream_raw_file_chunks(
+        path,
+        false,
+        &|json| serde_json::from_str(json),
+        false,
+        None,
+        &mut |chunk| {
+            total += chunk.rows.len();
+            Ok(())
+        },
+    )?;
+    Ok(total)
+}
+
+/// Fast single-pass streaming scan of a dataset file: counts total rows and reservoir-samples up
+/// to 1,024 rows to estimate average and p95 state text length without loading the file into RAM
+/// (handles plain `.jsonl` directly and streams `.jsonl.gz`, `.jsonl.zst`, `.csv`, `.tsv`,
+/// `.ndjson`, `.parquet`, and `.json` chunk-by-chunk).
+fn scan_split_for_preview(path: &Path) -> Result<(usize, f64, f64)> {
     let mut total_rows = 0usize;
     let mut sample: Vec<usize> = Vec::with_capacity(1024);
     let mut rng = 0x4C33_5052_4556_4945u64;
+
+    let is_plain_jsonl = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+    if !is_plain_jsonl {
+        crate::engine::dataset::stream_raw_file_chunks(
+            path,
+            false,
+            &|json| serde_json::from_str(json),
+            false,
+            None,
+            &mut |chunk| {
+                for (_, rec_res) in &chunk.rows {
+                    let idx = total_rows;
+                    total_rows += 1;
+                    let len = rec_res.as_ref().map_or(0, raw_record_text_len);
+                    if sample.len() < 1024 {
+                        sample.push(len);
+                    } else {
+                        let slot = (splitmix64(&mut rng) as usize) % (idx + 1);
+                        if slot < 1024 {
+                            sample[slot] = len;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        if sample.is_empty() {
+            return Ok((0, 0.0, 0.0));
+        }
+        let mean = sample.iter().sum::<usize>() as f64 / sample.len() as f64;
+        sample.sort_unstable();
+        let p95 = sample[((sample.len() as f64 * 0.95) as usize).min(sample.len() - 1)] as f64;
+        return Ok((total_rows, mean, p95));
+    }
+
+    let f = File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
+    let reader = BufReader::new(f);
 
     let extract_len = |line: &str| -> usize {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
@@ -825,15 +890,7 @@ pub fn estimate_training_preview(req: &PreviewRequest) -> Result<TrainingPreview
         bail!("Training split {} is empty", req.train_path.display());
     }
     let val_rows = match &req.val_path {
-        Some(p) if p.exists() => {
-            if p.extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
-            {
-                count_jsonl_rows(p).unwrap_or(0)
-            } else {
-                FileSource::new(p).read_items().map_or(0, |v| v.len())
-            }
-        }
+        Some(p) if p.exists() => count_split_rows_streaming(p).unwrap_or(0),
         _ => source_train_rows.min(32),
     };
     let max_train_spec = req
@@ -883,11 +940,8 @@ pub fn estimate_training_preview(req: &PreviewRequest) -> Result<TrainingPreview
     let (est_bs, est_ga, bs_label) = if req.smoke_test {
         (4usize, 1usize, "4 (smoke)".to_string())
     } else if bs_auto {
-        let bs = if is_cuda { 16 } else { 8 };
-        let ga = req
-            .grad_accum
-            .unwrap_or(if bs >= 16 { 1 } else { 2 })
-            .max(1);
+        let bs = 16usize;
+        let ga = req.grad_accum.unwrap_or(if is_cuda { 1 } else { 2 }).max(1);
         (bs, ga, format!("auto (~{bs})"))
     } else {
         let ga = req.grad_accum.unwrap_or(2).max(1);
@@ -1116,19 +1170,59 @@ pub fn preview_for_run_args(
         .or_else(|| prep.split_dir.as_ref().map(|d| d.join("val.jsonl")));
 
     let aws_cfg = run.remote.on.provider.map(|_| aws_config_for_preview());
+    let force_cpu = run.cpu
+        || TRAIN_DEVICE.get().copied() == Some(DeviceChoice::Cpu)
+        || prep
+            .cuda
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("cpu"));
     let hardware = if let Some(cfg) = &aws_cfg {
-        let inst = run
-            .remote
-            .on
-            .instance_type
-            .clone()
-            .unwrap_or_else(|| cfg.default_instance_type.clone());
+        let params_billion = ModelSpec::locate(&prep.checkpoint, None)
+            .ok()
+            .and_then(|m| {
+                m.family
+                    .param_count()
+                    .strip_suffix('M')
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .map(|mb| mb / 1e3)
+            });
+        let raw_bytes = std::fs::metadata(&train_path).ok().map(|m| m.len());
+        let scaled_bytes = match (
+            raw_bytes,
+            prep.max_train_rows
+                .as_deref()
+                .and_then(|s| MaxTrainRows::parse(s).ok()),
+        ) {
+            (Some(b), Some(MaxTrainRows::Percent(p))) => {
+                Some(((b as f64) * (p / 100.0)).round() as u64)
+            }
+            (b, _) => b,
+        };
+        let hw_spec = crate::provider::JobHardwareSpec {
+            kind: crate::provider::ModelKind::Encoder,
+            params_billion,
+            qlora: prep.qlora,
+            expected_minutes: None,
+            instance_type: run.remote.on.instance_type.clone(),
+            dataset_bytes: scaled_bytes,
+            dataset_rows: None,
+            estimated_tokens: scaled_bytes.map(|b| b / 4),
+        };
+        let inst = crate::provider::explain_choice(&hw_spec, &cfg.default_instance_type)
+            .map(|(chosen, _)| chosen)
+            .unwrap_or_else(|_| {
+                run.remote
+                    .on
+                    .instance_type
+                    .clone()
+                    .unwrap_or_else(|| cfg.default_instance_type.clone())
+            });
         let hourly = aws_preview_hourly_usd(&inst, &run.remote.on.aws.aws_hourly_usd);
         PreviewHardware::AwsInstance {
             instance_type: inst,
             hourly_usd: hourly,
         }
-    } else if run.cpu {
+    } else if force_cpu {
         PreviewHardware::LocalCpu {
             hourly_usd: run.ledger.gpu_hourly_usd,
         }
@@ -1646,6 +1740,14 @@ fn external_options(
     if prep.cuda.is_some() {
         bail!("--cuda is for train.py. An external trainer brings its own PyTorch.");
     }
+    if prep.max_train_rows.is_some() {
+        bail!(
+            "--max-train-rows is not supported for external trainers; slice the train split first."
+        );
+    }
+    if prep.max_steps.is_some() {
+        bail!("--max-steps is not supported for external trainers; pass --epochs instead.");
+    }
     let opts = options_on(external::base_spec(&hf), prep, CudaBackend::Cu126, max_len)?;
     let ext = external::ExternalOptions {
         trainer_cmd: prep.trainer_cmd.clone(),
@@ -2070,7 +2172,16 @@ fn prepare_bundle_with_controls(
         let keep = spec.resolve(source_train_rows);
         if keep < source_train_rows {
             let idxs = deterministic_sample_indices(source_train_rows, keep, opts.seed);
-            train_items = idxs.into_iter().map(|i| train_items[i].clone()).collect();
+            let mut idx_pos = 0usize;
+            let mut cur = 0usize;
+            train_items.retain(|_| {
+                let keep_this = idxs.get(idx_pos).copied() == Some(cur);
+                if keep_this {
+                    idx_pos += 1;
+                }
+                cur += 1;
+                keep_this
+            });
         }
     }
     let epoch_choice = choose_epochs(

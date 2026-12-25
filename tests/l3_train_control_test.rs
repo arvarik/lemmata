@@ -427,7 +427,7 @@ fn preview_prints_rows_tokens_steps_hours_cost_and_warns_when_limits_too_short()
         "{rendered}"
     );
 
-    // Explicit eval_steps and non-JSONL (.json) dataset files are handled accurately too.
+    // Explicit eval_steps and non-plain-JSONL files (`.json`, `.csv`, `.jsonl.gz`) stream cleanly.
     let json_train = dir.join("train.json");
     let rows_json: Vec<serde_json::Value> = (0..12)
         .map(|i| {
@@ -447,11 +447,80 @@ fn preview_prints_rows_tokens_steps_hours_cost_and_warns_when_limits_too_short()
         train_path: json_train,
         val_path: None,
         eval_steps: Some(5),
-        ..req
+        ..req.clone()
     };
     let prev_json = estimate_training_preview(&req_json).unwrap();
     assert_eq!(prev_json.effective_train_rows, 12);
     assert_eq!(prev_json.eval_every, 5);
+
+    // `.csv` and `.jsonl.gz` both stream through `stream_raw_file_chunks` without loading whole files.
+    let csv_train = dir.join("train.csv");
+    let mut csv_buf = String::from("id,state,sentiment\n");
+    for i in 0..14 {
+        let lbl = if i % 2 == 0 { "positive" } else { "negative" };
+        csv_buf.push_str(&format!("c_{i},\"csv review row {i} with text\",{lbl}\n"));
+    }
+    std::fs::write(&csv_train, csv_buf).unwrap();
+    let prev_csv = estimate_training_preview(&PreviewRequest {
+        train_path: csv_train,
+        val_path: None,
+        ..req.clone()
+    })
+    .unwrap();
+    assert_eq!(prev_csv.effective_train_rows, 14);
+    assert!(prev_csv.estimated_tokens > 0);
+
+    let gz_train = dir.join("train.jsonl.gz");
+    {
+        use std::io::Write;
+        let f = std::fs::File::create(&gz_train).unwrap();
+        let mut enc = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+        for i in 0..16 {
+            let lbl = if i % 2 == 0 { "positive" } else { "negative" };
+            writeln!(
+                enc,
+                "{{\"id\":\"g_{i}\",\"state\":\"gz review row {i} sample text\",\"ground_truth\":{{\"sentiment\":\"{lbl}\"}}}}"
+            )
+            .unwrap();
+        }
+        enc.finish().unwrap();
+    }
+    let prev_gz = estimate_training_preview(&PreviewRequest {
+        train_path: gz_train.clone(),
+        val_path: Some(gz_train),
+        ..req
+    })
+    .unwrap();
+    assert_eq!(prev_gz.effective_train_rows, 16);
+    assert_eq!(prev_gz.val_rows, 16);
+    assert!(prev_gz.estimated_tokens > 0);
+
+    // External trainers refuse `--max-train-rows` and `--max-steps` explicitly instead of ignoring them.
+    let ext_model = dir.join("models/hf/acme--custom-ext");
+    std::fs::create_dir_all(&ext_model).unwrap();
+    std::fs::write(ext_model.join("config.json"), r#"{"model_type":"qwen2"}"#).unwrap();
+    for flag in [&["--max-train-rows", "10"][..], &["--max-steps", "5"][..]] {
+        let mut args = vec![
+            "finetune",
+            "prepare",
+            "-c",
+            "hf:acme/custom-ext",
+            "--trainer-cmd",
+            "true",
+            "--split-dir",
+            "splits",
+            "--schema",
+            "schema.json",
+            "--out",
+            "run_ext_bad",
+        ];
+        args.extend_from_slice(flag);
+        let (ok_ext, _, err_ext) = run_lemmata(&dir, &args);
+        assert!(
+            !ok_ext && err_ext.contains("not supported for external trainers"),
+            "expected refusal for external trainer with {flag:?}, stderr={err_ext}"
+        );
+    }
 
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -590,6 +659,48 @@ fn dashboard_updates_eta_from_real_measured_speed_after_two_minutes() {
     assert!(
         term.snapshot().contains("ETA 02:00"),
         "expected resumed run measured ETA 02:00, got:\n{}",
+        term.snapshot()
+    );
+
+    // Spot interruption + resume with cumulative monotonic `elapsed_s` (like `train.py --resume`):
+    // `Dashboard::state(Interrupted / Resumed)` resets speed anchors so the new worker measures
+    // its own speed cleanly rather than inheriting pre-interruption speed.
+    dash.tick(t0 + Duration::from_secs(340));
+    dash.state("ft_l3", JobState::Interrupted, "Spot reclaim");
+    dash.state("ft_l3", JobState::Resumed, "replacement host");
+    let e_spot1 = Event::parse(
+        r#"{"event":"step","run_id":"ft_l3","step":770,"total_steps":1000,"elapsed_s":350.0,"eta_s":999.0,"train_loss":0.24}"#,
+    )
+    .unwrap();
+    dash.event("ft_l3", &e_spot1);
+    dash.tick(t0 + Duration::from_secs(350));
+    // Immediately after resume (< 120s on new host), uses trainer's ETA (999s = 16:39), NOT old anchor.
+    dash.tick(t0 + Duration::from_secs(360));
+    term.0.lock().unwrap().clear();
+    let e_spot_early = Event::parse(
+        r#"{"event":"step","run_id":"ft_l3","step":780,"total_steps":1000,"elapsed_s":360.0,"eta_s":999.0,"train_loss":0.23}"#,
+    )
+    .unwrap();
+    dash.event("ft_l3", &e_spot_early);
+    dash.tick(t0 + Duration::from_secs(360));
+    assert!(
+        term.snapshot().contains("ETA 16:39"),
+        "expected fresh post-resume estimate before 120s on new host, got:\n{}",
+        term.snapshot()
+    );
+    // After 130s on the replacement host (elapsed_s 350 -> 480, steps 770 -> 900 = 1.0 step/s):
+    // remaining 100 steps -> 100s = 01:40.
+    dash.tick(t0 + Duration::from_secs(480));
+    term.0.lock().unwrap().clear();
+    let e_spot2 = Event::parse(
+        r#"{"event":"step","run_id":"ft_l3","step":900,"total_steps":1000,"elapsed_s":480.0,"eta_s":999.0,"train_loss":0.20}"#,
+    )
+    .unwrap();
+    dash.event("ft_l3", &e_spot2);
+    dash.tick(t0 + Duration::from_secs(480));
+    assert!(
+        term.snapshot().contains("ETA 01:40"),
+        "expected replacement host measured ETA 01:40 after 120s, got:\n{}",
         term.snapshot()
     );
 }

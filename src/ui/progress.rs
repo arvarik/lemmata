@@ -774,6 +774,13 @@ impl Dashboard {
         if stopped && matches!(state, JobState::Queued | JobState::Starting) {
             job.progress = Progress::default();
         }
+        // Interruption or resume resets speed anchors so the resumed run measures its own post-warmup
+        // speed cleanly even when cumulative `elapsed_s` continues monotonically.
+        if matches!(state, JobState::Interrupted | JobState::Resumed) {
+            job.progress.first_step_sample = None;
+            job.progress.post_warmup_sample = None;
+            job.progress.latest_step_sample = None;
+        }
         if matches!(
             state,
             JobState::Starting | JobState::Running | JobState::Resumed
