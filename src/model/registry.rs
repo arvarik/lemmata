@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, bail};
-use comfy_table::{Cell, Color, Table};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -10,6 +9,7 @@ use super::head_dispatch::HeadParadigm;
 use super::home;
 use super::safetensors::{inspect_safetensors, is_classifier_output};
 use crate::ui::clean;
+use crate::ui::term::{self, Cell, ColorMode, Column, Table, Verdict};
 
 /// Dynamically inspected Hugging Face / Laya checkpoint specification.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -291,44 +291,33 @@ pub fn scan_registered_models() -> Vec<DynamicModelSpec> {
     specs
 }
 
-/// Render a compact table inventory of dynamically inspected local models.
+/// Render a frameless `<= 80`-column table inventory of dynamically inspected local models.
 pub fn print_models_inventory(specs: &[DynamicModelSpec]) {
-    let mut table = Table::new();
-    table.set_header(vec![
-        Cell::new("Model ID").fg(Color::Cyan),
-        Cell::new("Type / Arch").fg(Color::Blue),
-        Cell::new("Paradigm").fg(Color::Magenta),
-        Cell::new("Dims (L×H×A)").fg(Color::White),
-        Cell::new("Context").fg(Color::Yellow),
-        Cell::new("Params").fg(Color::Green),
-        Cell::new("Disk").fg(Color::Green),
-        Cell::new("Status").fg(Color::White),
+    let color = ColorMode::for_stdout();
+    let mut table = Table::new([
+        Column::left("Model").truncate_middle(),
+        Column::left("Type"),
+        Column::right("Ctx"),
+        Column::right("Params"),
+        Column::right("Size"),
+        Column::left("State"),
     ]);
 
     for s in specs {
-        let arch = s
-            .architectures
-            .first()
-            .map(|a| a.as_str())
-            .unwrap_or("UnknownArch");
-        table.add_row(vec![
-            Cell::new(&s.model_id),
-            Cell::new(format!("{} ({})", s.model_type, arch)),
-            Cell::new(s.detected_paradigm.as_str()),
-            Cell::new(format!(
-                "{}L×{}H×{}A",
-                s.num_hidden_layers, s.hidden_size, s.num_attention_heads
-            )),
-            Cell::new(format!("{} tok", s.max_position_embeddings)),
-            Cell::new(format!("{:.1}M", s.total_parameters as f64 / 1_000_000.0)),
-            Cell::new(format!("{:.1} MB", s.disk_usage_bytes as f64 / 1_048_576.0)),
-            Cell::new(if s.is_valid {
-                "✅ Valid"
-            } else {
-                "⚠️ Partial"
-            }),
+        let state = if s.is_valid {
+            Cell::status(Verdict::Pass, "valid")
+        } else {
+            Cell::status(Verdict::Warn, "partial")
+        };
+        table.row([
+            Cell::text(&s.model_id),
+            Cell::text(&s.model_type),
+            Cell::text(format!("{}", s.max_position_embeddings)),
+            Cell::text(format!("{:.0}M", s.total_parameters as f64 / 1_000_000.0)),
+            Cell::text(term::fmt_bytes(s.disk_usage_bytes)),
+            state,
         ]);
     }
 
-    println!("{table}");
+    println!("{}", table.render(color));
 }

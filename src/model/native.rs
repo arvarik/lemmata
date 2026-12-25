@@ -490,6 +490,15 @@ pub fn shared_with_adapter(
             "lemmata has no native inference for {ckpt}. Run with --backend auto or mock to simulate it."
         );
     }
+    // Before locking the model cache, check if a built-in checkpoint is missing locally:
+    // offer an interactive download in a TTY, or fail cleanly with `lemmata models download <name>`.
+    if adapter_dir.is_none()
+        && dir == ckpt.local_dir()
+        && !matches!(ckpt, Checkpoint::Remote | Checkpoint::AutoRoute)
+        && !dir.join("model.safetensors").exists()
+    {
+        super::downloader::ensure_checkpoint_weights(ckpt, dir)?;
+    }
     let key = (dir.to_path_buf(), adapter_dir.map(Path::to_path_buf));
     // ponytail: one lock covers loading, so a second checkpoint waits while the first loads.
     let mut models = MODELS

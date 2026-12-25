@@ -37,6 +37,7 @@ use crate::engine::slicing::SliceBy;
 use crate::finetune::guard_eval_against_training_leakage;
 use crate::model::home::weights_sha256;
 use crate::model::{Checkpoint, DecisionResult, ModelSpec, Question, QuestionType, native};
+use crate::ui::term::{self, ColorMode};
 
 pub(super) type Questions = BTreeMap<String, Question>;
 
@@ -463,7 +464,13 @@ impl Bench {
                     return Ok(p);
                 }
                 Ok(_) => {}
-                Err(e) => eprintln!("⚠️  {e:#}. Running {} again", r.model_spec),
+                Err(e) => eprintln!(
+                    "{}",
+                    term::warn(
+                        &format!("{e:#}. Running {} again", r.model_spec),
+                        ColorMode::for_stderr()
+                    )
+                ),
             }
         }
         let e = self.answer(r, &questions, rows, &r.run_id)?;
@@ -479,8 +486,14 @@ impl Bench {
             let same = changed(r, &self.plan.ledger).is_none();
             if !same {
                 eprintln!(
-                    "⚠️  {} changed since {} scored it, so that run cannot be the champion",
-                    r.model_spec, r.run_id
+                    "{}",
+                    term::warn(
+                        &format!(
+                            "{} changed since {} scored it, so that run cannot be the champion",
+                            r.model_spec, r.run_id
+                        ),
+                        ColorMode::for_stderr()
+                    )
                 );
             }
             same
@@ -538,7 +551,13 @@ impl Bench {
         let mut known = self.same_plan.borrow_mut();
         *known.entry(sha.to_string()).or_insert_with(|| {
             let own = self.questions_of(r).inspect_err(|e| {
-                eprintln!("⚠️  {e:#}. The runs that answered it are not ranked");
+                eprintln!(
+                    "{}",
+                    term::warn(
+                        &format!("{e:#}. The runs that answered it are not ranked"),
+                        ColorMode::for_stderr()
+                    )
+                );
             });
             own.is_ok_and(|q| same_decisions(&q, &self.questions).is_ok())
         })
@@ -655,7 +674,7 @@ impl Bench {
                 Some(r) => r.clone(),
                 None => {
                     println!(
-                        "🔒 {} on the {} rows held out of val",
+                        "  {} on the {} rows held out of val",
                         run.run_id,
                         rows.items.len()
                     );
@@ -761,10 +780,11 @@ impl Bench {
         let leads = self.leader(&after).is_some_and(|l| l.run_id == rec.run_id);
         let score = by.of(rec).unwrap_or_default();
         let head = format!("{id}: val {by} {}", by.show(score));
+        let color = ColorMode::for_stdout();
         let Some(best) = before else {
             return match leads {
-                true => format!("🏆 {head}, the first champion"),
-                false => format!("   {head}{}", self.broken(rec)),
+                true => term::pass(&format!("{head}, the first champion"), color),
+                false => format!("  {head}{}", self.broken(rec)),
             };
         };
         let than = by.of(&best).unwrap_or_default();
@@ -773,12 +793,15 @@ impl Bench {
             .unwrap_or_else(|e| format!("not compared: {e:#}"));
         let change = by.show_change(than, score);
         match leads {
-            true => format!(
-                "🏆 {head}, the new champion ({change} over {}, {verdict})",
-                best.run_id
+            true => term::pass(
+                &format!(
+                    "{head}, the new champion ({change} over {}, {verdict})",
+                    best.run_id
+                ),
+                color,
             ),
             false => format!(
-                "   {head} ({change} against the champion {}, {}, {verdict}){}",
+                "  {head} ({change} against the champion {}, {}, {verdict}){}",
                 best.run_id,
                 self.show(&best),
                 self.broken(rec)
@@ -815,8 +838,12 @@ impl Bench {
         if trials == 0 {
             return Ok(String::new());
         }
+        let color = ColorMode::for_stdout();
         if self.leader(&records).is_none() {
-            return Ok(format!("\n⚠️  {}", self.no_champion(&records)));
+            return Ok(format!(
+                "\n{}",
+                term::warn(&self.no_champion(&records), color)
+            ));
         }
         let champion = self.champion()?;
         // With what `champion` added.
@@ -850,7 +877,7 @@ impl Bench {
                         "held out now. Runs in this ledger were ranked on other rows of val before, so these rows may not be new to it"
                     }
                 };
-                out += &format!("\n🔒 On {} val rows {says}:\n", rows.items.len());
+                out += &format!("\nOn {} val rows {says}:\n", rows.items.len());
                 for (run, rec) in &confirmed {
                     out += &format!(
                         "   {}: {by} {} (it ranked with {}){}{}\n",
@@ -877,21 +904,39 @@ impl Bench {
             None => String::new(),
         };
         out += &format!(
-            "\n🏆 {}: {by} {}, the best of {trials} run{}{against}.",
-            champion.run_id,
-            self.show(&score),
-            if trials == 1 { "" } else { "s" },
+            "\n{}",
+            term::pass(
+                &format!(
+                    "{}: {by} {}, the best of {trials} run{}{against}.",
+                    champion.run_id,
+                    self.show(&score),
+                    if trials == 1 { "" } else { "s" },
+                ),
+                color
+            )
         );
         if self.judges().any(|rows| leaked(&champion, rows)) {
             out += &format!(
-                "\n⚠️  {} trained on rows that judge it (--allow-leakage), so its score says little about new data.",
-                champion.run_id
+                "\n{}",
+                term::warn(
+                    &format!(
+                        "{} trained on rows that judge it (--allow-leakage), so its score says little about new data.",
+                        champion.run_id
+                    ),
+                    color
+                )
             );
         }
         if self.held_out.is_none() && trials >= MANY_TRIALS {
             out += &format!(
-                "\n⚠️  {trials} runs were ranked on the same {} val items, so the best score is partly luck, and new data will show less. Set \"confirm_fraction\": 0.3 in the plan to judge the leaders on val rows that ranked and trained none of them.",
-                self.val.items.len()
+                "\n{}",
+                term::warn(
+                    &format!(
+                        "{trials} runs were ranked on the same {} val items, so the best score is partly luck, and new data will show less. Set \"confirm_fraction\": 0.3 in the plan to judge the leaders on val rows that ranked and trained none of them.",
+                        self.val.items.len()
+                    ),
+                    color
+                )
             );
         }
         Ok(out)
@@ -1088,7 +1133,7 @@ pub(super) fn as_scored(r: &LedgerRecord) -> Result<Option<MaxLen>> {
         return Ok(None);
     }
     eprintln!(
-        "ℹ️  {} was scored with {}, so it runs with that here, not with {}",
+        "  {} was scored with {}, so it runs with that here, not with {}",
         r.run_id,
         show_max_len(then),
         show_max_len(now)

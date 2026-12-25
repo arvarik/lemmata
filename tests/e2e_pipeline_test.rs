@@ -526,7 +526,7 @@ exit "$FAKE_UV_EXIT"
         std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:{}", fake.display(), std::env::var("PATH").unwrap());
         let out_dir = tmp.join("ft_run_fake");
-        let run = |code: &str| {
+        let run_with = |code: &str, extra: &[&str]| {
             Command::new(env!("CARGO_BIN_EXE_lemmata"))
                 .env("PATH", &path)
                 .env("FAKE_UV_EXIT", code)
@@ -537,9 +537,28 @@ exit "$FAKE_UV_EXIT"
                 .arg(&schema_path)
                 .args(["-c", "english", "--cpu", "--out"])
                 .arg(&out_dir)
+                .args(extra)
                 .output()
                 .unwrap()
         };
+        let run = |code: &str| run_with(code, &["--progress", "jsonl"]);
+        // Without a terminal, `--progress auto` defaults to clean plain lines on stderr.
+        let out_plain = run_with("75", &[]);
+        let stdout_plain = String::from_utf8_lossy(&out_plain.stdout);
+        assert_eq!(out_plain.status.code(), Some(75), "{stdout_plain}");
+        assert!(
+            !stdout_plain.contains("a line of the trainer"),
+            "{stdout_plain}"
+        );
+        let stderr_plain = String::from_utf8_lossy(&out_plain.stderr);
+        assert!(stderr_plain.contains("step 7/60"), "{stderr_plain}");
+        assert!(
+            stderr_plain.contains("a line of the trainer"),
+            "{stderr_plain}"
+        );
+        assert!(!stderr_plain.contains('\x1b'), "{stderr_plain:?}");
+
+        // Explicit `--progress jsonl` emits strictly valid JSON lines on stderr.
         let out = run("75");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(out.status.code(), Some(75), "{stdout}");
@@ -547,7 +566,6 @@ exit "$FAKE_UV_EXIT"
             stdout.contains("Resume with:") && stdout.contains("--resume"),
             "{stdout}"
         );
-        // Without a terminal, the progress is JSON lines on stderr, and so is what train.py prints.
         assert!(!stdout.contains("a line of the trainer"), "{stdout}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         let lines = stderr.lines();
@@ -600,6 +618,8 @@ exit "$FAKE_UV_EXIT"
                     "-c",
                     "english",
                     "--cpu",
+                    "--progress",
+                    "jsonl",
                     "--resume",
                     "--s3-backup",
                     s3,

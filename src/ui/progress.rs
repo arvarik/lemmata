@@ -1,5 +1,6 @@
 //! Live progress of training jobs: the event stream a trainer writes, a reader that follows it,
-//! and a dashboard that shows it as bars on a terminal or as JSON lines anywhere else.
+//! and a dashboard that shows it as bars on a terminal, readable plain lines without one, or JSON
+//! lines when `--progress jsonl` is requested.
 //!
 //! # The event stream
 //!
@@ -35,7 +36,11 @@ use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use super::term;
 use super::{clean, clock, shorten};
+
+/// Maximum line width for `--progress plain` output on stderr.
+const PLAIN_COLS: usize = term::MAX_WIDTH;
 
 /// How long a loop that follows event files should sleep between two rounds.
 pub const POLL: Duration = Duration::from_millis(250);
@@ -592,11 +597,7 @@ impl Job {
             add(2, p.eta(now).map(|s| format!(" ETA {}", clock(s))));
             add(4, step(|e| e.train_loss).map(|x| format!(" | loss {x:.3}")));
             if let Some(eval) = p.newest(EventKind::Eval) {
-                let star = if eval.is_best == Some(true) {
-                    " ★"
-                } else {
-                    ""
-                };
+                let star = if eval.is_best == Some(true) { " *" } else { "" };
                 add(3, val_text(eval).map(|v| format!(" | {v}{star}")));
             }
             let speed = amount(step(|e| e.tok_per_sec)).map(|x| match x {
@@ -681,6 +682,132 @@ impl Job {
         Some(fit(parts, cols))
     }
 
+    /// One clean single-line step update for `--progress plain` (`<= PLAIN_COLS`, zero ANSI/CR).
+    fn plain_step_line(&self, ev: &Event, now: Instant) -> String {
+        let p = &self.progress;
+        let name = format!("[{}]", shorten(&plain(&self.id), 24));
+        let mut parts = vec![(0u8, name)];
+        let step_text = match (ev.step.or((p.step > 0).then_some(p.step)), p.total) {
+            (Some(s), Some(t)) => {
+                let pct = (s * 100 / t).min(100);
+                format!(" step {s}/{t} ({pct}%)")
+            }
+            (Some(s), None) => format!(" step {s}"),
+            (None, _) => " running".to_string(),
+        };
+        parts.push((0, step_text));
+        if let Some(loss) = ev.train_loss.filter(|v| v.is_finite()) {
+            parts.push((2, format!(" | loss {loss:.3}")));
+        }
+        if let Some(eta) = p.eta(now) {
+            parts.push((1, format!(" | ETA {}", clock(eta))));
+        }
+        if let Some(speed) = amount(ev.tok_per_sec) {
+            let s = match speed {
+                1e3.. => format!(" | {:.1}k tok/s", speed / 1e3),
+                _ => format!(" | {speed:.0} tok/s"),
+            };
+            parts.push((3, s));
+        }
+        fit(parts, PLAIN_COLS)
+    }
+
+    /// One clean single-line eval/checkpoint/oom/failed update for `--progress plain`.
+    fn plain_event_line(&self, ev: &Event, now: Instant) -> Option<String> {
+        let name = format!("[{}]", shorten(&plain(&self.id), 24));
+        let line = match ev.kind {
+            EventKind::Step => self.plain_step_line(ev, now),
+            EventKind::Eval => {
+                let mut parts = vec![(0u8, name)];
+                let at = match (ev.step, self.progress.total) {
+                    (Some(s), Some(t)) => format!(" step {s}/{t}"),
+                    (Some(s), None) => format!(" step {s}"),
+                    _ => " eval".to_string(),
+                };
+                parts.push((0, at));
+                let best = if ev.is_best == Some(true) { " *" } else { "" };
+                if let Some(v) = val_text(ev) {
+                    parts.push((1, format!(" | {v}{best}")));
+                }
+                if let Some(acc) = ev.val_acc.filter(|v| v.is_finite())
+                    && ev.val_macro_f1.is_some()
+                {
+                    parts.push((2, format!(" | acc {:.1}%", acc * 100.0)));
+                }
+                fit(parts, PLAIN_COLS)
+            }
+            EventKind::Checkpoint => {
+                let at = ev.step.map_or(String::new(), |s| format!(" at step {s}"));
+                fit(vec![(0, name), (0, format!(" checkpoint{at}"))], PLAIN_COLS)
+            }
+            EventKind::OomBackoff => {
+                let sz = |n: Option<u64>| n.map_or("?".to_string(), |n| n.to_string());
+                fit(
+                    vec![
+                        (0, format!("! {name} OOM at step {}", self.progress.step)),
+                        (
+                            1,
+                            format!(
+                                ": batch {}, grad_accum {}",
+                                sz(ev.batch_size),
+                                sz(ev.grad_accum)
+                            ),
+                        ),
+                    ],
+                    PLAIN_COLS,
+                )
+            }
+            EventKind::Failed => {
+                let at = ev.step.map_or(String::new(), |s| format!(" at step {s}"));
+                let mut parts = vec![(0u8, format!("✗ {name} failed{at}"))];
+                if let Some(err) = ev.error.as_deref().filter(|s| !s.is_empty()) {
+                    parts.push((1, format!(" | {}", shorten(&plain(err), 36))));
+                }
+                fit(parts, PLAIN_COLS)
+            }
+            EventKind::Done => return None,
+        };
+        Some(line)
+    }
+
+    /// Plain summary fitted cleanly to `PLAIN_COLS` (`<= 80` cols).
+    fn plain_summary(&self, now: Instant) -> String {
+        let p = &self.progress;
+        let mark = match self.state {
+            JobState::Done => "✓",
+            JobState::Failed => "✗",
+            JobState::Interrupted => "!",
+            _ => "-",
+        };
+        let mut parts = vec![(
+            0u8,
+            format!(
+                "{mark} [{}] {}",
+                shorten(&plain(&self.id), 24),
+                self.state.name()
+            ),
+        )];
+        if let Some(at) = p.at() {
+            parts.push((1, format!(" at {at}")));
+        }
+        if let Some(val) = p.best.as_ref().and_then(val_text) {
+            parts.push((2, format!(" | {val}")));
+        }
+        if let Some(pts) = self.delta_pts() {
+            parts.push((3, format!(" ({pts:+.1} pts)")));
+        }
+        if let Some(secs) = self.wall_secs(now) {
+            parts.push((4, format!(" | {}", clock(secs))));
+        }
+        if let Some(usd) = self.cost_usd {
+            parts.push((5, format!(" | ${usd:.2}")));
+        }
+        if let Some(why) = self.why() {
+            parts.push((6, format!(" | {}", shorten(&plain(why), 32))));
+        }
+        fit(parts, PLAIN_COLS)
+    }
+
     /// The line that stays on the terminal for a job that ended, or that was not seen to end.
     fn summary(&self, now: Instant) -> String {
         let p = &self.progress;
@@ -752,9 +879,13 @@ fn fit(mut parts: Vec<(u8, String)>, cols: usize) -> String {
 /// `--progress`: how a command shows the jobs it waits for.
 #[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProgressMode {
-    /// Live bars on a terminal, JSON lines anywhere else
+    /// Live bars on a terminal, readable plain lines anywhere else
     #[default]
     Auto,
+    /// Live terminal bars (falls back to plain lines without a terminal)
+    Tui,
+    /// Readable single-line progress updates on stderr (<= 80 columns, no cursor movement)
+    Plain,
     /// One JSON line on stderr per change
     Jsonl,
     /// No progress, only the output of the trainer
@@ -762,14 +893,10 @@ pub enum ProgressMode {
 }
 
 impl ProgressMode {
-    /// True when this mode writes structured JSON lines to stderr (`Jsonl`, or `Auto` when stderr
-    /// is not a live terminal).
+    /// True when this mode writes structured JSON lines to stderr (`Jsonl` only; `Auto` resolves to
+    /// `Plain` without a terminal).
     pub fn emits_jsonl(self) -> bool {
-        match self {
-            Self::Jsonl => true,
-            Self::None => false,
-            Self::Auto => ProgressDrawTarget::stderr().is_hidden(),
-        }
+        matches!(self, Self::Jsonl)
     }
 }
 
@@ -824,6 +951,9 @@ enum View {
         bars: Vec<ProgressBar>,
         size: TerminalSize,
     },
+    Plain {
+        cost_logged: Option<(Cost, Instant)>,
+    },
     Lines {
         cost_logged: Option<(Cost, Instant)>,
     },
@@ -840,11 +970,13 @@ impl Dashboard {
         let target = ProgressDrawTarget::stderr();
         match mode {
             ProgressMode::None => Self::build(title, View::Nothing, out),
+            ProgressMode::Jsonl => Self::with_lines(title, out),
+            ProgressMode::Plain => Self::with_plain(title, out),
             // A hidden target is no terminal, or one that cannot move its cursor.
-            ProgressMode::Auto if !target.is_hidden() => {
+            ProgressMode::Auto | ProgressMode::Tui if !target.is_hidden() => {
                 Self::with_terminal(title, target, Box::new(stderr_size), out)
             }
-            _ => Self::with_lines(title, out),
+            ProgressMode::Auto | ProgressMode::Tui => Self::with_plain(title, out),
         }
     }
 
@@ -861,6 +993,11 @@ impl Dashboard {
             size,
         };
         Self::build(title, view, out)
+    }
+
+    /// Readable single-line plain progress updates to `out` (`<= 80` cols, zero ANSI/CR).
+    pub fn with_plain(title: &str, out: Box<dyn Write + Send>) -> Self {
+        Self::build(title, View::Plain { cost_logged: None }, out)
     }
 
     /// JSON lines to `out`.
@@ -929,7 +1066,7 @@ impl Dashboard {
             self.state(id, JobState::Running, "");
         }
         match (&self.view, ev.kind) {
-            (View::Lines { .. }, EventKind::Step) => {
+            (View::Lines { .. } | View::Plain { .. }, EventKind::Step) => {
                 self.jobs[i].unlogged = Some(ev.clone());
                 self.log_due();
             }
@@ -937,6 +1074,12 @@ impl Dashboard {
                 // A step line that still waits would come out of order after this one.
                 self.jobs[i].unlogged = None;
                 self.log_event(i, ev);
+            }
+            (View::Plain { .. }, _) => {
+                self.jobs[i].unlogged = None;
+                if let Some(line) = self.jobs[i].plain_event_line(ev, self.now) {
+                    self.write_plain_line(&line);
+                }
             }
             (View::Bars { .. }, EventKind::OomBackoff) => {
                 let size = |n: Option<u64>| n.map_or("?".to_string(), |n| n.to_string());
@@ -1010,6 +1153,7 @@ impl Dashboard {
         let line = clean(last.trim_end());
         match self.view {
             View::Lines { .. } => self.json(&json!({"event": "log", "message": line})),
+            View::Plain { .. } => self.write_plain_line(&shorten(&plain(&line), PLAIN_COLS)),
             _ => self.print(&line),
         }
     }
@@ -1046,52 +1190,126 @@ impl Dashboard {
         });
     }
 
+    fn write_plain_line(&mut self, line: &str) {
+        let mut text = term::sanitize(line);
+        if term::display_width(&text) > PLAIN_COLS {
+            text = shorten(&plain(&text), PLAIN_COLS);
+        }
+        text.push('\n');
+        let _ = self.out.write_all(text.as_bytes());
+    }
+
     fn log_state(&mut self, i: usize) {
-        if !matches!(self.view, View::Lines { .. }) {
-            return;
-        }
-        let job = &self.jobs[i];
-        let mut line = json!({"job": clean(&job.id), "event": "state", "state": job.state.name()});
-        let mut add = |key: &str, value: Value| {
-            if !value.is_null() {
-                line[key] = value;
+        match &self.view {
+            View::Lines { .. } => {
+                let job = &self.jobs[i];
+                let mut line =
+                    json!({"job": clean(&job.id), "event": "state", "state": job.state.name()});
+                let mut add = |key: &str, value: Value| {
+                    if !value.is_null() {
+                        line[key] = value;
+                    }
+                };
+                add("note", json!(job.why()));
+                if job.state.ended() {
+                    let best = job.progress.best.as_ref();
+                    add("step", json!(job.progress.step));
+                    add("total_steps", json!(job.progress.total));
+                    add("val_acc", json!(best.and_then(|e| e.val_acc)));
+                    add("val_macro_f1", json!(best.and_then(|e| e.val_macro_f1)));
+                    add("delta_f1_pts", json!(job.delta_pts()));
+                    add("elapsed_s", json!(job.wall_secs(self.now)));
+                    add("cost_usd", json!(job.cost_usd));
+                }
+                self.json(&line);
             }
-        };
-        add("note", json!(job.why()));
-        if job.state.ended() {
-            let best = job.progress.best.as_ref();
-            add("step", json!(job.progress.step));
-            add("total_steps", json!(job.progress.total));
-            add("val_acc", json!(best.and_then(|e| e.val_acc)));
-            add("val_macro_f1", json!(best.and_then(|e| e.val_macro_f1)));
-            add("delta_f1_pts", json!(job.delta_pts()));
-            add("elapsed_s", json!(job.wall_secs(self.now)));
-            add("cost_usd", json!(job.cost_usd));
+            View::Plain { .. } => {
+                let job = &self.jobs[i];
+                let line = match job.state {
+                    JobState::Queued | JobState::Running => return,
+                    JobState::Done | JobState::Failed | JobState::Pruned => {
+                        job.plain_summary(self.now)
+                    }
+                    JobState::Starting | JobState::Resumed | JobState::Interrupted => {
+                        let prefix = if job.state == JobState::Interrupted {
+                            "! "
+                        } else {
+                            ""
+                        };
+                        let name = shorten(&plain(&job.id), 24);
+                        let at = job
+                            .progress
+                            .at()
+                            .map(|a| format!(" at {a}"))
+                            .unwrap_or_default();
+                        let mut parts =
+                            vec![(0u8, format!("{prefix}[{name}] {}{at}", job.state.name()))];
+                        if let Some(why) = job.why() {
+                            parts.push((1, format!(" | {}", shorten(&plain(why), 32))));
+                        }
+                        fit(parts, PLAIN_COLS)
+                    }
+                };
+                self.write_plain_line(&line);
+            }
+            _ => {}
         }
-        self.json(&line);
     }
 
     /// The `step` and cost lines whose turn it is.
     fn log_due(&mut self) {
-        let View::Lines { cost_logged } = &mut self.view else {
-            return;
+        let is_plain = match &self.view {
+            View::Lines { .. } => false,
+            View::Plain { .. } => true,
+            _ => return,
         };
         let now = self.now;
         let due = |last: Instant, wait| now.saturating_duration_since(last) >= wait;
-        let cost = self.cost.filter(|cost| {
-            cost_logged.is_none_or(|(last, at)| last != *cost && due(at, STEP_LINE_EVERY * 10))
-        });
+        let cost = {
+            let cost_logged = match &mut self.view {
+                View::Lines { cost_logged } | View::Plain { cost_logged } => cost_logged,
+                _ => return,
+            };
+            let picked = self.cost.filter(|cost| {
+                cost_logged.is_none_or(|(last, at)| last != *cost && due(at, STEP_LINE_EVERY * 10))
+            });
+            if let Some(cost) = picked {
+                *cost_logged = Some((cost, now));
+            }
+            picked
+        };
         if let Some(cost) = cost {
-            *cost_logged = Some((cost, now));
-            self.json(&json!({"event": "cost", "cost": cost}));
+            if is_plain {
+                let budget = cost.budget_usd.map(|b| format!(" / ${b:.2} budget"));
+                let rate = cost.hourly_usd.map(|u| format!(", ${u:.2}/hr"));
+                let line = fit(
+                    vec![
+                        (0, format!("[{}]", shorten(&plain(&self.title), 24))),
+                        (
+                            0,
+                            format!(" cost ${:.2}{}", cost.spent_usd, budget.unwrap_or_default()),
+                        ),
+                        (1, rate.unwrap_or_default()),
+                    ],
+                    PLAIN_COLS,
+                );
+                self.write_plain_line(&line);
+            } else {
+                self.json(&json!({"event": "cost", "cost": cost}));
+            }
         }
         for i in 0..self.jobs.len() {
-            let job = &mut self.jobs[i];
-            if job.logged_at.is_none_or(|at| due(at, STEP_LINE_EVERY))
-                && let Some(ev) = job.unlogged.take()
-            {
-                job.logged_at = Some(now);
-                self.log_event(i, &ev);
+            let due_step = self.jobs[i]
+                .logged_at
+                .is_none_or(|at| due(at, STEP_LINE_EVERY));
+            if due_step && let Some(ev) = self.jobs[i].unlogged.take() {
+                self.jobs[i].logged_at = Some(now);
+                if is_plain {
+                    let line = self.jobs[i].plain_step_line(&ev, now);
+                    self.write_plain_line(&line);
+                } else {
+                    self.log_event(i, &ev);
+                }
             }
         }
     }
@@ -1249,6 +1467,25 @@ impl Drop for Dashboard {
                     text += &(self.header(usize::MAX) + "\n");
                 }
                 let _ = self.out.write_all(text.as_bytes());
+            }
+            View::Plain { .. } if !self.jobs.is_empty() => {
+                let mut lines: Vec<String> = self
+                    .jobs
+                    .iter()
+                    .filter(|j| {
+                        !j.state.ended()
+                            && !matches!(j.state, JobState::Queued | JobState::Interrupted)
+                    })
+                    .map(|j| j.plain_summary(now))
+                    .collect();
+                if self.jobs.len() > 1 {
+                    lines.push(self.header(PLAIN_COLS));
+                }
+                for line in lines {
+                    let mut text = term::sanitize(&line);
+                    text.push('\n');
+                    let _ = self.out.write_all(text.as_bytes());
+                }
             }
             View::Lines { .. } if !self.jobs.is_empty() => {
                 let mut jobs = Map::new();

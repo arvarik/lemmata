@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 use super::{
-    Bench, ClimbOutcome, ClimbPlan, Due, RunOptions, Stage, budget_scope, earlier_attempts,
+    Bench, ClimbOutcome, ClimbPlan, Due, RunCtx, Stage, budget_scope, earlier_attempts,
     estimate_secs, failed_step, finished, record_spend, run_dir, training_args,
 };
 use crate::cli::RemoteArgs;
@@ -23,6 +23,7 @@ use crate::provider::{
     LAUNCHED_FILE, RunRequest, Stop, run_jobs,
 };
 use crate::ui::progress::{Dashboard, Event, EventKind, EventTail};
+use crate::ui::term::{self, ColorMode};
 
 /// Where the fine-tunes of a climb train, in place of this host.
 pub struct Remote {
@@ -187,12 +188,13 @@ impl Remote {
     pub(super) fn train(
         &self,
         b: &Bench,
-        opts: &RunOptions,
+        ctx: &RunCtx<'_>,
         stage: &Stage,
         runs: &[Due],
         limits: &DispatchOpts,
         failed: &mut Vec<String>,
     ) -> Result<Rented> {
+        let opts = ctx.opts;
         let records = ledger::read(&b.plan.ledger)?;
         let mut trials = Trials::new(b.plan.objective);
         // Without the seeds that fall behind, a recipe would rank by the mean of its lucky ones.
@@ -207,7 +209,7 @@ impl Remote {
                 "`learning_curve`"
             };
             println!(
-                "ℹ️  {} has {reason}, so --prune-after-epoch gives up none of its fine-tunes",
+                "  {} has {reason}, so --prune-after-epoch gives up none of its fine-tunes",
                 stage.name
             );
         }
@@ -222,7 +224,7 @@ impl Remote {
                 trials.read(&run.run_id, events.unwrap_or_default());
                 if !known {
                     // An earlier climb ended between its training and its score.
-                    let artifacts = training_args(b, opts, run).and_then(|(args, max_len)| {
+                    let artifacts = training_args(b, ctx, run).and_then(|(args, max_len)| {
                         // The wheels change nothing that is checked.
                         let wheels = CudaBackend::Cu126;
                         let o = finetune::prepare_options(&args.prepare, wheels, max_len)?;
@@ -236,12 +238,12 @@ impl Remote {
                 |r: &LedgerRecord| r.kind == "climb_pruned" && r.trained_run() == run.run_id;
             if prune.is_some() && records.iter().any(pruned) {
                 println!(
-                    "⏭  {}: given up before. Without --prune-after-epoch it trains to the end",
+                    "  - {}: given up before. Without --prune-after-epoch it trains to the end",
                     run.cand.id
                 );
                 continue;
             }
-            match self.job(b, opts, run, &records) {
+            match self.job(b, ctx, run, &records) {
                 Ok(job) => {
                     warnings.extend(job.bundle.warnings.iter().cloned());
                     jobs.push((run, job));
@@ -250,7 +252,7 @@ impl Remote {
             }
         }
         for w in warnings {
-            eprintln!("⚠️  {w}");
+            eprintln!("{}", term::warn(&w, ColorMode::for_stderr()));
         }
 
         let mut given_up: BTreeMap<String, String> = BTreeMap::new();
@@ -270,7 +272,7 @@ impl Remote {
             let started = Instant::now();
             let requests: Vec<RunRequest> = jobs.iter().map(|(_, j)| j.request.clone()).collect();
             let before = self.budget.committed_usd(&limits.budget_scope)?;
-            let dash = Dashboard::new(Default::default(), &format!("climb {}", stage.name));
+            let dash = Dashboard::new(ctx.progress, &format!("climb {}", stage.name));
             let mut watch = Watch::new(dash, &requests, limits.budget_usd, before);
             ends = run_jobs(&*self.provider, &requests, limits, &mut |update| {
                 let next = watch.update(update);
@@ -308,7 +310,13 @@ impl Remote {
             if end.state == JobState::Completed {
                 // The model is there, but its machine could not be stopped.
                 if let Some(why) = &end.error {
-                    eprintln!("⚠️  {}: {}", run.cand.id, why.trim());
+                    eprintln!(
+                        "{}",
+                        term::warn(
+                            &format!("{}: {}", run.cand.id, why.trim()),
+                            ColorMode::for_stderr()
+                        )
+                    );
                 }
                 let (outcome, paid) = (job.outcome(end), Some(paid));
                 let model = Model { outcome, paid };
@@ -318,14 +326,21 @@ impl Remote {
             let id = &run.cand.id;
             let ended = end.error.as_deref().map_or("no reason is known", explain);
             let mut config = json!({"stage": stage.name, "candidate": run.cand});
+            let out_color = ColorMode::for_stdout();
             let kind = match (given_up.get(&end.name), end.state) {
                 (Some(why), _) => {
-                    println!("✂️  {id}: given up. {why}. {ended}");
+                    println!(
+                        "{}",
+                        term::warn(&format!("{id}: pruned. {why}. {ended}"), out_color)
+                    );
                     config["pruned"] = json!(why);
                     "climb_pruned"
                 }
                 (None, JobState::Interrupted | JobState::Refused) => {
-                    println!("⏸  {id}: {ended}");
+                    println!(
+                        "{}",
+                        term::warn(&format!("{id}: interrupted. {ended}"), out_color)
+                    );
                     rented.stop.get_or_insert_with(|| match (over, end.state) {
                         (true, _) => ClimbOutcome::Stopped(format!(
                             "Stopped the machines of {}: --max-hours {} are over.",
@@ -367,17 +382,17 @@ impl Remote {
     fn job(
         &self,
         b: &Bench,
-        opts: &RunOptions,
+        ctx: &RunCtx<'_>,
         run: &Due,
         records: &[LedgerRecord],
     ) -> Result<RemoteRun> {
-        let (mut args, max_len) = training_args(b, opts, run)?;
+        let (mut args, max_len) = training_args(b, ctx, run)?;
         args.remote.on = self.on.clone();
         let mut job = remote_run(&args, max_len)?;
         let spec = &mut job.request.spec;
         spec.name = job_name(&run.run_id).into();
         let map = run.cand.finetune.as_ref().context("not a fine-tune")?;
-        let secs = estimate_secs(map, records, opts.smoke_test);
+        let secs = estimate_secs(map, records, ctx.opts.smoke_test);
         spec.hardware.expected_minutes = Some(secs / 60.0);
         // Refuses a base whose machine is not known, before the others are launched.
         self.provider.estimate_hourly_usd(&spec.hardware)?;

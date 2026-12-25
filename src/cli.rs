@@ -10,13 +10,69 @@ pub use models::*;
 pub use provider::*;
 pub use serve::*;
 
+/// Grouped top-level `--help` listing covering every visible subcommand in 6 task-oriented
+/// sections (`<= 80` columns, frameless, zero emoji). `clap` 4.6 does not support grouping
+/// subcommands natively, so `tests/e2_onboarding_test.rs` checks dynamically against
+/// `Cli::command().get_subcommands()` that every visible command appears here exactly once.
+pub const TOP_LEVEL_HELP_TEMPLATE: &str = "\
+{about}
+
+{usage-heading} {usage}
+
+Run & serve
+  classify     Classify text, files, or stdin against a schema (alias: run)
+  serve        Serve a local or fine-tuned model over HTTP (/v1/systemone, /)
+  explain      Show which tokens drove a decision (alias: why)
+  taxonomy     Classify coarse-to-fine label hierarchies
+  ensemble     Pool several models and show where they disagree
+
+Prepare data
+  dataset      Import, clean (doctor), split, and verify datasets (alias: data)
+  schema       Validate and lint question schemas against token budgets
+  teacher      Select uncertain rows and label them with a teacher LLM
+
+Train & tune
+  finetune     Fine-tune locally or on AWS, verify, and merge (alias: ft)
+  climb        Hill-climb candidates on val and score the winner once on test
+  probe        Fit fast linear probes on frozen embeddings
+  calibrate    Fit temperature calibration per question bucket (alias: tune)
+
+Measure & decide
+  eval         Measure accuracy, calibration, and CI gates on labelled data
+  compare      Compare models side by side or with paired significance tests
+  bench        Measure single-item latency and batched throughput
+  defer        Fit and run certified System 1 / System 2 deferral policies
+  conformal    Build prediction sets with coverage guarantees
+  ood          Flag inputs unlike the data a model was checked on
+
+Models & cloud
+  models       Find, download, inspect, import, and publish models
+  gpu          Check and set up an NVIDIA GPU host for fine-tuning
+  provider     Configure cloud GPU accounts and manage running jobs
+  cache        Show or clear the saved decision cache
+  attest       Verify signed, hash-chained decision receipts
+
+Learn & shell
+  guide        End-to-end recipes and sample data (aliases: cookbook, howto)
+  completions  Generate shell completions for bash, zsh, fish, elvish, pwsh
+
+Options:
+{options}
+
+Next:
+  lemmata guide quickstart
+  lemmata guide --samples .
+  (run any command with --help for its flags and examples)
+";
+
 #[derive(Parser, Debug)]
 #[command(
     name = "lemmata",
-    about = "High-performance System 1 decision platform for bidirectional encoders (Laya, ModernBERT, DeBERTa-v3, EuroBERT, NeoBERT, BERT family)",
+    about = "Run, measure, and fine-tune small decision models locally or on rented GPUs.",
     version,
     author,
-    after_help = "Get started: `lemmata guide quickstart`. Sample data and schemas: `lemmata guide --samples .`",
+    max_term_width = 80,
+    help_template = TOP_LEVEL_HELP_TEMPLATE,
     mut_subcommands(finite_floats)
 )]
 pub struct Cli {
@@ -1839,7 +1895,8 @@ pub enum ReportFormat {
 
 #[derive(Args, Debug)]
 pub struct GuideArgs {
-    /// Optional workflow recipe slug (`quickstart`, `arena`, `calibration`, `scaling`, `production`)
+    /// Optional workflow recipe slug (`quickstart`, `data`, `arena`, `calibration`, `scaling`,
+    /// `finetune`, `aws`, `climb`, `serve`, `production`)
     #[arg(value_name = "RECIPE")]
     pub topic: Option<String>,
 
@@ -2996,6 +3053,9 @@ pub enum ClimbCommands {
         /// Run a 10% / 30% / 100% learning curve on the selected candidate using `--max-train-rows`
         #[arg(long)]
         learning_curve: bool,
+        /// How to show training progress on stderr (default: live bars on a terminal, plain lines otherwise)
+        #[arg(long, value_enum, default_value_t)]
+        progress: crate::ui::progress::ProgressMode,
         #[command(flatten)]
         on: Box<RemoteArgs>,
         /// With --provider: the most fine-tunes of a stage that train at the same time
