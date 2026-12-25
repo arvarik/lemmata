@@ -1,50 +1,7 @@
-//! The commands of 0.1.6 under the names of v0.2: a script that uses the old ones keeps working for
-//! one release, and a removed one says what replaces it.
+//! CLI compatibility, short names, and removal notices for v0.1/v0.2 commands and flags.
 
-use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-const RECORDED: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cli_v016.txt");
-
-/// Command lines of 0.1.6. They run in this order in one directory, and `cat` shows a file that the
-/// line before it wrote.
-const OLD: &[&str] = &[
-    "test -f rows.jsonl -s q.json",
-    "test --file rows.jsonl --schema q.json --json --save-baseline base.json",
-    "eval --file rows.jsonl --schema q.json --min-accuracy 0.1 --min-macro-f1 0.1 --max-ece 0.99 --max-nll 9",
-    "eval -m multilingual -f rows.jsonl -s q.json --slice-by script --fail-under 1",
-    "test -f rows.jsonl -s q.json --temperature 2 --baseline base.json --max-regression 0.5 --json",
-    "test -f rows.jsonl",
-    "test -f unlabelled.txt -s q.json",
-    "test -f missing.jsonl",
-    "report -f rows.jsonl -s q.json -o out/report.json",
-    "report --file rows.jsonl --schema q.json --format json --iterations 2 --warmup 0",
-    "report -f rows.jsonl -s q.json --format compact -i 1 -w 1 --output out/report.md",
-    "cat out/report.md",
-    "report --text refund -s q.json --format csv --escalate-threshold 0.2 -o out/report.csv",
-    "cat out/report.csv",
-    "report -f rows.jsonl -s q.json --format md --predictions-out out/predictions.jsonl",
-    "report -f rows.jsonl",
-    "classify refund --labels billing,technical --format json",
-    "run refund --labels billing,technical --format pretty",
-    "predict refund",
-    "infer -f rows.jsonl -s q.json --format jsonl",
-    "taxonomy run --schema schema/banking_hierarchy.json --text refund",
-    "conformal --file rows.jsonl --schema q.json --alpha 0.2 --qid department",
-    "why refund --labels billing,technical --json",
-    "info -m english",
-    "info --checkpoint neobert --json",
-    "info --inventory",
-    "download --verify-only",
-    "pull -m multilingual --verify-only",
-    "inspect --file one.safetensors",
-    "inspect -f one.safetensors --json",
-    "inspect",
-    "experiment --base english --file rows.jsonl",
-    "ab -b english -k multilingual",
-    "teacher refresh --split-dir . --schema q.json --out out/tier1 --no-ledger",
-];
 
 const ROWS: &str = r#"{"id":"a","text":"You charged my card twice, please refund one","label":"billing"}
 {"id":"b","text":"The app crashes when I open it","label":"technical"}
@@ -105,9 +62,10 @@ fn run(dir: &Path, line: &str) -> (i32, String, String) {
 /// CPU is much slower.
 #[test]
 fn a_gpu_that_does_not_open_is_named() {
+    let dir = workspace("device");
     let out = Command::new(env!("CARGO_BIN_EXE_lemmata"))
-        .args(["info", "--json", "--device", "auto"]) // it needs no model
-        .current_dir(workspace("device"))
+        .args(["models", "list", "--json", "--device", "auto"]) // it needs no model
+        .current_dir(&dir)
         .env("LEMMATA_BACKEND", "native")
         .env("LEMMATA_MODELS_DIR", "models")
         .env("LEMMATA_CUDA_ORDINAL", "99")
@@ -115,162 +73,59 @@ fn a_gpu_that_does_not_open_is_named() {
         .unwrap();
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(out.status.success(), "{err}");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(json["device"].as_str().is_some(), "{json}");
     let could = candle_core::utils::cuda_is_available();
     assert_eq!(err.contains("runs on the CPU"), could, "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `text` without what changes from run to run: speeds, times, digests, and the width of a table
-/// that holds one of them. Other numbers keep 6 decimals, because platforms differ below that.
-fn steady(text: &str) -> String {
-    let is_number = |c: char| c.is_ascii_digit() || c == '.';
-    let mut out = String::new();
-    for line in text.lines() {
-        // One line of JSON has many fields.
-        let fields: Vec<&str> = match line.starts_with(['{', '[']) {
-            true => line.split_inclusive(',').collect(),
-            false => vec![line],
-        };
-        for field in fields {
-            let lower = field.to_lowercase();
-            let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
-            if has(&["_sha256", "fingerprint", "created_at"]) {
-                out += field.split(':').next().unwrap();
-                out.push('\n');
-                continue;
-            }
-            let in_ms = |(at, _)| lower[..at].trim_end().ends_with(is_number);
-            let hide = lower.match_indices("ms").any(in_ms)
-                || has(&[
-                    "latency",
-                    "_ms",
-                    "speed",
-                    "per second",
-                    "per_sec",
-                    "throughput",
-                ])
-                || has(&["elapsed"]);
-            let mut rest = field;
-            while let Some(at) = rest.find(|c: char| c.is_ascii_digit()) {
-                let (before, number) = rest.split_at(at);
-                let end = number.find(|c| !is_number(c)).unwrap_or(number.len());
-                let number = number[..end].trim_end_matches('.');
-                out += before;
-                match number.split_once('.') {
-                    _ if hide => out.push('#'),
-                    Some((_, decimals)) if decimals.len() > 6 => {
-                        write!(out, "{:.6}", number.parse::<f64>().unwrap()).unwrap();
-                    }
-                    _ => out += number,
-                }
-                rest = &rest[at + number.len()..];
-            }
-            out += rest;
-            out.push('\n');
-        }
-    }
-    // A cell is as wide as its longest number.
-    for pair in ["  ", "──", "══", "--", "=="] {
-        while out.contains(pair) {
-            out = out.replace(pair, &pair[..pair.len() / 2]);
-        }
-    }
-    out
-}
-
-/// The old names, and the command that replaces each one.
-const RENAMED: [(&str, &str); 11] = [
-    ("test ", "eval"),
-    ("report ", "eval"),
-    ("experiment ", "compare --paired"),
-    ("ab ", "compare --paired"),
-    ("teacher refresh ", "probe refresh"),
-    ("download --verify-only ", "models inspect"),
-    ("pull ", "models inspect"),
-    ("download ", "models download"),
-    ("info ", "models list"),
-    ("inspect ", "models inspect"),
-    ("conformal ", "conformal fit"),
-];
-
-/// The fixture is from the commit before v0.2 changed the first command. `LEMMATA_BLESS=1` records
-/// it again, for a later change that a script is meant to see.
+/// `compare --paired` handles paired evaluation flags, and arena and paired flags do not mix.
 #[test]
-fn a_command_of_0_1_6_prints_and_returns_the_same() {
-    let dir = workspace("old");
-    let (mut now, mut unnamed) = (Vec::new(), Vec::new());
-    for line in OLD {
-        let (code, stdout, stderr) = run(&dir, line);
-        let stdout = steady(&stdout);
-        now.push(format!("$ lemmata {line}\n{stdout}exit {code}\n\n"));
-        // One line of stderr names the new command, unless clap refused the old one.
-        let renamed = |(old, _): &&(&str, &str)| format!("{line} ").starts_with(old);
-        let new = RENAMED.iter().find(renamed).filter(|_| code != 2);
-        let hints = stderr.lines().filter(|l| l.starts_with("deprecated: "));
-        let hints: Vec<&str> = hints.collect();
-        let named = match (new, &hints[..]) {
-            (Some((_, new)), [hint]) => hint.contains(&format!("'lemmata {new}")),
-            (new, hints) => new.is_none() && hints.is_empty(),
-        };
-        if !named {
-            unnamed.push(format!("{line}: {stderr}"));
-        }
-    }
-    // `models info` asks the Hub, and `info` never did.
-    for (line, new) in [
-        ("info --inspect-dir x", "models inspect DIR"),
-        ("info --local-dir x", "models inspect DIR"),
-        ("info -c ./x", "models inspect <model>"),
-    ] {
-        let (_, _, stderr) = run(&dir, line);
-        let named = stderr.contains(&format!("use 'lemmata {new}'"));
-        assert!(named, "{line}: {stderr}");
-    }
-    std::fs::remove_dir_all(&dir).unwrap();
-    if std::env::var_os("LEMMATA_BLESS").is_some() {
-        std::fs::write(RECORDED, now.concat()).unwrap();
-    }
-    let recorded = std::fs::read_to_string(RECORDED).unwrap();
-    let mut rest = recorded.as_str();
-    for now in &now {
-        let next = rest.find("\n\n$ lemmata ").map_or(rest.len(), |at| at + 2);
-        assert_eq!(*now, rest[..next], "(now, recorded)");
-        rest = &rest[next..];
-    }
-    assert_eq!(rest, "", "recorded, but not in the list");
-    assert!(unnamed.is_empty(), "{}", unnamed.join("\n"));
-}
-
-/// `compare --paired` is `experiment`: the same flags give the same report and the same files.
-#[test]
-fn compare_paired_is_what_experiment_was() {
+fn compare_paired_and_arena_flags_do_not_mix() {
     let dir = workspace("paired");
     let flags = "-b english -k multilingual deberta-v3 --test-file rows.jsonl --cal-data train.jsonl \
         -s q.json --calibration-mode both --bootstrap-samples 50 --permutations 50 --confidence 0.9 \
         --alpha 0.1 --target-accuracy 0.8 --system2-cost 0.02 --seed 7 --slice-by script --warmup 0 \
         -i 1 --min-eval-units 1 --allow-leakage --hypothesis-template {label}";
-    for (flags, file) in [
-        (
-            format!("{flags} --format json -o out.json"),
-            Some("out.json"),
-        ),
-        (
-            format!("{flags} --format md --output out.md"),
-            Some("out.md"),
-        ),
-        (format!("{flags} --json --multi-label"), None),
-        (
-            "--split-dir splits --candidate english --fail-on-regression".into(),
-            None,
-        ),
-        ("--file rows.jsonl".into(), None),
-    ] {
-        let result = |command: &str| {
-            let (code, stdout, _) = run(&dir, &format!("{command} {flags}"));
-            let file = file.map(|f| std::fs::read_to_string(dir.join(f)).unwrap());
-            (code, steady(&stdout), file.map(|text| steady(&text)))
-        };
-        assert_eq!(result("compare --paired"), result("experiment"), "{flags}");
-    }
+    let (code, stdout, stderr) = run(
+        &dir,
+        &format!("compare --paired {flags} --format json -o out.json"),
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed.as_array().map(Vec::len), Some(2), "{parsed}");
+    assert_eq!(parsed[0]["candidates_compared"], 2, "{parsed}");
+    assert!(dir.join("out.json").exists());
+
+    let (code, stdout, stderr) = run(
+        &dir,
+        &format!("compare --paired {flags} --format md --output out.md"),
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("Lemmata Paired Experiment"), "{stdout}");
+    assert!(dir.join("out.md").exists());
+
+    let (code, stdout, stderr) = run(
+        &dir,
+        &format!("compare --paired {flags} --json --multi-label"),
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let ml: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(ml.as_array().map(Vec::len), Some(2), "{ml}");
+    assert_eq!(ml[0]["candidates_compared"], 2, "{ml}");
+
+    // Missing split dir fails cleanly, and missing --candidate is a clap usage error.
+    assert_eq!(
+        run(
+            &dir,
+            "compare --paired --split-dir splits --candidate english --fail-on-regression",
+        )
+        .0,
+        1
+    );
+    assert_eq!(run(&dir, "compare --paired --file rows.jsonl").0, 2);
+
     // The arena's own flags stay, and the two kinds of flags do not mix.
     let (code, arena, _) = run(&dir, "compare -c english -f rows.jsonl -s q.json --json");
     assert!(code == 0 && arena.contains("reference_model"), "{arena}");
@@ -454,11 +309,11 @@ fn a_removed_flag_names_its_replacement() {
         ("classify refund --beam 1", "'lemmata taxonomy run --schema"),
         ("classify refund --shortlist-k 8", "'lemmata taxonomy run'"),
         (
-            "test -f rows.jsonl --shortlist-k 8",
+            "eval -f rows.jsonl --shortlist-k 8",
             "'lemmata taxonomy run'",
         ),
         (
-            "experiment -k english --shortlist-k=8",
+            "compare --paired -k english --shortlist-k=8",
             "'lemmata taxonomy run'",
         ),
         ("calibrate --adaptive", "--fit-label-bias"),
@@ -487,5 +342,141 @@ fn a_removed_flag_names_its_replacement() {
             "{line}: {stderr}"
         );
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn v01_commands_removed_in_v03_name_their_replacements() {
+    let dir = workspace("removed_v03");
+    for (line, expected) in [
+        (
+            "download",
+            "removed in v0.3: use 'lemmata models download <model>' (or 'lemmata models inspect <model>' instead of --verify-only)",
+        ),
+        (
+            "download --all --verify-only",
+            "removed in v0.3: use 'lemmata models download <model>' (or 'lemmata models inspect <model>' instead of --verify-only)",
+        ),
+        (
+            "download --help",
+            "removed in v0.3: use 'lemmata models download <model>' (or 'lemmata models inspect <model>' instead of --verify-only)",
+        ),
+        (
+            "--backend mock download -c english",
+            "removed in v0.3: use 'lemmata models download <model>' (or 'lemmata models inspect <model>' instead of --verify-only)",
+        ),
+        (
+            "pull -m multilingual --verify-only",
+            "removed in v0.3: use 'lemmata models download <model>' (or 'lemmata models inspect <model>' instead of --verify-only)",
+        ),
+        ("test", "removed in v0.3: use 'lemmata eval'"),
+        (
+            "test -f rows.jsonl -s q.json",
+            "removed in v0.3: use 'lemmata eval'",
+        ),
+        ("test --help", "removed in v0.3: use 'lemmata eval'"),
+        (
+            "report -f rows.jsonl -s q.json",
+            "removed in v0.3: use 'lemmata eval --iterations 3 --warmup 2'",
+        ),
+        (
+            "report --iterations 1",
+            "removed in v0.3: use 'lemmata eval --iterations 3 --warmup 2'",
+        ),
+        (
+            "info",
+            "removed in v0.3: use 'lemmata models list' or 'lemmata models inspect <model>'",
+        ),
+        (
+            "info -m english",
+            "removed in v0.3: use 'lemmata models list' or 'lemmata models inspect <model>'",
+        ),
+        (
+            "info --inventory --json",
+            "removed in v0.3: use 'lemmata models list' or 'lemmata models inspect <model>'",
+        ),
+        (
+            "inspect",
+            "removed in v0.3: use 'lemmata models inspect <model>'",
+        ),
+        (
+            "inspect --file one.safetensors --json",
+            "removed in v0.3: use 'lemmata models inspect <model>'",
+        ),
+        (
+            "experiment --base english --file rows.jsonl",
+            "removed in v0.3: use 'lemmata compare --paired'",
+        ),
+        (
+            "ab -b english -k multilingual",
+            "removed in v0.3: use 'lemmata compare --paired'",
+        ),
+        (
+            "teacher refresh --split-dir . --schema q.json --out out/tier1",
+            "removed in v0.3: use 'lemmata probe refresh'",
+        ),
+        (
+            "teacher refresh --help",
+            "removed in v0.3: use 'lemmata probe refresh'",
+        ),
+        (
+            "conformal --file rows.jsonl --schema q.json --alpha 0.2 --qid department",
+            "removed in v0.3: use 'lemmata conformal fit', then 'lemmata conformal eval' on other items",
+        ),
+        (
+            "conformal -f rows.jsonl -s q.json",
+            "removed in v0.3: use 'lemmata conformal fit', then 'lemmata conformal eval' on other items",
+        ),
+        (
+            "conformal --data-dir .",
+            "removed in v0.3: use 'lemmata conformal fit', then 'lemmata conformal eval' on other items",
+        ),
+        (
+            "conformal --qid department",
+            "removed in v0.3: use 'lemmata conformal fit', then 'lemmata conformal eval' on other items",
+        ),
+        (
+            "conformal --alpha 0.1",
+            "removed in v0.3: use 'lemmata conformal fit', then 'lemmata conformal eval' on other items",
+        ),
+        (
+            "conformal -a 0.1",
+            "removed in v0.3: use 'lemmata conformal fit', then 'lemmata conformal eval' on other items",
+        ),
+        (
+            "conformal --schema q.json",
+            "removed in v0.3: use 'lemmata conformal fit', then 'lemmata conformal eval' on other items",
+        ),
+        (
+            "conformal -s q.json",
+            "removed in v0.3: use 'lemmata conformal fit', then 'lemmata conformal eval' on other items",
+        ),
+        (
+            "conformal -c english --alpha 0.1 --json -f rows.jsonl",
+            "removed in v0.3: use 'lemmata conformal fit', then 'lemmata conformal eval' on other items",
+        ),
+        (
+            "conformal --json --qid department --file rows.jsonl",
+            "removed in v0.3: use 'lemmata conformal fit', then 'lemmata conformal eval' on other items",
+        ),
+    ] {
+        let (code, stdout, stderr) = run(&dir, line);
+        assert_eq!((code, stdout.as_str()), (2, ""), "{line}: {stderr}");
+        assert_eq!(stderr.trim(), format!("error: {expected}"), "{line}");
+    }
+
+    // Subcommand-scoped invalid args/subcommands must not trigger unrelated v0.3 notices.
+    for line in ["dataset test", "conformal fit --json"] {
+        let (code, _, stderr) = run(&dir, line);
+        assert_eq!(code, 2, "{line}: {stderr}");
+        assert!(!stderr.contains("removed in v0.3"), "{line}: {stderr}");
+    }
+
+    // Modern aliases and positional words that collide with removed names keep working.
+    assert_eq!(run(&dir, "models pull --help").0, 0);
+    assert_eq!(
+        run(&dir, "classify download --labels billing,technical").0,
+        0
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }

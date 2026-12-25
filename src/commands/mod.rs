@@ -38,24 +38,28 @@ use lemmata::engine::{ClassifierConfig, ConsensusEngine};
 use lemmata::model::{Checkpoint, HfRepo, ModelSpec, home, native, worker};
 use lemmata::{create_inline_question, load_questions_from_file};
 
-/// The one line that a command of 0.1 with a new name prints before it runs.
-pub fn deprecated(old: &str, new: &str) {
-    eprintln!("deprecated: use {new}. v0.3 removes 'lemmata {old}'");
-}
-
-/// What replaces a command or a flag of 0.1 that `error` says does not exist. v0.3 removes this.
+/// What replaces a removed v0.1/v0.2 command or flag that `error` says does not exist.
 pub fn removal_notice(error: &clap::Error) -> Option<&'static str> {
     use clap::error::ContextKind;
     let text = |kind| error.get(kind).map(ToString::to_string).unwrap_or_default();
     // "Usage: lemmata classify [OPTIONS] [TEXT]"
     let usage = text(ContextKind::Usage);
-    let command = usage.split_whitespace().nth(2).unwrap_or_default();
+    let mut words = usage.split_whitespace();
+    let command = words.nth(2).unwrap_or_default();
+    let subcommand = words.next().unwrap_or_default();
+    let is_invalid_subcommand = error.get(ContextKind::InvalidSubcommand).is_some();
+    let is_top_level = !command
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase());
+    let no_subcommand = !subcommand
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase());
     let unknown = text(ContextKind::InvalidSubcommand) + &text(ContextKind::InvalidArg);
     Some(match (command, unknown.as_str()) {
         // A text to classify can hold these words too.
-        (_, "learn" | "educate" | "tutorial" | "course")
-            if error.get(ContextKind::InvalidSubcommand).is_some() =>
-        {
+        (_, "learn" | "educate" | "tutorial" | "course") if is_invalid_subcommand => {
             "removed in v0.2: use 'lemmata guide' for workflow recipes, and 'lemmata guide --samples DIR' for sample data"
         }
         ("classify", "--url" | "-u") => {
@@ -68,15 +72,44 @@ pub fn removal_notice(error: &clap::Error) -> Option<&'static str> {
             "removed in v0.2: Laya scores a long option list in rounds by itself. For a tree of labels, use 'lemmata taxonomy run'"
         }
         // `models` was a second name of `info`.
-        ("models", "-c" | "-m" | "--checkpoint" | "--model") => {
+        ("models", "-c" | "-m" | "--checkpoint" | "--model") if no_subcommand => {
             "removed in v0.2: use 'lemmata models list' for every model, or 'lemmata models inspect <model>' for one that is installed"
         }
-        ("models", "--inventory") => "removed in v0.2: use 'lemmata models list'",
-        ("models", "--inspect-dir" | "--local-dir") => {
+        ("models", "--inventory") if no_subcommand => "removed in v0.2: use 'lemmata models list'",
+        ("models", "--inspect-dir" | "--local-dir") if no_subcommand => {
             "removed in v0.2: use 'lemmata models inspect DIR'"
         }
         ("calibrate", "--adaptive" | "--adaptive-gamma") => {
             "removed in v0.2: 'lemmata calibrate' fits a temperature per question type and option count. Add '--fit-label-bias' to also fit the bias of each label"
+        }
+        // v0.1 command names removed in v0.3.
+        (_, "download" | "pull") if is_top_level && is_invalid_subcommand => {
+            "removed in v0.3: use 'lemmata models download <model>' (or 'lemmata models inspect <model>' instead of --verify-only)"
+        }
+        (_, "test") if is_top_level && is_invalid_subcommand => {
+            "removed in v0.3: use 'lemmata eval'"
+        }
+        (_, "report") if is_top_level && is_invalid_subcommand => {
+            "removed in v0.3: use 'lemmata eval --iterations 3 --warmup 2'"
+        }
+        (_, "info") if is_top_level && is_invalid_subcommand => {
+            "removed in v0.3: use 'lemmata models list' or 'lemmata models inspect <model>'"
+        }
+        (_, "inspect") if is_top_level && is_invalid_subcommand => {
+            "removed in v0.3: use 'lemmata models inspect <model>'"
+        }
+        (_, "experiment" | "ab") if is_top_level && is_invalid_subcommand => {
+            "removed in v0.3: use 'lemmata compare --paired'"
+        }
+        ("teacher", "refresh") if no_subcommand && is_invalid_subcommand => {
+            "removed in v0.3: use 'lemmata probe refresh'"
+        }
+        (
+            "conformal",
+            "--file" | "-f" | "--data-dir" | "--qid" | "--alpha" | "-a" | "--schema" | "-s"
+            | "--checkpoint" | "-c" | "--model" | "-m" | "--adapter" | "--json",
+        ) if no_subcommand => {
+            "removed in v0.3: use 'lemmata conformal fit', then 'lemmata conformal eval' on other items"
         }
         _ => return None,
     })

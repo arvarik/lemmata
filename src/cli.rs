@@ -214,10 +214,6 @@ fn finite_floats(command: clap::Command) -> clap::Command {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// The name of `models download` in 0.1. v0.3 removes it
-    #[command(hide = true, alias = "pull")]
-    Download(DownloadArgs),
-
     /// Serve a local or fine-tuned model over HTTP (`POST /v1/systemone`, `GET /healthz`, and interactive `/`)
     #[command(
         after_help = "Examples:\n  lemmata serve -c english --schema schema/questions.json --port 8080\n  lemmata serve -c multilingual --adapter runs/ft/artifacts --schema schema.json --port 8080\n  lemmata eval -c 'http://127.0.0.1:8080|english' --file data/customer_support.jsonl --schema schema/questions.json"
@@ -239,28 +235,11 @@ pub enum Commands {
     )]
     Eval(EvalArgs),
 
-    /// The name of `eval` in 0.1. v0.3 removes it
-    #[command(hide = true)]
-    Test(EvalArgs),
-
-    /// `eval` with timed passes and the formats of 0.1. v0.3 removes it
-    #[command(
-        hide = true,
-        mut_arg("schema", |arg| arg.required(true)),
-        mut_arg("iterations", |arg| arg.default_value("3")),
-        mut_arg("warmup", |arg| arg.default_value("2"))
-    )]
-    Report(EvalArgs),
-
     /// Time a model: the latency of one request, or the throughput of a batch, with its memory
     #[command(
         after_help = "Examples:\n  lemmata bench --file data/customer_support.jsonl --schema schema/questions.json\n  lemmata --gpu-batch 16 bench --mode batched --file data/customer_support.jsonl --schema schema/questions.json --json"
     )]
     Bench(BenchArgs),
-
-    /// `models list` and `models info` in 0.1. v0.3 removes it
-    #[command(hide = true)]
-    Info(InfoArgs),
 
     /// Find, download, import, inspect, and publish models
     #[command(
@@ -268,17 +247,12 @@ pub enum Commands {
     )]
     Models(ModelsArgs),
 
-    /// The name of `models inspect` in 0.1. v0.3 removes it
-    #[command(hide = true)]
-    Inspect(InspectArgs),
-
     /// Explain decisions via contrastive token leave-one-out margin ablation
     #[command(visible_alias = "why")]
     Explain(ExplainArgs),
 
     /// Give each item the set of labels that holds the right one with a chosen probability
     #[command(
-        mut_args(|arg| arg.hide(true)),
         after_help = "Examples:\n  lemmata conformal fit --file data/system1_golden_benchmark.jsonl --schema schema/system1_benchmark_questions.json --alpha 0.1 --output runs/conformal.json\n  lemmata conformal predict --profile runs/conformal.json --text \"My card was charged twice\"\n  lemmata conformal eval --profile runs/conformal.json --file splits/test.jsonl\n  lemmata classify --conformal runs/conformal.json --file data/customer_support.jsonl --schema schema/system1_benchmark_questions.json"
     )]
     Conformal(ConformalArgs),
@@ -368,10 +342,6 @@ pub enum Commands {
     )]
     Provider(ProviderArgs),
 
-    /// The name of `compare --paired` in 0.1. v0.3 removes it
-    #[command(hide = true, alias = "ab")]
-    Experiment(ExperimentArgs),
-
     /// Pick the unlabeled items System 1 is least sure of, and label them with a teacher LLM
     #[command(
         after_help = "Examples:\n  lemmata teacher select --unlabeled pool.jsonl --split-dir splits --schema schema/questions.json -c english --max-queries 250 --output runs/teacher/r1_queue.jsonl\n  lemmata teacher label --queue runs/teacher/r1_queue.jsonl --schema schema/questions.json --teacher anthropic:claude-opus-5-6 --max-teacher-usd 5 --audit-val splits/val.jsonl --output runs/teacher/r1_labeled.jsonl\n  lemmata teacher label --queue runs/teacher/r1_queue.jsonl --schema schema/questions.json --teacher-cmd \"python3 my_teacher.py\" --output runs/teacher/r1_labeled.jsonl"
@@ -416,35 +386,6 @@ pub struct LedgerArgs {
     /// GPU price in USD per hour, for the ledger's cost columns (default: AWS g6.xlarge on demand)
     #[arg(long, env = "LEMMATA_GPU_HOURLY_USD", default_value_t = crate::engine::ledger::DEFAULT_GPU_HOURLY_USD)]
     pub gpu_hourly_usd: f64,
-}
-
-#[derive(Args, Debug)]
-pub struct DownloadArgs {
-    /// Model checkpoint (english, multilingual, typed-decisions, route, modernbert-zeroshot, modernbert-nli, deberta-v3, eurobert, neobert, minilm-nli)
-    #[arg(
-        short,
-        long,
-        short_alias = 'm',
-        visible_alias = "model",
-        default_value = "english"
-    )]
-    pub checkpoint: String,
-
-    /// Download or verify all 8 local System 1 checkpoints
-    #[arg(long)]
-    pub all: bool,
-
-    /// Destination directory for model weights. The default is the checkpoint's own directory (see --models-dir)
-    #[arg(short, long)]
-    pub target_dir: Option<PathBuf>,
-
-    /// List the files and their sizes, and download nothing
-    #[arg(long)]
-    pub dry_run: bool,
-
-    /// Only verify existing local model files
-    #[arg(long)]
-    pub verify_only: bool,
 }
 
 #[derive(Args, Debug)]
@@ -924,50 +865,6 @@ pub struct BenchArgs {
 }
 
 #[derive(Args, Debug)]
-pub struct InfoArgs {
-    /// Model checkpoint (all, english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert, minilm-nli)
-    #[arg(
-        short,
-        long,
-        short_alias = 'm',
-        visible_alias = "model",
-        default_value = "all"
-    )]
-    pub checkpoint: String,
-
-    /// Check this directory for downloaded checkpoints. The default is each checkpoint's own directory (see --models-dir)
-    #[arg(long)]
-    pub local_dir: Option<PathBuf>,
-
-    /// Scan and display live disk & architecture inventory across all local checkpoints (and custom HF directories)
-    #[arg(long)]
-    pub inventory: bool,
-
-    /// Inspect a specific local Hugging Face checkpoint directory (config.json + model.safetensors)
-    #[arg(long)]
-    pub inspect_dir: Option<PathBuf>,
-
-    /// Output model specifications as JSON
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Args, Debug)]
-pub struct InspectArgs {
-    /// Path to model.safetensors file or model directory to inspect (default: the one of `english`)
-    #[arg(short, long)]
-    pub file: Option<PathBuf>,
-
-    /// Model checkpoint (english, multilingual, typed-decisions, auto-best, modernbert-zeroshot, deberta-v3, eurobert, neobert, minilm-nli)
-    #[arg(short, long, short_alias = 'm', visible_alias = "model")]
-    pub checkpoint: Option<String>,
-
-    /// Output report as JSON
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Args, Debug)]
 pub struct ExplainArgs {
     /// Text to explain (can also be passed as a positional argument)
     #[arg(short, long)]
@@ -1017,13 +914,9 @@ pub struct ExplainArgs {
 }
 
 #[derive(Args, Debug)]
-#[command(args_conflicts_with_subcommands = true)]
 pub struct ConformalArgs {
     #[command(subcommand)]
-    pub action: Option<ConformalCommands>,
-
-    #[command(flatten)]
-    pub one_file: ConformalOneFileArgs,
+    pub action: ConformalCommands,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1150,41 +1043,6 @@ pub struct ConformalPredictArgs {
 
     #[command(flatten)]
     pub model: ConformalModelArgs,
-}
-
-/// The flags of 0.1, which fits and measures the sets of one question on the same items. v0.3
-/// removes them.
-#[derive(Args, Debug)]
-pub struct ConformalOneFileArgs {
-    #[arg(long, default_value = "data")]
-    pub data_dir: PathBuf,
-
-    #[arg(short, long)]
-    pub file: Option<PathBuf>,
-
-    #[arg(short, long)]
-    pub schema: Option<PathBuf>,
-
-    #[arg(short, long, default_value_t = 0.05)]
-    pub alpha: f64,
-
-    #[arg(
-        short,
-        long,
-        short_alias = 'm',
-        visible_alias = "model",
-        default_value = "english"
-    )]
-    pub checkpoint: String,
-
-    #[arg(long)]
-    pub qid: Option<String>,
-
-    #[arg(long)]
-    pub json: bool,
-
-    #[arg(long, value_name = "DIR")]
-    pub adapter: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -3310,9 +3168,6 @@ pub enum TeacherCommands {
     Select(TeacherSelectArgs),
     /// Label a queue with a teacher LLM or command, and keep only the answers that pass the gate
     Label(TeacherLabelArgs),
-    /// The name of `probe refresh` in 0.1. v0.3 removes it
-    #[command(hide = true)]
-    Refresh(ProbeRefreshArgs),
     /// The flywheel: rounds of select, label, merge, Tier 1 refresh and/or Tier 2 distillation,
     /// each promoted only if val does not get worse, recorded in the ledger
     Round(Box<TeacherRoundArgs>),

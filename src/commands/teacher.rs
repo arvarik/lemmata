@@ -7,7 +7,6 @@ use anyhow::Result;
 use lemmata::engine::ledger::{LedgerRecord, record_run};
 use lemmata::ui::term::{self, Report, Verdict};
 
-use super::probe::handle_probe_refresh;
 use super::provider::{AwsTrainOutcome, train_on_aws};
 use super::{keep_inputs, resolve_model_spec};
 
@@ -129,10 +128,6 @@ pub fn handle_teacher(args: lemmata::cli::TeacherArgs, max_len: Option<u32>) -> 
             .print()?;
             let rec = LedgerRecord::from_teacher_label(&summary, &a.queue, a.round)?;
             record_run(&a.ledger, &rec);
-        }
-        TeacherCommands::Refresh(r) => {
-            super::deprecated("teacher refresh", "'lemmata probe refresh'");
-            handle_probe_refresh(r)?;
         }
         TeacherCommands::Round(r) => {
             let outcome = lemmata::teacher::round::run_with_trainer(

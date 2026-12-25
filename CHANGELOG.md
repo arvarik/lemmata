@@ -2,6 +2,31 @@
 
 All notable changes to lemmata are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - Unreleased
+
+Scaling to 1 GB datasets on one GPU with upfront time and cost previews, one offline design across all seven HTML reports and every terminal command, `lemmata serve`, upgraded `climb` and `teacher round` workflows, a shorter path from CSV to a served model, and removal of the v0.1 command names.
+
+### Added
+- **`lemmata serve`** serves local or fine-tuned models over `POST /v1/systemone`, `GET /healthz`, and an interactive try-it page at `/`. It binds to `127.0.0.1` by default, requires an environment API key on any non-loopback address, validates `Host` and `Origin`, enforces body-size, timeout, and connection limits, logs no user texts, and needs no async runtime.
+- **Offline HTML reports for every workflow** (`--html-out <file>` with opt-in `--html-examples` to embed data rows): `eval`, `compare` (paired and arena), `defer fit`, `climb board`, `dataset doctor`, `finetune run`, and `serve /`. All seven share one CSS/SVG kit, light, dark, and print layouts, 390 px responsive tables, keyboard navigation, strict CSP, and a 2 MB size cap.
+- **1 GB training controls and previews.** `finetune run` prints an upfront preview of rows, tokens, steps, estimated hours, and estimated cloud cost before launching, switches ETA to measured throughput after two minutes, supports `--max-train-rows` (count or percentage) and `--max-steps` as part of run identity for `--resume`, adds `--batch-size auto`, runs about 20 fixed-sample validations per run plus a full final validation, and selects default epochs by dataset size unless `--epochs` is passed.
+- **Long AWS run support.** `finetune run --provider aws` polls only new bytes of the event log with HTTP byte ranges, supports `--detach` and `lemmata provider aws attach`, applies explicit timeouts to every `aws` CLI call, chooses instance size from dataset size with an explanation, tags resources with a random per-installation owner ID (with `--all-owners` opt-in for `kill --all` and `gc`), and uploads checkpoints via S3 multipart.
+- **`climb` probe stage, data variants, and learning curves.** Plans now support a frozen-embedding `probe` stage before GPU fine-tuning, plan-level named `data_variants` sharing held-out `val`, `cal`, and `test` splits with row-level leakage checks, and `--learning-curve` across 10%, 30%, and 100% of training rows.
+- **`teacher round` tuning and cloud training.** Added `--epochs`, `--lora-rank`, `--lr`, `--lr-head`, `--provider aws` with cross-round budget enforcement and tamper verification, and sub-quadratic `--diverse` selection.
+- **Guided onboarding.** Grouped `lemmata --help` into six task sections, updated `lemmata guide` (`data`, `finetune`, `aws`, `climb`, `serve`), added interactive missing-model download prompts on terminals (and exact commands without a terminal), added `--progress plain` (default without a terminal) and `climb run --progress`, shortened `README.md` to the CSV-to-serve path, and moved reference guides to `docs/`.
+- **`calibrate --chunk-strategy`** and `"device"` in `lemmata models list --json`.
+
+### Changed
+- **Streaming 1 GB data commands.** `dataset import`, `dataset doctor`, `dataset split`, and `dataset verify` stream row by row across all CPU cores with live progress and bounded memory on 1 GB inputs (including `.gz` and `.zst`), keep official Hugging Face splits separate, and sample label-error checks above 100,000 rows while preserving byte-for-byte split parity.
+- **Streaming, batched training (`train.py`).** Rows stay on disk and tokenize per batch, loss and metrics run per batch across all 9 question types, mid-epoch `--resume` neither skips nor repeats rows, and `events.jsonl` plus the live dashboard report per-question metrics and non-overlapping activity times.
+- **Fast batched scoring and parallel comparison.** `eval`, `compare`, `classify`, `calibrate`, and `climb` show live progress and use fast batched CUDA inference (`FastModernBert` with verified TF32/F32 precision) and parallel `compare --paired` statistics.
+- **One terminal style across every command.** Verdict-first summaries, frameless tables within 80 columns, zero emoji in production output, grouped `!` warnings on stderr, results on stdout, `NO_COLOR` and non-TTY plain output, and copyable `Next:` commands with real file paths and pre-quote sanitization.
+- **Correctness and crash safety.** `defer fit` and `conformal eval` deduplicate leakage groups so multiple wordings of one case count once, and output files write atomically via temporary file and rename.
+
+### Removed
+- **v0.1 command names:** `download`, `pull`, `test`, `report`, `info`, `inspect`, `experiment`, `ab`, `teacher refresh`, and one-file `conformal --file` mode. Each now exits with code 2 and prints its v0.3 replacement command.
+- Removed the unused `comfy-table` dependency.
+
 ## [0.2.0] - 2026-12-25
 
 One evaluation engine for the commands that score answers, simpler command and model names, fine-tuning that survives a crash and runs in your own AWS account, `dataset doctor`, prediction sets with a coverage promise, a `climb` that keeps to your bounds and your budget, and broad fixes for silent wrong results, wasted GPU and API spend, and security. Features that did not work on real data are gone.

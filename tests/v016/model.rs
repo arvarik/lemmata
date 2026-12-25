@@ -663,7 +663,7 @@ fn a_missing_checkpoint_is_not_verified_by_a_subfolder() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-// Section 3: `info --inventory` left out every `hf:` download.
+// Section 3: `models list` includes `hf:` downloads.
 #[test]
 fn the_inventory_lists_hf_downloads() {
     let tmp = super::tmp("inventory");
@@ -673,7 +673,7 @@ fn the_inventory_lists_hf_downloads() {
         &json!({"model_type": "modernbert", "_name_or_path": "other/parent"}),
     );
     let out = Command::new(env!("CARGO_BIN_EXE_lemmata"))
-        .args(["info", "--inventory", "--json"])
+        .args(["models", "list", "--json"])
         .current_dir(&tmp)
         // Without the models of the user who runs this test.
         .env("HOME", &tmp)
@@ -681,8 +681,19 @@ fn the_inventory_lists_hf_downloads() {
         .env_remove("LEMMATA_MODELS_DIR")
         .output()
         .unwrap();
-    let models: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(models[0]["model_id"], "acme/enc", "{models}");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let list: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let found = list["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["model"] == "hf:acme/enc")
+        .unwrap_or_else(|| panic!("hf:acme/enc missing from {list}"));
+    assert_eq!(found["repo_id"], "acme/enc", "{found}");
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

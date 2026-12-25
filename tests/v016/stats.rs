@@ -683,13 +683,47 @@ fn calibrate_reads_every_spelling_of_a_score() {
 #[test]
 fn conformal_reads_every_spelling_of_a_label() {
     let files = spellings("conformal");
+    let evals = files.each_ref().map(|f| {
+        let profile = format!("{f}.conformal.json");
+        let fit = [
+            "--backend",
+            "mock",
+            "conformal",
+            "fit",
+            "--file",
+            f,
+            "--schema",
+            "schema/system1_benchmark_questions.json",
+            "--alpha",
+            "0.2",
+            "--output",
+            &profile,
+        ];
+        let out = super::lemmata(&fit);
+        assert!(
+            out.status.success(),
+            "fit {f}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        json_of(&[
+            "conformal",
+            "eval",
+            "--profile",
+            &profile,
+            "--allow-leakage",
+            "--json",
+            "--file",
+            f,
+        ])
+    });
+    let [golden, floats, words] = evals;
     for qid in ["requires_escalation", "urgency"] {
-        let [golden, floats, words] = files
-            .each_ref()
-            .map(|f| json_of(&["conformal", "--json", "--qid", qid, "--file", f]));
-        assert!(golden["empirical_coverage_pct"].as_f64().unwrap() > 50.0);
-        assert_eq!(golden, floats, "{qid}");
-        assert_eq!(golden, words, "{qid}");
+        assert!(
+            golden["questions"][qid]["coverage"].as_f64().unwrap() > 0.5,
+            "{qid}: {golden}"
+        );
+        assert_eq!(golden["questions"][qid], floats["questions"][qid], "{qid}");
+        assert_eq!(golden["questions"][qid], words["questions"][qid], "{qid}");
     }
 }
 
@@ -708,12 +742,13 @@ fn a_value_that_is_no_label_is_not_scored() {
             _ => Value::Null,
         }
     });
-    let test = json_of(&["test", "--json", "--file", &file]);
+    let test = json_of(&["eval", "--json", "--file", &file]);
     assert_eq!(test["sample_count"], 3, "{test}");
-    let once = ["report", "--iterations", "1", "--format", "json", "--file"];
+    let once = ["eval", "--iterations", "1", "--format", "json", "--file"];
     let stats = json_of(&[&once[..], &[&file]].concat());
-    assert_eq!(stats["accuracy"]["labeled_sample_count"], 3, "{stats}");
-    assert_eq!(stats["accuracy"]["overall_accuracy"], test["accuracy"]);
+    assert_eq!(stats["sample_count"], 3, "{stats}");
+    assert_eq!(stats["accuracy"], test["accuracy"]);
+    assert!(stats["speed"].is_object(), "{stats}");
     // One item is too few to fit a threshold on, and the error says how many it counted.
     let fit = [
         "--backend",
