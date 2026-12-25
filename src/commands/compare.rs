@@ -10,7 +10,7 @@ use lemmata::engine::{
     ExperimentVerdict, LayaClassifier, PairedExperimentConfig, PairedExperimentRunner,
     infer_base_checkpoint_from_artifact, read_dataset_items,
 };
-use lemmata::model::ModelSpec;
+use lemmata::model::{ChunkStrategy, ModelSpec, QuestionType};
 use lemmata::{load_questions_from_file, resolve_data_source};
 
 use super::{
@@ -238,6 +238,31 @@ pub fn handle_experiment(args: ExperimentArgs) -> Result<()> {
         bail!(
             "An ensemble file's members are served as they were trained, so --chunk-strategy, --hypothesis-template, --multi-label, and --multi-label-threshold cannot apply to it. Leave them out."
         );
+    }
+    // Validate remote server incompatibilities before scoring a local base or candidate.
+    let check_remote = |spec: &ModelSpec| -> Result<()> {
+        let Some(remote) = &spec.remote else {
+            return Ok(());
+        };
+        if args.multi_label && questions.values().any(|q| q.qtype == QuestionType::Choice) {
+            bail!(
+                "--multi-label scores each option on its own, and a server divides 1 between them. Ask one noul question per label instead."
+            );
+        }
+        if args.hypothesis_template.is_some()
+            || chunk_strategy.is_some_and(|s| s != ChunkStrategy::default())
+        {
+            bail!(
+                "{remote} is on a server, which words and cuts the input itself, so --hypothesis-template and --chunk-strategy cannot apply to it. Leave them out."
+            );
+        }
+        Ok(())
+    };
+    check_remote(&base_spec)?;
+    for (cand_spec, _, ensemble) in &resolved_candidates {
+        if ensemble.is_none() {
+            check_remote(cand_spec)?;
+        }
     }
     let configure_cls = |spec: &ModelSpec| -> LayaClassifier {
         let mut cfg = ClassifierConfig::with_model_spec(spec);

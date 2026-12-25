@@ -8,7 +8,7 @@
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::datasource::DataItem;
 use crate::engine::attest::model_provenance_id;
@@ -105,6 +105,10 @@ pub struct DeferPoint {
     pub threshold: f64,
     pub kept: usize,
     pub kept_correct: usize,
+    /// Independent kept groups (`leakage_group_id`) used in the Clopper-Pearson bound, set when
+    /// several labelled items share a group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_groups: Option<usize>,
     /// Share of the labelled items that System 1 keeps. An item in which the model abstained is
     /// never one of them.
     pub coverage: f64,
@@ -127,6 +131,10 @@ pub struct DeferPolicy {
     /// distribution.
     pub confidence: f64,
     pub labelled_items: usize,
+    /// Distinct `leakage_group_id` groups among the labelled items, set when fewer than
+    /// `labelled_items`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labelled_groups: Option<usize>,
     pub coverage: f64,
     pub kept_accuracy: f64,
     pub accuracy_lower_bound: f64,
@@ -148,6 +156,10 @@ pub(crate) fn is_zero(share: &f64) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeferFit {
     pub labelled_items: usize,
+    /// Distinct `leakage_group_id` groups among the labelled items, set when fewer than
+    /// `labelled_items`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labelled_groups: Option<usize>,
     /// As [`DeferPolicy::abstain_rate`].
     #[serde(default, skip_serializing_if = "is_zero")]
     pub abstain_rate: f64,
@@ -287,19 +299,15 @@ impl CascadeRouter {
             eprintln!("⚠️  {warning}");
         }
         let rows = predictions.rows.iter().map(|row| row.cluster.as_str());
-        let samples = rows.zip(defer_samples(&predictions, &judged));
-        let (groups, samples): (BTreeSet<&str>, Vec<(f64, bool)>) =
-            samples.filter_map(|(group, s)| Some((group, s?))).unzip();
+        let samples: Vec<(&str, f64, bool)> = rows
+            .zip(defer_samples(&predictions, &judged))
+            .filter_map(|(group, s)| {
+                let (risk, correct) = s?;
+                Some((group, risk, correct))
+            })
+            .collect();
         if samples.is_empty() {
             bail!("No labelled items with ground truth found. `defer fit` needs labelled data");
-        }
-        // The binomial bound takes the items as independent, and the items of a group are not.
-        if groups.len() < samples.len() {
-            eprintln!(
-                "⚠️  The {} labelled items come from {} groups (`leakage_group_id`), and the accuracy bound counts each item as independent. It is too confident for items of new groups.",
-                samples.len(),
-                groups.len()
-            );
         }
         let cfg = classifier.config();
         let name = match cfg.external_id() {
@@ -308,13 +316,13 @@ impl CascadeRouter {
         };
         Ok(DeferFit {
             latencies_ms: results.iter().map(|(_, r)| r.latency_ms).collect(),
-            ..fit_samples(&samples, target_accuracy, confidence, system2_cost, &name)
+            ..fit_grouped_samples(&samples, target_accuracy, confidence, system2_cost, &name)
         })
     }
 }
 
-/// `fit` on (risk, correct) pairs that are already scored. An infinite risk is an abstention, which
-/// no threshold keeps.
+/// `fit` on `(risk, correct)` pairs that are already scored, treating each sample as its own
+/// independent group. An infinite risk is an abstention, which no threshold keeps.
 pub fn fit_samples(
     samples: &[(f64, bool)],
     target_accuracy: f64,
@@ -322,71 +330,138 @@ pub fn fit_samples(
     system2_cost: f64,
     checkpoint: &str,
 ) -> DeferFit {
-    {
-        let n = samples.len();
-        let share = |count: usize| count as f64 / n.max(1) as f64;
-        let abstain_rate = share(samples.iter().filter(|(r, _)| r.is_infinite()).count());
-        let accuracy = share(samples.iter().filter(|(_, right)| *right).count());
-        let alpha = ((1.0 - confidence) / RISK_GRID.len() as f64).clamp(1e-15, 1.0);
-        let safe_target = target_accuracy.clamp(1e-9, 1.0 - 1e-9);
+    let grouped: Vec<(usize, f64, bool)> = samples
+        .iter()
+        .enumerate()
+        .map(|(i, &(risk, correct))| (i, risk, correct))
+        .collect();
+    fit_grouped_samples(
+        &grouped,
+        target_accuracy,
+        confidence,
+        system2_cost,
+        checkpoint,
+    )
+}
 
-        let points: Vec<DeferPoint> = RISK_GRID
-            .iter()
-            .map(|&threshold| {
-                let kept: Vec<bool> = samples
-                    .iter()
-                    .filter(|(risk, _)| *risk <= threshold)
-                    .map(|&(_, correct)| correct)
-                    .collect();
-                let kept_correct = kept.iter().filter(|&&c| c).count();
-                let lower_bound = binomial_lower_bound(kept_correct, kept.len(), alpha);
-                let coverage = if n == 0 {
-                    0.0
-                } else {
-                    kept.len() as f64 / n as f64
-                };
-                DeferPoint {
-                    threshold,
-                    kept: kept.len(),
-                    kept_correct,
-                    coverage,
-                    kept_accuracy: (!kept.is_empty())
-                        .then_some(kept_correct as f64 / kept.len() as f64),
-                    accuracy_lower_bound: lower_bound,
-                    deferral_cost_per_1000: (1.0 - coverage) * 1000.0 * system2_cost,
-                    certified: !kept.is_empty() && lower_bound >= target_accuracy,
-                }
-            })
-            .collect();
+/// `fit` on `(group, risk, correct)` triples that are already scored. Items sharing a `group`
+/// (`leakage_group_id`) are wordings of one case and share one unit of weight (`1 / group_len`),
+/// so correlated wordings do not inflate coverage or the Clopper-Pearson lower bound. An infinite
+/// risk is an abstention, which no threshold keeps.
+pub fn fit_grouped_samples<G: Ord>(
+    samples: &[(G, f64, bool)],
+    target_accuracy: f64,
+    confidence: f64,
+    system2_cost: f64,
+    checkpoint: &str,
+) -> DeferFit {
+    let n_items = samples.len();
+    let mut by_group: BTreeMap<&G, Vec<(f64, bool)>> = BTreeMap::new();
+    for (group, risk, correct) in samples {
+        by_group.entry(group).or_default().push((*risk, *correct));
+    }
+    let n_groups = by_group.len();
+    let has_groups = n_groups < n_items;
+    let labelled_groups = has_groups.then_some(n_groups);
 
-        let policy = points
-            .iter()
-            .filter(|p| p.certified)
-            .max_by(|a, b| a.coverage.total_cmp(&b.coverage))
-            .map(|p| DeferPolicy {
-                checkpoint: checkpoint.to_string(),
-                threshold: p.threshold,
-                target_accuracy,
-                confidence,
-                labelled_items: n,
-                coverage: p.coverage,
-                kept_accuracy: p.kept_correct as f64 / p.kept as f64,
-                accuracy_lower_bound: p.accuracy_lower_bound,
-                abstain_rate,
-                deferral_rate: (1.0 - p.coverage - abstain_rate).max(0.0),
-                deferral_cost_per_1000: p.deferral_cost_per_1000,
-            });
-
-        DeferFit {
-            labelled_items: n,
-            abstain_rate,
-            alpha,
-            points,
-            policy,
-            min_items_needed: (alpha.ln() / safe_target.ln()).ceil().max(1.0) as usize,
-            accuracy: (n > 0).then_some(accuracy),
-            latencies_ms: Vec::new(),
+    let unit_weight = |count: usize, total: usize| {
+        if count == total {
+            1.0
+        } else {
+            count as f64 / total as f64
         }
+    };
+    let group_share = |pred: fn(&(f64, bool)) -> bool| -> f64 {
+        if n_groups == 0 {
+            return 0.0;
+        }
+        let sum: f64 = by_group
+            .values()
+            .map(|items| unit_weight(items.iter().filter(|s| pred(s)).count(), items.len()))
+            .sum();
+        sum / n_groups as f64
+    };
+    let abstain_rate = group_share(|(r, _)| r.is_infinite());
+    let accuracy = group_share(|(_, right)| *right);
+    let alpha = ((1.0 - confidence) / RISK_GRID.len() as f64).clamp(1e-15, 1.0);
+    let safe_target = target_accuracy.clamp(1e-9, 1.0 - 1e-9);
+
+    let points: Vec<DeferPoint> = RISK_GRID
+        .iter()
+        .map(|&threshold| {
+            let mut kept_items = 0usize;
+            let mut kept_correct_items = 0usize;
+            let mut kept_weight = 0.0f64;
+            let mut kept_correct_weight = 0.0f64;
+            let mut kept_error_weight = 0.0f64;
+            for items in by_group.values() {
+                let m = items.len();
+                let k_g = items.iter().filter(|(risk, _)| *risk <= threshold).count();
+                let c_g = items
+                    .iter()
+                    .filter(|(risk, correct)| *risk <= threshold && *correct)
+                    .count();
+                let e_g = k_g - c_g;
+                kept_items += k_g;
+                kept_correct_items += c_g;
+                kept_weight += unit_weight(k_g, m);
+                kept_correct_weight += unit_weight(c_g, m);
+                kept_error_weight += unit_weight(e_g, m);
+            }
+            // Floor effective trials and ceil effective errors so fractional group weights never
+            // overstate either sample size or kept accuracy in the exact binomial lower bound.
+            let n_eff = (kept_weight + 1e-12).floor() as usize;
+            let errors_eff = (kept_error_weight - 1e-12).max(0.0).ceil() as usize;
+            let k_eff = n_eff.saturating_sub(errors_eff);
+            let lower_bound = binomial_lower_bound(k_eff, n_eff, alpha);
+            let coverage = if n_groups == 0 {
+                0.0
+            } else {
+                kept_weight / n_groups as f64
+            };
+            DeferPoint {
+                threshold,
+                kept: kept_items,
+                kept_correct: kept_correct_items,
+                kept_groups: has_groups.then_some(n_eff),
+                coverage,
+                kept_accuracy: (kept_items > 0).then_some(kept_correct_weight / kept_weight),
+                accuracy_lower_bound: lower_bound,
+                deferral_cost_per_1000: (1.0 - coverage) * 1000.0 * system2_cost,
+                certified: n_eff > 0 && lower_bound >= target_accuracy,
+            }
+        })
+        .collect();
+
+    let policy = points
+        .iter()
+        .filter(|p| p.certified)
+        .max_by(|a, b| a.coverage.total_cmp(&b.coverage))
+        .map(|p| DeferPolicy {
+            checkpoint: checkpoint.to_string(),
+            threshold: p.threshold,
+            target_accuracy,
+            confidence,
+            labelled_items: n_items,
+            labelled_groups,
+            coverage: p.coverage,
+            kept_accuracy: p.kept_accuracy.unwrap_or(0.0),
+            accuracy_lower_bound: p.accuracy_lower_bound,
+            abstain_rate,
+            deferral_rate: (1.0 - p.coverage - abstain_rate).max(0.0),
+            deferral_cost_per_1000: p.deferral_cost_per_1000,
+        });
+
+    DeferFit {
+        labelled_items: n_items,
+        labelled_groups,
+        abstain_rate,
+        alpha,
+        points,
+        policy,
+        min_items_needed: (alpha.ln() / safe_target.ln()).ceil().max(1.0) as usize,
+        accuracy: (n_groups > 0).then_some(accuracy),
+        latencies_ms: Vec::new(),
     }
 }
 

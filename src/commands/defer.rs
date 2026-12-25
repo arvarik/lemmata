@@ -108,8 +108,11 @@ fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
                 Cell::new(status),
             ]);
         }
+        let groups = fit
+            .labelled_groups
+            .map_or(String::new(), |g| format!(" ({g} groups)"));
         println!(
-            "\n⚖️  Deferral thresholds on {} labelled items:\n{table}",
+            "\n⚖️  Deferral thresholds on {} labelled items{groups}:\n{table}",
             fit.labelled_items
         );
         if let Some(p) = &fit.policy {
@@ -150,8 +153,12 @@ fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
         record_run(&args.ledger, &scored_on(rec, &args.val_data)?);
     }
     if fit.policy.is_none() {
+        let (groups, unit) = match fit.labelled_groups {
+            Some(g) => (format!(" ({g} groups)"), "group"),
+            None => (String::new(), "item"),
+        };
         bail!(
-            "No threshold reaches {:.1}% accuracy at {:.0}% confidence on {} labelled items. Even with every kept item correct, that needs at least {} kept items. Add labelled data, or lower --target-accuracy or --confidence.",
+            "No threshold reaches {:.1}% accuracy at {:.0}% confidence on {} labelled items{groups}. Even with every kept {unit} correct, that needs at least {} kept {unit}s. Add labelled data, or lower --target-accuracy or --confidence.",
             args.target_accuracy * 100.0,
             args.confidence * 100.0,
             fit.labelled_items,

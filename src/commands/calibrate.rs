@@ -4,12 +4,12 @@ use anyhow::{Result, bail};
 
 use lemmata::cli::{CalibrateArgs, OutputFormat};
 use lemmata::engine::{CalibrationLoss, CalibrationTuner, parse_cost_weights};
-use lemmata::model::Checkpoint;
+use lemmata::model::{Checkpoint, ChunkStrategy};
 use lemmata::resolve_data_source;
 
 use super::{
-    guard_fit, keep_data_dir, keep_inputs, load_schema_or_default, resolve_model_spec,
-    write_json_file,
+    chunk_strategy_arg, guard_fit, keep_data_dir, keep_inputs, load_schema_or_default,
+    resolve_model_spec, write_json_file,
 };
 
 pub fn handle_calibrate(args: CalibrateArgs) -> Result<()> {
@@ -21,11 +21,19 @@ pub fn handle_calibrate(args: CalibrateArgs) -> Result<()> {
     keep_inputs(&outputs, &inputs)?;
     let source = resolve_data_source(&args.data_dir, args.val_data.as_deref(), false, None)?;
     keep_data_dir(&outputs, &*source)?;
+    let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
     let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
     let checkpoint = spec.family;
     if args.persist_to_model && spec.remote.is_some() {
         bail!(
             "--persist-to-model saves beside a model's weights, and this one is on a server. Write a file with --export-config, and pass it with --config."
+        );
+    }
+    if let Some(remote) = &spec.remote
+        && chunk_strategy.is_some_and(|s| s != ChunkStrategy::default())
+    {
+        bail!(
+            "{remote} is on a server, which words and cuts the input itself, so --hypothesis-template and --chunk-strategy cannot apply to it. Leave them out."
         );
     }
     let loss = args
@@ -56,6 +64,9 @@ pub fn handle_calibrate(args: CalibrateArgs) -> Result<()> {
         .with_loss(loss)
         .with_bins(args.bins)
         .with_min_bucket_samples(args.min_bucket_samples);
+    if let Some(strategy) = chunk_strategy {
+        tuner = tuner.with_chunk_strategy(strategy);
+    }
 
     if let Some(cw_spec) = &args.cost_weights {
         tuner = tuner.with_cost_weights(parse_cost_weights(cw_spec)?);

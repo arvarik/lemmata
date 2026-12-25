@@ -290,11 +290,30 @@ fn the_calibration_items_of_a_group_count_once() {
     assert_eq!(count(compare("splits/cal.jsonl")), 0);
     assert_eq!(count(compare("pairs.jsonl")), 1);
 
-    // `defer fit` keeps its bound, and says what it takes for granted.
-    let fit = |file| format!("defer fit -v {file} -s schema.json --target-accuracy 0.01");
-    let warning = "24 labelled items come from 12 groups";
-    assert!(!dir.ok(&fit("splits/cal.jsonl")).1.contains("groups"));
-    assert!(dir.ok(&fit("pairs.jsonl")).1.contains(warning));
+    // `defer fit` counts each group once in its Clopper-Pearson bound, with no stale warning.
+    let fit = |file| format!("defer fit -v {file} -s schema.json --target-accuracy 0.01 --json");
+    let (cal_out, cal_err) = dir.ok(&fit("splits/cal.jsonl"));
+    let (pairs_out, pairs_err) = dir.ok(&fit("pairs.jsonl"));
+    assert!(!cal_err.contains("groups"), "{cal_err}");
+    assert!(
+        !pairs_err.contains("counts each item as independent"),
+        "{pairs_err}"
+    );
+    let cal_fit: Value = serde_json::from_str(&cal_out).unwrap();
+    let pairs_fit: Value = serde_json::from_str(&pairs_out).unwrap();
+    assert_eq!(cal_fit.get("labelled_groups"), None);
+    assert_eq!(pairs_fit["labelled_groups"], 12);
+    // With 12 groups instead of 24 independent items, the certified lower bound is strictly lower.
+    let cal_lb = cal_fit["points"].as_array().unwrap().last().unwrap()["accuracy_lower_bound"]
+        .as_f64()
+        .unwrap();
+    let pairs_lb = pairs_fit["points"].as_array().unwrap().last().unwrap()["accuracy_lower_bound"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        pairs_lb < cal_lb,
+        "12 groups must yield a lower Clopper-Pearson bound than 24 independent items ({pairs_lb} vs {cal_lb})"
+    );
 }
 
 /// A model is surer of its training items than of new ones. So sets that are fitted on them are too

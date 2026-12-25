@@ -98,14 +98,14 @@ impl SchemaSynthesizer {
             // Collect unique values and group texts by label
             let mut label_texts: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for r in &rows {
-                if let (Some(target_val), Some(text_val)) = (r.get(target), r.get(&text_column)) {
+                if let (Some(target_val), Some(text_val)) = (r.get(target), r.get(&text_column))
+                    && !is_missing_label(target_val)
+                {
                     let clean_target = target_val.trim().to_lowercase();
-                    if !clean_target.is_empty() {
-                        label_texts
-                            .entry(clean_target)
-                            .or_default()
-                            .push(text_val.clone());
-                    }
+                    label_texts
+                        .entry(clean_target)
+                        .or_default()
+                        .push(text_val.clone());
                 }
             }
             let (q, est_tokens) =
@@ -404,11 +404,14 @@ impl SchemaSynthesizer {
         let mut unique_vals_per_col: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for r in rows {
             for (k, v) in r {
-                if k != text_col && !v.is_empty() && (labels.is_empty() || labels.contains(k)) {
+                if k != text_col
+                    && !is_missing_label(v)
+                    && (labels.is_empty() || labels.contains(k))
+                {
                     unique_vals_per_col
                         .entry(k.clone())
                         .or_default()
-                        .insert(v.clone());
+                        .insert(v.trim().to_lowercase());
                 }
             }
         }
@@ -427,6 +430,16 @@ impl SchemaSynthesizer {
 
         targets
     }
+}
+
+/// Missing-value placeholders that CSV/JSON tables use for an unlabelled cell.
+/// `"none"` is intentionally kept because it is a common real label (e.g. "no issue").
+fn is_missing_label(raw: &str) -> bool {
+    let t = raw.trim();
+    t.is_empty()
+        || t.eq_ignore_ascii_case("n/a")
+        || t.eq_ignore_ascii_case("null")
+        || t.eq_ignore_ascii_case("nan")
 }
 
 /// Whether a label of a yes/no question says yes.

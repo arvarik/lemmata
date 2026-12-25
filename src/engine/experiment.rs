@@ -6,9 +6,9 @@ use anyhow::{Result, bail};
 use comfy_table::{Cell, Color, Table};
 use serde_json::Value;
 
-use super::classifier::LayaClassifier;
+use super::classifier::{ClassifierConfig, LayaClassifier};
 use super::eval::{EvalEngine, EvalOptions, number};
-use super::metrics::cohens_kappa;
+use super::metrics::{SETS_FOR_STOCK, cohens_kappa, has_label_sets};
 use super::paired_eval::{compute_mcnemar_over_records, holm_bonferroni};
 use super::slicing::{ArenaSliceRow, SliceBy};
 use crate::benchmark::{BenchMode, BenchmarkRunner};
@@ -38,7 +38,19 @@ impl ExperimentRunner {
         if specs.is_empty() {
             bail!("At least one checkpoint is required for Model Arena");
         }
+        // Validate every participant before scoring any local model.
+        for spec in specs {
+            if let Some(remote) = &spec.remote
+                && (hypothesis_template.is_some()
+                    || chunk_strategy.is_some_and(|s| s != ChunkStrategy::default()))
+            {
+                bail!(
+                    "{remote} is on a server, which words and cuts the input itself, so --hypothesis-template and --chunk-strategy cannot apply to it. Leave them out."
+                );
+            }
+        }
 
+        let label_sets = has_label_sets(items, questions, SETS_FOR_STOCK);
         let options = EvalOptions {
             bootstrap_samples: 0,
             slice_by: slice_by.cloned(),
@@ -46,13 +58,19 @@ impl ExperimentRunner {
         };
         let mut runs = Vec::with_capacity(specs.len());
         for spec in specs {
-            let mut cls = LayaClassifier::with_model_spec(spec);
+            let mut cfg = ClassifierConfig::with_model_spec(spec);
             if let Some(s) = chunk_strategy {
-                cls = cls.with_chunk_strategy(s);
+                cfg.chunk_strategy = s;
             }
             if let Some(tpl) = hypothesis_template {
-                cls = cls.with_hypothesis_template(tpl);
+                cfg.hypothesis_template = Some(tpl.to_string());
             }
+            // Match `compare --paired` and `climb`: ask stock models for label sets when the gold
+            // labels are sets, while trained models keep the form they were trained for.
+            if label_sets && spec.is_zero_shot() {
+                cfg.multi_label = true;
+            }
+            let cls = LayaClassifier::new(cfg);
             // It answers one item before the clock starts, so the weights are loaded by then.
             let timed = BenchmarkRunner::new(&cls)
                 .with_mode(BenchMode::Batched)

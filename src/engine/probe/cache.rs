@@ -114,8 +114,19 @@ fn save(path: &Path, index_path: &Path, index: &Index, rows: &[Vec<f32>]) -> Res
     let dim = rows.first().map_or(0, Vec::len);
     let matrix =
         candle_core::Tensor::from_vec(rows.concat(), (rows.len(), dim), &candle_core::Device::Cpu)?;
-    candle_core::safetensors::save(&HashMap::from([("embeddings", matrix)]), path)?;
-    std::fs::write(index_path, serde_json::to_vec(index)?)?;
+    let nonce = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos());
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}-{nonce}.tmp", std::process::id()));
+    let tmp_path = Path::new(&tmp);
+    let write_tensors = || -> Result<()> {
+        candle_core::safetensors::save(&HashMap::from([("embeddings", matrix)]), tmp_path)?;
+        std::fs::File::open(tmp_path)?.sync_all()?;
+        Ok(std::fs::rename(tmp_path, path)?)
+    };
+    write_tensors().inspect_err(|_| {
+        let _ = std::fs::remove_file(tmp_path);
+    })?;
+    crate::engine::cache::replace_file(index_path, |out| Ok(serde_json::to_writer(out, index)?))?;
     Ok(())
 }
 
@@ -159,6 +170,48 @@ mod tests {
         // Without a cache, every item is embedded.
         let (_, new, cached) = embed(None, &key, &items, fake).unwrap();
         assert_eq!((new, cached), (8, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_writes_tensors_and_index_atomically_without_tmp_files() {
+        let dir =
+            std::env::temp_dir().join(format!("lemmata_embcache_atom_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("embeddings.safetensors");
+        let index_path = path.with_extension("index.json");
+        let items: Vec<DataItem> = (0..4)
+            .map(|i| DataItem::new(format!("i{i}"), serde_json::json!(format!("text {i}")), "t"))
+            .collect();
+        let fake = |item: &DataItem| Ok(vec![item.state_text().len() as f32, 1.0]);
+        let key = Key {
+            fingerprint: "model-a",
+            strategy: ChunkStrategy::TruncatePrefix,
+            max_len: 512,
+        };
+
+        embed(Some(&path), &key, &items[..2], fake).unwrap();
+        let orig_tensors = std::fs::read(&path).unwrap();
+        let orig_index = std::fs::read(&index_path).unwrap();
+        let link_tensors = dir.join("tensors.hardlink");
+        let link_index = dir.join("index.hardlink");
+        std::fs::hard_link(&path, &link_tensors).unwrap();
+        std::fs::hard_link(&index_path, &link_index).unwrap();
+
+        // Adding new items must replace both files via temp+rename, leaving hard links intact.
+        embed(Some(&path), &key, &items, fake).unwrap();
+
+        assert_eq!(std::fs::read(&link_tensors).unwrap(), orig_tensors);
+        assert_eq!(std::fs::read(&link_index).unwrap(), orig_index);
+        assert_ne!(std::fs::read(&path).unwrap(), orig_tensors);
+        assert_ne!(std::fs::read(&index_path).unwrap(), orig_index);
+        let stray_tmp: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "tmp"))
+            .collect();
+        assert!(stray_tmp.is_empty(), "stray tmp files: {stray_tmp:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
