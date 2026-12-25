@@ -168,14 +168,31 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
     let verdict = check_gates(report, &gates);
     let text = |format| render(format, report, speed.as_ref(), &gates, &verdict, as_report);
 
+    let source_label = args
+        .file
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .or_else(|| Some(source.name().to_string()));
+    let next_cmd = eval_next_cmd(&args);
+    let html_items = args.html_examples.then_some(items.as_slice());
+    let render_html = |target: &std::path::Path| -> Result<String> {
+        let rerun = (!args.html_examples).then(|| eval_rerun_with_examples_cmd(&args, target));
+        evaluation.to_html_with_examples(
+            html_items,
+            source_label.as_deref(),
+            rerun.as_deref(),
+            next_cmd.as_deref(),
+        )
+    };
+
     let mut files = Vec::new();
     if let Some(path) = &args.html_out {
-        files.push((path, evaluation.to_html()?));
+        files.push((path, render_html(path)?));
     }
     if let Some(path) = &args.output {
         let extension = path.extension().unwrap_or_default().to_ascii_lowercase();
         let text = match extension.to_str() {
-            Some("html") => evaluation.to_html()?,
+            Some("html") => render_html(path)?,
             Some("csv") => text(ReportFormat::Csv)?,
             Some("md") => text(ReportFormat::Md)?,
             _ => text(ReportFormat::Json)?,
@@ -297,4 +314,118 @@ fn baseline_diff(before: &Baseline, now: &Metrics, failures: &[&str]) -> serde_j
         "regressed": !failures.is_empty(),
         "reasons": failures,
     })
+}
+
+fn shell_arg(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':' | '='))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn eval_rerun_with_examples_cmd(args: &EvalArgs, html_path: &std::path::Path) -> String {
+    let mut parts = vec!["lemmata".to_string(), "eval".to_string()];
+    if let Some(ens) = &args.ensemble {
+        parts.push("--ensemble".to_string());
+        parts.push(shell_arg(&ens.display().to_string()));
+    } else {
+        parts.push("-c".to_string());
+        parts.push(shell_arg(&args.checkpoint));
+        if let Some(adapter) = &args.adapter {
+            parts.push("--adapter".to_string());
+            parts.push(shell_arg(&adapter.display().to_string()));
+        }
+    }
+    if let Some(probe) = &args.probe {
+        parts.push("--probe".to_string());
+        parts.push(shell_arg(&probe.display().to_string()));
+    }
+    if let Some(config) = &args.config {
+        parts.push("--config".to_string());
+        parts.push(shell_arg(&config.display().to_string()));
+    }
+    if let Some(file) = &args.file {
+        parts.push("--file".to_string());
+        parts.push(shell_arg(&file.display().to_string()));
+    } else if args.stdin {
+        parts.push("--stdin".to_string());
+    } else if let Some(text) = &args.text {
+        parts.push("--text".to_string());
+        parts.push(shell_arg(text));
+    } else {
+        parts.push("--data-dir".to_string());
+        parts.push(shell_arg(&args.data_dir.display().to_string()));
+    }
+    if let Some(schema) = &args.schema {
+        parts.push("--schema".to_string());
+        parts.push(shell_arg(&schema.display().to_string()));
+    }
+    parts.push("--html-out".to_string());
+    parts.push(shell_arg(&html_path.display().to_string()));
+    parts.push("--html-examples".to_string());
+    parts.join(" ")
+}
+
+fn eval_next_cmd(args: &EvalArgs) -> Option<String> {
+    if let (Some(adapter), Some(file), Some(schema)) = (&args.adapter, &args.file, &args.schema) {
+        return Some(format!(
+            "lemmata compare --paired --base {} --candidate {} --file {} --schema {}",
+            shell_arg(&args.checkpoint),
+            shell_arg(&adapter.display().to_string()),
+            shell_arg(&file.display().to_string()),
+            shell_arg(&schema.display().to_string()),
+        ));
+    }
+    if let (Some(file), Some(schema)) = (&args.file, &args.schema) {
+        let model = match &args.ensemble {
+            Some(ens) => format!("--ensemble {}", shell_arg(&ens.display().to_string())),
+            None => format!("-c {}", shell_arg(&args.checkpoint)),
+        };
+        let is_test_split = file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("test"));
+        let cal_sibling = file
+            .parent()
+            .map(|dir| dir.join("cal.jsonl"))
+            .filter(|p| p.exists());
+        if let Some(cal_path) = cal_sibling.filter(|_| is_test_split) {
+            return Some(format!(
+                "lemmata defer fit {model} --val-data {} --schema {} --html-out defer.html",
+                shell_arg(&cal_path.display().to_string()),
+                shell_arg(&schema.display().to_string()),
+            ));
+        }
+        if is_test_split {
+            return Some(format!(
+                "lemmata classify {model} --file {} --schema {}",
+                shell_arg(&file.display().to_string()),
+                shell_arg(&schema.display().to_string()),
+            ));
+        }
+        return Some(format!(
+            "lemmata defer fit {model} --val-data {} --schema {} --html-out defer.html",
+            shell_arg(&file.display().to_string()),
+            shell_arg(&schema.display().to_string()),
+        ));
+    }
+    let model = match (&args.ensemble, &args.adapter) {
+        (Some(ens), _) => format!("--ensemble {}", shell_arg(&ens.display().to_string())),
+        (None, Some(adapter)) => format!(
+            "-c {} --adapter {}",
+            shell_arg(&args.checkpoint),
+            shell_arg(&adapter.display().to_string())
+        ),
+        (None, None) => format!("-c {}", shell_arg(&args.checkpoint)),
+    };
+    let schema = args
+        .schema
+        .as_ref()
+        .map(|s| format!(" --schema {}", shell_arg(&s.display().to_string())))
+        .unwrap_or_default();
+    Some(format!("lemmata classify {model}{schema}"))
 }

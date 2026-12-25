@@ -6,14 +6,17 @@ use comfy_table::{Cell, Color, Table};
 use lemmata::cli::{DeferArgs, DeferCommands, OutputFormat};
 use lemmata::datasource::trajectory::prepare_file_items;
 use lemmata::datasource::{DataSource, FileSource};
+use lemmata::engine::cascade::{DeferHtmlContext, render_defer_html};
 use lemmata::engine::ledger::{LedgerRecord, Rates, record_run};
-use lemmata::engine::{CascadeConfig, CascadeRouter, LayaClassifier, model_provenance_id};
+use lemmata::engine::{
+    CascadeConfig, CascadeRouter, LayaClassifier, file_sha256_hex, model_provenance_id,
+};
 use lemmata::ui::clean;
 use lemmata::{load_questions_from_file, resolve_data_source};
 
 use super::{
-    guard_fit, keep_inputs, load_questions_or_inline, log_status, model_name, scored_on,
-    scoring_model, use_probe, write_json_file,
+    ensure_parent_dir, guard_fit, keep_inputs, load_questions_or_inline, log_status, model_name,
+    scored_on, scoring_model, use_probe, write_json_file, write_output,
 };
 
 fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
@@ -24,7 +27,10 @@ fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
         ("--ensemble", args.ensemble.as_deref()),
     ];
     keep_inputs(
-        &[("--export-policy", args.export_policy.as_deref())],
+        &[
+            ("--export-policy", args.export_policy.as_deref()),
+            ("--html-out", args.html_out.as_deref()),
+        ],
         &inputs,
     )?;
     let (specs, config) = scoring_model(
@@ -56,13 +62,14 @@ fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
             args.confidence * 100.0
         ),
     );
-    let fit = CascadeRouter::fit(
+    let (fit, deferred_examples) = CascadeRouter::fit_with_examples(
         &items,
         &questions,
         &classifier,
         args.target_accuracy,
         args.confidence,
         args.system2_cost,
+        args.html_out.is_some() && args.html_examples,
     )?;
 
     if let (Some(path), Some(policy)) = (&args.export_policy, &fit.policy) {
@@ -70,6 +77,37 @@ fn handle_defer_fit(args: lemmata::cli::DeferFitArgs) -> Result<()> {
         log_status(
             args.json,
             format!("💾 Policy written to: {}", path.display()),
+        );
+    }
+
+    if let Some(html_path) = &args.html_out {
+        let checkpoint = fit
+            .policy
+            .as_ref()
+            .map(|p| p.checkpoint.clone())
+            .unwrap_or_else(|| model_name(classifier.config()));
+        let rerun_cmd =
+            (!args.html_examples).then(|| defer_rerun_with_examples_cmd(&args, html_path));
+        let next_cmd = defer_next_cmd(&args, &fit);
+        let ctx = DeferHtmlContext {
+            checkpoint,
+            questions: questions.keys().cloned().collect(),
+            val_data: args.val_data.display().to_string(),
+            val_data_sha256: file_sha256_hex(&args.val_data).ok(),
+            target_accuracy: args.target_accuracy,
+            confidence: args.confidence,
+            system2_cost: args.system2_cost,
+            include_examples: args.html_examples,
+            deferred_examples,
+            rerun_cmd,
+            next_cmd: Some(next_cmd),
+        };
+        let html = render_defer_html(&fit, &ctx);
+        ensure_parent_dir(html_path)?;
+        write_output(html_path, html)?;
+        log_status(
+            args.json,
+            format!("💾 Report written to: {}", html_path.display()),
         );
     }
 
@@ -308,4 +346,104 @@ pub fn handle_defer(args: DeferArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn shell_arg(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':' | '='))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn defer_model_flags(args: &lemmata::cli::DeferFitArgs) -> String {
+    let mut parts = Vec::new();
+    if let Some(ens) = &args.ensemble {
+        parts.push("--ensemble".to_string());
+        parts.push(shell_arg(&ens.display().to_string()));
+    } else {
+        parts.push("-c".to_string());
+        parts.push(shell_arg(&args.checkpoint));
+        if let Some(adapter) = &args.adapter {
+            parts.push("--adapter".to_string());
+            parts.push(shell_arg(&adapter.display().to_string()));
+        }
+    }
+    if let Some(probe) = &args.probe {
+        parts.push("--probe".to_string());
+        parts.push(shell_arg(&probe.display().to_string()));
+    }
+    parts.join(" ")
+}
+
+fn defer_rerun_with_examples_cmd(
+    args: &lemmata::cli::DeferFitArgs,
+    html_path: &std::path::Path,
+) -> String {
+    let mut cmd = format!(
+        "lemmata defer fit {} --val-data {} --schema {} --target-accuracy {:.3} --confidence {:.3}",
+        defer_model_flags(args),
+        shell_arg(&args.val_data.display().to_string()),
+        shell_arg(&args.schema.display().to_string()),
+        args.target_accuracy,
+        args.confidence
+    );
+    if let Some(pol) = &args.export_policy {
+        cmd.push_str(&format!(
+            " --export-policy {}",
+            shell_arg(&pol.display().to_string())
+        ));
+    }
+    cmd.push_str(&format!(
+        " --html-out {} --html-examples",
+        shell_arg(&html_path.display().to_string())
+    ));
+    cmd
+}
+
+fn defer_next_cmd(args: &lemmata::cli::DeferFitArgs, fit: &lemmata::engine::DeferFit) -> String {
+    let model = defer_model_flags(args);
+    let schema = shell_arg(&args.schema.display().to_string());
+    if let Some(policy) = &fit.policy {
+        let policy_flag = match &args.export_policy {
+            Some(path) => format!("--policy {}", shell_arg(&path.display().to_string())),
+            None => format!("--risk-threshold {:.3}", policy.threshold),
+        };
+        let test_file = args
+            .val_data
+            .parent()
+            .map(|dir| dir.join("test.jsonl"))
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| args.val_data.clone());
+        format!(
+            "lemmata defer run {model} --file {} --schema {schema} {policy_flag}",
+            shell_arg(&test_file.display().to_string())
+        )
+    } else {
+        let best_lb = fit
+            .points
+            .iter()
+            .filter(|p| p.kept > 0)
+            .map(|p| p.accuracy_lower_bound)
+            .fold(0.0_f64, f64::max);
+        let suggested = if best_lb >= 0.10 {
+            ((best_lb * 20.0).floor() / 20.0)
+                .min(args.target_accuracy - 0.05)
+                .max(0.05)
+        } else {
+            (args.target_accuracy - 0.10).max(0.10)
+        };
+        let html_flag = args
+            .html_out
+            .as_ref()
+            .map(|p| format!(" --html-out {}", shell_arg(&p.display().to_string())))
+            .unwrap_or_default();
+        format!(
+            "lemmata defer fit {model} --val-data {} --schema {schema} --target-accuracy {suggested:.2}{html_flag}",
+            shell_arg(&args.val_data.display().to_string())
+        )
+    }
 }

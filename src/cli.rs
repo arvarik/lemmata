@@ -763,6 +763,11 @@ pub struct EvalArgs {
     #[arg(long, value_name = "FILE")]
     pub html_out: Option<PathBuf>,
 
+    /// Include user row text (wrong answers) in the HTML report (off by default so reports are
+    /// safe to share)
+    #[arg(long)]
+    pub html_examples: bool,
+
     /// Write every answer to this JSONL file, with its label and probabilities
     #[arg(long, value_name = "FILE")]
     pub predictions_out: Option<PathBuf>,
@@ -1359,6 +1364,15 @@ pub struct DeferFitArgs {
     /// Output the fit as JSON
     #[arg(long)]
     pub json: bool,
+
+    /// Write the deferral fit report as one standalone offline HTML page
+    #[arg(long, value_name = "FILE")]
+    pub html_out: Option<PathBuf>,
+
+    /// Include user row text (deferred items) in the HTML report (off by default so reports are
+    /// safe to share)
+    #[arg(long)]
+    pub html_examples: bool,
 
     /// Path to a fine-tuned PEFT adapter directory folded at load time
     #[arg(long, value_name = "DIR")]
