@@ -78,36 +78,36 @@ impl<'a> AttributionEngine<'a> {
         let baseline_margin =
             contrastive_margin(base_ans, opt_keys, target_choice, contrast_choice, eff_temp);
 
-        // Leave-one-out token ablation, in parallel on the CPU
+        // Leave-one-out token ablation, in parallel on the CPU or against a remote server.
         let positions: Vec<usize> = (0..words.len()).collect();
-        let mut attributions: Vec<TokenAttribution> =
-            crate::model::native::map_items(&positions, |&idx| -> Result<TokenAttribution> {
-                let word = words[idx];
-                let mut perturbed_words = words.clone();
-                perturbed_words.remove(idx);
-                let perturbed_text = perturbed_words.join(" ");
+        let score_pos = |&idx: &usize| -> Result<TokenAttribution> {
+            let word = words[idx];
+            let mut perturbed_words = words.clone();
+            perturbed_words.remove(idx);
+            let perturbed_text = perturbed_words.join(" ");
 
-                let pert_state = serde_json::Value::String(perturbed_text);
-                let pert_res = self.classifier.classify(&pert_state, &q_map)?;
-                let pert_ans = &pert_res.answers[qid];
+            let pert_state = serde_json::Value::String(perturbed_text);
+            let pert_res = self.classifier.classify(&pert_state, &q_map)?;
+            let pert_ans = &pert_res.answers[qid];
 
-                let pert_margin = contrastive_margin(
-                    pert_ans,
-                    opt_keys,
-                    target_choice,
-                    contrast_choice,
-                    eff_temp,
-                );
-                let delta = baseline_margin - pert_margin;
+            let pert_margin =
+                contrastive_margin(pert_ans, opt_keys, target_choice, contrast_choice, eff_temp);
+            let delta = baseline_margin - pert_margin;
 
-                Ok(TokenAttribution {
-                    token: word.to_string(),
-                    delta_margin: (delta * 1000.0).round() / 1000.0,
-                    relative_influence_pct: 0.0,
-                })
+            Ok(TokenAttribution {
+                token: word.to_string(),
+                delta_margin: (delta * 1000.0).round() / 1000.0,
+                relative_influence_pct: 0.0,
             })
-            .into_iter()
-            .collect::<Result<_>>()?;
+        };
+        let mut attributions: Vec<TokenAttribution> = if self.classifier.config().asks_server() {
+            use rayon::prelude::*;
+            positions.par_iter().map(score_pos).collect::<Result<_>>()?
+        } else {
+            crate::model::native::map_items(&positions, score_pos)
+                .into_iter()
+                .collect::<Result<_>>()?
+        };
 
         // Calculate relative contribution percentage
         let positive_sum: f64 = attributions

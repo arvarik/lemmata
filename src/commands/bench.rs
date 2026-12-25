@@ -48,7 +48,7 @@ pub fn handle_bench(args: BenchArgs) -> Result<()> {
 
     let batched = args.mode == BenchMode::Batched;
     let asks_server = cfg.asks_server();
-    let gpu_batch = (native::runs_on_gpu() && !asks_server).then(native::batch_size);
+    let gpu_batch = (!asks_server && native::runs_on_gpu()).then(native::batch_size);
     if batched && gpu_batch == Some(1) {
         lemmata::ui::warn(
             "--gpu-batch is 1, so the GPU scores one item at a time. Set it, for example --gpu-batch 16.",

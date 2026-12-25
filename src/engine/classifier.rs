@@ -345,6 +345,14 @@ impl ClassifierConfig {
         match (&self.remote, &self.worker) {
             (Some(_), _) => "a server".to_string(),
             (None, Some(worker)) => worker.ready().device.clone(),
+            (None, None)
+                if self.ensemble.as_ref().is_some_and(|e| {
+                    let members = e.member_classifiers();
+                    !members.is_empty() && members.iter().all(|m| m.config().asks_server())
+                }) =>
+            {
+                "a server".to_string()
+            }
             (None, None) => crate::model::native::device_label(),
         }
     }

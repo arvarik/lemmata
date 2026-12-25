@@ -446,11 +446,10 @@ pub fn handle_classify(args: lemmata::cli::ClassifyArgs) -> Result<()> {
                     ),
                     (None, None) => format!("-c {}", term::shell_quote(&args.checkpoint)),
                 };
-                let schema_flag = args
-                    .schema
-                    .as_ref()
-                    .map(|s| format!(" --schema {}", term::shell_path(s)))
-                    .unwrap_or_default();
+                let schema_flag = match &args.schema {
+                    Some(s) => format!(" --schema {}", term::shell_path(s)),
+                    None => format!(" --labels {}", term::shell_quote(&args.labels)),
+                };
                 let is_remote = args.ensemble.is_none()
                     && lemmata::model::remote::RemoteSpec::parse(&args.checkpoint)
                         .ok()

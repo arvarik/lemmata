@@ -148,7 +148,7 @@ pub const SERVE_SCRIPT: &str = r##"(() => {
         const row = document.createElement('div');
         row.className = 'bar-row';
         if (stacked) {
-          row.style.gridTemplateColumns = 'minmax(0, 1fr) 54px';
+          row.style.gridTemplateColumns = 'minmax(0, 1fr) minmax(5.5em, auto)';
           row.style.gap = '4px 12px';
         }
         const name = document.createElement('span');
@@ -386,7 +386,7 @@ fn render_initial_answers(questions: &BTreeMap<String, Question>) -> String {
         let limit = if labels.len() > 12 { 10 } else { labels.len() };
         let stacked = labels.iter().take(limit).any(|l| l.chars().count() > 16);
         let row_style = if stacked {
-            " style=\"grid-template-columns:minmax(0,1fr) 54px;gap:4px 12px\""
+            " style=\"grid-template-columns:minmax(0,1fr) minmax(5.5em,auto);gap:4px 12px\""
         } else {
             ""
         };

@@ -168,7 +168,7 @@ pub fn handle_serve(args: ServeArgs) -> Result<()> {
     };
     lemmata::ui::term::eprint_next(&[
         format!(
-            "curl -s 'http://{addr}/v1/systemone' -H 'Content-Type: application/json' -d '{{\"state\":{{\"text\":\"...\"}}}}'"
+            "curl -s 'http://{addr}/v1/systemone' -H 'Content-Type: application/json' -d '{{\"state\":{{\"text\":\"My card was charged twice on my last invoice\"}}}}'"
         ),
         format!(
             "lemmata eval -c {} --file {sample_file}{schema_hint}",

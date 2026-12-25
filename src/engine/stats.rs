@@ -191,8 +191,8 @@ impl StatsEngine {
         questions: &BTreeMap<String, Question>,
         data_file: Option<&Path>,
     ) -> Result<(SystemStatsReport, Evaluation)> {
-        // The GPU of this machine says nothing about a server.
-        let on_gpu = native::runs_on_gpu() && self.classifier.config().remote.is_none();
+        // The GPU of this machine says nothing about a server; avoid probing local CUDA for remote endpoints.
+        let on_gpu = !self.classifier.config().asks_server() && native::runs_on_gpu();
         let mode = match on_gpu && native::batch_size() > 1 {
             true => BenchMode::Batched,
             false => BenchMode::Sequential,

@@ -323,6 +323,11 @@ impl ModelServer {
 
     /// Runs the accept loop until `shutdown` becomes `true`.
     pub fn serve_until(self, shutdown: Arc<AtomicBool>) -> Result<()> {
+        // Non-blocking accept with a short poll lets SIGTERM/SIGINT shut down promptly when idle
+        // even if the OS delivers the signal to a worker thread instead of the accept thread.
+        self.listener
+            .set_nonblocking(true)
+            .context("Failed to put listener in non-blocking mode")?;
         let limiter = ConcurrencyLimiter::new(self.state.config.max_concurrency);
         loop {
             if shutdown.load(Ordering::Acquire) {
@@ -334,6 +339,8 @@ impl ModelServer {
                         drop(stream);
                         break;
                     }
+                    // Accepted streams on BSD/macOS inherit O_NONBLOCK from the listener.
+                    let _ = stream.set_nonblocking(false);
                     let Some(permit) = limiter.try_acquire() else {
                         reject_busy(stream);
                         continue;
@@ -349,6 +356,9 @@ impl ModelServer {
                         // Permit drops immediately if OS thread creation fails.
                         eprintln!("[serve] failed to spawn worker thread");
                     }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(50));
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {
                     if shutdown.load(Ordering::Acquire) {

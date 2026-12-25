@@ -335,7 +335,7 @@ fn a_job_shows_as_a_bar_and_leaves_one_line() {
         budget_usd: Some(10.0),
     });
     dash.tick(start + secs(754));
-    let bar = "[ft_laya_r16] ████████░░ 45/60 (75%) ETA 00:00 | loss 0.341 | val F1 0.874 * | 18.4k tok/s | VRAM 11.4/24G (GPU 94%)";
+    let bar = "[ft_laya_r16] ████████░░ 45/60 (75%) ETA 00:00 | loss 0.341 | val F1 0.874 | acc 88.4% | NLL 0.351 * | 18.4k tok/s | VRAM 11.4/24G (GPU 94%)";
     let header =
         "climb routing | 1 running on 1 GPU, 1 queued | 12:34 | $1.42 / $10.00 budget, $2.14/hr";
     assert_eq!(term.lines(), [header, bar]);
@@ -653,4 +653,44 @@ fn a_pipe_gets_plain_by_default_and_json_lines_when_requested_and_nothing_on_std
         assert!(!stdout.contains('{'), "{stdout}");
         assert_eq!(json_lines(&out.stderr).len(), expected, "{mode}");
     }
+}
+
+#[test]
+fn eval_progress_displays_val_nll_with_best_star_in_plain_and_tui() {
+    // Even when F1 dips slightly, a lower val NLL triggers is_best=true (`*`), so showing
+    // `NLL 0.341 *` alongside F1 and acc makes best-checkpoint selection transparent.
+    let ev = event(
+        r#"{"event":"eval","run_id":"ft_1","step":20,"total_steps":60,"val_loss":0.341,"val_true_nll":0.341,"val_acc":0.878,"val_macro_f1":0.875,"is_best":true}"#,
+    );
+
+    // Plain mode
+    let buf = Log::default();
+    let mut plain = Dashboard::with_plain("finetune", Box::new(buf.clone()));
+    plain.add_job("ft_1", None);
+    plain.event("ft_1", &ev);
+    drop(plain);
+    let plain_out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        plain_out.contains("val F1 0.875 | acc 87.8% | NLL 0.341 *"),
+        "expected val F1 | acc | NLL * in plain eval line:\n{plain_out}"
+    );
+    for line in plain_out.lines() {
+        assert!(
+            line.chars().count() <= 80,
+            "plain line exceeded 80 cols: {line:?}"
+        );
+    }
+
+    // TUI mode
+    let term = Terminal::new(24, 140);
+    let mut tui = term.dashboard("finetune");
+    tui.add_job("ft_1", None);
+    tui.event("ft_1", &step(20));
+    tui.event("ft_1", &ev);
+    tui.tick(Instant::now());
+    let tui_out = term.lines().join("\n");
+    assert!(
+        tui_out.contains("val F1 0.875 | acc 87.8% | NLL 0.341 *"),
+        "expected val F1 | acc | NLL * in TUI bar:\n{tui_out}"
+    );
 }

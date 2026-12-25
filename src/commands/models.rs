@@ -323,13 +323,42 @@ fn list_models(json: bool) -> Result<()> {
             state,
         ]);
     }
-    let next = term::render_next(
-        &[
-            "lemmata models download english",
-            "lemmata models search toxicity",
+    let recommended_slugs = [
+        "english",
+        "multilingual",
+        "typed-decisions",
+        "modernbert-zeroshot",
+        "deberta-v3",
+        "eurobert",
+        "neobert",
+        "modernbert-nli",
+        "minilm-nli",
+    ];
+    let installed_recommended = recommended_slugs.iter().copied().find(|slug| {
+        models
+            .iter()
+            .any(|m| m["model"].as_str() == Some(*slug) && m["installed"].as_bool() == Some(true))
+    });
+    let installed_any = installed_recommended.or_else(|| {
+        models
+            .iter()
+            .find(|m| m["installed"].as_bool() == Some(true))
+            .and_then(|m| m["model"].as_str())
+    });
+    let next_cmds: Vec<String> = match installed_any {
+        Some(slug) => vec![
+            format!(
+                "lemmata classify -c {} \"My card was charged twice\" --labels billing,technical,sales",
+                term::shell_quote(slug)
+            ),
+            "lemmata models search toxicity".to_string(),
         ],
-        color,
-    );
+        None => vec![
+            "lemmata models download english".to_string(),
+            "lemmata models search toxicity".to_string(),
+        ],
+    };
+    let next = term::render_next(&next_cmds, color);
     println!(
         "{}\n\n{}\n\n{next}",
         term::pass(&headline, color),

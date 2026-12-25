@@ -1484,3 +1484,421 @@ fn next_commands_parse_cleanly_and_quote_safely() {
         "taxonomy validate error Next: missing --schema:\nstdout:\n{out}\nstderr:\n{err}"
     );
 }
+
+/// Proof #4 & #5 regression: a 48-row CSV following ONLY `Next:` lines passes
+/// `dataset doctor` -> `dataset split --no-cal` -> `dataset verify` with exit 0,
+/// while an explicit 4-way split on 48 rows warns cleanly on stderr and `dataset verify`
+/// gives the exact recovery command.
+#[test]
+fn small_dataset_48_row_next_chain_and_recovery_hints() {
+    let tmp = TempDir::new("small48");
+    let dir = tmp.path();
+
+    let mut csv = String::from("id,text,department\n");
+    let orgs = [
+        "Northwind",
+        "Apex",
+        "Helios",
+        "Cinder",
+        "Meridian",
+        "Kestrel",
+        "Boreal",
+        "Vanguard",
+        "Solstice",
+        "Redwood",
+        "Pinnacle",
+        "Harbor",
+        "Summit",
+        "Cascade",
+        "Cobalt",
+        "Aurelia",
+    ];
+    let topics = [
+        ("billing", "duplicate credit card invoice charge refund"),
+        ("technical", "production API gateway timeout 503 outage"),
+        ("sales", "enterprise annual volume seat pricing quote"),
+    ];
+    let details = [
+        "from our Lisbon branch office",
+        "for the quarterly finance audit",
+        "affecting mobile checkout customers",
+        "after migrating our SSO provider",
+        "before the Friday board review",
+        "on our European cluster region",
+        "during scheduled database maintenance",
+        "when onboarding twenty new analysts",
+    ];
+    for i in 0..48 {
+        let org = orgs[i % orgs.len()];
+        let (dept, phrase) = topics[i % topics.len()];
+        let detail = details[(i / 3 + i) % details.len()];
+        let prefix = if i == 0 { "Cafe\u{0301} " } else { "" };
+        csv.push_str(&format!(
+            "s{i:02},\"{prefix}{org} team reports {phrase} {detail}.\",{dept}\n"
+        ));
+    }
+    std::fs::write(dir.join("small.csv"), csv).unwrap();
+
+    // 1. schema infer -> follow Next:
+    let (code, out, err) = run_cli(
+        dir,
+        &[
+            "schema",
+            "infer",
+            "--data",
+            "small.csv",
+            "--output",
+            "schema.json",
+        ],
+    );
+    assert_eq!(code, 0, "schema infer failed:\n{out}\n{err}");
+    let next_import = extract_next_commands(&out)
+        .into_iter()
+        .find(|c| c.starts_with("lemmata dataset import "))
+        .expect("missing Next: dataset import");
+    let words = split_posix_words(&next_import);
+    let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+
+    // 2. dataset import -> follow Next:
+    let (code, out, err) = run_cli(dir, &args);
+    assert_eq!(code, 0, "dataset import failed:\n{out}\n{err}");
+    let next_doctor = extract_next_commands(&out)
+        .into_iter()
+        .find(|c| c.starts_with("lemmata dataset doctor "))
+        .expect("missing Next: dataset doctor");
+    let words = split_posix_words(&next_doctor);
+    let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+
+    // 3. dataset doctor --fix -> Next: MUST include `--no-cal` for 48 rows (< 190)!
+    let (code, out, err) = run_cli(dir, &args);
+    assert_eq!(code, 0, "dataset doctor --fix failed:\n{out}\n{err}");
+    assert_clean_terminal_output("dataset doctor 48 rows", &out, &err);
+    let next_split = extract_next_commands(&out)
+        .into_iter()
+        .find(|c| c.starts_with("lemmata dataset split "))
+        .expect("missing Next: dataset split");
+    assert!(
+        next_split.contains("--no-cal"),
+        "48-row doctor Next: split must include --no-cal:\n{next_split}"
+    );
+    let words = split_posix_words(&next_split);
+    let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+
+    // 4. dataset split --no-cal -> follow Next:
+    let (code, out, err) = run_cli(dir, &args);
+    assert_eq!(code, 0, "dataset split --no-cal failed:\n{out}\n{err}");
+    assert_clean_terminal_output("dataset split 48 rows --no-cal", &out, &err);
+    let next_verify = extract_next_commands(&out)
+        .into_iter()
+        .find(|c| c.starts_with("lemmata dataset verify "))
+        .expect("missing Next: dataset verify");
+    let words = split_posix_words(&next_verify);
+    let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+
+    // 5. dataset verify -> MUST pass with exit 0!
+    let (code, out, err) = run_cli(dir, &args);
+    assert_eq!(
+        code, 0,
+        "48-row Next: chain failed at dataset verify:\nstdout:\n{out}\nstderr:\n{err}"
+    );
+    assert_clean_terminal_output("dataset verify 48 rows", &out, &err);
+
+    // 6. Explicit 4-way split on 48 rows warns on stderr with exact recovery command,
+    //    and dataset verify prints exact `rm -f ... && lemmata dataset split ... --no-cal` Fix hint.
+    let (code, _out, split_err) = run_cli(
+        dir,
+        &[
+            "dataset",
+            "split",
+            "--file",
+            "clean.jsonl",
+            "--schema",
+            "schema.json",
+            "--out-dir",
+            "splits_4way",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert!(
+        split_err.contains("rm -f splits_4way/cal.jsonl && lemmata dataset split")
+            && split_err.contains("--no-cal"),
+        "expected small-cal stderr recovery warning:\n{split_err}"
+    );
+
+    let (code, ver_out, _ver_err) = run_cli(
+        dir,
+        &[
+            "dataset",
+            "verify",
+            "--split-dir",
+            "splits_4way",
+            "--schema",
+            "schema.json",
+        ],
+    );
+    assert_ne!(code, 0, "4-way split on 48 rows must fail conformal floor");
+    let joined = ver_out.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        joined.contains("CAL_CONFORMAL_TRIVIAL_FLOOR")
+            && joined.contains("rm -f splits_4way/cal.jsonl &&")
+            && joined.contains("--schema schema.json")
+            && joined.contains("--out-dir splits_4way")
+            && joined.contains("--no-cal"),
+        "expected exact recovery Fix: command in verify output:\n{ver_out}"
+    );
+}
+
+/// Proof #4 & #5 regressions: Next: lines, canonical slugs, mock: prefix, global help heading,
+/// and CLI help polish.
+#[test]
+fn proof4_and_proof5_next_lines_help_and_mock_prefix_regressions() {
+    let tmp = TempDir::new("p45");
+    let dir = tmp.path();
+    write_sample_csv(dir);
+
+    // 1. classify inline --labels preserves --labels in Next: lemmata explain ...
+    let (code, out, err) = run_cli(
+        dir,
+        &[
+            "classify",
+            "My card was charged twice",
+            "--labels",
+            "billing,technical,sales",
+        ],
+    );
+    assert_eq!(code, 0, "classify inline failed:\n{out}\n{err}");
+    assert_clean_terminal_output("classify inline labels", &out, &err);
+    let explain_next = extract_next_commands(&out)
+        .into_iter()
+        .find(|c| c.starts_with("lemmata explain "))
+        .expect("missing Next: explain");
+    assert!(
+        explain_next.contains("--labels billing,technical,sales"),
+        "classify Next: explain must preserve --labels:\n{explain_next}"
+    );
+
+    // 2. guide quickstart suggests `guide data` and `guide finetune`, NOT `guide quickstart`.
+    let (code, out, err) = run_cli(dir, &["guide", "quickstart"]);
+    assert_eq!(code, 0, "guide quickstart failed:\n{out}\n{err}");
+    let nexts = extract_next_commands(&out);
+    assert!(
+        nexts.iter().any(|c| c == "lemmata guide data")
+            && nexts.iter().any(|c| c == "lemmata guide finetune")
+            && !nexts.iter().any(|c| c == "lemmata guide quickstart"),
+        "guide quickstart Next: wrong: {nexts:?}"
+    );
+
+    // 3. models list with an installed checkpoint suggests `classify`, NOT `models download`.
+    let models_dir = dir.join("fake_models");
+    let laya_dir = models_dir.join("laya");
+    std::fs::create_dir_all(&laya_dir).unwrap();
+    std::fs::write(laya_dir.join("config.json"), r#"{"model_type":"laya"}"#).unwrap();
+    std::fs::write(laya_dir.join("model.safetensors"), b"\x02\0\0\0\0\0\0\0{}").unwrap();
+    std::fs::write(laya_dir.join("tokenizer.json"), "{}").unwrap();
+    std::fs::write(laya_dir.join("rl_agent_config.json"), "{}").unwrap();
+    let out_m = Command::new(bin())
+        .current_dir(dir)
+        .env("NO_COLOR", "1")
+        .env("LEMMATA_MODELS_DIR", &models_dir)
+        .args(["models", "list"])
+        .output()
+        .unwrap();
+    assert!(out_m.status.success());
+    let models_stdout = String::from_utf8_lossy(&out_m.stdout);
+    let models_nexts = extract_next_commands(&models_stdout);
+    assert!(
+        models_nexts
+            .iter()
+            .any(|c| c.starts_with("lemmata classify -c english")),
+        "models list with installed english should suggest classify:\n{models_stdout}"
+    );
+    assert!(
+        !models_nexts
+            .iter()
+            .any(|c| c.contains("lemmata models download")),
+        "models list with installed english must not suggest downloading it again:\n{models_stdout}"
+    );
+
+    // 4. compare --paired under --backend mock preserves `mock:` on base_label & candidate_label.
+    let (code, _, _) = run_cli(
+        dir,
+        &[
+            "schema",
+            "infer",
+            "--data",
+            "tickets.csv",
+            "--output",
+            "schema.json",
+        ],
+    );
+    assert_eq!(code, 0);
+    let (code, _, _) = run_cli(
+        dir,
+        &[
+            "dataset",
+            "split",
+            "--file",
+            "tickets.csv",
+            "--schema",
+            "schema.json",
+            "--out-dir",
+            "splits",
+        ],
+    );
+    assert_eq!(code, 0);
+    let (code, out, err) = run_cli(
+        dir,
+        &[
+            "compare",
+            "--paired",
+            "--base",
+            "english",
+            "--candidate",
+            "multilingual",
+            "--split-dir",
+            "splits",
+            "--schema",
+            "schema.json",
+            "--bootstrap-samples",
+            "20",
+            "--permutations",
+            "20",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "compare --paired --json failed:\n{out}\n{err}");
+    let rep: Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        rep["base_label"].as_str().unwrap().starts_with("mock:")
+            && rep["candidate_label"]
+                .as_str()
+                .unwrap()
+                .starts_with("mock:"),
+        "compare --paired under --backend mock must preserve mock: prefix: {rep}"
+    );
+
+    // 5. Global flags appear under `Global Options:` in subcommand `--help`; help polish checks.
+    let help_cls = Command::new(bin())
+        .env("NO_COLOR", "1")
+        .args(["classify", "--help"])
+        .output()
+        .unwrap();
+    let cls_help = String::from_utf8_lossy(&help_cls.stdout);
+    let opts_idx = cls_help.find("Options:").expect("missing Options:");
+    let global_idx = cls_help
+        .find("Global Options:")
+        .expect("missing Global Options:");
+    let backend_idx = cls_help.find("--backend").expect("missing --backend");
+    assert!(
+        opts_idx < global_idx && global_idx < backend_idx,
+        "subcommand Options must precede Global Options containing --backend:\n{cls_help}"
+    );
+
+    let help_top = Command::new(bin())
+        .env("NO_COLOR", "1")
+        .arg("--help")
+        .output()
+        .unwrap();
+    let top_help = String::from_utf8_lossy(&help_top.stdout);
+    assert!(
+        top_help.contains("Infer, validate, and optimize question schemas"),
+        "top-level schema about text mismatch:\n{top_help}"
+    );
+
+    let help_cal = Command::new(bin())
+        .env("NO_COLOR", "1")
+        .args(["calibrate", "--help"])
+        .output()
+        .unwrap();
+    let cal_help = String::from_utf8_lossy(&help_cal.stdout);
+    assert!(
+        cal_help.contains("[alias: --file]"),
+        "calibrate --val-data must expose visible_alias `--file`:\n{cal_help}"
+    );
+
+    let help_cmp = Command::new(bin())
+        .env("NO_COLOR", "1")
+        .args(["compare", "--help"])
+        .output()
+        .unwrap();
+    let cmp_help = String::from_utf8_lossy(&help_cmp.stdout);
+    assert!(
+        cmp_help.contains("checkpoint slug"),
+        "compare --candidate help must mention checkpoint slugs:\n{cmp_help}"
+    );
+
+    // 6. finetune verify maps internal manifest slug `laya-multi` to canonical `multilingual`
+    //    (never undocumented `laya-multi` or `laya-en`).
+    let art = dir.join("runs/ft_slug/artifacts");
+    std::fs::create_dir_all(&art).unwrap();
+    let schema_str = std::fs::read_to_string(dir.join("schema.json")).unwrap();
+    let schema_qs: std::collections::BTreeMap<String, lemmata::model::Question> =
+        serde_json::from_str(&schema_str).unwrap();
+    let schema_sha = lemmata::engine::compute_schema_hash(&schema_qs);
+    let adapter_bytes = {
+        let mut v = Vec::with_capacity(10);
+        v.extend_from_slice(&2u64.to_le_bytes());
+        v.extend_from_slice(b"{}");
+        v
+    };
+    std::fs::write(art.join("adapter_model.safetensors"), &adapter_bytes).unwrap();
+    std::fs::write(
+        art.join("adapter_config.json"),
+        r#"{"peft_type":"LORA","r":8,"lora_alpha":16}"#,
+    )
+    .unwrap();
+    lemmata::engine::TrainedInputsFilter::default()
+        .write_to_file(&art.join("trained_inputs.sha256.bin"))
+        .unwrap();
+    let manifest = serde_json::json!({
+        "manifest_version": lemmata::model::TRAINING_MANIFEST_VERSION,
+        "run_id": "ft_slug_check",
+        "status": "completed",
+        "base_model": {
+            "checkpoint_slug": "laya-multi",
+            "repo_id": "convaiinnovations/laya-multilingual",
+            "paradigm": "laya_joint_decision"
+        },
+        "schema": { "schema_sha256": schema_sha },
+        "dataset_provenance": {
+            "locked_test_guard": {
+                "trained_inputs_filter_file": "trained_inputs.sha256.bin"
+            }
+        }
+    });
+    std::fs::write(
+        art.join("training_manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let (code, ver_out, ver_err) = run_cli(
+        dir,
+        &[
+            "finetune",
+            "verify",
+            "--artifact",
+            "runs/ft_slug/artifacts",
+            "--split-dir",
+            "splits",
+            "--schema",
+            "schema.json",
+        ],
+    );
+    assert_eq!(
+        code, 0,
+        "finetune verify failed:\nstdout:\n{ver_out}\nstderr:\n{ver_err}"
+    );
+    assert_clean_terminal_output("finetune verify canonical slug", &ver_out, &ver_err);
+    let ver_next = extract_next_commands(&ver_out);
+    assert!(
+        ver_next.iter().any(|c| c.contains("-c multilingual"))
+            && ver_next.iter().any(|c| c.contains("--base multilingual")),
+        "finetune verify Next: must map laya-multi -> multilingual:\n{ver_out}"
+    );
+    assert!(
+        ver_next
+            .iter()
+            .all(|c| !c.contains("laya-multi") && !c.contains("laya-en")),
+        "finetune verify Next: must never emit undocumented laya-multi/laya-en:\n{ver_next:?}"
+    );
+}

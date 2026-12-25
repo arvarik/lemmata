@@ -4771,8 +4771,14 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
             eval_every = max(round(total_steps / 20), 1)
         else:
             eval_every = max(steps_per_epoch // 2, 1)
-        patience = max(args.patience, 1)
-        count_bad_from = total_steps // 3 if paradigm == "direct_classifier" else 0
+        if args.patience <= 0:
+            patience = 0
+        elif eval_every * 2 < steps_per_epoch:
+            patience = max(args.patience, int(math.ceil(1.5 * steps_per_epoch / max(eval_every, 1))))
+        else:
+            patience = args.patience
+        # Never count bad evals before 1 full epoch finishes; direct_classifier keeps its 1/3-run floor too.
+        count_bad_from = max(steps_per_epoch, total_steps // 3 if paradigm == "direct_classifier" else 0)
         flags = {k: settings[k] for k in ("chunking", "class_weights", "focal_gamma", "distill")}
         flags |= {"max_len": max_seq_len, "head_max_len": head_max_len, "lr_head": lr_head}
         flags |= {"eval_every": eval_every, "patience": patience, "smoke_test": args.smoke_test}
@@ -5016,7 +5022,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                     progress.best_step = step
                     progress.bad_evals = 0
                     best_state_cpu = snapshot_trainable_cpu()
-                elif step >= count_bad_from:
+                elif patience > 0 and step >= count_bad_from:
                     progress.bad_evals += 1
                 emit(
                     "eval",
@@ -5027,7 +5033,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                     **({"per_question": val_pq} if val_pq else {}),
                     activity_secs=activity.snapshot(),
                 )
-            return last_step or (progress.bad_evals >= patience and not args.smoke_test)
+            return last_step or (patience > 0 and progress.bad_evals >= patience and not args.smoke_test)
 
         def backward_chunked_rank(ex: dict[str, Any], weight_scale: float) -> torch.Tensor:
             """Exact two-pass chunked backward for a `rank` row with many candidates: matches
@@ -5529,6 +5535,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
         env = environment()
         early_stopped = bool(
             diverged is None
+            and patience > 0
             and progress.bad_evals >= patience
             and progress.global_step < total_steps
             and not args.smoke_test
@@ -7189,9 +7196,42 @@ def self_test_control() -> int:
         assert m_smoke["results"]["val_eval_rows"] == m_smoke["results"]["val_total_rows"] <= 8, m_smoke["results"]
         assert "val_best_sample" not in m_smoke["results"], m_smoke["results"]
 
+        # 7. Early stopping guards:
+        #    (a) `--patience 0` disables early stopping completely even when every eval worsens.
+        #    (b) With `--patience 1`, epoch 1 (`step < steps_per_epoch`) never counts bad_evals or stops,
+        #        and dense `eval_every < 0.5 * steps_per_epoch` scales effective patience to >= 1.5 epochs.
+        b_es = root / "es_bundle"
+        write_tiny_bundle(b_es, "nli_cross_encoder", epochs=4, batch_size=2, grad_accum=1)
+        # 22 train rows / batch 2 -> steps_per_epoch = 11, total_steps = 44, auto eval_every = 2 (< 0.5 * 11).
+        out_p0 = root / "out_p0"
+        assert train_tiny(root / "nli_base", b_es, out_p0, "--eval-steps", "2", "--patience", "0") == 0
+        m_p0 = read_manifest(out_p0)
+        assert m_p0["results"]["last_step"] == 44, m_p0["results"]
+        assert m_p0["results"]["early_stopped"] is False, m_p0["results"]
+        assert m_p0["results"]["patience"] == 0, m_p0["results"]
+        assert m_p0["results"]["bad_evals"] == 0, m_p0["results"]
+
+        out_ep1 = root / "out_ep1"
+        assert train_tiny(root / "nli_base", b_es, out_ep1, "--patience", "1") == 0
+        m_ep1 = read_manifest(out_ep1)
+        # Must finish at least epoch 1 (step >= 11) and scale patience for dense eval_every=2 (ceil(1.5*11/2)=9).
+        assert m_ep1["results"]["last_step"] >= 11, m_ep1["results"]
+        assert m_ep1["results"]["patience"] == 9, m_ep1["results"]
+        evs_ep1 = [e for e in read_events(out_ep1) if e["event"] == "eval" and e.get("step", 0) < 11]
+        assert evs_ep1 and all(e.get("bad_evals", 0) == 0 for e in evs_ep1), evs_ep1
+
+        # 1-epoch run with dense evals never early-stops before the epoch finishes.
+        b_1ep = root / "one_ep_bundle"
+        write_tiny_bundle(b_1ep, "nli_cross_encoder", epochs=1, batch_size=2, grad_accum=1)
+        out_1ep = root / "out_1ep"
+        assert train_tiny(root / "nli_base", b_1ep, out_1ep, "--eval-steps", "2", "--patience", "1") == 0
+        m_1ep = read_manifest(out_1ep)
+        assert m_1ep["results"]["last_step"] == 11, m_1ep["results"]
+        assert m_1ep["results"]["early_stopped"] is False, m_1ep["results"]
+
     print(
         "Control self-test OK: ~20 evals on fixed val sample + full final val, "
-        "--max-train-rows, --max-steps, resume identity refusals, and real-speed ETA"
+        "--max-train-rows, --max-steps, early-stopping guards, resume identity refusals, and real-speed ETA"
     )
     return 0
 
@@ -7465,7 +7505,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Fixed seeded validation sample size for mid-run evals (default: 2048; 0 = all of val; "
         "final eval of the best checkpoint always runs on all of val)",
     )
-    p.add_argument("--patience", type=int, default=3, help="Early stopping patience on val_nll")
+    p.add_argument(
+        "--patience",
+        type=int,
+        default=3,
+        help="Early stopping patience on val_nll (<= 0 disables early stopping)",
+    )
     p.add_argument(
         "--max-train-rows",
         default=None,

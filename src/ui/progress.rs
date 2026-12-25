@@ -560,6 +560,11 @@ fn val_text(ev: &Event) -> Option<String> {
     .find_map(|(name, v)| Some(format!("val {name} {:.3}", v?)))
 }
 
+/// Validation NLL used for best-checkpoint selection (`val_loss`, falling back to `val_true_nll`).
+fn eval_nll(ev: &Event) -> Option<f64> {
+    ev.val_loss.or(ev.val_true_nll).filter(|v| v.is_finite())
+}
+
 impl Job {
     fn wall_secs(&self, now: Instant) -> Option<f64> {
         let watched = || Some(now.saturating_duration_since(self.started?).as_secs_f64());
@@ -598,7 +603,21 @@ impl Job {
             add(4, step(|e| e.train_loss).map(|x| format!(" | loss {x:.3}")));
             if let Some(eval) = p.newest(EventKind::Eval) {
                 let star = if eval.is_best == Some(true) { " *" } else { "" };
-                add(3, val_text(eval).map(|v| format!(" | {v}{star}")));
+                let nll = eval_nll(eval)
+                    .filter(|_| eval.val_macro_f1.is_some() || eval.val_acc.is_some());
+                if let Some(v) = val_text(eval) {
+                    let v_star = if nll.is_some() { "" } else { star };
+                    add(3, Some(format!(" | {v}{v_star}")));
+                }
+                if let Some(acc) = eval.val_acc.filter(|v| v.is_finite())
+                    && eval.val_macro_f1.is_some()
+                    && nll.is_some()
+                {
+                    add(6, Some(format!(" | acc {:.1}%", acc * 100.0)));
+                }
+                if let Some(nll) = nll {
+                    add(3, Some(format!(" | NLL {nll:.3}{star}")));
+                }
             }
             let speed = amount(step(|e| e.tok_per_sec)).map(|x| match x {
                 1e3.. => format!(" | {:.1}k tok/s", x / 1e3),
@@ -726,13 +745,20 @@ impl Job {
                 };
                 parts.push((0, at));
                 let best = if ev.is_best == Some(true) { " *" } else { "" };
+                let nll =
+                    eval_nll(ev).filter(|_| ev.val_macro_f1.is_some() || ev.val_acc.is_some());
                 if let Some(v) = val_text(ev) {
-                    parts.push((1, format!(" | {v}{best}")));
+                    let v_star = if nll.is_some() { "" } else { best };
+                    parts.push((1, format!(" | {v}{v_star}")));
                 }
                 if let Some(acc) = ev.val_acc.filter(|v| v.is_finite())
                     && ev.val_macro_f1.is_some()
                 {
-                    parts.push((2, format!(" | acc {:.1}%", acc * 100.0)));
+                    let rank = if nll.is_some() { 3 } else { 2 };
+                    parts.push((rank, format!(" | acc {:.1}%", acc * 100.0)));
+                }
+                if let Some(nll) = nll {
+                    parts.push((2, format!(" | NLL {nll:.3}{best}")));
                 }
                 fit(parts, PLAIN_COLS)
             }

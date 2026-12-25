@@ -710,10 +710,20 @@ fn climb_pools_the_best_two_into_an_ensemble_scored_on_val() {
     );
     assert_eq!(r["split_sha256"], sha(&s.join("val.jsonl")).as_str());
     assert!(r["metrics"]["accuracy"].is_number(), "{r}");
-    let file: Value = serde_json::from_str(
-        &std::fs::read_to_string(dir.join(r["model_spec"].as_str().unwrap())).unwrap(),
-    )
-    .unwrap();
+    let model_spec = r["model_spec"].as_str().unwrap();
+    assert!(
+        model_spec.starts_with("mock:"),
+        "mock backend climb must preserve mock: prefix on model_spec: {model_spec}"
+    );
+    assert!(
+        r["config"]["scored_with"]["model"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("mock:")),
+        "mock backend climb must preserve mock: prefix on scored_with.model: {r}"
+    );
+    let ens_rel = model_spec.strip_prefix("mock:").unwrap_or(model_spec);
+    let file: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join(ens_rel)).unwrap()).unwrap();
     assert_eq!(file["members"].as_array().unwrap().len(), 2, "{file}");
     let w: f64 = file["weights"]
         .as_array()

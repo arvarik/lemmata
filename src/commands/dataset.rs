@@ -144,6 +144,36 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
                 let path = sp.out_dir.join("dataset_manifest.json");
                 lemmata::engine::cache::write_output(&path, serde_json::to_vec_pretty(&manifest)?)?;
             }
+            if let Some(cal) = manifest.splits.get("cal")
+                && (cal.items < 19 || (cal.groups > 0 && cal.groups < 19))
+            {
+                let cal_path = sp.out_dir.join("cal.jsonl");
+                let recovery = format!(
+                    "rm -f {} && lemmata dataset split --file {} --schema {} --out-dir {} --no-cal",
+                    term::shell_path(&cal_path),
+                    term::shell_path(&sp.file),
+                    term::shell_path(&sp.schema),
+                    term::shell_path(&sp.out_dir),
+                );
+                let detail = if cal.items < 19 {
+                    format!(
+                        "Calibration split has {} item(s) (< 19 required by `dataset verify` for conformal bounds).",
+                        cal.items
+                    )
+                } else {
+                    format!(
+                        "Calibration split has {} group(s) across {} items (< 19 groups required by `dataset verify` for conformal bounds).",
+                        cal.groups, cal.items
+                    )
+                };
+                eprintln!(
+                    "{}",
+                    term::warn(
+                        &format!("{detail} Remove cal.jsonl and re-split: {recovery}"),
+                        term::ColorMode::for_stderr()
+                    )
+                );
+            }
             if sp.json {
                 println!("{}", serde_json::to_string_pretty(&manifest)?);
             } else {
@@ -172,13 +202,31 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
                 require_tokenizer: ver.require_tokenizer,
                 strict: ver.strict,
             };
-            let report = if let Some(sdir) = &ver.split_dir {
+            let mut report = if let Some(sdir) = &ver.split_dir {
                 DatasetVerifier::verify_dir(&cfg, sdir, &questions)?
             } else if let Some(fpath) = &ver.file {
                 DatasetVerifier::verify_file(&cfg, fpath, &questions)?
             } else {
                 bail!("Specify either `--split-dir <DIR>` or `--file <PATH>` for `dataset verify`");
             };
+            if let Some(sdir) = &ver.split_dir {
+                let cal_path = sdir.join("cal.jsonl");
+                let clean_arg = if std::path::Path::new("clean.jsonl").exists() {
+                    "clean.jsonl"
+                } else {
+                    "<clean.jsonl>"
+                };
+                for f in &mut report.findings {
+                    if f.code == "CAL_CONFORMAL_TRIVIAL_FLOOR" {
+                        f.remediation = Some(format!(
+                            "rm -f {} && lemmata dataset split --file {clean_arg} --schema {} --out-dir {} --no-cal",
+                            term::shell_path(&cal_path),
+                            term::shell_path(&ver.schema),
+                            term::shell_path(sdir),
+                        ));
+                    }
+                }
+            }
 
             if ver.json {
                 println!("{}", DatasetVerifier::format_json(&report)?);
@@ -193,8 +241,10 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
                             term::shell_quote(&ver.checkpoint)
                         )
                     } else if let Some(fpath) = &ver.file {
+                        let total_items: usize = report.split_item_counts.values().sum();
+                        let no_cal = if total_items < 190 { " --no-cal" } else { "" };
                         format!(
-                            "lemmata dataset split --file {} --schema {} --out-dir splits",
+                            "lemmata dataset split --file {} --schema {} --out-dir splits{no_cal}",
                             term::shell_path(fpath),
                             term::shell_path(&ver.schema)
                         )
@@ -314,9 +364,17 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
                 doctor::print_table(&report)?;
                 let has_fixable = report.findings.iter().any(|f| f.fixable && !f.fixed)
                     || (!did_fix && !report.repairs.is_empty());
+                let usable_rows = report
+                    .output
+                    .as_ref()
+                    .map(|f| f.rows)
+                    .or_else(|| report.text_lengths.as_ref().map(|tl| tl.rows))
+                    .unwrap_or(report.input.rows);
+                // Default 10% cal split has < 19 rows when total < 190, failing dataset verify.
+                let no_cal = if usable_rows < 190 { " --no-cal" } else { "" };
                 let next_cmds = if let Some(clean_path) = &out_file {
                     vec![format!(
-                        "lemmata dataset split --file {} --schema {} --out-dir splits",
+                        "lemmata dataset split --file {} --schema {} --out-dir splits{no_cal}",
                         term::shell_path(clean_path),
                         term::shell_path(&schema_file)
                     )]
@@ -328,7 +386,7 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
                     )]
                 } else {
                     vec![format!(
-                        "lemmata dataset split --file {} --schema {} --out-dir splits",
+                        "lemmata dataset split --file {} --schema {} --out-dir splits{no_cal}",
                         term::shell_path(&input_file),
                         term::shell_path(&schema_file)
                     )]

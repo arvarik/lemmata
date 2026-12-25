@@ -343,11 +343,19 @@ impl ConsensusEngine {
             bail!("No models configured for the ensemble");
         };
         let threshold = first.config().multi_label_threshold;
-        let runs = crate::model::native::map_items(&active, |(_, clf)| {
-            clf.classify_batch(items, questions)
-        })
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
+        let runs = if active.iter().all(|(_, clf)| clf.config().asks_server()) {
+            use rayon::prelude::*;
+            active
+                .par_iter()
+                .map(|(_, clf)| clf.classify_batch(items, questions))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            crate::model::native::map_items(&active, |(_, clf)| {
+                clf.classify_batch(items, questions)
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?
+        };
         let id = self.id();
         Ok(items
             .iter()
@@ -392,6 +400,18 @@ impl ConsensusEngine {
     ) -> Result<MemberResults> {
         if self.members.is_empty() {
             bail!("No models configured for the ensemble");
+        }
+        if self
+            .classifiers
+            .iter()
+            .all(|clf| clf.config().asks_server())
+        {
+            use rayon::prelude::*;
+            return self
+                .classifiers
+                .par_iter()
+                .map(|clf| clf.classify_batch(items, questions))
+                .collect();
         }
         crate::model::native::map_items(&self.classifiers, |clf| {
             clf.classify_batch(items, questions)

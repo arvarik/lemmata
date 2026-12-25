@@ -346,12 +346,12 @@ fn a_run_keeps_its_schema_and_its_answers() {
     // The models are gone, and the schema was reworded since.
     let text = std::fs::read_to_string(dir.join("runs/ledger.jsonl")).unwrap();
     let gone = text.replace(
-        "\"model_spec\":\"english\"",
-        "\"model_spec\":\"models/gone\"",
+        "\"model_spec\":\"mock:english\"",
+        "\"model_spec\":\"mock:models/gone\"",
     );
     let gone = gone.replace(
-        "\"model_spec\":\"deberta-v3\"",
-        "\"model_spec\":\"models/gone2\"",
+        "\"model_spec\":\"mock:deberta-v3\"",
+        "\"model_spec\":\"mock:models/gone2\"",
     );
     assert_ne!(text, gone);
     std::fs::write(dir.join("runs/ledger.jsonl"), gone).unwrap();
@@ -900,6 +900,126 @@ fn seeds_train_a_recipe_once_each_and_rank_it_by_their_mean() {
     assert_eq!(lines(&dir.join("bin/calls")).len(), 4);
 }
 
+#[cfg(unix)]
+#[test]
+fn multi_seed_stage_feeds_learning_curve_json_flags_and_plan_next_and_warns_on_empty_stage() {
+    let dir = workdir("seeds_lc");
+    fake_uv(&dir);
+    let custom_plan = dir.join("custom_climb.json");
+    let stages = json!([
+        {"name": "baselines", "candidates": [eval("en", "english")]},
+        {"name": "seeded_ft", "candidates": [eurobert("eu")], "seeds": [1, 2]},
+        {"name": "learning_curve", "top_k_from_previous": 1, "learning_curve": [10.0, 30.0, 100.0]}
+    ]);
+    // Write custom_climb.json directly (not climb.json) so we also verify `--plan` on Next: lines.
+    plan(&dir, json!({}), stages);
+    std::fs::rename(dir.join("climb.json"), &custom_plan).unwrap();
+
+    // 1. Run with `--smoke-test` AND `--plan custom_climb.json`:
+    //    Multi-seed stage feeds `learning_curve` (2 new rows: 10% and 30%, since 100% equals parent),
+    //    NOT silently skipped!
+    let out = ok(&run(
+        &dir,
+        &[
+            "climb",
+            "run",
+            "--plan",
+            custom_plan.to_str().unwrap(),
+            "--smoke-test",
+        ],
+    ));
+    let tuned = of_kind(&dir, "finetune");
+    assert_eq!(
+        tuned.len(),
+        4,
+        "expected 2 seeds + 2 learning_curve points (10%, 30%), got {}:\n{tuned:?}",
+        tuned.len()
+    );
+    assert!(
+        tuned
+            .iter()
+            .any(|r| r["config"]["learning_curve_pct"] == json!(10.0))
+            && tuned
+                .iter()
+                .any(|r| r["config"]["learning_curve_pct"] == json!(30.0)),
+        "learning_curve stage after multi-seed stage was skipped: {tuned:?}"
+    );
+    // Next: lines preserve `--plan <custom_plan>` on both `climb board` and `climb finalize`.
+    assert!(
+        out.contains("lemmata climb board")
+            && out.contains("lemmata climb finalize")
+            && out.matches("--plan ").count() >= 2,
+        "climb run Next: lines must include --plan for custom plan path:\n{out}"
+    );
+
+    // 2. Non-smoke-test run verifies `mock:` prefix in ledger + `--json` on board and finalize.
+    let dir2 = workdir("seeds_lc_real");
+    fake_uv(&dir2);
+    let stages2 = json!([
+        {"name": "baselines", "candidates": [eval("en", "english"), eval("deb", "deberta-v3")]},
+        {"name": "seeded_ft", "candidates": [eurobert("eu")], "seeds": [1, 2]},
+        {"name": "learning_curve", "top_k_from_previous": 1, "learning_curve": [10.0, 30.0, 100.0]}
+    ]);
+    plan(&dir2, json!({}), stages2);
+    ok(&run(&dir2, &["climb", "run"]));
+    let recs = ledger(&dir2);
+    for r in &recs {
+        assert!(
+            r["model_spec"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("mock:")),
+            "mock backend climb must preserve mock: prefix in model_spec: {r}"
+        );
+        assert!(
+            r["config"]["scored_with"]["model"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("mock:")),
+            "mock backend climb must preserve mock: prefix in scored_with.model: {r}"
+        );
+    }
+
+    // `--json` works on both `climb board` and `climb finalize`.
+    let board_out = run(&dir2, &["climb", "board", "--json"]);
+    assert!(board_out.status.success(), "{}", text(&board_out));
+    let board_json = stdout_json(&board_out);
+    assert!(
+        board_json.as_array().is_some_and(|a| !a.is_empty()),
+        "climb board --json must return JSON array: {board_json}"
+    );
+    let test_path = dir2.join("splits/test.jsonl");
+    let fin_out = run(
+        &dir2,
+        &[
+            "climb",
+            "finalize",
+            "--test",
+            test_path.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(fin_out.status.success(), "{}", text(&fin_out));
+    let fin_json = stdout_json(&fin_out);
+    assert!(
+        fin_json["verdict"].is_string() && fin_json["search_trials_count"].is_u64(),
+        "climb finalize --json must return finalized report JSON: {fin_json}"
+    );
+
+    // 3. Stage resolving to 0 candidates emits a `!` warning to stderr instead of silently skipping.
+    let dir3 = workdir("empty_stage_warn");
+    let stages3 = json!([
+        {"name": "baselines", "candidates": [eval("en", "english")]},
+        {"name": "orphan_lc", "top_k_from_previous": 1, "learning_curve": [10.0, 30.0, 100.0]}
+    ]);
+    plan(&dir3, json!({}), stages3);
+    let out3 = run(&dir3, &["climb", "run"]);
+    assert!(out3.status.success());
+    let stderr3 = String::from_utf8_lossy(&out3.stderr);
+    assert!(
+        stderr3.contains("Stage 'orphan_lc' resolved to 0 candidates"),
+        "expected `!` warning on stderr for 0-candidate stage, got:\n{stderr3}"
+    );
+}
+
 // The champion of many ---------------------------------------------------------------------------
 
 const SEVEN: [&str; 7] = [
@@ -1061,7 +1181,7 @@ fn a_stock_model_that_breaks_a_bound_is_not_the_champion() {
     let mut records = ledger(&dir);
     assert_eq!(records.len(), 4, "both ranked, and both judged");
     for r in &mut records {
-        let stock = r["model_spec"] == "english";
+        let stock = r["model_spec"] == "mock:english";
         let (accuracy, p95) = if stock { (1.0, 1000.0) } else { (0.5, 10.0) };
         r["metrics"]["accuracy"] = json!(accuracy);
         r["metrics"]["p95_ms"] = json!(p95);

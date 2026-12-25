@@ -1542,9 +1542,31 @@ impl PairedExperimentRunner {
             };
             ScoredModel::new(config, &p.classifier, answers(test_items, test)?, cal)
         };
+        let with_mock_prefix =
+            |label: &str, results: &[(String, DecisionResult)], cfg: &ClassifierConfig| -> String {
+                if label.starts_with("mock:") {
+                    return label.to_string();
+                }
+                let is_mock = results.iter().any(|(_, r)| r.model.starts_with("mock:"))
+                    || (results.is_empty()
+                        && cfg.remote.is_none()
+                        && cfg.worker.is_none()
+                        && crate::model::native::backend() == crate::model::native::Backend::Mock);
+                if is_mock {
+                    format!("mock:{label}")
+                } else {
+                    label.to_string()
+                }
+            };
+        let base_label = with_mock_prefix(&base.label, &base_raw_results, base.classifier.config());
+        let cand_label = with_mock_prefix(
+            &candidate.label,
+            &cand_raw_results,
+            candidate.classifier.config(),
+        );
         pair_report(
             config,
-            [&base.label, &candidate.label],
+            [&base_label, &cand_label],
             [
                 &scored(base, asked[0], &base_raw_results)?,
                 &scored(candidate, asked[1], &cand_raw_results)?,
@@ -1589,9 +1611,29 @@ impl PairedExperimentRunner {
             let (test, cal) = (answers(test_items, test)?, answers(cal_items, cal)?);
             ScoredModel::new(config, &classifier, test, Some(cal))
         };
+        let base_label_raw = base_label.into();
+        let cand_label_raw = candidate_label.into();
+        let base_label = if !base_label_raw.starts_with("mock:")
+            && base_test_results
+                .iter()
+                .any(|(_, r)| r.model.starts_with("mock:"))
+        {
+            format!("mock:{base_label_raw}")
+        } else {
+            base_label_raw
+        };
+        let cand_label = if !cand_label_raw.starts_with("mock:")
+            && candidate_test_results
+                .iter()
+                .any(|(_, r)| r.model.starts_with("mock:"))
+        {
+            format!("mock:{cand_label_raw}")
+        } else {
+            cand_label_raw
+        };
         pair_report(
             config,
-            [&base_label.into(), &candidate_label.into()],
+            [&base_label, &cand_label],
             [
                 &scored(base_cfg, base_test_results, base_cal)?,
                 &scored(candidate_cfg, candidate_test_results, cand_cal)?,

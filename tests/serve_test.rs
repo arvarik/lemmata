@@ -1311,3 +1311,76 @@ fn remote_client_with_api_key_allow_abstain_and_smuggling_checks() {
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["answers"]["classification"]["choice"], "billing");
 }
+
+#[cfg(unix)]
+#[test]
+fn idle_serve_exits_cleanly_on_sigterm_and_emits_realistic_curl_next() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lemmata"))
+        .env("NO_COLOR", "1")
+        .env("LEMMATA_BACKEND", "mock")
+        .env_remove("LEMMATA_SERVE_API_KEY")
+        .args(["serve", "-c", "english", "--bind", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn lemmata serve");
+
+    let stderr = child.stderr.take().unwrap();
+    let mut reader = BufReader::new(stderr);
+    let mut banner = String::new();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        banner.push_str(&line);
+        if banner.contains("lemmata eval -c ") {
+            break;
+        }
+    }
+    assert!(
+        banner.contains("My card was charged twice on my last invoice"),
+        "serve Next: curl must use concrete sentence instead of \"...\":\n{banner}"
+    );
+    assert!(
+        !banner.contains("\"text\":\"...\""),
+        "serve Next: curl must not contain literal \"...\" placeholder:\n{banner}"
+    );
+
+    // Send SIGTERM while completely idle (zero client connections made).
+    let pid = child.id() as libc::pid_t;
+    let sig_t0 = Instant::now();
+    // SAFETY: `pid` is our live child process.
+    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+    assert_eq!(rc, 0, "kill(SIGTERM) failed");
+
+    let mut exited = None;
+    while sig_t0.elapsed() < Duration::from_secs(3) {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            exited = Some(status);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let status = match exited {
+        Some(status) => status,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "idle lemmata serve hung for >3s after SIGTERM (elapsed {:?})",
+                sig_t0.elapsed()
+            );
+        }
+    };
+    let _ = child.wait();
+    assert!(
+        status.success(),
+        "idle lemmata serve must exit cleanly with status 0 on SIGTERM, got {status:?}"
+    );
+}
