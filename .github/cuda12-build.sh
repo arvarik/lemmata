@@ -20,7 +20,7 @@ docker run --rm -v "$PWD":/src -w /src \
     mkdir -p /tmp/stub && ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /tmp/stub/libcuda.so.1
     LD_LIBRARY_PATH=/tmp/stub:/usr/local/cuda/lib64 target/release/lemmata --version
     # With CUDA compiled in, `--device cuda` reaches the driver (the stub has no GPU).
-    device=$(LD_LIBRARY_PATH=/tmp/stub:/usr/local/cuda/lib64 target/release/lemmata --device cuda info -c english | grep "^Device")
+    device=$(LD_LIBRARY_PATH=/tmp/stub:/usr/local/cuda/lib64 target/release/lemmata --device cuda models list --json | grep "\"device\"")
     echo "$device"
     case "$device" in *"no CUDA support"*) echo "::error::the build has no CUDA support"; exit 1 ;; esac
     chown -R "$HOST_IDS" target

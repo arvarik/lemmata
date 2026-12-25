@@ -619,7 +619,11 @@ fn list_models(json: bool) -> Result<()> {
 
     let homes = home::model_homes();
     if json {
-        return print_json(&json!({"model_directories": homes, "models": models}));
+        return print_json(&json!({
+            "device": lemmata::model::native::device_label(),
+            "model_directories": homes,
+            "models": models,
+        }));
     }
     let color = ColorMode::for_stdout();
     let installed_count = models
