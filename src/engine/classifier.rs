@@ -340,11 +340,21 @@ impl ClassifierConfig {
         self.remote.is_some() || members.any(|m| m.config().asks_server())
     }
 
+    /// Whether every underlying model runs on a remote server (no local GPU/CPU weights).
+    pub fn all_remote(&self) -> bool {
+        self.remote.is_some()
+            || self.ensemble.as_ref().is_some_and(|e| {
+                let members = e.member_classifiers();
+                !members.is_empty() && members.iter().all(|m| m.config().all_remote())
+            })
+    }
+
     /// Where the model runs, for the header of a report.
     pub fn device(&self) -> String {
         match (&self.remote, &self.worker) {
             (Some(_), _) => "a server".to_string(),
             (None, Some(worker)) => worker.ready().device.clone(),
+            (None, None) if self.all_remote() => "a server".to_string(),
             (None, None) => crate::model::native::device_label(),
         }
     }

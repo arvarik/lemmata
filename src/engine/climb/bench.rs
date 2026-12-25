@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use super::{Candidate, ClimbPlan, climb_dir, is_ensemble_file, is_zero_shot};
+use super::{Candidate, ClimbPlan, climb_dir, is_ensemble_file, is_zero_shot, strip_mock};
 use crate::datasource::trajectory::{held_rewrite, item_transform};
 use crate::datasource::{DataItem, DataSource, FileSource};
 use crate::engine::cache::compute_schema_hash;
@@ -299,8 +299,9 @@ impl Bench {
             r.model_spec,
             r.run_id
         );
-        if is_ensemble_file(&r.model_spec) {
-            let ensemble = ConsensusEngine::load(Path::new(&r.model_spec))?;
+        let raw_spec = strip_mock(&r.model_spec);
+        if is_ensemble_file(raw_spec) {
+            let ensemble = ConsensusEngine::load(Path::new(raw_spec))?;
             for sha in std::iter::once(&self.whole_val).chain(self.judges().map(|rows| &rows.sha)) {
                 ensemble.fit_leakage(sha, !r.config[LEAKS].is_null())?;
             }
@@ -314,10 +315,10 @@ impl Bench {
                 )
             })?;
             let bundle = crate::engine::probe::ProbeBundle::load(&bundle_path)?;
-            let spec = ModelSpec::locate(&r.model_spec, None)?;
+            let spec = ModelSpec::locate(raw_spec, None)?;
             return Ok(crate::engine::probe::classifier(&spec, Some(&bundle), None));
         }
-        let spec = ModelSpec::resolve_in_file(&r.model_spec, &self.plan.ledger)?;
+        let spec = ModelSpec::resolve_in_file(raw_spec, &self.plan.ledger)?;
         let sets = asked_for_sets(r);
         let mut cfg = ClassifierConfig::with_model_spec(&spec);
         cfg.multi_label |= sets;
@@ -391,6 +392,16 @@ impl Bench {
             self.current.borrow_mut().insert(rec.run_id.clone(), true);
         }
         let e = self.answer(&rec, questions, rows, run_id)?;
+        if e.report.model.starts_with("mock:") {
+            if !rec.model_spec.starts_with("mock:") {
+                rec.model_spec = format!("mock:{}", rec.model_spec);
+            }
+            if let Some(m) = rec.config[SETTINGS]["model"].as_str()
+                && !m.starts_with("mock:")
+            {
+                rec.config[SETTINGS]["model"] = json!(format!("mock:{m}"));
+            }
+        }
         let mut rec = rec.with_eval(&e.report, &self.plan.rates);
         rec.split_eval = rows.name.into();
         rec.split_sha256 = rows.sha.clone();
@@ -504,10 +515,28 @@ impl Bench {
     /// one of its constraints last. A recipe's seeds count as one. Smoke tests, in-sample scores,
     /// and answers to other questions are left out.
     pub fn ranked(&self, records: &[LedgerRecord]) -> Vec<LedgerRecord> {
+        self.ranked_inner(records, false)
+    }
+
+    /// Like [`Self::ranked`], but includes `smoke_test` runs so `climb run --smoke-test` can
+    /// exercise downstream `top_k_from_previous` and `learning_curve` stages end-to-end without
+    /// admitting smoke-test runs into normal leaderboards or champions.
+    pub fn ranked_for_smoke_test(&self, records: &[LedgerRecord]) -> Vec<LedgerRecord> {
+        self.ranked_inner(records, true)
+    }
+
+    fn ranked_inner(
+        &self,
+        records: &[LedgerRecord],
+        include_smoke_tests: bool,
+    ) -> Vec<LedgerRecord> {
         let by = self.plan.objective;
         // train.py measures before the calibration, so its numbers do not compare with lemmata's.
-        let scored = self
-            .trials(records)
+        let scored = records
+            .iter()
+            .filter(|r| {
+                r.split_sha256 == self.val.sha && self.is_trial_inner(r, include_smoke_tests)
+            })
             .filter(|r| r.config["eval_source"] != "train_py_val")
             // Asked in the other form, a stock model has other numbers: before the plan used
             // `micro_f1`, or by an older lemmata.
@@ -533,10 +562,14 @@ impl Bench {
 
     /// Whether `r` was ranked for this plan's decisions, on any rows.
     fn is_trial(&self, r: &LedgerRecord) -> bool {
+        self.is_trial_inner(r, false)
+    }
+
+    fn is_trial_inner(&self, r: &LedgerRecord, include_smoke_tests: bool) -> bool {
         let is_climb_probe = r.kind == "probe" && r.config["probe_bundle"].is_string();
         (matches!(r.kind.as_str(), "climb" | "finetune" | "climb_pruned") || is_climb_probe)
             // A smoke test trains a few steps: it only shows the run works.
-            && r.config["smoke_test"] != json!(true)
+            && (include_smoke_tests || r.config["smoke_test"] != json!(true))
             && !r.is_in_sample()
             && self.is_same_plan(r)
     }
@@ -1008,6 +1041,7 @@ fn note_leaks(leaks: &mut Map<String, Value>, rows: &Rows, why: impl IntoIterato
 
 /// The models that `spec`, which `file` names, runs, and the ensemble that pools them, if it is one.
 fn models(spec: &str, file: &Path) -> Result<(Vec<ModelSpec>, Option<ConsensusEngine>)> {
+    let spec = strip_mock(spec);
     if !is_ensemble_file(spec) {
         return Ok((vec![ModelSpec::resolve_in_file(spec, file)?], None));
     }
@@ -1021,6 +1055,23 @@ const ABSENT: &str = "<no weights>";
 /// What tells the model that `spec` names now from another one that was, or will be, at its path.
 fn fingerprint(spec: &str, file: &Path) -> Result<String> {
     let (models, ensemble) = models(spec, file)?;
+    let model_uses_native = |m: &ModelSpec| -> bool {
+        if m.remote.is_some() {
+            return true;
+        }
+        match (m.family, &m.model_dir) {
+            (Checkpoint::AutoRoute, None) => {
+                native::uses_native(Checkpoint::English, &Checkpoint::English.local_dir())
+                    && native::uses_native(
+                        Checkpoint::Multilingual,
+                        &Checkpoint::Multilingual.local_dir(),
+                    )
+            }
+            _ => native::uses_native(m.family, &m.base_weights_dir()),
+        }
+    };
+    let simulated =
+        native::backend() == native::Backend::Mock || models.iter().any(|m| !model_uses_native(m));
     let pooled = ensemble.iter().map(|e| format!("{:?}", e.weights()));
     let mut parts: Vec<String> = pooled.collect();
     for m in models {
@@ -1036,7 +1087,12 @@ fn fingerprint(spec: &str, file: &Path) -> Result<String> {
         let sha = |dir: PathBuf| weights_sha256(&dir).unwrap_or_else(|| ABSENT.into());
         parts.extend(bases.into_iter().map(sha));
     }
-    Ok(parts.join(" "))
+    let joined = parts.join(" ");
+    if simulated {
+        Ok(format!("mock:{joined}"))
+    } else {
+        Ok(joined)
+    }
 }
 
 /// Locate the saved `probe_bundle.json` for a `probe` ledger record.
@@ -1065,13 +1121,16 @@ fn is_probe_record(r: &LedgerRecord) -> bool {
 /// confirmations).
 fn fingerprint_record(r: &LedgerRecord, ledger: &Path) -> Result<String> {
     if is_probe_record(r) {
-        let m = ModelSpec::locate(&r.model_spec, None)?;
+        let m = ModelSpec::locate(strip_mock(&r.model_spec), None)?;
         let sha = weights_sha256(&m.base_weights_dir()).unwrap_or_else(|| ABSENT.into());
         let bundle_sha = probe_bundle_path(r, ledger)
             .and_then(|p| file_sha256_hex(&p).ok())
             .unwrap_or_else(|| ABSENT.into());
+        let simulated = native::backend() == native::Backend::Mock
+            || !native::uses_native(m.family, &m.base_weights_dir());
+        let prefix = if simulated { "mock:" } else { "" };
         return Ok(format!(
-            "probe {} {} {}",
+            "{prefix}probe {} {} {}",
             m.display_model_id_v016(),
             sha,
             bundle_sha

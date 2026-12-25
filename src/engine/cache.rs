@@ -299,10 +299,11 @@ pub fn fingerprint(classifier: &LayaClassifier) -> Result<String> {
         h.update(serde_json::to_vec(&record)?);
     }
     // CPU, Metal, and CUDA kernels round differently, so each device keeps its own entries.
+    // Remote endpoints score on the server, so never probe the local GPU for them.
     h.update(format!(
         "{:?}|device={}|max_len={:?}",
         native::backend(),
-        native::device_label(),
+        cfg.device(),
         native::max_len_override()
     ));
     h.update(serde_json::to_vec(cfg)?);

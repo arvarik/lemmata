@@ -51,7 +51,11 @@ lemmata explain \
 
 ### Evaluate (`lemmata eval`)
 
-Computes accuracy, macro-F1, NLL, ECE, Brier score, AURC (risk-coverage area), per-label metrics, and optional diagnostic slices (`--slice-by auto|length|script|field:<name>`). Outputs frameless tables, Markdown, CSV, JSON, compact logs, or standalone offline HTML reports (`--html-out`, plus `--html-examples` to include up to 500 most-confident mistakes):
+Computes accuracy, macro-F1, NLL, ECE, Brier score, AURC (risk-coverage area), per-label metrics, and optional diagnostic slices. Outputs frameless tables, Markdown, CSV, JSON, compact logs, or standalone offline HTML reports (`--html-out`, plus `--html-examples` to include up to 500 most-confident mistakes):
+
+- **Confidence intervals:** the terminal table and HTML report display 95% cluster-bootstrap intervals (`accuracy_ci95`, 1,000 resamples, seed 42, clustered by `metadata.leakage_group_id`), while `--json` also includes `accuracy_wilson95`.
+- **Ordinal `score` questions:** `ece` is reported as `null` (`-` in tables) and `reliability` is empty because ordinal scores evaluate error via `score_mae` and `nll` rather than top-class calibration bins.
+- **Slices (`--slice-by`):** `auto` splits on item ID prefixes (before `_` or `-`), `prefix` groups by ID prefix, `length` buckets inputs by estimated token count (`<=128t`, `129-512t`, `513-1024t`, `>1024t`), `script` groups by dominant Unicode script, and `field:<name>` slices by `metadata.<name>`.
 
 ```bash
 lemmata eval --file data/customer_support.jsonl --schema schema/questions.json
@@ -178,7 +182,7 @@ Saved ensemble files record weight/adapter fingerprints and fit-split hashes so 
 
 ## Conformal Prediction Sets (`lemmata conformal`)
 
-Produces label sets guaranteed to contain the true label with probability at least `1 - alpha` on exchangeable data. Single-label sets can auto-execute; multi-label sets escalate to review; empty sets signal OOD/reject. Leakage groups count as one unit in both `fit` and `eval`.
+Produces label sets guaranteed to contain the true label with probability at least `1 - alpha` on exchangeable data using the cumulative probability mass ranked ahead of the true label (`mass_before`; a sure answer scores `0` and yields a singleton set). Single-label sets can auto-execute; multi-label sets escalate to review; empty sets signal OOD/reject. Leakage groups (`metadata.leakage_group_id`) each carry total weight 1 (`1 / group_size` per item, hierarchical conformal prediction) in both `fit` and `eval`, with Wilson 95% CIs over labelled groups.
 
 ```bash
 lemmata conformal fit --file splits/cal.jsonl --schema schema/questions.json --alpha 0.05 --output runs/conformal.json
@@ -189,7 +193,7 @@ lemmata classify --conformal runs/conformal.json --file data/customer_support.js
 
 ## Certified Deferral (`lemmata defer`)
 
-Splits traffic between System 1 (fast local model) and System 2 (larger model or human review). `defer fit` evaluates 20 fixed risk thresholds on labelled calibration data (treating leakage groups as single units) using one-sided Clopper-Pearson bounds with Bonferroni correction (Learn then Test), selecting the loosest threshold whose lower confidence bound meets `--target-accuracy`.
+Splits traffic between System 1 (fast local model) and System 2 (larger model or human review). `defer fit` evaluates 20 fixed risk thresholds on labelled calibration data (treating `metadata.leakage_group_id` clusters as single units) using one-sided Clopper-Pearson bounds with Bonferroni correction (Learn then Test), selecting the loosest threshold whose lower confidence bound meets `--target-accuracy`. On multi-question schemas, `--target-accuracy` measures item-level all-questions-exact-match accuracy, and `Coverage` and `Accuracy` in the operating table are group-weighted across leakage clusters.
 
 ```bash
 lemmata defer fit \

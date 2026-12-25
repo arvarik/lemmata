@@ -796,3 +796,89 @@ fn l3_train_py_control_self_test_passes() {
         "stdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn local_preview_suppresses_cost_and_respects_cpu_and_empty_cuda_visible_devices() {
+    let dir = make_split_workspace("cpu_env", 30, 10, 6, 6, "exit 1\n");
+
+    // 1. Local CPU preview (via --cpu) suppresses AWS Cost line and reports CPU.
+    let (_ok, stdout, stderr) = run_lemmata(
+        &dir,
+        &[
+            "finetune",
+            "run",
+            "-c",
+            "eurobert",
+            "--cpu",
+            "--split-dir",
+            "splits",
+            "--schema",
+            "schema.json",
+            "--out",
+            "run_cpu",
+        ],
+    );
+    assert!(
+        stderr.contains("Training preview") && stderr.contains("CPU"),
+        "expected CPU training preview on stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("  Cost "),
+        "local run without --provider aws must suppress Cost line:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("cu129") && !stdout.contains("cu126"),
+        "CPU run must not pick CUDA PyTorch wheels:\n{stdout}"
+    );
+
+    // 2. CUDA_VISIBLE_DEVICES="" also forces CPU preview & CPU PyTorch wheels (even on a GPU host).
+    let path = std::env::var("PATH").unwrap_or_default();
+    let out = Command::new(env!("CARGO_BIN_EXE_lemmata"))
+        .current_dir(&dir)
+        .env("PATH", format!("{}:{path}", dir.join("bin").display()))
+        .env_remove("LEMMATA_DEVICE")
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .env("LEMMATA_MODELS_DIR", dir.join("models"))
+        .env("LEMMATA_CACHE_DIR", dir.join("cache"))
+        .env("NO_COLOR", "1")
+        .args([
+            "finetune",
+            "run",
+            "-c",
+            "eurobert",
+            "--split-dir",
+            "splits",
+            "--schema",
+            "schema.json",
+            "--out",
+            "run_empty_cvd",
+        ])
+        .output()
+        .unwrap();
+    let cvd_out = String::from_utf8_lossy(&out.stdout);
+    let cvd_err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        cvd_err.contains("Training preview") && cvd_err.contains("CPU"),
+        "CUDA_VISIBLE_DEVICES=\"\" must report CPU in preview:\n{cvd_err}"
+    );
+    assert!(
+        !cvd_err.contains("NVIDIA") && !cvd_err.contains("  Cost "),
+        "CUDA_VISIBLE_DEVICES=\"\" must not report NVIDIA GPU or Cost:\n{cvd_err}"
+    );
+    assert!(
+        !cvd_out.contains("cu129") && !cvd_out.contains("cu126"),
+        "CUDA_VISIBLE_DEVICES=\"\" must not pick CUDA PyTorch wheels:\n{cvd_out}"
+    );
+
+    // 3. Plain-English CUDA fallback warning replaces raw DriverError(CUDA_ERROR_NO_DEVICE, ...).
+    let raw_err = anyhow::anyhow!(
+        "cannot use CUDA GPU 0: DriverError(CUDA_ERROR_NO_DEVICE, \"no CUDA-capable device is detected\")"
+    );
+    assert_eq!(
+        lemmata::model::native::format_cuda_fallback_warning(&raw_err),
+        "Running on CPU (no CUDA GPU detected)"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

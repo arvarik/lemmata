@@ -38,6 +38,7 @@ lemmata dataset verify --split-dir splits --schema schema/questions.json -c engl
 
 - **Formats:** `.jsonl`, `.ndjson`, `.json` (array, object, or `rows`/`data`/`items`/`records` list), `.csv`, `.tsv`, `.parquet`, plain text, or a directory of files. All non-Parquet formats also read `.gz` and `.zst`. Windows-1252 is read with a warning; UTF-16 fails with conversion instructions.
 - **Hugging Face imports (`--hf`):** official upstream splits stay separated so test rows never mix into train.
+- **Leakage groups:** `dataset split` writes each row's cluster identifier to `metadata.leakage_group_id` (grouping exact duplicates, near duplicates, and `--group-col` entities). Downstream commands (`eval`, `compare`, `conformal`, `defer`, `ood`) read `metadata.leakage_group_id` so multiple wordings of one case count as a single independent unit.
 - **Label columns:** `ground_truth`, `target`, `label`, and per schema question `gt_<q>`, `label_<q>`, `target_<q>`, or bare `<q>`. Label columns are never passed to the model as input text. Unrecognized values for a question are omitted from metrics with a warning count.
 - **Row IDs:** read from `id` or `item_id`; duplicate IDs receive `#1`, `#2`, etc.
 - **Text cleaning (`dataset import`):** `--strip-html`, `--strip-invisible`, `--normalize-nfkc`, and `--clean-email`. Apply the same cleaning at inference time.
@@ -85,9 +86,9 @@ lemmata schema validate schema/questions.json --checkpoint english
 lemmata schema optimize --schema schema/questions.json --checkpoint english --output schema/questions_optimized.json --diff
 ```
 
-### Abstention (`allow_abstain`)
+### Question Types (`choice`, `score`, `noul`) and Abstention (`allow_abstain`)
 
-Add `"allow_abstain": true` to a `choice` question so the model can explicitly decline to decide:
+Each question entry specifies `"type"` and `"instructions"`. `choice` defines `"criteria"` as a label-to-description map (or array of labels), `score` defines `"criteria"` as an ordered array of rubric descriptions (`0..K-1`), and `noul` omits `"criteria"` (boolean `true`/`false`). Add `"allow_abstain": true` to a `choice` question so the model can explicitly decline to decide:
 
 ```json
 {
@@ -96,6 +97,15 @@ Add `"allow_abstain": true` to a `choice` question so the model can explicitly d
     "instructions": "Which department answers this ticket?",
     "criteria": {"billing": "invoices and refunds", "technical": "bugs and outages"},
     "allow_abstain": true
+  },
+  "urgency": {
+    "type": "score",
+    "instructions": "Rate ticket urgency from 0 (low) to 2 (critical).",
+    "criteria": ["Low priority", "Normal priority", "Critical outage"]
+  },
+  "needs_human": {
+    "type": "noul",
+    "instructions": "Does this ticket require human escalation?"
   }
 }
 ```

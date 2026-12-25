@@ -192,7 +192,7 @@ fn a_full_fine_tune_is_scored_as_a_model_of_its_own() {
     assert_eq!(tuned.len(), 2, "{tuned:?}");
     for (r, prefix) in tuned
         .iter()
-        .zip(["runs/climb/full_", "eurobert+runs/climb/lora_"])
+        .zip(["mock:runs/climb/full_", "mock:eurobert+runs/climb/lora_"])
     {
         let spec = r["model_spec"].as_str().unwrap();
         assert!(spec.starts_with(prefix), "{spec}");

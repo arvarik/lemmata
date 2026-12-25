@@ -124,16 +124,31 @@ pub fn device() -> Result<Device> {
         DeviceChoice::Metal => metal()?,
         DeviceChoice::Cuda => cuda_device()?,
         DeviceChoice::Auto => metal().or_else(|_| cuda_device()).unwrap_or_else(|e| {
-            // A CUDA build whose GPU does not open, for example because it is full.
+            // A CUDA build whose GPU does not open, for example because it is full or absent.
             if candle_core::utils::cuda_is_available() {
-                crate::ui::warn(&format!(
-                    "lemmata runs on the CPU, which is much slower: {e:#}"
-                ));
+                crate::ui::warn(&format_cuda_fallback_warning(&e));
             }
             Device::Cpu
         }),
     };
     Ok(DEVICE.get_or_init(|| device).clone())
+}
+
+/// Plain-English warning when a CUDA-enabled build falls back to CPU under `--device auto`.
+pub fn format_cuda_fallback_warning(e: &anyhow::Error) -> String {
+    let raw = format!("{e:#}");
+    let lower = raw.to_ascii_lowercase();
+    if raw.contains("CUDA_ERROR_NO_DEVICE")
+        || lower.contains("no cuda-capable device")
+        || raw.contains("CUDA_ERROR_NO_DRIVER")
+        || raw.contains("CUDA_ERROR_NOT_INITIALIZED")
+    {
+        "Running on CPU (no CUDA GPU detected)".to_string()
+    } else if is_gpu_full(e) {
+        "Running on CPU (CUDA GPU is out of memory)".to_string()
+    } else {
+        format!("Running on CPU (CUDA GPU unavailable: {raw})")
+    }
 }
 
 /// The device native models run on, for output: `CUDA:0`, `Metal`, or `CPU`.

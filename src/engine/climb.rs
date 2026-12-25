@@ -1560,7 +1560,7 @@ fn run_stages(b: &Bench, ctx: &RunCtx<'_>, failed: &mut Vec<String>) -> Result<C
             .collect();
         if let Some(k) = stage.top_k_from_previous {
             let records = ledger::read(&plan.ledger)?;
-            let parents = parents(b, &records, &previous, k);
+            let parents = parents(b, &records, &previous, k, opts.smoke_test);
             for p in parents.iter().skip(1) {
                 // Each one's own line said how it ranked. This says whether the order means much.
                 let verdict = b.verdict(&parents[0], p, &b.val, parents.len())?;
@@ -1588,6 +1588,23 @@ fn run_stages(b: &Bench, ctx: &RunCtx<'_>, failed: &mut Vec<String>) -> Result<C
         // A candidate that is listed twice is one run.
         let mut seen = BTreeSet::new();
         runs.retain(|r| seen.insert(r.run_id.clone()));
+        if runs.is_empty() && stage.ensemble_top_k.is_none() && stage.defer_targets.is_empty() {
+            let reason = if stage.top_k_from_previous.is_some() {
+                "no eligible finetune or probe parents resolved from the previous stage"
+            } else {
+                "stage has no runnable candidates"
+            };
+            eprintln!(
+                "{}",
+                term::warn(
+                    &format!(
+                        "Stage '{}' resolved to 0 candidates ({reason}); skipping.",
+                        stage.name
+                    ),
+                    ColorMode::for_stderr()
+                )
+            );
+        }
         let records = ledger::read(&plan.ledger)?;
         let known = |id: &str| records.iter().find(|r| r.run_id == id);
         for run in &mut runs {
@@ -1608,7 +1625,9 @@ fn run_stages(b: &Bench, ctx: &RunCtx<'_>, failed: &mut Vec<String>) -> Result<C
                 }
             }
         }
-        previous = runs.iter().map(|r| r.run_id.clone()).collect();
+        if !runs.is_empty() {
+            previous = runs.iter().map(|r| r.run_id.clone()).collect();
+        }
         if opts.remote.is_some() {
             // What is not trained comes first: it shows a problem with the data before a machine
             // is paid.
@@ -1774,18 +1793,39 @@ fn run_stages(b: &Bench, ctx: &RunCtx<'_>, failed: &mut Vec<String>) -> Result<C
     Ok(ClimbOutcome::Done)
 }
 
+/// Strip the `mock:` provenance prefix when resolving a stored `model_spec` back into a model
+/// spec or file path.
+pub(super) fn strip_mock(spec: &str) -> &str {
+    spec.strip_prefix("mock:").unwrap_or(spec)
+}
+
 /// The best `k` recipes among the fine-tunes of `previous`, or among its `probe` runs when the
-/// previous stage screened backbones on frozen embeddings.
+/// previous stage screened backbones on frozen embeddings. Seeded recipe groups are resolved by
+/// their seed mean and match `previous` whenever any seed in the group belongs to `previous`.
 fn parents(
     b: &Bench,
     records: &[LedgerRecord],
     previous: &[String],
     k: usize,
+    include_smoke_tests: bool,
 ) -> Vec<LedgerRecord> {
-    let ranked = b.ranked(records);
+    let ranked = if include_smoke_tests {
+        b.ranked_for_smoke_test(records)
+    } else {
+        b.ranked(records)
+    };
+    let in_previous = |r: &LedgerRecord| -> bool {
+        previous.contains(&r.run_id)
+            || r.seeds
+                .as_ref()
+                .is_some_and(|s| s.run_ids.iter().any(|id| previous.contains(id)))
+            || r.config["recipe"]
+                .as_str()
+                .is_some_and(|rec| previous.iter().any(|p| p == rec))
+    };
     let mut ft: Vec<LedgerRecord> = ranked
         .iter()
-        .filter(|r| r.kind == "finetune" && previous.contains(&r.run_id))
+        .filter(|r| r.kind == "finetune" && in_previous(r))
         .cloned()
         .collect();
     if !ft.is_empty() {
@@ -1794,7 +1834,7 @@ fn parents(
     }
     let mut probes: Vec<LedgerRecord> = ranked
         .into_iter()
-        .filter(|r| r.kind == "probe" && previous.contains(&r.run_id))
+        .filter(|r| r.kind == "probe" && in_previous(r))
         .collect();
     probes.truncate(k);
     probes
@@ -1817,7 +1857,7 @@ fn refinements(
                         .probe
                         .as_ref()
                         .map(ProbeSpec::checkpoint)
-                        .unwrap_or(p.model_spec.as_str());
+                        .unwrap_or_else(|| strip_mock(p.model_spec.as_str()));
                     promoted_from_probe(&parent, cp, stage)
                 }
             } else {
@@ -2478,7 +2518,7 @@ fn is_ensemble_file(spec: &str) -> bool {
 
 /// Whether a run scored a stock model.
 fn is_zero_shot(r: &LedgerRecord) -> bool {
-    r.kind == "climb" && is_stock(&r.model_spec)
+    r.kind == "climb" && is_stock(strip_mock(&r.model_spec))
 }
 
 /// Whether `spec` is a stock model as downloaded: no ensemble, adapter, or fine-tuned weights, and
@@ -2635,8 +2675,10 @@ fn ensemble_top_k(
     for r in b.ranked(&records) {
         if top.len() < k
             && r.kind != "probe"
-            && !is_ensemble_file(&r.model_spec)
-            && top.iter().all(|t| t.model_spec != r.model_spec)
+            && !is_ensemble_file(strip_mock(&r.model_spec))
+            && top
+                .iter()
+                .all(|t| strip_mock(&t.model_spec) != strip_mock(&r.model_spec))
             // An ensemble asks all its members in the same words, with one --max-len.
             && top.first().is_none_or(|t| {
                 b.schema_of(t) == b.schema_of(&r) && max_len_of(t) == max_len_of(&r)
@@ -2651,7 +2693,7 @@ fn ensemble_top_k(
         return Ok(None);
     }
     let serves_sets = |r: &LedgerRecord| {
-        ModelSpec::resolve_in_file(&r.model_spec, &b.plan.ledger)
+        ModelSpec::resolve_in_file(strip_mock(&r.model_spec), &b.plan.ledger)
             .is_ok_and(|spec| ClassifierConfig::with_model_spec(&spec).multi_label)
     };
     if b.label_sets && !top.iter().any(serves_sets) {
@@ -2675,7 +2717,10 @@ fn ensemble_top_k(
     }
     println!("\n==> {id}: {}", ids.join(" + "));
     let _settings = as_scored(&top[0])?;
-    let members: Vec<String> = top.iter().map(|r| r.model_spec.clone()).collect();
+    let members: Vec<String> = top
+        .iter()
+        .map(|r| strip_mock(&r.model_spec).to_string())
+        .collect();
     let specs = members
         .iter()
         .map(|m| ModelSpec::resolve_in_file(m, &b.plan.ledger))
@@ -3202,7 +3247,7 @@ mod tests {
             ..Stage::default()
         };
         let varied = stage(vary);
-        let kids = refinements(&parents(&b, &records, &previous, 1), &varied);
+        let kids = refinements(&parents(&b, &records, &previous, 1, false), &varied);
         let ids: Vec<&str> = kids.iter().map(|(c, _, _)| c.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -3222,7 +3267,7 @@ mod tests {
             (Some("dora"), Some(8))
         );
         assert_eq!(
-            refinements(&parents(&b, &records, &previous, 2), &varied).len(),
+            refinements(&parents(&b, &records, &previous, 2, false), &varied).len(),
             6
         );
         // Another wording is a change too. Without `vary`, it is the only one.
@@ -3231,7 +3276,7 @@ mod tests {
             ..stage(BTreeMap::from([("rank".to_string(), vec![json!(8)])]))
         };
         let of = |stage: &Stage| -> Vec<(String, Option<PathBuf>)> {
-            let kids = refinements(&parents(&b, &records, &previous, 1), stage);
+            let kids = refinements(&parents(&b, &records, &previous, 1, false), stage);
             kids.into_iter().map(|(c, _, _)| (c.id, c.schema)).collect()
         };
         let id = |suffix: &str| format!("eurobert_tp512{suffix}");
@@ -3247,7 +3292,7 @@ mod tests {
         assert_eq!(of(&only), [(id("_schema-v2"), v2)]);
         // A value from the plan cannot turn the id into a path.
         let vary = BTreeMap::from([("method".to_string(), vec![json!("../../x")])]);
-        let kids = refinements(&parents(&b, &records, &previous, 1), &stage(vary));
+        let kids = refinements(&parents(&b, &records, &previous, 1, false), &stage(vary));
         assert_eq!(kids[0].0.id, "eurobert_tp512_method-.._.._x");
     }
 

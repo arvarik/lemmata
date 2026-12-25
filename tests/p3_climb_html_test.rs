@@ -1550,3 +1550,127 @@ fn stress_long_rtl_scatter_labels_prose_wrapping_and_shared_kit_polish() {
         "promise label should avoid colliding with left-side curve: {sel}"
     );
 }
+
+#[test]
+fn climb_html_folds_mistakes_after_four_and_omits_duplicate_accuracy_columns() {
+    let dir = workdir("proof6_html");
+    let ledger_path = dir.join("runs/climb.jsonl");
+    let plan_path = dir.join("climb.json");
+    let splits_dir = dir.join("splits");
+    std::fs::create_dir_all(&splits_dir).unwrap();
+    let val_path = splits_dir.join("val.jsonl");
+    let mut val_lines = String::new();
+    let mut pred_lines = String::from(
+        "{\"kind\":\"lemmata_predictions\",\"version\":1,\"items\":7,\"questions\":{\"department\":{\"type\":\"choice\"}}}\n",
+    );
+    for i in 0..7 {
+        val_lines.push_str(&format!(
+            "{{\"id\":\"item_{i}\",\"state\":{{\"text\":\"Ticket body number {i}\"}},\"ground_truth\":{{\"department\":\"technical\"}}}}\n"
+        ));
+        pred_lines.push_str(&format!(
+            "{{\"id\":\"item_{i}\",\"answers\":{{\"department\":{{\"gold\":\"technical\",\"predicted\":\"billing\",\"correct\":false,\"confidence\":0.{}5}}}}}}\n",
+            9 - i
+        ));
+    }
+    std::fs::write(&val_path, val_lines).unwrap();
+    let val_sha = lemmata::engine::dataset::file_sha256_hex(&val_path).unwrap();
+
+    let champ_id = "ft_trimmed_112233445566";
+    let preds_dir = dir.join("runs/climb/preds");
+    std::fs::create_dir_all(&preds_dir).unwrap();
+    std::fs::write(
+        preds_dir.join(format!("{champ_id}.val.{}.jsonl", &val_sha[..12])),
+        pred_lines,
+    )
+    .unwrap();
+
+    let mut r_champ = make_record(
+        "finetune",
+        champ_id,
+        "ft_trimmed",
+        [0.82, 0.81, 0.40, 0.05, 25.0, 0.01],
+        Some(0.01),
+    );
+    r_champ.split_sha256 = val_sha.clone();
+    r_champ.config["data_variant"] = serde_json::json!("trimmed");
+
+    let mut r_raw = make_record(
+        "finetune",
+        "ft_raw_223344556677",
+        "ft_raw",
+        [0.74, 0.73, 0.55, 0.08, 25.0, 0.01],
+        Some(0.01),
+    );
+    r_raw.split_sha256 = val_sha.clone();
+    r_raw.config["data_variant"] = serde_json::json!("raw");
+
+    let mut r_probe = make_record(
+        "probe",
+        "probe_en_334455667788",
+        "probe_en",
+        [0.62, 0.61, 0.71, 0.09, 20.0, 0.0],
+        None,
+    );
+    r_probe.split_sha256 = val_sha.clone();
+    r_probe.config["probe"] = serde_json::json!({"mode": "plain", "fit_secs": 1.2});
+
+    let mut r_base = make_record(
+        "climb",
+        "stock_en_445566778899",
+        "stock_en",
+        [0.45, 0.41, 1.05, 0.14, 22.0, 0.0],
+        None,
+    );
+    r_base.split_sha256 = val_sha;
+
+    let plan: ClimbPlan = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "split_dir": splits_dir.to_str().unwrap(),
+        "schema": "schema.json",
+        "ledger": "runs/climb.jsonl",
+        "stages": []
+    }))
+    .unwrap();
+
+    let all = vec![r_champ, r_raw, r_probe, r_base];
+    let board = ledger::board_rows(all.clone(), Metric::Accuracy, &[], false);
+    let html = render_board_html(&ClimbBoardHtmlOptions {
+        all_records: &all,
+        board_rows: &board,
+        sort: Metric::Accuracy,
+        constraints: &[],
+        pareto_only: false,
+        ledger_path: &ledger_path,
+        plan_path: Some(&plan_path),
+        plan: Some(&plan),
+        champion_slices: None,
+        include_examples: true,
+    });
+    check_html_security_and_svg(&html);
+
+    // 1. Champion mistakes fold after the first 4 rows inside <details><summary>Remaining 3 mistakes</summary>.
+    assert!(
+        html.contains("<summary>Remaining 3 mistakes</summary>"),
+        "expected folded Remaining 3 mistakes details block"
+    );
+
+    // 2. Probe screening and Data variants sub-tables omit duplicate Accuracy column.
+    let probe_sec = html
+        .split("aria-label=\"Frozen-embedding probe screening\"")
+        .nth(1)
+        .and_then(|s| s.split("</table>").next())
+        .expect("probe screening table");
+    assert!(
+        !probe_sec.contains(">Accuracy<") && !probe_sec.contains("data-label=\"Accuracy\""),
+        "probe screening sub-table must omit duplicate Accuracy column:\n{probe_sec}"
+    );
+    let var_sec = html
+        .split("aria-label=\"Named data variants\"")
+        .nth(1)
+        .and_then(|s| s.split("</table>").next())
+        .expect("data variants table");
+    assert!(
+        !var_sec.contains(">Accuracy<") && !var_sec.contains("data-label=\"Accuracy\""),
+        "data variants sub-table must omit duplicate Accuracy column:\n{var_sec}"
+    );
+}

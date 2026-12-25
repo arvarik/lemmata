@@ -280,6 +280,8 @@ fn gpu_setup_and_a_later_run_start_the_same_copy() {
         .current_dir(&dir)
         .env("PATH", format!("{}:{path}", dir.join("bin").display()))
         .env("LEMMATA_MODELS_DIR", dir.join("models"))
+        .env_remove("CUDA_VISIBLE_DEVICES")
+        .env_remove("LEMMATA_DEVICE")
         .args(["-c", &commands])
         .output()
         .unwrap();

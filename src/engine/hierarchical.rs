@@ -342,12 +342,17 @@ impl HierarchicalRouter {
 
     /// Classify a slice of DataItems in parallel using Rayon.
     pub fn classify_items(&self, items: &[DataItem]) -> Result<Vec<HierarchicalDecisionResult>> {
-        crate::model::native::map_items(items, |item| {
+        let route = |item: &DataItem| {
             let text = item.state_text();
             self.route_text(&text, Some(item.id.clone()))
-        })
-        .into_iter()
-        .collect()
+        };
+        if self.classifier.config().all_remote() {
+            use rayon::prelude::*;
+            return items.par_iter().map(route).collect();
+        }
+        crate::model::native::map_items(items, route)
+            .into_iter()
+            .collect()
     }
 
     /// Route `items` and judge the paths. The report is the evaluation engine's, about one choice
@@ -395,7 +400,7 @@ impl HierarchicalRouter {
                 labels.insert(LEAF_ID.to_string(), path.into());
             }
         }
-        let results = crate::model::native::map_items(&items, |item| {
+        let score_item = |item: &DataItem| -> Result<(String, DecisionResult)> {
             let start = Instant::now();
             let mut routed = self.explore(item.state_text().trim())?;
             let best = best_path(&mut routed)?;
@@ -421,9 +426,18 @@ impl HierarchicalRouter {
                 latency_ms: start.elapsed().as_secs_f64() * 1000.0,
             };
             Ok((item.id.clone(), result))
-        })
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
+        };
+        let results = if self.classifier.config().all_remote() {
+            use rayon::prelude::*;
+            items
+                .par_iter()
+                .map(score_item)
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            crate::model::native::map_items(&items, score_item)
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?
+        };
 
         let mut engine = EvalEngine::new(&self.classifier, EvalOptions::default());
         if let Some(file) = file {

@@ -28,7 +28,7 @@ Run & serve
 
 Prepare data
   dataset      Import, clean (doctor), split, and verify datasets (alias: data)
-  schema       Validate and lint question schemas against token budgets
+  schema       Infer, validate, and optimize question schemas
   teacher      Select uncertain rows and label them with a teacher LLM
 
 Train & tune
@@ -80,6 +80,7 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
+        help_heading = "Global Options",
         value_enum,
         env = "LEMMATA_BACKEND",
         default_value_t = Backend::Native
@@ -91,6 +92,7 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
+        help_heading = "Global Options",
         value_enum,
         env = "LEMMATA_DEVICE",
         default_value_t = DeviceChoice::Auto
@@ -100,7 +102,7 @@ pub struct Cli {
     /// Allow a model to run the Python code that it needs: its own (vllm-sr Decision and d3, NVIDIA
     /// Nemotron Decision) or a package of its authors (vega-U). That code can do everything that you
     /// can do on this machine, so read it first. SECURITY.md says how to allow one exact commit
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Global Options")]
     pub trust_remote_code: bool,
 
     /// Items a GPU scores in one batch (CUDA or Metal; the CPU runs items in parallel instead).
@@ -109,6 +111,7 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
+        help_heading = "Global Options",
         env = "LEMMATA_GPU_BATCH",
         default_value_t = crate::model::native::DEFAULT_BATCH_SIZE as u32,
         value_parser = clap::value_parser!(u32).range(1..=4096)
@@ -121,6 +124,7 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
+        help_heading = "Global Options",
         env = "LEMMATA_MAX_LEN",
         value_parser = clap::value_parser!(u32).range(16..=8192)
     )]
@@ -128,13 +132,20 @@ pub struct Cli {
 
     /// Render agent-trajectory states (`messages`, `turns`, `steps`, or `trajectory` arrays)
     /// as indexed turns, `[T01 USER] ...`, wherever items load. Off by default
-    #[arg(long, global = true, value_enum, env = "LEMMATA_TRAJECTORY_FORMAT")]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Global Options",
+        value_enum,
+        env = "LEMMATA_TRAJECTORY_FORMAT"
+    )]
     pub trajectory_format: Option<crate::datasource::trajectory::TrajectoryFormat>,
 
     /// Characters kept from each tool output with --trajectory-format, head and tail (0 keeps all)
     #[arg(
         long,
         global = true,
+        help_heading = "Global Options",
         env = "LEMMATA_MAX_TOOL_CHARS",
         default_value_t = crate::datasource::trajectory::DEFAULT_MAX_TOOL_CHARS
     )]
@@ -144,17 +155,27 @@ pub struct Cli {
     /// JSONL on stdin, the same items in the same order on stdout (only `state` and
     /// `evidence_units` may change). Its SHA-256 goes into manifests and the cache fingerprint. The
     /// files of a split made with it hold its output, so they are read as they are
-    #[arg(long, global = true, env = "LEMMATA_PREPROCESSOR")]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Global Options",
+        env = "LEMMATA_PREPROCESSOR"
+    )]
     pub preprocessor: Option<String>,
 
     /// Load an adapter on a base it was not trained on, with a warning instead of an error
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Global Options")]
     pub allow_base_mismatch: bool,
 
     /// Directory of downloaded checkpoints, for reading and for new downloads. Default:
     /// $LEMMATA_MODELS_DIR, else ./models for a checkpoint that is already there, else
     /// ~/.cache/lemmata/models ($XDG_CACHE_HOME/lemmata/models), where new downloads go
-    #[arg(long, global = true, value_name = "DIR")]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Global Options",
+        value_name = "DIR"
+    )]
     pub models_dir: Option<PathBuf>,
 
     /// Requests at the same time to a model on a server, which `-c 'https://host|model'` or
@@ -162,6 +183,7 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
+        help_heading = "Global Options",
         env = "LEMMATA_REMOTE_CONCURRENCY",
         default_value_t = 4,
         value_parser = clap::value_parser!(u32).range(1..=256)
@@ -172,6 +194,7 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
+        help_heading = "Global Options",
         env = "LEMMATA_REMOTE_TIMEOUT",
         default_value_t = 120,
         value_parser = clap::value_parser!(u64).range(1..=3600)
@@ -180,12 +203,12 @@ pub struct Cli {
 
     /// Allow http:// to a server on another machine. Every network on the way can read the texts
     /// and the API key
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Global Options")]
     pub remote_allow_http: bool,
 
     /// Allow a climb plan, its ledger, or an ensemble file to name a server, which gets the texts
     /// and the API key
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Global Options")]
     pub remote_allow_in_files: bool,
 
     #[command(subcommand)]
@@ -257,7 +280,7 @@ pub enum Commands {
     )]
     Conformal(ConformalArgs),
 
-    /// Validate and lint question schemas against Laya head token budgets
+    /// Infer, validate, and optimize question schemas
     Schema(SchemaArgs),
 
     /// Pool several checkpoints into one ensemble and show where they disagree
@@ -1654,7 +1677,7 @@ pub struct TaxonomyBenchArgs {
 #[derive(Args, Debug)]
 pub struct CalibrateArgs {
     /// Path to labeled validation dataset (JSON, JSONL, CSV with ground truth)
-    #[arg(short = 'v', long, alias = "file")]
+    #[arg(short = 'v', long, visible_alias = "file")]
     pub val_data: Option<PathBuf>,
 
     /// Directory to ingest validation data from (default: data)
@@ -2492,8 +2515,8 @@ pub struct FinetuneRunArgs {
     #[arg(long, value_name = "N")]
     pub val_sample_rows: Option<usize>,
 
-    /// Stop after this many validations without improvement (default: train.py's, 3). New heads
-    /// (`--direct-head`) count them from a third of the steps on
+    /// Stop after this many validations without improvement (default: train.py's, 3; 0 disables
+    /// early stopping). New heads (`--direct-head`) count them from a third of the steps on
     #[arg(long)]
     pub patience: Option<usize>,
 
@@ -2955,6 +2978,9 @@ pub enum ClimbCommands {
         /// Output format
         #[arg(long, value_enum, default_value = "table")]
         format: ExperimentFormat,
+        /// Print the board as JSON (equivalent to `--format json`)
+        #[arg(long)]
+        json: bool,
         /// Also break the val champion's results down by this (`auto`, `script`, `length`, or an item field)
         #[arg(long, value_name = "FIELD")]
         slice_by: Option<String>,
@@ -3004,6 +3030,9 @@ pub enum ClimbCommands {
         /// Output format
         #[arg(long, value_enum, default_value = "table")]
         format: ExperimentFormat,
+        /// Print the finalized report as JSON (equivalent to `--format json`)
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -3021,7 +3050,7 @@ pub struct ExperimentArgs {
     #[arg(short, long)]
     pub base: Option<String>,
 
-    /// Candidate model(s): PEFT adapter dir (`runs/ft1/artifacts`), run dir (`runs/ft1`), `base+adapter`, or local checkpoint dir
+    /// Candidate model(s): checkpoint slug (e.g. `multilingual`, `deberta-v3`), PEFT adapter dir (`runs/ft1/artifacts`), run dir (`runs/ft1`), `base+adapter`, or local checkpoint dir
     #[arg(
         short = 'k',
         long,

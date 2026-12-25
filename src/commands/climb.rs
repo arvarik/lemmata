@@ -400,12 +400,19 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
                 .and_then(|t| serde_json::from_str::<climb::ClimbPlan>(&t).ok());
             let ledger_path = loaded_paths
                 .as_ref()
-                .map(|p| p.ledger.display().to_string())
-                .unwrap_or_else(|| lemmata::engine::ledger::LEDGER_FILE.to_string());
+                .map(|p| term::shell_path(&p.ledger))
+                .unwrap_or_else(|| term::shell_quote(lemmata::engine::ledger::LEDGER_FILE));
             let test_path = loaded_paths
                 .as_ref()
-                .map(|p| p.split_dir.join("test.jsonl").display().to_string())
+                .map(|p| term::shell_path(&p.split_dir.join("test.jsonl")))
                 .unwrap_or_else(|| "splits/test.jsonl".to_string());
+            let plan_passed = std::env::args_os()
+                .any(|a| a == "--plan" || a.to_string_lossy().starts_with("--plan="));
+            let plan_flag = if plan_passed || plan != std::path::Path::new("climb.json") {
+                format!(" --plan {}", term::shell_path(&plan))
+            } else {
+                String::new()
+            };
             let opts = climb::RunOptions {
                 plan,
                 budget_usd,
@@ -427,9 +434,9 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
                         term::render_next(
                             &[
                                 format!(
-                                    "lemmata climb board --ledger {ledger_path} --pareto --html-out runs/climb_board.html"
+                                    "lemmata climb board --ledger {ledger_path}{plan_flag} --pareto --html-out runs/climb_board.html"
                                 ),
-                                format!("lemmata climb finalize --test {test_path}"),
+                                format!("lemmata climb finalize --test {test_path}{plan_flag}"),
                             ],
                             color
                         )
@@ -454,11 +461,13 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
             sort,
             pareto,
             format,
+            json,
             slice_by,
             plan,
             html_out,
             html_examples,
         } => {
+            let format = if json { ExperimentFormat::Json } else { format };
             super::keep_inputs(
                 &[("--html-out", html_out.as_deref())],
                 &[
@@ -599,7 +608,9 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
             plan,
             force,
             format,
+            json,
         } => {
+            let format = if json { ExperimentFormat::Json } else { format };
             let (report, rec) =
                 climb::finalize(&plan, &test, run.as_deref(), baseline.as_deref(), force)?;
             // The best of many on val is partly lucky there. Its test score is not, and says so.

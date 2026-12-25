@@ -661,6 +661,7 @@ pub struct TrainingPreview {
     pub estimated_hours: f64,
     pub hourly_usd: f64,
     pub estimated_cost_usd: f64,
+    pub show_cost: bool,
     pub warnings: Vec<String>,
 }
 
@@ -1133,8 +1134,23 @@ pub fn estimate_training_preview(req: &PreviewRequest) -> Result<TrainingPreview
         estimated_hours,
         hourly_usd,
         estimated_cost_usd,
+        show_cost: matches!(req.hardware, PreviewHardware::AwsInstance { .. }),
         warnings,
     })
+}
+
+/// True when local training must stay on CPU (`--cpu`, explicit `--device cpu`, `--cuda cpu`,
+/// or `CUDA_VISIBLE_DEVICES` hiding all GPUs). Leaves inference-only `LEMMATA_DEVICE` alone so
+/// `TRAIN_DEVICE`'s explicit CLI contract stays intact.
+fn force_cpu_training(run: &crate::cli::FinetuneRunArgs) -> bool {
+    run.cpu
+        || TRAIN_DEVICE.get().copied() == Some(DeviceChoice::Cpu)
+        || run
+            .prepare
+            .cuda
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("cpu"))
+        || crate::gpu::cuda_hidden_by_env()
 }
 
 /// Read local AWS provider defaults (no subprocess or network calls) for pre-launch previews.
@@ -1169,12 +1185,7 @@ pub fn preview_for_run_args(
         .or_else(|| prep.split_dir.as_ref().map(|d| d.join("val.jsonl")));
 
     let aws_cfg = run.remote.on.provider.map(|_| aws_config_for_preview());
-    let force_cpu = run.cpu
-        || TRAIN_DEVICE.get().copied() == Some(DeviceChoice::Cpu)
-        || prep
-            .cuda
-            .as_deref()
-            .is_some_and(|c| c.eq_ignore_ascii_case("cpu"));
+    let force_cpu = force_cpu_training(run);
     let hardware = if let Some(cfg) = &aws_cfg {
         let params_billion = ModelSpec::locate(&prep.checkpoint, None)
             .ok()
@@ -1329,10 +1340,12 @@ pub fn format_training_preview(p: &TrainingPreview) -> String {
         format_int_commas(p.eval_every as u64)
     ));
     out.push_str(&format!("  Time    {time_str} (est. {speed_str})\n"));
-    out.push_str(&format!(
-        "  Cost    ~${:.2} (at ${:.2}/hr)\n",
-        p.estimated_cost_usd, p.hourly_usd
-    ));
+    if p.show_cost {
+        out.push_str(&format!(
+            "  Cost    ~${:.2} (at ${:.2}/hr)\n",
+            p.estimated_cost_usd, p.hourly_usd
+        ));
+    }
     for w in &p.warnings {
         out.push_str(&format!("! {w}\n"));
     }
@@ -3785,6 +3798,10 @@ pub fn run_from_args(
     }
     let cuda = match &prep.cuda {
         Some(c) => c.parse::<CudaBackend>()?,
+        None if force_cpu_training(run) => {
+            println!("==> CPU training selected: CPU PyTorch wheels");
+            CudaBackend::Cpu
+        }
         None => {
             let gpus = crate::gpu::gpus();
             let wheels = crate::gpu::wheels_for(&gpus);

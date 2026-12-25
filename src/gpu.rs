@@ -163,7 +163,24 @@ fn output(argv: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// True when `CUDA_VISIBLE_DEVICES` is explicitly set to empty or a sentinel that hides all GPUs.
+pub fn cuda_hidden_by_env() -> bool {
+    match std::env::var("CUDA_VISIBLE_DEVICES") {
+        Ok(val) => {
+            let t = val.trim();
+            t.is_empty()
+                || t == "-1"
+                || t.eq_ignore_ascii_case("none")
+                || t.eq_ignore_ascii_case("nodevfiles")
+        }
+        Err(_) => false,
+    }
+}
+
 pub fn gpus() -> Vec<Gpu> {
+    if cuda_hidden_by_env() {
+        return Vec::new();
+    }
     output(&[
         "nvidia-smi",
         "--query-gpu=index,name,memory.total,driver_version,compute_cap",

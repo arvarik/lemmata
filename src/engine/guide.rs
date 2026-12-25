@@ -328,13 +328,12 @@ pub fn print_workflow_guide(topic: Option<&str>) {
         println!("\n  Note: {}", r.pro_tip);
     }
 
-    println!(
-        "\n{}",
-        term::render_next(
-            &["lemmata guide --samples .", "lemmata guide quickstart"],
-            color
-        )
-    );
+    let next_cmds = if matched.len() == 1 && matched[0].slug == "quickstart" {
+        ["lemmata guide data", "lemmata guide finetune"]
+    } else {
+        ["lemmata guide --samples .", "lemmata guide quickstart"]
+    };
+    println!("\n{}", term::render_next(&next_cmds, color));
 }
 
 /// The sample data and schemas that the recipes and the README use. They are embedded, so

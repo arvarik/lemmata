@@ -100,7 +100,7 @@ lemmata provider aws gc --older-than 6h
 
 - **Hard cost and time bounds:** an on-instance timer powers off and terminates the machine at `--max-hours` (default 4) even if training hangs or your laptop disconnects. `--budget-usd` reserves worst-case On-Demand spend across all launches of the run. Override regional pricing with `--aws-hourly-usd g6.xlarge=0.95`.
 - **Installation ownership tags:** instances carry a random per-installation owner ID (never a username). `provider aws kill --all` and `provider aws gc` touch only instances started by this installation unless `--all-owners` is explicitly passed.
-- **Without IAM permissions:** `lemmata provider aws init --no-role` uses time-limited presigned S3 URLs instead of an IAM role (checkpoints up to 5 GB; `--detach`/`attach` requires a role).
+- **Without IAM permissions:** `lemmata provider aws init --no-role` uses time-limited presigned S3 URLs instead of an IAM role (checkpoints up to 5 GB, including `--detach`/`attach` and automatic interruption resume).
 - **Gated/private bases:** pass `--send-hf-token` to forward `HF_TOKEN` to the worker.
 
 ### Manual AWS Resource Teardown
@@ -148,7 +148,7 @@ lemmata climb finalize --test splits/test.jsonl
 | `"seeds"` in a stage | Trains each fine-tune per seed (e.g. `[1, 2, 3]`) and ranks by seed mean |
 | `"schemas"` in a stage | Evaluates alternative question wordings on the same options |
 
-Plans are treated strictly as data: fine-tune candidates may set only the 28 whitelisted training hyperparameters (never hooks, S3 paths, or arbitrary file paths). Remote AWS climbs support `--pack auto|multi-gpu|per-job` and `--prune-after-epoch <E> --prune-margin <M>`.
+Plans are treated strictly as data: fine-tune candidates may set only the 28 whitelisted training hyperparameters (`checkpoint`, `direct_head`, `head_max_len`, `max_len`, `chunk_strategy`, `max_windows`, `class_weights`, `focal_gamma`, `grad_checkpointing`, `method`, `rank`, `alpha`, `no_rslora`, `lora_dropout`, `unfreeze_laya_head`, `epochs`, `lr`, `lr_head`, `batch_size`, `grad_accum`, `label_smoothing`, `neftune_alpha`, `rdrop_alpha`, `multi_label`, `seed`, `eval_steps`, `patience`, `max_train_rows`), never hooks, S3 paths, or arbitrary file paths. In `training_manifest.json`, `nll` is the training objective value (including any label smoothing) while `true_nll` is unsmoothed validation cross-entropy. Remote AWS climbs support `--pack auto|multi-gpu|per-job` and `--prune-after-epoch <E> --prune-margin <M>`.
 
 ## Teacher LLM Labelling and Distillation (`lemmata teacher`)
 

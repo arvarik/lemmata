@@ -188,7 +188,7 @@ fn finish_trained_run_with_html(
     if let Some(dir) = &post.split_dir {
         let q_dir = term::shell_path(dir);
         rep = rep.next_cmd(format!(
-            "lemmata finetune verify --artifact {q_art} --split-dir {q_dir}"
+            "lemmata finetune verify --artifact {q_art} --split-dir {q_dir} --schema {q_schema}"
         ));
         if ModelSpec::resolve(ckpt, None).is_ok() {
             rep = rep.next_cmd(format!(
@@ -652,11 +652,10 @@ pub fn handle_finetune(args: FinetuneArgs, max_len: Option<u32>) -> Result<()> {
 
 fn infer_base_cli_slug(artifact_dir: &std::path::Path, fallback: &str) -> String {
     let normalize_repo = |raw: &str| -> String {
-        if raw.parse::<lemmata::model::Checkpoint>().is_ok()
-            || raw.starts_with("hf:")
-            || std::path::Path::new(raw).exists()
-            || !raw.contains('/')
-        {
+        if let Ok(ckpt) = raw.parse::<lemmata::model::Checkpoint>() {
+            return lemmata::model::downloader::checkpoint_cli_name(ckpt).to_string();
+        }
+        if raw.starts_with("hf:") || std::path::Path::new(raw).exists() || !raw.contains('/') {
             raw.to_string()
         } else {
             format!("hf:{raw}")

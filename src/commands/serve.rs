@@ -132,6 +132,11 @@ pub fn handle_serve(args: ServeArgs) -> Result<()> {
     let has_auth = server_cfg.api_key.is_some();
     let server = ModelServer::bind(server_cfg, classifier)?;
     let addr = server.local_addr();
+    // Install SIGINT/SIGTERM handlers before announcing readiness so an immediate
+    // shutdown signal from a supervisor or test exits cleanly instead of hitting the
+    // default kernel disposition.
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let _signal_guard = signals::install(Arc::clone(&shutdown));
 
     eprintln!("✓ Serving {model_id} at http://{addr}");
     eprintln!(
@@ -168,7 +173,7 @@ pub fn handle_serve(args: ServeArgs) -> Result<()> {
     };
     lemmata::ui::term::eprint_next(&[
         format!(
-            "curl -s 'http://{addr}/v1/systemone' -H 'Content-Type: application/json' -d '{{\"state\":{{\"text\":\"...\"}}}}'"
+            "curl -s 'http://{addr}/v1/systemone' -H 'Content-Type: application/json' -d '{{\"state\":{{\"text\":\"My card was charged twice on my last invoice\"}}}}'"
         ),
         format!(
             "lemmata eval -c {} --file {sample_file}{schema_hint}",
@@ -176,8 +181,6 @@ pub fn handle_serve(args: ServeArgs) -> Result<()> {
         ),
     ]);
 
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let _signal_guard = signals::install(Arc::clone(&shutdown));
     server.serve_until(shutdown)
 }
 

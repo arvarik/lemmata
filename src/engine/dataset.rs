@@ -7041,6 +7041,7 @@ pub(crate) struct VerifyStream {
     config: DatasetVerifyConfig,
     questions: BTreeMap<String, Question>,
     split_names: Vec<String>,
+    split_dir: Option<PathBuf>,
     track_cross_split: bool,
     tokenizer: Option<tokenizers::Tokenizer>,
     tokenizer_mode: String,
@@ -7240,6 +7241,7 @@ impl VerifyStream {
             config: config.clone(),
             questions: questions.clone(),
             split_names,
+            split_dir: lsh_stage_dir.map(Path::to_path_buf),
             track_cross_split,
             tokenizer,
             tokenizer_mode,
@@ -8063,6 +8065,16 @@ impl VerifyStream {
         if let Some(&n_cal) = split_item_counts.get("cal") {
             let min_conformal = min_calibration_items(self.config.alpha.clamp(1e-4, 0.5));
             if n_cal < min_conformal {
+                let sdir = self
+                    .split_dir
+                    .as_deref()
+                    .map(crate::ui::term::shell_path)
+                    .unwrap_or_else(|| "splits".to_string());
+                let cal_file = self
+                    .split_dir
+                    .as_deref()
+                    .map(|d| crate::ui::term::shell_path(&d.join("cal.jsonl")))
+                    .unwrap_or_else(|| "splits/cal.jsonl".to_string());
                 findings.push(PreflightFinding {
                     stage: "support_and_imbalance".into(),
                     code: "CAL_CONFORMAL_TRIVIAL_FLOOR".into(),
@@ -8071,7 +8083,9 @@ impl VerifyStream {
                         "Calibration split has {n_cal} items, below conformal floor {min_conformal} for alpha={:.3} (quantile q_hat degenerates to 1.0)",
                         self.config.alpha
                     ),
-                    remediation: Some("Increase `cal` split ratio or use 3-way `--no-cal`".into()),
+                    remediation: Some(format!(
+                        "rm -f {cal_file} && lemmata dataset split --file <clean.jsonl> --schema <schema> --out-dir {sdir} --no-cal"
+                    )),
                     sample_ids: vec![],
                 });
             } else if n_cal < 100 {

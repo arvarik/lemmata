@@ -76,7 +76,7 @@ fn a_gpu_that_does_not_open_is_named() {
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(json["device"].as_str().is_some(), "{json}");
     let could = candle_core::utils::cuda_is_available();
-    assert_eq!(err.contains("runs on the CPU"), could, "{err}");
+    assert_eq!(err.contains("Running on CPU"), could, "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

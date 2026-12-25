@@ -19,10 +19,10 @@ use crate::engine::ledger::{self, Constraint, LedgerRecord, Metric, Rates};
 use crate::ui::clean;
 use crate::ui::html::{
     self, ChartUnit, ExampleRow, LegendKind, LineChart, LineSeries, Page, TableCol, TableRow, Tone,
-    TrackBaseStyle, TrackLegendItem, data_table, escape, example_list, examples_included_note,
-    figure, fmt_cost_per_1k, fmt_cost_usd, fmt_count, fmt_ms, fmt_pct, fmt_pct_opt, fmt_pts_delta,
-    fmt_ratio_of_100, fmt_score, fmt_score_opt, fmt_secs, ident, kv_table, line_chart,
-    metric_glossary, prose, track_legend, track_svg,
+    TrackBaseStyle, TrackLegendItem, data_table, details_block, escape, example_list,
+    examples_included_note, figure, fmt_cost_per_1k, fmt_cost_usd, fmt_count, fmt_ms, fmt_pct,
+    fmt_pct_opt, fmt_pts_delta, fmt_ratio_of_100, fmt_score, fmt_score_opt, fmt_secs, ident,
+    kv_table, line_chart, metric_glossary, prose, track_legend, track_svg,
 };
 use crate::ui::progress::{Event, EventKind};
 
@@ -312,7 +312,11 @@ fn base_checkpoint_hint(r: &LedgerRecord) -> Option<String> {
     {
         return Some(cp.to_ascii_lowercase());
     }
-    if let Some((base, _)) = r.model_spec.split_once('+')
+    if let Some((base, _)) = r
+        .model_spec
+        .strip_prefix("mock:")
+        .unwrap_or(&r.model_spec)
+        .split_once('+')
         && !base.is_empty()
     {
         return Some(base.to_ascii_lowercase());
@@ -333,9 +337,11 @@ fn find_baseline(
 
     if let Some(base_hint) = &best_base
         && let Some(found) = ranked.iter().copied().find(|&i| {
-            is_candidate(i)
-                && on_same_split(i)
-                && rows[i].model_spec.to_ascii_lowercase() == *base_hint
+            let raw_spec = rows[i]
+                .model_spec
+                .strip_prefix("mock:")
+                .unwrap_or(&rows[i].model_spec);
+            is_candidate(i) && on_same_split(i) && raw_spec.to_ascii_lowercase() == *base_hint
         })
     {
         return Some(found);
@@ -2414,7 +2420,6 @@ fn build_probe_screening_section(
          <span>0 %</span><span class=\"mid-tick\">25</span><span>50</span>\
          <span class=\"mid-tick\">75</span><span>100 %</span></div></th>",
     );
-    out.push_str("<th scope=\"col\" class=\"num\">Accuracy</th>");
     if show_delta {
         out.push_str("<th scope=\"col\" class=\"num\">vs stock</th>");
     }
@@ -2465,11 +2470,6 @@ fn build_probe_screening_section(
             let _ = write!(out, "<td data-label=\"Mode\">{}</td>", escape(mode));
         }
         let _ = write!(out, "<td class=\"track-col\">{track}</td>");
-        let _ = write!(
-            out,
-            "<td class=\"num\" data-label=\"Accuracy\">{}</td>",
-            escape(&fmt_pct_opt(acc))
-        );
         if show_delta {
             let delta = match (acc, base_acc) {
                 (Some(a), Some(b)) => fmt_pts_delta(a - b),
@@ -2603,7 +2603,6 @@ fn build_data_variants_section(
          <span>0 %</span><span class=\"mid-tick\">25</span><span>50</span>\
          <span class=\"mid-tick\">75</span><span>100 %</span></div></th>",
     );
-    out.push_str("<th scope=\"col\" class=\"num\">Accuracy</th>");
     if show_delta {
         let _ = write!(
             out,
@@ -2663,11 +2662,6 @@ fn build_data_variants_section(
             ident_bidi(&short_names[best_i])
         );
         let _ = write!(out, "<td class=\"track-col\">{track}</td>");
-        let _ = write!(
-            out,
-            "<td class=\"num\" data-label=\"Accuracy\">{}</td>",
-            escape(&fmt_pct_opt(acc))
-        );
         if show_delta {
             let delta = match (acc, ref_acc) {
                 (Some(a), Some(b)) => {
@@ -3263,7 +3257,19 @@ fn build_examples_section(
         .collect();
 
     let mut out = examples_included_note(&display_path(&val_path), shown, total, "wrong answers");
-    out.push_str(&example_list(&rows));
+    const VISIBLE_MISTAKES: usize = 4;
+    if rows.len() <= VISIBLE_MISTAKES {
+        out.push_str(&example_list(&rows));
+    } else {
+        out.push_str(&example_list(&rows[..VISIBLE_MISTAKES]));
+        let rest = &rows[VISIBLE_MISTAKES..];
+        let summary = format!(
+            "Remaining {} mistake{}",
+            fmt_count(rest.len() as u64),
+            if rest.len() == 1 { "" } else { "s" }
+        );
+        out.push_str(&details_block(&summary, &example_list(rest)));
+    }
     out
 }
 
@@ -3821,11 +3827,26 @@ fn build_next_commands(
                 .artifact_dir
                 .as_deref()
                 .map(|p| shell_quote(&display_path(p)))
-                .unwrap_or_else(|| shell_quote(&champ.model_spec));
+                .unwrap_or_else(|| {
+                    shell_quote(
+                        champ
+                            .model_spec
+                            .strip_prefix("mock:")
+                            .unwrap_or(&champ.model_spec),
+                    )
+                });
             let mut cmd =
                 format!("lemmata compare --paired --candidate {cand_arg} --split-dir {split_arg}");
             if let Some(base) = baseline {
-                let _ = write!(cmd, " --base {}", shell_quote(&base.model_spec));
+                let _ = write!(
+                    cmd,
+                    " --base {}",
+                    shell_quote(
+                        base.model_spec
+                            .strip_prefix("mock:")
+                            .unwrap_or(&base.model_spec)
+                    )
+                );
             }
             if let Some(schema) = opts
                 .plan
