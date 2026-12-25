@@ -309,7 +309,7 @@ impl Measured {
         let mut text = self
             .plain
             .as_ref()
-            .map_or(String::new(), |r| r.to_table() + "\n");
+            .map_or(String::new(), |r| r.to_table_stdout() + "\n");
         for (id, metrics) in &self.primitives {
             let mut table = Table::new([Column::left("Metric"), Column::right("Value")]);
             for (name, value) in metrics {
