@@ -1022,7 +1022,7 @@ fn a_training_leaves_its_report_beside_its_artifacts_atomically() {
     let page = check(&std::fs::read_to_string(&html).unwrap());
     assert_eq!(
         titles(&page),
-        "Loss during training|On the validation data|About this run"
+        "Loss during training|Validation summary (step 0 to best step 20)|Settings and fingerprints"
     );
     let markdown = std::fs::read_to_string(dir.join("training_report.md")).unwrap();
     let expected = "\

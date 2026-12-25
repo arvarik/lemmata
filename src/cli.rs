@@ -2586,6 +2586,10 @@ pub struct FinetuneRunArgs {
     #[arg(long)]
     pub auto_eval: bool,
 
+    /// Write a standalone offline HTML training report to this file
+    #[arg(long, value_name = "FILE")]
+    pub html_out: Option<PathBuf>,
+
     /// Copy checkpoints and artifacts to this S3 prefix with the AWS CLI (`s3://bucket/run`)
     #[arg(long)]
     pub s3_backup: Option<String>,

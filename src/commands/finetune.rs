@@ -32,6 +32,16 @@ pub(super) fn finish_trained_run(
     report: lemmata::finetune::ArtifactVerificationReport,
     billed_usd: Option<f64>,
 ) -> Result<()> {
+    finish_trained_run_with_html(post, artifacts, report, billed_usd, None)
+}
+
+fn finish_trained_run_with_html(
+    post: &PostTrain,
+    artifacts: std::path::PathBuf,
+    report: lemmata::finetune::ArtifactVerificationReport,
+    billed_usd: Option<f64>,
+    html_out: Option<&std::path::Path>,
+) -> Result<()> {
     let ckpt = post.checkpoint.trim();
     let (art, schema) = (artifacts.display(), post.schema.display());
     let val = post
@@ -127,7 +137,19 @@ pub(super) fn finish_trained_run(
     );
     let training = rec.as_ref().ok().and_then(|r| r.training.as_ref());
     let cost = training.map(|t| t.estimated_train_cost_usd);
-    let page = lemmata::ui::report_html::write_training_report(&artifacts, cost);
+    let report_ctx = lemmata::ui::report_html::ReportContext {
+        checkpoint: ckpt.to_string(),
+        schema: post.schema.clone(),
+        split_dir: post.split_dir.clone(),
+        val: val.clone(),
+        artifacts: artifacts.clone(),
+    };
+    let page = lemmata::ui::report_html::write_training_report_with_options(
+        &artifacts,
+        cost,
+        html_out,
+        Some(&report_ctx),
+    );
     match rec {
         Ok(rec) => record_run(&post.ledger, &rec),
         Err(e) => eprintln!(
@@ -194,7 +216,13 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
                 smoke_test: run.smoke_test,
                 ledger: run.ledger.clone(),
             };
-            finish_trained_run(&post, artifacts, *report, billed_usd)
+            finish_trained_run_with_html(
+                &post,
+                artifacts,
+                *report,
+                billed_usd,
+                run.html_out.as_deref(),
+            )
         }
         lemmata::finetune::RunOutcome::Interrupted { .. } if billed_usd.is_some() => {
             println!(

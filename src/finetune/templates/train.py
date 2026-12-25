@@ -2101,6 +2101,103 @@ def calibration_samples(logits: list[float], ex: dict[str, Any]) -> list[tuple[l
     return [(logits, int(ex["target"]))]
 
 
+class ActivityTracker:
+    """Non-overlapping wall-clock time breakdown across the five training activities."""
+
+    KEYS = ("forward_backward", "load_setup", "batching_tokens", "validation", "checkpoints")
+
+    def __init__(self, initial: dict[str, Any] | None = None) -> None:
+        self.secs: dict[str, float] = {}
+        for k in self.KEYS:
+            v = (initial or {}).get(k, 0.0)
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                fv = 0.0
+            self.secs[k] = fv if (math.isfinite(fv) and fv > 0.0) else 0.0
+
+    def add(self, key: str, dt: float) -> None:
+        if key in self.secs and dt > 0.0 and math.isfinite(dt):
+            self.secs[key] += float(dt)
+
+    def snapshot(self) -> dict[str, float]:
+        return {k: round(self.secs[k], 3) for k in self.KEYS}
+
+
+def peak_host_rss_gb() -> float | None:
+    """Peak resident set size of this process in GiB (Unix `ru_maxrss`), or `None` if unavailable."""
+    try:
+        import resource
+
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        div = 1024.0**3 if sys.platform == "darwin" else 1024.0**2
+        return round(rss / div, 3) if rss > 0 else None
+    except Exception:
+        return None
+
+
+def per_question_validation_metrics(
+    scored: list[tuple[list[float], dict[str, Any]]],
+    losses: list[float],
+    parts: Any = (),
+) -> dict[str, dict[str, Any]]:
+    """Per-question validation metrics (`loss`, `true_nll`, `accuracy`, `macro_f1`, `ece`, `n`)
+    computed in one pass over `(scored, losses)` without any extra model forward passes."""
+
+    def mean(values: list[float]) -> float:
+        return sum(values) / max(len(values), 1)
+
+    def f1(tp: int, fp: int, fn: int) -> float:
+        return 2.0 * tp / (2 * tp + fp + fn)
+
+    q_losses: dict[str, list[float]] = {}
+    q_nlls: dict[str, list[float]] = {}
+    q_right: dict[str, list[bool]] = {}
+    q_counts: dict[str, list[list[int]]] = {}
+    q_ece_samples: dict[str, list[tuple[list[float], int]]] = {}
+
+    for loss_val, (logits, ex) in zip(losses, scored):
+        qid = ex["qid"]
+        if qid in parts:
+            continue
+        if math.isfinite(loss_val):
+            q_losses.setdefault(qid, []).append(float(loss_val))
+        else:
+            q_losses.setdefault(qid, [])
+        if ex.get("qtype") in PRIMITIVES:
+            continue
+        samples = calibration_samples(logits, ex)
+        multi_label = ex["target_kind"] == "multi_label"
+        if not multi_label and not ex["bucket"].startswith("score:"):
+            q_ece_samples.setdefault(qid, []).extend(samples)
+        q_nlls.setdefault(qid, []).append(compute_bucket_metrics(samples, 1.0)[1])
+        truth = {i for i, y in enumerate(ex["target"]) if y} if multi_label else {int(ex["target"])}
+        picked = predicted_options(logits, ex)
+        q_right.setdefault(qid, []).append(picked == truth)
+        options = q_counts.setdefault(qid, [[0, 0, 0] for _ in logits])
+        for i in picked | truth:
+            kind = 1 if i not in truth else 2 if i not in picked else 0
+            options[i][kind] += 1
+
+    out: dict[str, dict[str, Any]] = {}
+    for qid in sorted(q_losses):
+        ls = q_losses[qid]
+        entry: dict[str, Any] = {"n": len(ls)}
+        if ls:
+            entry["loss"] = round(mean(ls), 6)
+        if qid in q_right and q_right[qid]:
+            entry["true_nll"] = round(mean(q_nlls[qid]), 6)
+            entry["accuracy"] = round(mean(q_right[qid]), 6)
+            f1s = [f1(*c) for c in q_counts.get(qid, []) if c[0] + c[2]]
+            if f1s:
+                entry["macro_f1"] = round(mean(f1s), 6)
+            ece_s = q_ece_samples.get(qid)
+            if ece_s:
+                entry["ece"] = round(compute_bucket_metrics(ece_s, 1.0)[0], 6)
+        out[qid] = entry
+    return out
+
+
 def validation_metrics(
     scored: list[tuple[list[float], dict[str, Any]]], parts: Any = ()
 ) -> tuple[dict[str, float | None], dict[str, list[tuple[list[float], int]]]]:
@@ -2902,6 +2999,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
         events.trackers = open_trackers(args, bundle)
 
     # With --resume, the events so far stay until it is clear which run goes on.
+    setup_t0 = time.monotonic()
     if not args.resume:
         if last_ckpt.exists():
             print(
@@ -4257,20 +4355,62 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
         progress = SimpleNamespace(pass_size=batch_size, rank_chunk_seqs=max(batch_size * 2, 16))
         scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
-        def pass_loss(batch: list[dict[str, Any]], fast_tensors: dict[str, Any] | None = None) -> torch.Tensor:
+        # Zero-sync per-question training-loss accumulators on `device`, flushed only when
+        # emitting `step` events (every `STEP_EVENT_STEPS` / 2 s) so throughput is unaffected.
+        q_names_all = [qid for qid, _ in train_store.schema_items]
+        qid_to_slot = {qid: idx for idx, qid in enumerate(q_names_all)}
+        q_loss_sum_t = torch.zeros(max(len(q_names_all), 1), device=device, dtype=torch.float32)
+        q_loss_cnt_t = torch.zeros(max(len(q_names_all), 1), device=device, dtype=torch.float32)
+
+        def record_batch_q_losses(per_ex_loss: torch.Tensor, batch: list[dict[str, Any]]) -> None:
+            if not q_names_all or not batch:
+                return
+            slots = [qid_to_slot.get(ex["qid"], -1) for ex in batch]
+            if all(s >= 0 for s in slots) and len(slots) == per_ex_loss.numel():
+                idx_t = torch.tensor(slots, device=device, dtype=torch.long)
+                vals = per_ex_loss.detach().float()
+                finite = torch.isfinite(vals)
+                q_loss_sum_t.index_add_(0, idx_t, torch.where(finite, vals, torch.zeros_like(vals)))
+                q_loss_cnt_t.index_add_(0, idx_t, finite.float())
+
+        def flush_train_q_losses() -> dict[str, float] | None:
+            if not q_names_all:
+                return None
+            sums = q_loss_sum_t.detach().cpu().tolist()
+            cnts = q_loss_cnt_t.detach().cpu().tolist()
+            q_loss_sum_t.zero_()
+            q_loss_cnt_t.zero_()
+            out = {
+                qid: round(s / c, 6)
+                for qid, s, c in zip(q_names_all, sums, cnts)
+                if c > 0.0 and math.isfinite(s / c)
+            }
+            return out or None
+
+        def pass_loss(
+            batch: list[dict[str, Any]],
+            fast_tensors: dict[str, Any] | None = None,
+            record_q_loss: bool = False,
+        ) -> torch.Tensor:
             """Vectorized mean loss of one forward pass, with optional R-Drop second pass."""
             logits_1 = forward_batch_logits(batch, fast_tensors)
             t1 = compute_batch_task_losses(logits_1, batch, label_smoothing, class_weights, focal_gamma)
-            loss_1 = apply_batch_distill_and_weights(
+            per_ex_1 = apply_batch_distill_and_weights(
                 t1, logits_1, batch, distill["alpha"], distill["temp"]
-            ).mean()
+            )
+            loss_1 = per_ex_1.mean()
             if rdrop_alpha <= 0.0:
+                if record_q_loss:
+                    record_batch_q_losses(per_ex_1, batch)
                 return loss_1
             logits_2 = forward_batch_logits(batch, fast_tensors)
             t2 = compute_batch_task_losses(logits_2, batch, label_smoothing, class_weights, focal_gamma)
-            loss_2 = apply_batch_distill_and_weights(
+            per_ex_2 = apply_batch_distill_and_weights(
                 t2, logits_2, batch, distill["alpha"], distill["temp"]
-            ).mean()
+            )
+            loss_2 = per_ex_2.mean()
+            if record_q_loss:
+                record_batch_q_losses(0.5 * (per_ex_1 + per_ex_2), batch)
             kl = compute_batch_rdrop_kl(logits_1, logits_2)
             return 0.5 * (loss_1 + loss_2) + rdrop_alpha * kl
 
@@ -4525,14 +4665,15 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
 
         def evaluate_examples(
             store: ExampleStore,
-        ) -> tuple[dict[str, float], dict[str, list[tuple[list[float], int]]]]:
+        ) -> tuple[dict[str, float], dict[str, list[tuple[list[float], int]]], dict[str, dict[str, Any]]]:
             model.eval()
             losses, scored = fit_memory(lambda: score_examples(store))
             metrics, buckets = validation_metrics(scored, parts)
             if paradigm == "direct_classifier":
                 nlls = {bucket: calibrated_nll(samples) for bucket, samples in buckets.items()}
                 losses = [nlls.get(ex.get("bucket"), loss) for loss, (_, ex) in zip(losses, scored)]
-            return {"nll": round(sum(losses) / max(len(losses), 1), 6), **metrics}, buckets
+            per_q = per_question_validation_metrics(scored, losses, parts)
+            return {"nll": round(sum(losses) / max(len(losses), 1), 6), **metrics}, buckets, per_q
 
         def build_epoch_schedule(store: ExampleStore, ep_seed: int) -> tuple[array, array, array]:
             """Deterministic length-grouped epoch schedule in compact C arrays (~17 MB for 2.09M
@@ -4571,14 +4712,55 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                 for k, v in model.heads.state_dict().items()
             }
 
+        def sync_cuda_boundary() -> None:
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+
+        activity = ActivityTracker()
+        gpu_util_samples: list[float] = []
+        tok_per_sec_samples: list[float] = []
+        peak_vram_gb_seen: float = 0.0
+
+        def sample_gpu_fields() -> dict[str, Any]:
+            nonlocal peak_vram_gb_seen
+            gf = gpu_fields()
+            if gf.get("gpu_util_pct") is not None:
+                gpu_util_samples.append(float(gf["gpu_util_pct"]))
+            if gf.get("gpu_vram_gb") is not None:
+                peak_vram_gb_seen = max(peak_vram_gb_seen, float(gf["gpu_vram_gb"]))
+            return gf
+
+        def median_of(vals: list[float]) -> float | None:
+            if not vals:
+                return None
+            s = sorted(vals)
+            mid = len(s) // 2
+            m = s[mid] if len(s) % 2 == 1 else 0.5 * (s[mid - 1] + s[mid])
+            return round(m, 2)
+
         def environment() -> dict[str, Any]:
-            return {
+            env_out: dict[str, Any] = {
                 "gpu_name": hw.gpu_name,
                 "vram_gb": hw.vram_gb,
                 "driver_version": hw.driver,
                 "torch_version": torch.__version__,
                 "wall_time_secs": round(time.monotonic() - events.started, 2),
+                "activity_secs": activity.snapshot(),
+                "eval_passes": int(getattr(progress, "eval_passes", 0)),
             }
+            if gpu_util_samples:
+                env_out["median_gpu_util_pct"] = median_of(gpu_util_samples)
+                env_out["peak_gpu_util_pct"] = round(max(gpu_util_samples), 2)
+            if peak_vram_gb_seen > 0.0:
+                env_out["peak_vram_gb"] = round(peak_vram_gb_seen, 2)
+            elif device.type == "cuda":
+                env_out["peak_vram_gb"] = round(torch.cuda.max_memory_allocated(device) / (1024**3), 2)
+            if tok_per_sec_samples:
+                env_out["median_tok_per_sec"] = round(median_of(tok_per_sec_samples) or 0.0, 1)
+            rss_gb = peak_host_rss_gb()
+            if rss_gb is not None:
+                env_out["peak_host_rss_gb"] = rss_gb
+            return env_out
 
         if args.eval_steps:
             eval_every = max(args.eval_steps, 1)
@@ -4612,9 +4794,12 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
             global_step=0,
             best_val_nll=math.inf,
             best_val_metrics=None,
+            best_val_per_question=None,
             best_step=0,
             bad_evals=0,
             val_pre_train=None,
+            val_pre_train_per_question=None,
+            eval_passes=0,
             window_loss=0.0,
             window_batches=0,
             history=[],
@@ -4638,11 +4823,17 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
             if args.metrics_out:
                 metrics = {"run_id": manifest["run_id"], **results, **manifest["environment"]}
                 Path(args.metrics_out).write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+            done_extra: dict[str, Any] = {}
+            if results.get("val_best_per_question"):
+                done_extra["per_question"] = results["val_best_per_question"]
+            if manifest.get("environment", {}).get("activity_secs"):
+                done_extra["activity_secs"] = manifest["environment"]["activity_secs"]
             emit(
                 "done",
                 total_steps=total_steps,
                 **val_fields(results["val_best_raw"]),
                 best_step=results["best_step"],
+                **done_extra,
                 **more,
             )
             if results["best_step"] == 0:
@@ -4663,6 +4854,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
             )
 
         def save_checkpoint() -> float:
+            sync_cuda_boundary()
             saved.at = time.monotonic()
             elapsed_wall_secs = environment()["wall_time_secs"]
             for stale in (tmp_ckpt, old_ckpt):
@@ -4684,6 +4876,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                     "batch_size": batch_size,
                     "grad_accum": grad_accum,
                     "elapsed_wall_secs": elapsed_wall_secs,
+                    "activity_secs": activity.snapshot(),
                     "optimizer": optimizer.state_dict(),
                     "scheduler": scheduler.state_dict(),
                     "scaler": scaler.state_dict(),
@@ -4718,6 +4911,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                         file=sys.stderr,
                     )
             saved.secs = time.monotonic() - saved.at
+            activity.add("checkpoints", saved.secs)
             return elapsed_wall_secs
 
         if args.resume and (done := finished_run(artifacts_dir, identity)):
@@ -4757,6 +4951,8 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
             if device.type == "mps" and st.get("mps_rng") is not None:
                 torch.mps.set_rng_state(st["mps_rng"])
             events.started -= st["elapsed_wall_secs"]
+            if isinstance(st.get("activity_secs"), dict):
+                activity = ActivityTracker(st["activity_secs"])
             start_events(progress.global_step)
             print(
                 f"Resuming from {last_ckpt}: epoch {progress.epoch}, step {progress.global_step}", flush=True
@@ -4789,15 +4985,21 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
             if step % eval_every != 0 and not last_step:
                 return False
             if not (progress.history and progress.history[-1]["step"] == step):
+                sync_cuda_boundary()
                 ev_t0 = time.monotonic()
-                val_m, _ = evaluate_examples(val_eval_store)
-                eta_tracker.record_eval(time.monotonic() - ev_t0)
+                val_m, _, val_pq = evaluate_examples(val_eval_store)
+                sync_cuda_boundary()
+                ev_dt = time.monotonic() - ev_t0
+                eta_tracker.record_eval(ev_dt)
+                activity.add("validation", ev_dt)
+                progress.eval_passes += 1
                 rec = {
                     "step": step,
                     "epoch": round(progress.epoch + progress.batch_idx / batches_per_epoch, 4),
                     "train_loss": round(progress.window_loss / max(progress.window_batches, 1), 6),
                     "lr": round(float(scheduler.get_last_lr()[0]), 8),
                     **{f"val_{k}": v for k, v in val_m.items()},
+                    **({"per_question": val_pq} if val_pq else {}),
                 }
                 progress.window_loss, progress.window_batches = 0.0, 0
                 progress.history.append(rec)
@@ -4807,6 +5009,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                 if is_best:
                     progress.best_val_nll = val_m["nll"]
                     progress.best_val_metrics = val_m
+                    progress.best_val_per_question = val_pq
                     progress.best_step = step
                     progress.bad_evals = 0
                     best_state_cpu = snapshot_trainable_cpu()
@@ -4818,6 +5021,8 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                     is_best=is_best,
                     bad_evals=progress.bad_evals,
                     patience=patience,
+                    **({"per_question": val_pq} if val_pq else {}),
+                    activity_secs=activity.snapshot(),
                 )
             return last_step or (progress.bad_evals >= patience and not args.smoke_test)
 
@@ -4861,11 +5066,14 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                 scaler.scale(surrogate).backward()
             return loss_unscaled.detach()
 
+        inline_collate_secs = 0.0
+
         def accumulate(
             group_idx_lists: list[list[int]],
             prefetched: tuple[list[dict[str, Any]], dict[str, Any] | None] | None = None,
         ) -> list[float]:
             """Sum gradients of one optimizer step, returning one scalar loss per batch in `group`."""
+            nonlocal inline_collate_secs
             # Fast coalesced path: when `coalesce_pass_size >= total examples` and all batches in
             # `group` have equal size (and OOM hasn't backed off `pass_size`), run 1 GPU pass!
             if (
@@ -4877,7 +5085,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
             ):
                 batch_m, fast_t = prefetched
                 with autocast():
-                    loss = pass_loss(batch_m, fast_t)
+                    loss = pass_loss(batch_m, fast_t, record_q_loss=True)
                 scaler.scale(loss).backward()
                 val = float(loss.detach().item())
                 return [val] * len(group_idx_lists)
@@ -4889,7 +5097,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
             ):
                 batch_m, fast_t = prefetched
                 with autocast():
-                    loss = pass_loss(batch_m, fast_t)
+                    loss = pass_loss(batch_m, fast_t, record_q_loss=True)
                 scaler.scale(loss).backward()
                 return [float(loss.detach().item())]
 
@@ -4900,7 +5108,9 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                 b_loss_acc: torch.Tensor | None = None
                 for i in range(0, b_len, progress.pass_size):
                     part_idxs = b_idxs[i : i + progress.pass_size]
+                    c_t0 = time.monotonic()
                     part_m, fast_t = collate_batch(train_store, part_idxs)
+                    inline_collate_secs += time.monotonic() - c_t0
                     # Split out huge `rank` examples so they run with exact chunked backward.
                     big_ranks = [
                         ex for ex in part_m if ex["qtype"] == "rank" and ex["n_windows"] > progress.rank_chunk_seqs
@@ -4909,7 +5119,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                         normal = [ex for ex in part_m if ex not in big_ranks]
                         if normal:
                             with autocast():
-                                n_loss = pass_loss(normal, None) * (len(normal) / b_len)
+                                n_loss = pass_loss(normal, None, record_q_loss=True) * (len(normal) / b_len)
                                 scaled = n_loss / n_grp
                             scaler.scale(scaled).backward()
                             b_loss_acc = n_loss.detach() if b_loss_acc is None else b_loss_acc + n_loss.detach()
@@ -4918,7 +5128,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                             b_loss_acc = r_loss if b_loss_acc is None else b_loss_acc + r_loss
                     else:
                         with autocast():
-                            loss = pass_loss(part_m, fast_t) * (len(part_m) / b_len)
+                            loss = pass_loss(part_m, fast_t, record_q_loss=True) * (len(part_m) / b_len)
                             scaled_loss = loss / n_grp
                         scaler.scale(scaled_loss).backward()
                         ld = loss.detach()
@@ -4928,30 +5138,56 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
             return torch.stack(loss_tensors).float().cpu().tolist()
 
         def train_to_the_end() -> bool:
-            nonlocal best_state_cpu, interval
+            nonlocal best_state_cpu, interval, inline_collate_secs
+            # Record setup time up to entering the training loop (excluding step-0 validation).
+            activity.add("load_setup", time.monotonic() - setup_t0)
             if not resumed:
+                sync_cuda_boundary()
                 ev_t0 = time.monotonic()
-                progress.val_pre_train, _ = evaluate_examples(val_eval_store)
-                eta_tracker.record_eval(time.monotonic() - ev_t0)
+                progress.val_pre_train, _, progress.val_pre_train_per_question = evaluate_examples(
+                    val_eval_store
+                )
+                sync_cuda_boundary()
+                ev_dt = time.monotonic() - ev_t0
+                eta_tracker.record_eval(ev_dt)
+                activity.add("validation", ev_dt)
+                progress.eval_passes += 1
                 has_base = paradigm != "direct_classifier"
                 if has_base:
                     progress.best_val_nll = progress.val_pre_train["nll"]
                     progress.best_val_metrics = progress.val_pre_train
+                    progress.best_val_per_question = progress.val_pre_train_per_question
                     best_state_cpu = snapshot_trainable_cpu()
                 base_fields = val_fields(progress.val_pre_train)
-                emit("eval", **base_fields, is_best=has_base, bad_evals=0, patience=patience)
+                emit(
+                    "eval",
+                    **base_fields,
+                    is_best=has_base,
+                    bad_evals=0,
+                    patience=patience,
+                    **(
+                        {"per_question": progress.val_pre_train_per_question}
+                        if progress.val_pre_train_per_question
+                        else {}
+                    ),
+                    activity_secs=activity.snapshot(),
+                )
             elif eval_if_due():
                 return True
 
             # Compile layers ONCE right before training (after initial eager eval!).
+            comp_t0 = time.monotonic()
             maybe_compile_layers()
+            activity.add("load_setup", time.monotonic() - comp_t0)
 
             eta_tracker.first_step = progress.global_step
             interval = new_interval()
             start_epoch, start_batch = progress.epoch, progress.batch_idx
 
             for epoch in range(start_epoch, epochs):
+                sched_t0 = time.monotonic()
                 sorted_perm, b_starts, b_lens = build_epoch_schedule(train_store, seed + epoch)
+                activity.add("batching_tokens", time.monotonic() - sched_t0)
                 n_batches = len(b_starts)
                 ep_start = start_batch if epoch == start_epoch else 0
                 if ep_start >= n_batches:
@@ -5025,7 +5261,9 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                     if use_prefetch:
                         def _iter_prefetched() -> Any:
                             while True:
+                                q_t0 = time.monotonic()
                                 item = pref_q.get()
+                                activity.add("batching_tokens", time.monotonic() - q_t0)
                                 if item is None:
                                     return
                                 if item[0] == "__err__":
@@ -5042,6 +5280,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                     for at, group, pref in step_iter:
                         if progress.global_step >= total_steps:
                             return True
+                        inline_collate_secs = 0.0
                         step_t0 = time.monotonic()
                         if on_batch is not None:
                             for b_idxs in group:
@@ -5067,21 +5306,30 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                         progress.global_step = events.step = step = progress.global_step + 1
 
                         now = time.monotonic()
-                        eta_tracker.record_step(step, now - step_t0)
+                        step_dt = now - step_t0
+                        activity.add("batching_tokens", inline_collate_secs)
+                        activity.add("forward_backward", max(step_dt - inline_collate_secs, 0.0))
+                        eta_tracker.record_step(step, step_dt)
                         eval_due = step % eval_every == 0 or step >= total_steps
                         secs = max(now - interval.at, 1e-6)
                         if eval_due or step % STEP_EVENT_STEPS == 0 or secs >= STEP_EVENT_SECS:
                             eta_val, eta_src = eta_tracker.estimate(step, total_steps, eval_every)
+                            tps = round(interval.tokens / secs)
+                            if tps > 0:
+                                tok_per_sec_samples.append(float(tps))
+                            tq_losses = flush_train_q_losses()
                             emit(
                                 "step",
                                 total_steps=total_steps,
                                 epoch=round(epoch + progress.batch_idx / n_batches, 4),
                                 train_loss=round(interval.loss / max(interval.batches, 1), 6),
                                 lr=float(scheduler.get_last_lr()[0]),
-                                tok_per_sec=round(interval.tokens / secs),
+                                tok_per_sec=tps,
                                 eta_s=eta_val,
                                 eta_source=eta_src,
-                                **gpu_fields(),
+                                **({"train_loss_per_question": tq_losses} if tq_losses else {}),
+                                activity_secs=activity.snapshot(),
+                                **sample_gpu_fields(),
                             )
                             interval = new_interval()
 
@@ -5166,11 +5414,19 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
             model.load_state_dict(best_state_cpu, strict=False)
 
         val_best_sample: dict[str, Any] | None = None
+        val_best_sample_pq: dict[str, Any] | None = None
         full_val_buckets: dict[str, Any] | None = None
         if val_eval_store is not val_store:
             val_best_sample = progress.best_val_metrics
-            full_val_m, full_val_buckets = evaluate_examples(val_store)
+            val_best_sample_pq = progress.best_val_per_question
+            sync_cuda_boundary()
+            fv_t0 = time.monotonic()
+            full_val_m, full_val_buckets, full_val_pq = evaluate_examples(val_store)
+            sync_cuda_boundary()
+            activity.add("validation", time.monotonic() - fv_t0)
+            progress.eval_passes += 1
             progress.best_val_metrics = full_val_m
+            progress.best_val_per_question = full_val_pq
             emit(
                 "eval",
                 **val_fields(full_val_m),
@@ -5178,16 +5434,23 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                 bad_evals=progress.bad_evals,
                 patience=patience,
                 val_scope="full",
+                **({"per_question": full_val_pq} if full_val_pq else {}),
+                activity_secs=activity.snapshot(),
             )
 
+        sync_cuda_boundary()
+        cal_t0 = time.monotonic()
         if full_val_buckets is not None and cal_store is val_store:
             cal_buckets = full_val_buckets
         else:
-            _, cal_buckets = evaluate_examples(cal_store)
+            _, cal_buckets, _ = evaluate_examples(cal_store)
         cal_cfg, cal_summary = fit_temperature_buckets(
             cal_buckets, repo_id, "cal_split" if "cal" in indexed_splits else "val_split", multi_label_flag
         )
+        sync_cuda_boundary()
+        activity.add("validation", time.monotonic() - cal_t0)
 
+        exp_t0 = time.monotonic()
         clear_exported_model(artifacts_dir)
         n_exact_u, n_norm_u = write_trained_inputs_filter(
             artifacts_dir / TRAINED_INPUTS, all_exact, all_norm
@@ -5257,7 +5520,11 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                 json.dumps(head_cfg, indent=2), encoding="utf-8"
             )
 
+        activity.add("checkpoints", time.monotonic() - exp_t0)
         env = environment()
+        early_stopped = bool(
+            progress.bad_evals >= patience and progress.global_step < total_steps and not args.smoke_test
+        )
         final_manifest = {
             "manifest_version": MANIFEST_VERSION,
             "run_id": bundle["run_id"],
@@ -5327,9 +5594,28 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
             "results": {
                 "best_step": progress.best_step,
                 "last_step": progress.global_step,
+                "total_steps_planned": total_steps,
+                "early_stopped": early_stopped,
+                "patience": patience,
+                "bad_evals": progress.bad_evals,
                 "diverged": diverged,
                 "val_pre_train": progress.val_pre_train,
                 "val_best_raw": progress.best_val_metrics,
+                **(
+                    {"val_pre_train_per_question": progress.val_pre_train_per_question}
+                    if progress.val_pre_train_per_question
+                    else {}
+                ),
+                **(
+                    {"val_best_per_question": progress.best_val_per_question}
+                    if progress.best_val_per_question
+                    else {}
+                ),
+                **(
+                    {"val_best_sample_per_question": val_best_sample_pq}
+                    if val_best_sample_pq
+                    else {}
+                ),
                 "val_eval_rows": val_eval_rows,
                 "val_total_rows": val_total_rows,
                 **({"val_best_sample": val_best_sample} if val_best_sample is not None else {}),
@@ -6120,8 +6406,13 @@ def self_test_recovery() -> int:
         roomy, tight = (
             [json.loads(r) for r in outcome(root / out)[0].splitlines()] for out in ("roomy", "tight")
         )
+        def history_close(a: Any, b: Any, tol: float = 2e-3) -> bool:
+            if isinstance(a, dict) and isinstance(b, dict):
+                return a.keys() == b.keys() and all(history_close(a[k], b[k], tol) for k in a)
+            return math.isclose(a, b, abs_tol=tol)
+
         for a, b in zip(roomy, tight, strict=True):
-            assert all(math.isclose(a[k], b[k], abs_tol=2e-3) for k in a), (a, b)
+            assert history_close(a, b), (a, b)
         try:
             with_hook(before, no_memory_past(0), root / "too_large")
         except SystemExit as e:
@@ -6897,6 +7188,117 @@ def self_test_control() -> int:
     return 0
 
 
+def self_test_metrics() -> int:
+    """Verify P5 per-question metrics & non-overlapping activity timings in `events.jsonl`,
+    `metrics_history.jsonl`, and `training_manifest.json`, including across `--resume`."""
+    import torch
+
+    torch.set_num_threads(1)
+    torch.manual_seed(321)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        write_tiny_base(root / "nli_base", "nli_cross_encoder")
+        b_dir = root / "p5_bundle"
+        write_tiny_bundle(b_dir, "nli_cross_encoder", epochs=2, batch_size=4, grad_accum=1)
+        # Upgrade schema to 2 questions (`team` choice + `urgent` noul) so per-question metrics span multiple questions.
+        multi_schema = {
+            "team": {
+                "type": "choice",
+                "instructions": "Which team handles this ticket?",
+                "criteria": {"billing": "invoice or charge", "support": "bug or crash"},
+            },
+            "urgent": {
+                "type": "noul",
+                "instructions": "Is this ticket urgent?",
+                "criteria": None,
+            },
+        }
+        (b_dir / "schema.json").write_text(json.dumps(multi_schema, indent=2), encoding="utf-8")
+        for split_name, pref in (("train", "tr"), ("val", "va"), ("cal", "ca")):
+            p = b_dir / "data" / f"{split_name}.jsonl"
+            rows_data = [
+                {
+                    "id": f"{pref}_{i}",
+                    "state": f"{pref} ticket {i} " + ("refund charge" if i % 2 == 0 else "server crash"),
+                    "ground_truth": {
+                        "team": "billing" if i % 2 == 0 else "support",
+                        "urgent": (i % 3 == 0),
+                    },
+                }
+                for i in range(12)
+            ]
+            p.write_text("".join(json.dumps(r) + "\n" for r in rows_data), encoding="utf-8")
+        m_obj = json.loads((b_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
+        m_obj["schema"]["questions"] = {
+            "team": {"type": "choice", "num_options": 2},
+            "urgent": {"type": "noul", "num_options": 2},
+        }
+        for split_name in ("train", "val", "cal"):
+            p = b_dir / "data" / f"{split_name}.jsonl"
+            m_obj["splits"][split_name]["rows"] = 12
+            m_obj["splits"][split_name]["file_sha256"] = sha256_file(p)
+        (b_dir / "bundle_manifest.json").write_text(json.dumps(m_obj, indent=2), encoding="utf-8")
+
+        out = root / "out_p5"
+        assert train_tiny(
+            root / "nli_base", b_dir, out, "--eval-steps", "3", "--patience", "99", stop_at=4
+        ) == EXIT_SPOT_INTERRUPTED
+        assert train_tiny(
+            root / "nli_base", b_dir, out, "--resume", "--eval-steps", "3", "--patience", "99"
+        ) == 0
+
+        manifest = read_manifest(out)
+        evs = read_events(out)
+        history = [
+            json.loads(line)
+            for line in (out / "artifacts" / "metrics_history.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert history, "empty metrics_history.jsonl"
+        for h in history:
+            pq = h.get("per_question", {})
+            assert set(pq.keys()) == {"team", "urgent"}, pq
+            for qm in pq.values():
+                assert qm["n"] == 12 and math.isfinite(qm["loss"]) and 0.0 <= qm["accuracy"] <= 1.0
+
+        eval_evs = [e for e in evs if e["event"] == "eval"]
+        step_evs = [e for e in evs if e["event"] == "step"]
+        done_evs = [e for e in evs if e["event"] == "done"]
+        assert len(eval_evs) >= 3 and len(step_evs) >= 1 and len(done_evs) == 1
+        for e in eval_evs + done_evs:
+            pq = e.get("per_question")
+            assert isinstance(pq, dict) and set(pq.keys()) == {"team", "urgent"}, e
+            act = e.get("activity_secs")
+            assert isinstance(act, dict) and set(act.keys()) == set(ActivityTracker.KEYS), e
+            assert all(v >= 0.0 and math.isfinite(v) for v in act.values()), act
+
+        assert any(
+            isinstance(e.get("train_loss_per_question"), dict)
+            and set(e["train_loss_per_question"].keys()) <= {"team", "urgent"}
+            and len(e["train_loss_per_question"]) >= 1
+            for e in step_evs
+        ), step_evs
+
+        res = manifest["results"]
+        env = manifest["environment"]
+        assert set(res["val_pre_train_per_question"].keys()) == {"team", "urgent"}
+        assert set(res["val_best_per_question"].keys()) == {"team", "urgent"}
+        act_final = env["activity_secs"]
+        assert set(act_final.keys()) == set(ActivityTracker.KEYS), act_final
+        act_sum = sum(act_final.values())
+        assert act_sum > 0.0 and act_sum <= env["wall_time_secs"] + 0.5, (act_sum, env["wall_time_secs"], act_final)
+        assert env["eval_passes"] >= 3, env
+        if sys.platform != "win32":
+            assert env.get("peak_host_rss_gb", 0.0) > 0.0, env
+
+    print(
+        "Metrics self-test OK: per-question eval/train metrics, non-overlapping activity_secs, "
+        "and resume accumulation verified"
+    )
+    return 0
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Self-bootstrapping Lemmata System 1 GPU fine-tuning runner"
@@ -7169,6 +7571,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Check ~20 fixed-sample validations + full final val, --max-train-rows, --max-steps, "
         "resume refusals, and real-speed ETA, then exit",
     )
+    p.add_argument(
+        "--self-test-metrics",
+        action="store_true",
+        help="Check per-question validation/training metrics and non-overlapping activity timings, then exit",
+    )
     return p
 
 
@@ -7240,6 +7647,8 @@ def main() -> int:
         self_tests.append(self_test_streaming)
     if args.self_test_control:
         self_tests.append(self_test_control)
+    if args.self_test_metrics:
+        self_tests.append(self_test_metrics)
     if self_tests:
         return max([check() for check in self_tests])
     if args.check_cuda:
