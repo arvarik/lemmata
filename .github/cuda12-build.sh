@@ -12,7 +12,7 @@ docker run --rm -v "$PWD":/src -w /src \
   nvidia/cuda:12.6.3-devel-ubuntu22.04 bash -euc '
     apt-get update -qq
     apt-get install -y -qq --no-install-recommends ca-certificates curl gcc g++ pkg-config >/dev/null
-    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain 1.101.0
     . "$HOME/.cargo/env"
     RUSTFLAGS="--cfg lemmata_cuda" cargo build --release --locked
     # The runner has no NVIDIA driver. The toolkit stub stands in for libcuda.so.1, so the binary
