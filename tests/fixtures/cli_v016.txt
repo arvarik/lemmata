@@ -1886,7 +1886,7 @@ $ lemmata predict refund
  classification billing 29.2 % technical (16.4 %)
 
 Next:
- lemmata explain -c english refund
+ lemmata explain -c english -text refund
  lemmata serve -c english -port 8080
 exit 0
 
