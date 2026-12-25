@@ -18,8 +18,8 @@ use crate::model::QuestionType;
 use crate::ui::html::{
     DASH, ExampleRow, HistogramBin, LegendKind, Page, TableCol, TableRow, Tone, TrackBaseStyle,
     TrackCell, TrackLegendItem, TrackRow, TrackScale, bdi_ltr, data_table, escape, example_list,
-    examples_omitted_note, figure, fmt_count, fmt_p_value, fmt_pct, fmt_pts_delta, fmt_score,
-    histogram_chart, ident, kv_table, metric_glossary, track_legend, track_svg, track_table,
+    figure, fmt_count, fmt_p_value, fmt_pct, fmt_pts_delta, fmt_score, histogram_chart, ident,
+    kv_table, metric_glossary, track_legend, track_svg, track_table,
 };
 
 /// Maximum suspicious-label rows embedded when `--html-examples` is enabled.
@@ -402,15 +402,6 @@ fn build_verdict(report: &DoctorReport) -> (Tone, &'static str, String) {
     )
 }
 
-fn has_user_text_content(report: &DoctorReport) -> bool {
-    let has_text_repair = report.repairs.iter().any(|r| !is_label_only_repair(r));
-    let has_suspects = report
-        .label_errors
-        .as_ref()
-        .is_some_and(|le| !le.suspects.is_empty());
-    has_text_repair || has_suspects
-}
-
 fn build_lead_note(report: &DoctorReport, opts: &DoctorHtmlOptions) -> String {
     let mut parts = Vec::new();
     if !report.review_files.is_empty() {
@@ -421,10 +412,27 @@ fn build_lead_note(report: &DoctorReport, opts: &DoctorHtmlOptions) -> String {
             .collect();
         parts.push(format!("Review files: {}.", names.join(", ")));
     }
-    if opts.include_examples && has_user_text_content(report) {
-        parts.push(
-            "Row text included (--html-examples); omit to share without user data.".to_string(),
-        );
+    let has_text_repair = report.repairs.iter().any(|r| !is_label_only_repair(r));
+    let has_suspects = report
+        .label_errors
+        .as_ref()
+        .is_some_and(|le| !le.suspects.is_empty());
+    if has_text_repair || has_suspects {
+        if opts.include_examples {
+            parts.push(
+                "Row text included (--html-examples); omit to share without user data.".to_string(),
+            );
+        } else {
+            let omitted = match (has_text_repair, has_suspects) {
+                (true, true) => "text diffs and suspicious-label excerpts",
+                (true, false) => "text diffs",
+                (false, true) => "suspicious-label excerpts",
+                (false, false) => "",
+            };
+            parts.push(format!(
+                "Row text is omitted by default so this page is safe to share; re-run with --html-examples to include {omitted}."
+            ));
+        }
     }
     parts.join(" ")
 }
@@ -783,12 +791,6 @@ fn build_findings_section(report: &DoctorReport, opts: &DoctorHtmlOptions) -> St
         } else {
             "Detail and next action"
         };
-        let cols = [
-            TableCol::text("Finding"),
-            TableCol::num("Affected"),
-            TableCol::text(action_head),
-            TableCol::text("Status"),
-        ];
         // Collapse repeated per-class findings sharing `(code, question, fixed, severity)`
         // (e.g. 77 `TRAIN_CLASS_LOW_SUPPORT` warnings) into one concise row while preserving
         // every non-class finding (e.g. distinct leaky/orphan column names) individually.
@@ -811,12 +813,29 @@ fn build_findings_section(report: &DoctorReport, opts: &DoctorHtmlOptions) -> St
             }
         }
         let shown = grouped.len().min(MAX_VISIBLE_FINDINGS);
+        let any_affected = grouped.iter().take(shown).any(|&(f, count, total_rows)| {
+            total_rows > 0 || (count > 1 && is_class_level_finding(&f.code))
+        });
+        let cols: Vec<TableCol> = if any_affected {
+            vec![
+                TableCol::text("Finding"),
+                TableCol::num("Affected"),
+                TableCol::text(action_head),
+                TableCol::text("Status"),
+            ]
+        } else {
+            vec![
+                TableCol::text("Finding"),
+                TableCol::text(action_head),
+                TableCol::text("Status"),
+            ]
+        };
         let rows: Vec<TableRow> = grouped
             .iter()
             .take(shown)
             .map(|&(f, count, total_rows)| {
                 let affected = if total_rows > 0 {
-                    fmt_count(total_rows as u64)
+                    plural(total_rows, "row", "rows")
                 } else if count > 1 && is_class_level_finding(&f.code) {
                     format!("{} classes", fmt_count(count as u64))
                 } else {
@@ -831,20 +850,25 @@ fn build_findings_section(report: &DoctorReport, opts: &DoctorHtmlOptions) -> St
                         _ => "Multiple classes flagged",
                     };
                     format!(
-                        "{prefix} (counts in All label counts) — {}",
+                        "{prefix} (counts in All numbers) — {}",
                         plain_class_remedy(&f.code, f.remedy.as_deref())
                     )
                 } else {
                     finding_action(f, report)
                 };
                 let (status_txt, status_cls) = finding_status(f);
-                TableRow::new(vec![
-                    finding_title(f),
-                    affected,
-                    action,
-                    status_txt.to_string(),
-                ])
-                .with_cell_classes(vec!["", "", "action-col", status_cls])
+                if any_affected {
+                    TableRow::new(vec![
+                        finding_title(f),
+                        affected,
+                        action,
+                        status_txt.to_string(),
+                    ])
+                    .with_cell_classes(vec!["", "", "action-col", status_cls])
+                } else {
+                    TableRow::new(vec![finding_title(f), action, status_txt.to_string()])
+                        .with_cell_classes(vec!["", "action-col", status_cls])
+                }
             })
             .collect();
         out.push_str(&data_table(
@@ -1038,7 +1062,6 @@ fn build_before_after_examples(report: &DoctorReport, opts: &DoctorHtmlOptions) 
         return String::new();
     }
 
-    let has_text_repair = selected.iter().any(|(_, r)| !is_label_only_repair(r));
     let findings_show_all_label_maps = !report.label_mappings.is_empty()
         && report.label_mappings.len() <= 4
         && report
@@ -1170,12 +1193,6 @@ fn build_before_after_examples(report: &DoctorReport, opts: &DoctorHtmlOptions) 
         out.push_str("<h3>Example repair</h3>\n");
     } else if !rendered_items.is_empty() {
         out.push_str("<h3>Before and after examples</h3>\n");
-    }
-    if !opts.include_examples && has_text_repair {
-        out.push_str(&examples_omitted_note(
-            "concrete before/after row text diffs",
-            None,
-        ));
     }
     if !rendered_items.is_empty() {
         out.push_str("<ul class=\"diff-list\">\n");
@@ -1319,7 +1336,7 @@ fn build_labels_section(report: &DoctorReport, opts: &DoctorHtmlOptions) -> (&'s
             let share = cnt as f64 / total as f64;
             let disp = format_label_display(qid, lbl, opts);
             let share_str = fmt_pct(share);
-            let rows_str = plural(cnt, "row", "rows");
+            let rows_str = fmt_count(cnt as u64);
             let aria = format!(
                 "{disp}: {} of {} rows, {share_str}.",
                 fmt_count(cnt as u64),
@@ -1813,22 +1830,30 @@ fn build_suspects_section(
             fmt_count(total_rows as u64)
         ));
     }
-    let low_agree: Vec<String> = le
+    let low_agree: Vec<(String, &str)> = le
         .questions
         .iter()
         .filter(|q| q.rows > 0 && q.accuracy.is_finite() && q.accuracy < 0.8)
         .map(|q| {
-            format!(
-                "{} on {}",
+            (
                 fmt_pct(q.accuracy).replace(' ', "\u{00A0}"),
-                q.question
+                q.question.as_str(),
             )
         })
         .collect();
     if !low_agree.is_empty() {
+        let clause = if low_agree.len() == 1 {
+            format!("{} of given labels on {}", low_agree[0].0, low_agree[0].1)
+        } else {
+            let first = format!("{} of given labels on {}", low_agree[0].0, low_agree[0].1);
+            let rest: Vec<String> = low_agree[1..]
+                .iter()
+                .map(|(pct, q)| format!("{pct} on {q}"))
+                .collect();
+            format!("{first} and {}", rest.join(" and "))
+        };
         note_parts.push(format!(
-            "A cross-validated check model agreed with {} of given labels; review the lowest quality scores first.",
-            low_agree.join(" and ")
+            "A cross-validated check model agreed with {clause}; review the lowest quality scores first."
         ));
     }
     if let Some(gloss) = metric_glossary("Quality score") {
@@ -1853,7 +1878,6 @@ fn build_suspects_section(
     }
 
     if !opts.include_examples {
-        out.push_str(&examples_omitted_note("the suspicious label rows", None));
         return (out, None);
     }
 
@@ -2055,24 +2079,6 @@ fn build_all_numbers_details(report: &DoctorReport, opts: &DoctorHtmlOptions) ->
     // 1. Complete findings table (with machine codes, details, and grouped large class repeats)
     if !report.findings.is_empty() {
         out.push_str("<h3>All findings</h3>\n");
-        let cols = if opts.include_examples {
-            vec![
-                TableCol::text("Code"),
-                TableCol::text("Severity"),
-                TableCol::num("Affected"),
-                TableCol::text("Status"),
-                TableCol::text("Detail"),
-                TableCol::text("Sample IDs"),
-            ]
-        } else {
-            vec![
-                TableCol::text("Code"),
-                TableCol::text("Severity"),
-                TableCol::num("Affected"),
-                TableCol::text("Status"),
-                TableCol::text("Detail"),
-            ]
-        };
         // Count per-class repeats per `(code, question, fixed, severity)` so large class-level
         // sweeps (e.g. 77 `TRAIN_CLASS_LOW_SUPPORT` warnings) collapse to one informative row
         // pointing to `All label counts` below, while all non-class findings stay individual.
@@ -2088,6 +2094,19 @@ fn build_all_numbers_details(report: &DoctorReport, opts: &DoctorHtmlOptions) ->
                 );
                 *class_group_counts.entry(key).or_default() += 1;
             }
+        }
+        let any_affected = report.findings.iter().any(|f| f.rows > 0)
+            || class_group_counts
+                .values()
+                .any(|&n| n > FOLDED_CLASS_GROUP_THRESHOLD);
+        let mut cols = vec![TableCol::text("Code"), TableCol::text("Severity")];
+        if any_affected {
+            cols.push(TableCol::num("Affected"));
+        }
+        cols.push(TableCol::text("Status"));
+        cols.push(TableCol::text("Detail"));
+        if opts.include_examples {
+            cols.push(TableCol::text("Sample IDs"));
         }
         let mut emitted_groups: BTreeSet<ClassGroupKey<'_>> = BTreeSet::new();
         let mut rows: Vec<TableRow> = Vec::new();
@@ -2115,14 +2134,16 @@ fn build_all_numbers_details(report: &DoctorReport, opts: &DoctorHtmlOptions) ->
                         "{} classes{q_tail} (counts listed in All label counts below)",
                         fmt_count(gcount as u64)
                     );
-                    let mut cells = vec![
-                        f.code.clone(),
-                        sev.to_string(),
-                        format!("{} classes", fmt_count(gcount as u64)),
-                        st_txt.to_string(),
-                        detail,
-                    ];
-                    let mut classes = vec!["", "", "", st_cls, "action-col"];
+                    let mut cells = vec![f.code.clone(), sev.to_string()];
+                    let mut classes = vec!["", ""];
+                    if any_affected {
+                        cells.push(format!("{} classes", fmt_count(gcount as u64)));
+                        classes.push("");
+                    }
+                    cells.push(st_txt.to_string());
+                    classes.push(st_cls);
+                    cells.push(detail);
+                    classes.push("action-col");
                     if opts.include_examples {
                         cells.push(DASH.to_string());
                         classes.push("");
@@ -2132,19 +2153,25 @@ fn build_all_numbers_details(report: &DoctorReport, opts: &DoctorHtmlOptions) ->
                 }
             }
             let cnt = if f.rows > 0 {
-                fmt_count(f.rows as u64)
+                plural(f.rows, "row", "rows")
             } else {
                 DASH.to_string()
             };
-            let detail = strip_markdown_ticks(&f.message);
-            let mut cells = vec![
-                f.code.clone(),
-                sev.to_string(),
-                cnt,
-                st_txt.to_string(),
-                detail,
-            ];
-            let mut classes = vec!["", "", "", st_cls, "action-col"];
+            let detail = if f.code == "HEAD_BUDGET_TOURNAMENT_FALLBACK" {
+                format_head_budget_action(&f.message)
+            } else {
+                strip_markdown_ticks(&f.message)
+            };
+            let mut cells = vec![f.code.clone(), sev.to_string()];
+            let mut classes = vec!["", ""];
+            if any_affected {
+                cells.push(cnt);
+                classes.push("");
+            }
+            cells.push(st_txt.to_string());
+            classes.push(st_cls);
+            cells.push(detail);
+            classes.push("action-col");
             if opts.include_examples {
                 let ids = if f.sample_ids.is_empty() {
                     DASH.to_string()
@@ -2768,12 +2795,17 @@ mod tests {
             text_lengths: None,
         };
 
-        // Privacy OFF: discloses BOTH capped Repairs by rule AND omitted row text diffs even with suspects.
+        // Privacy OFF: discloses BOTH capped Repairs by rule AND omitted row text diffs + suspects
+        // in ONE lead disclosure sentence (zero duplicated boilerplate).
         let html_off = render(&report, &DoctorHtmlOptions::default());
         assert!(html_off.contains("75,000 repairs"));
         assert!(html_off.contains("first 2 logged repairs of 75,000 total repairs"));
-        assert!(html_off.contains("concrete before/after row text diffs"));
-        assert!(html_off.contains("the suspicious label rows"));
+        assert!(html_off.contains("text diffs and suspicious-label excerpts"));
+        assert_eq!(
+            html_off.matches("Row text is omitted by default").count(),
+            1,
+            "privacy omission note must appear once in header, never duplicated"
+        );
         assert!(!html_off.contains("Private user ticket text"));
         assert!(!html_off.contains("déjà"));
         // Non-redundant score_offset label-only diff still renders without capped count.

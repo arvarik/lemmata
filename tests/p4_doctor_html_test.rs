@@ -448,6 +448,17 @@ fn cli_flags_keep_inputs_atomic_write_and_json_stdout_clean() {
         html_private.contains("--html-examples"),
         "private default must disclose --html-examples"
     );
+    assert_eq!(
+        html_private
+            .matches("Row text is omitted by default")
+            .count(),
+        1,
+        "privacy disclosure must appear once in top subtitle"
+    );
+    assert!(
+        html_private.contains("1 row") || html_private.contains("2 rows"),
+        "Affected column must include explicit row/rows units"
+    );
     // No leftover temp files in out/.
     let leftovers: Vec<_> = fs::read_dir(dir.0.join("out"))
         .unwrap()
@@ -693,6 +704,15 @@ fn high_cardinality_77_labels_one_row_and_blocking_failure_edge_cases() {
         );
     }
 
+    assert!(
+        html_77.contains("(counts in All numbers)"),
+        "grouped class finding must cross-reference visible closed disclosure All numbers"
+    );
+    assert!(
+        !html_77.contains("data-label=\"Rows\">10 rows"),
+        "Label distribution Rows column must use bare counts without repeating 'rows'"
+    );
+
     // 2. 1-row dataset: renders cleanly with valid single-row histogram and honest verdict
     //    (dataset verify flags TRAIN_CLASS_UNDER_2 on a 1-row split).
     let path_1 = dir.write(
@@ -707,6 +727,15 @@ fn high_cardinality_77_labels_one_row_and_blocking_failure_edge_cases() {
     check_html(&html_1);
     assert!(html_1.contains("Fix before training."));
     assert!(html_1.contains("Class has fewer than 2 rows"));
+    // Empty all-dashes `Affected` column is omitted on 1-row reports.
+    assert!(
+        !html_1.contains("data-label=\"Affected\""),
+        "all-dash Affected column should be omitted on 1-row findings"
+    );
+    assert!(
+        html_1.contains("data-label=\"Rows\">1</td>"),
+        "Label distribution Rows cell should contain bare '1'"
+    );
 
     // 2b. Clean well-populated dataset (0 findings): Ready to train + No issues found.
     let mut clean_rows = String::new();
