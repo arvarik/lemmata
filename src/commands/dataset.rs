@@ -83,7 +83,7 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
                 strict: imp.strict,
             };
 
-            let (_, report) = DatasetImporter::import(&cfg, &source, imp.output.as_deref())?;
+            let report = DatasetImporter::import_streaming(&cfg, &source, imp.output.as_deref())?;
             if imp.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -127,7 +127,7 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
                 // The splitter saw only the ids of these questions.
                 manifest.schema_digest = compute_schema_hash(&schema.entries);
                 let path = sp.out_dir.join("dataset_manifest.json");
-                std::fs::write(path, serde_json::to_string_pretty(&manifest)?)?;
+                lemmata::engine::cache::write_output(&path, serde_json::to_vec_pretty(&manifest)?)?;
             }
             if sp.json {
                 println!("{}", serde_json::to_string_pretty(&manifest)?);

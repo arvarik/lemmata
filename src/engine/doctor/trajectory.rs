@@ -66,6 +66,130 @@ struct Run<'a> {
     flaws: [usize; 4],
 }
 
+/// Streaming accumulator for trajectory audits over chunked batches of `DataItem`s.
+pub(super) struct TrajectoryAccumulator {
+    tokenizer: Option<tokenizers::Tokenizer>,
+    rows: usize,
+    turns: usize,
+    lengths: Vec<usize>,
+    errors: usize,
+    tokens: usize,
+    tool_tokens: usize,
+    flaw_totals: [usize; 4],
+    flaw_rows: [usize; 4],
+    flaw_samples: [Vec<String>; 4],
+}
+
+impl TrajectoryAccumulator {
+    pub(super) fn new(model: Option<&ModelSpec>) -> Result<Self> {
+        Ok(Self {
+            tokenizer: model.map(tokenizer).transpose()?.flatten(),
+            rows: 0,
+            turns: 0,
+            lengths: Vec::new(),
+            errors: 0,
+            tokens: 0,
+            tool_tokens: 0,
+            flaw_totals: [0; 4],
+            flaw_rows: [0; 4],
+            flaw_samples: Default::default(),
+        })
+    }
+
+    pub(super) fn push_batch(&mut self, items: &[crate::datasource::DataItem]) -> Result<()> {
+        let tok_ref = self.tokenizer.as_ref();
+        let tokens = |text: &str| -> Result<usize> {
+            Ok(match tok_ref {
+                _ if text.trim().is_empty() => 0,
+                Some(t) => t.encode(text, false).map_err(|e| anyhow::anyhow!(e))?.len(),
+                None => estimate_tokens(text),
+            })
+        };
+        let runs: Vec<Run<'_>> = items
+            .par_iter()
+            .filter_map(|item| Some((item.id.as_str(), read_trajectory(&item.state)?)))
+            .map(|(id, turns)| {
+                let (strays, unanswered) = unmatched(&turns);
+                let count = |has: fn(&Turn) -> bool| turns.iter().filter(|t| has(t)).count();
+                let mut run = Run {
+                    id,
+                    turns: turns.len(),
+                    errors: count(|t| t.error),
+                    tokens: 0,
+                    tool_tokens: 0,
+                    flaws: [count(is_empty), count(is_cut), strays, unanswered],
+                };
+                for part in turns.iter().flat_map(|t| &t.parts) {
+                    run.tokens += match part {
+                        Part::Text(text) => tokens(text)?,
+                        Part::Call(name, args) => tokens(name)? + tokens(args)?,
+                        Part::Output(text) => {
+                            let n = tokens(text)?;
+                            run.tool_tokens += n;
+                            n
+                        }
+                    };
+                }
+                Ok(run)
+            })
+            .collect::<Result<_>>()?;
+        for run in runs {
+            self.rows += 1;
+            self.turns += run.turns;
+            self.lengths.push(run.turns);
+            self.errors += run.errors;
+            self.tokens += run.tokens;
+            self.tool_tokens += run.tool_tokens;
+            for flaw in 0..4 {
+                if run.flaws[flaw] > 0 {
+                    self.flaw_totals[flaw] += run.flaws[flaw];
+                    self.flaw_rows[flaw] += 1;
+                    if self.flaw_samples[flaw].len() < 5 {
+                        self.flaw_samples[flaw].push(run.id.to_string());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> Option<(TrajectoryAudit, Vec<DoctorFinding>)> {
+        if self.rows == 0 {
+            return None;
+        }
+        self.lengths.sort_unstable();
+        let share = |part: usize, whole: usize| part as f64 / whole.max(1) as f64;
+        let audit = TrajectoryAudit {
+            rows: self.rows,
+            turns: self.turns,
+            turns_p50: percentile(&self.lengths, 0.5),
+            turns_p95: percentile(&self.lengths, 0.95),
+            turns_max: percentile(&self.lengths, 1.0),
+            tool_output_share: share(self.tool_tokens, self.tokens),
+            error_rate: share(self.errors, self.turns),
+            empty_turns: self.flaw_totals[0],
+            cut_turns: self.flaw_totals[1],
+            results_without_call: self.flaw_totals[2],
+            calls_without_result: self.flaw_totals[3],
+        };
+        let mut findings = Vec::new();
+        for (flaw, (code, what, remedy)) in FLAWS.into_iter().enumerate() {
+            if self.flaw_rows[flaw] > 0 {
+                let message = format!("{what} ({} in all)", self.flaw_totals[flaw]);
+                findings.push(finding(
+                    code,
+                    Warn,
+                    self.flaw_rows[flaw],
+                    message,
+                    remedy,
+                    std::mem::take(&mut self.flaw_samples[flaw]),
+                ));
+            }
+        }
+        Some((audit, findings))
+    }
+}
+
 /// `None` when no row holds a trajectory.
 pub(super) fn audit(
     rows: &[Row],

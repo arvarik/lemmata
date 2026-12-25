@@ -15,23 +15,27 @@ pub use trajectory::TrajectoryAudit;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use comfy_table::{Cell, Color, ContentArrangement, Table};
+use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark, is_nfc};
 
 use super::dataset::{
-    CheckSeverity, DatasetSplitter, DatasetVerifier, DatasetVerifyConfig, ImportConfig, Loader,
-    RawFile, SplitConfig, compute_state_merkle_sha256, file_sha256_hex,
-    normalize_state_for_leakage, read_bytes, read_parquet_rows, read_text_rows, sha256_hex,
-    unpacked,
+    CheckSeverity, DatasetVerifier, DatasetVerifyConfig, DisjointSet, HashingWriter, ImportConfig,
+    LSH_BANDS, Loader, MAX_BUFFERED_ARCHIVE_BYTES, MinHashIndex, RawFile, STREAM_BATCH_BYTES,
+    STREAM_BATCH_ROWS, StagingFile, VerifyStream, bytes_progress, compute_leakage_clusters,
+    file_sha256_hex, merkle_hex_from_digests, normalize_state_for_leakage,
+    normalize_template_from_normalized, open_data_stream, open_data_stream_with_limit,
+    read_parquet_rows, read_text_rows, run_lsh_union, sha256_128, sha256_bytes, unpacked,
+    write_file_atomic_or_direct,
 };
-use super::hierarchical::{is_path_label, label_names, label_nodes, node_columns};
-use super::metrics::parse_time_ms;
+use super::hierarchical::{is_path_label, is_taxonomy, label_names, label_nodes, node_columns};
+use super::metrics::{fnv1a64, parse_time_ms};
 use super::primitives::offsets::{Cleaned, counts_bytes};
 use super::probe::choice_labels;
 use crate::datasource::DataItem;
@@ -332,6 +336,17 @@ fn examine(
     mut terminal: Option<Terminal>,
 ) -> Result<DoctorReport> {
     check_options(opts, questions)?;
+    if terminal.is_none() && should_stream_doctor(opts) {
+        return examine_streaming(opts, questions);
+    }
+    examine_in_memory(opts, questions, &mut terminal)
+}
+
+fn examine_in_memory(
+    opts: &DoctorOptions,
+    questions: &Questions,
+    terminal: &mut Option<Terminal>,
+) -> Result<DoctorReport> {
     let mut doctor = Doctor::new(opts, questions);
     let input = doctor.read(&opts.file)?;
     for (option, column) in [
@@ -350,20 +365,27 @@ fn examine(
             );
         }
     }
-    let split = split_of(opts, &input.sha256, &doctor.rows)?;
+    let split = split_of(opts, &input.sha256, !doctor.rows.is_empty(), || {
+        let hashes: Vec<[u8; 32]> = doctor
+            .rows
+            .par_iter()
+            .map(|r| sha256_bytes(r.item.state_text().as_bytes()))
+            .collect();
+        merkle_hex_from_digests(hashes)
+    })?;
     check_split(opts, split.as_ref())?;
     let writes = opts.fix || opts.find_label_errors || opts.report_dir.is_some();
     if writes {
         check_outputs(opts)?;
     }
 
-    doctor.repair(&mut terminal)?;
+    doctor.repair(terminal)?;
     let mut label_errors = None;
     if opts.find_label_errors {
         let mut found = label_errors::find(&doctor.items(&opts.file)?, questions, opts)?;
-        doctor.judge_suspects(&mut found.suspects, &mut terminal)?;
+        doctor.judge_suspects(&mut found.suspects, terminal)?;
         // An accepted label can contradict another row with the same text.
-        doctor.repair(&mut terminal)?;
+        doctor.repair(terminal)?;
         label_errors = Some(found);
     }
 
@@ -543,11 +565,38 @@ fn folder(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
+/// Collects nearby `dataset_manifest.json` paths (beside input, output, current dir, and one
+/// level below).
+fn nearby_manifests(opts: &DoctorOptions, real: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut folders = BTreeSet::from([
+        folder(&opts.file).to_path_buf(),
+        folder(real).to_path_buf(),
+        ".".into(),
+    ]);
+    folders.extend(opts.out.as_deref().map(|out| folder(out).to_path_buf()));
+    for dir in folders.clone() {
+        let below = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+        folders.extend(below.map(|e| e.path()).filter(|p| p.is_dir()));
+    }
+    folders
+        .into_iter()
+        .filter_map(|dir| {
+            let path = dir.join("dataset_manifest.json");
+            path.is_file().then_some((dir, path))
+        })
+        .collect()
+}
+
 /// Which split the input is, and how it was recognised: by its name, or by a
 /// `dataset_manifest.json` that lists it by path, by SHA-256, or by its texts. The manifests
 /// beside the input, the output, and in the current folder count, and those one folder below:
 /// a copy of `splits/test.jsonl` usually lies next to `splits`. Test wins over every other match.
-fn split_of(opts: &DoctorOptions, sha: &str, rows: &[Row]) -> Result<Option<(String, String)>> {
+fn split_of(
+    opts: &DoctorOptions,
+    sha: &str,
+    has_items: bool,
+    compute_merkle: impl FnOnce() -> String,
+) -> Result<Option<(String, String)>> {
     let mut found: Vec<(String, String)> = Vec::new();
     let real = opts.file.canonicalize()?;
     for path in [&opts.file, &real] {
@@ -557,23 +606,10 @@ fn split_of(opts: &DoctorOptions, sha: &str, rows: &[Row]) -> Result<Option<(Str
             found.push((stem, format!("the file is named {name}")));
         }
     }
-    let items: Vec<DataItem> = rows.iter().map(|r| r.item.clone()).collect();
-    let texts = compute_state_merkle_sha256(&items);
-    let mut folders = BTreeSet::from([
-        folder(&opts.file).to_path_buf(),
-        folder(&real).into(),
-        ".".into(),
-    ]);
-    folders.extend(opts.out.as_deref().map(|out| folder(out).to_path_buf()));
-    for dir in folders.clone() {
-        let below = std::fs::read_dir(&dir).into_iter().flatten().flatten();
-        folders.extend(below.map(|e| e.path()).filter(|p| p.is_dir()));
-    }
-    for dir in folders {
-        let path = dir.join("dataset_manifest.json");
-        if !path.is_file() {
-            continue;
-        }
+    let manifests = nearby_manifests(opts, &real);
+    let mut merkle_cache: Option<String> = None;
+    let mut merkle_fn = Some(compute_merkle);
+    for (dir, path) in manifests {
         let manifest: Value = std::fs::read(&path)
             .map_err(anyhow::Error::from)
             .and_then(|b| Ok(serde_json::from_slice(&b)?))
@@ -590,8 +626,14 @@ fn split_of(opts: &DoctorOptions, sha: &str, rows: &[Row]) -> Result<Option<(Str
                 "by its path"
             } else if split["sha256"] == sha {
                 "by its SHA-256"
-            } else if !items.is_empty() && split["state_merkle_sha256"] == texts.as_str() {
-                "by its texts"
+            } else if has_items && split["state_merkle_sha256"].is_string() {
+                let texts = merkle_cache
+                    .get_or_insert_with(|| merkle_fn.take().map_or_else(String::new, |f| f()));
+                if split["state_merkle_sha256"] == texts.as_str() {
+                    "by its texts"
+                } else {
+                    continue;
+                }
             } else {
                 continue;
             };
@@ -702,7 +744,7 @@ fn check_outputs(opts: &DoctorOptions) -> Result<()> {
         .chain([&previous["output"]]);
     let written: Vec<&str> = written.filter_map(|f| f["sha256"].as_str()).collect();
     for target in targets {
-        if target.exists() && !written.contains(&sha256_hex(&std::fs::read(target)?).as_str()) {
+        if target.exists() && !written.contains(&file_sha256_hex(target)?.as_str()) {
             bail!(
                 "{} exists, and the doctor did not write it, or it changed since. Move it, or choose another name or --report-dir.",
                 target.display()
@@ -712,72 +754,61 @@ fn check_outputs(opts: &DoctorOptions) -> Result<()> {
     Ok(())
 }
 
-/// Writes every file under a temporary name first, then renames them, so that a failure leaves
-/// neither a half-written file nor a clean file without its report.
-fn write_files(doctor: &Doctor, report: &mut DoctorReport) -> Result<()> {
-    fn jsonl<T: Serialize>(rows: impl Iterator<Item = T>) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
+/// Streams a JSONL file atomically for regular/missing files (or directly for symlinks/devices)
+/// via `write_file_atomic_or_direct` + `HashingWriter`.
+fn write_jsonl_atomic<T: Serialize>(
+    path: &Path,
+    rows: impl Iterator<Item = T>,
+) -> Result<FileRecord> {
+    std::fs::create_dir_all(folder(path))?;
+    let mut sha = String::new();
+    let mut count = 0usize;
+    write_file_atomic_or_direct(path, |buf_writer| {
+        let mut hw = HashingWriter::new(buf_writer);
         for row in rows {
-            serde_json::to_writer(&mut out, &row)?;
-            out.push(b'\n');
+            serde_json::to_writer(&mut hw, &row)?;
+            hw.write_all(b"\n")?;
+            count += 1;
         }
-        Ok(out)
-    }
-    let record = |path: &Path, bytes: &[u8], rows: usize| FileRecord {
+        sha = hw.finish_hex()?;
+        Ok(())
+    })
+    .with_context(|| format!("Failed to write {}", path.display()))?;
+    Ok(FileRecord {
         path: path.display().to_string(),
-        sha256: sha256_hex(bytes),
-        rows,
-    };
+        sha256: sha,
+        rows: count,
+    })
+}
+
+/// Writes `doctor_report.json` atomically for regular/missing files (or directly for symlinks/devices).
+fn write_report_atomic(path: &Path, report: &DoctorReport) -> Result<()> {
+    std::fs::create_dir_all(folder(path))?;
+    let bytes = serde_json::to_vec_pretty(report)?;
+    write_file_atomic_or_direct(path, |buf_writer| Ok(buf_writer.write_all(&bytes)?))
+        .with_context(|| format!("Failed to write {}", path.display()))
+}
+
+/// Writes every output file atomically via `replace_file` (`create_new` temp + `sync_all` +
+/// rename) while streaming JSONL directly through `HashingWriter`.
+fn write_files(doctor: &Doctor, report: &mut DoctorReport) -> Result<()> {
     let dir = report_dir(doctor.opts);
-    let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let conflicts = dir.join(CONFLICTS_FILE);
     // An older run's file must not outlive its conflicts.
     if !doctor.conflicts.is_empty() || conflicts.exists() {
-        let bytes = jsonl(doctor.conflicts.iter())?;
-        report
-            .review_files
-            .push(record(&conflicts, &bytes, doctor.conflicts.len()));
-        files.push((conflicts, bytes));
+        let rec = write_jsonl_atomic(&conflicts, doctor.conflicts.iter())?;
+        report.review_files.push(rec);
     }
     if let Some(errors) = &report.label_errors {
         let path = dir.join(SUSPECTS_FILE);
-        let bytes = jsonl(errors.suspects.iter())?;
-        report
-            .review_files
-            .push(record(&path, &bytes, errors.suspects.len()));
-        files.push((path, bytes));
+        let rec = write_jsonl_atomic(&path, errors.suspects.iter())?;
+        report.review_files.push(rec);
     }
     if let Some(out) = &doctor.opts.out {
-        let bytes = jsonl(doctor.rows.iter().map(|r| &r.item))?;
-        report.output = Some(record(out, &bytes, doctor.rows.len()));
-        files.push((out.clone(), bytes));
+        let rec = write_jsonl_atomic(out, doctor.rows.iter().map(|r| &r.item))?;
+        report.output = Some(rec);
     }
-    files.push((dir.join(REPORT_FILE), serde_json::to_vec_pretty(&report)?));
-
-    let temporary = |path: &Path| {
-        let mut name = path.file_name().unwrap_or_default().to_os_string();
-        name.push(format!(".{}.tmp", std::process::id()));
-        path.with_file_name(name)
-    };
-    let write = || -> Result<()> {
-        for (path, bytes) in &files {
-            std::fs::create_dir_all(folder(path))?;
-            std::fs::write(temporary(path), bytes)
-                .with_context(|| format!("Failed to write {}", path.display()))?;
-        }
-        for (path, _) in &files {
-            std::fs::rename(temporary(path), path)
-                .with_context(|| format!("Failed to write {}", path.display()))?;
-        }
-        Ok(())
-    };
-    let written = write();
-    if written.is_err() {
-        for (path, _) in &files {
-            let _ = std::fs::remove_file(temporary(path));
-        }
-    }
-    written
+    write_report_atomic(&dir.join(REPORT_FILE), report)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1047,7 +1078,18 @@ impl<'a> Doctor<'a> {
             }
             raw
         } else {
-            text = decode(&read_bytes(path, packing)?, path, &mut self.findings)?;
+            let (mut reader, _) = open_data_stream_with_limit(
+                path,
+                packing,
+                false,
+                None,
+                MAX_BUFFERED_ARCHIVE_BYTES,
+            )?;
+            let mut bytes = Vec::new();
+            reader
+                .read_to_end(&mut bytes)
+                .with_context(|| format!("Failed to read the data set {}", path.display()))?;
+            text = decode(&bytes, path, &mut self.findings)?;
             read_text_rows(&text, &name, false, &parse_json)
                 .with_context(|| format!("Failed to read the data set {}", path.display()))?
         };
@@ -1285,7 +1327,9 @@ type TextRule = (&'static str, fn(&str) -> Option<String>);
 const TEXT_RULES: [TextRule; 3] = [
     ("mojibake", fix_mojibake),
     ("invisible_characters", drop_invisible),
-    ("unicode_nfc", |s| (!is_nfc(s)).then(|| s.nfc().collect())),
+    ("unicode_nfc", |s| {
+        (!s.is_ascii() && !is_nfc(s)).then(|| s.nfc().collect())
+    }),
 ];
 
 /// Decodes the lines of `text` that are UTF-8 read as Windows-1252, such as `cafÃ©`.
@@ -1374,7 +1418,14 @@ fn terminal_code(chars: &[char]) -> Option<usize> {
 }
 
 pub(crate) fn drop_invisible(text: &str) -> Option<String> {
-    if !text.chars().any(is_invisible) {
+    if text.is_ascii() {
+        if !text
+            .bytes()
+            .any(|b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7F)
+        {
+            return None;
+        }
+    } else if !text.chars().any(is_invisible) {
         return None;
     }
     let right_to_left = text.chars().any(|c| {
@@ -1643,54 +1694,15 @@ fn column_value<'i>(item: &'i DataItem, column: &str) -> Option<&'i Value> {
 }
 
 /// The cluster of each item. Texts that are equal once numbers and addresses are masked, near
-/// duplicates, and rows with the same value in `group_col` share one. The splitter finds them,
-/// so that folds and conflicts agree with `dataset split`.
+/// duplicates, and rows with the same value in `group_col` share one. Uses the same clustering
+/// algorithm as `dataset split`, without running full stratification or cloning items.
 fn clusters(
     items: &[DataItem],
     group_col: Option<&str>,
-    questions: &Questions,
+    _questions: &Questions,
     opts: &DoctorOptions,
 ) -> Result<Vec<usize>> {
-    const TAG: &str = "leakage_group_id";
-    if items.len() < 2 {
-        return Ok(vec![0; items.len()]);
-    }
-    let copies: Vec<DataItem> = items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| {
-            let mut copy = DataItem::new(i.to_string(), item.state.clone(), "");
-            copy.ground_truth = item.ground_truth.clone();
-            // The splitter tags every row when it groups by a column, so each row gets a value:
-            // its group, or one that no other row has.
-            let group = group_col.and_then(|column| column_value(item, column));
-            let own = || format!("{HIDDEN}{i}").into();
-            let group = group.cloned().unwrap_or_else(own);
-            copy.metadata.insert(TAG.into(), group);
-            copy
-        })
-        .collect();
-    let config = SplitConfig {
-        group_col: Some(TAG.into()),
-        dedup_sim: opts.dedup_sim,
-        seed: opts.seed,
-        ..SplitConfig::default()
-    };
-    let split = DatasetSplitter::split_items(&config, &copies, questions, None)?;
-    let mut tags = vec![None; items.len()];
-    for item in split.splits.values().flatten() {
-        tags[item.id.parse::<usize>()?] = item.metadata.get(TAG).and_then(Value::as_str);
-    }
-    // Numbered by their first row: the folds of the label check follow these numbers, and must not
-    // change with the order in which the splitter returns the rows.
-    let mut numbers = HashMap::new();
-    let mut cluster = Vec::with_capacity(items.len());
-    for tag in tags {
-        let next = numbers.len();
-        let tag = tag.context("The splitter left a row without a group")?;
-        cluster.push(*numbers.entry(tag).or_insert(next));
-    }
-    Ok(cluster)
+    compute_leakage_clusters(items, group_col, opts.dedup_sim, opts.seed)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2488,8 +2500,7 @@ impl Doctor<'_> {
             dedup_sim: self.opts.dedup_sim,
             ..DatasetVerifyConfig::default()
         };
-        let splits = BTreeMap::from([("dataset".to_string(), items.to_vec())]);
-        let report = DatasetVerifier::verify_splits(&config, &splits, self.questions, None, None)?;
+        let report = DatasetVerifier::verify_slice(&config, "dataset", items, self.questions)?;
         let own = [
             "DUPLICATE_ITEM_IDS",
             "EMPTY_STATE_TEXT",
@@ -3086,6 +3097,9 @@ pub fn format_table(report: &DoctorReport) -> String {
             "\n🔎 Label errors, by a probe on {} that never saw a row's near duplicates ({} folds)\n{t}",
             e.model, e.folds
         );
+        if let Some(note) = &e.sample_note {
+            let _ = writeln!(out, "  • {}", clean(note));
+        }
         for note in e.questions.iter().flat_map(|q| &q.notes) {
             let _ = writeln!(out, "  • {}", clean(note));
         }
@@ -3159,6 +3173,2277 @@ pub fn format_table(report: &DoctorReport) -> String {
         let _ = writeln!(out, "📝 {} rows to look at are in {}", file.rows, file.path);
     }
     out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Streaming & Parallel Doctor for Large Datasets (>16 MiB / compressed archives)
+// ---------------------------------------------------------------------------------------------
+
+const STREAM_DOCTOR_MIN_BYTES: u64 = 16 << 20;
+const STREAM_DOCTOR_MIN_COMPRESSED_BYTES: u64 = 2 << 20;
+const MAX_STORED_REPAIRS: usize = 50_000;
+
+fn should_stream_doctor(opts: &DoctorOptions) -> bool {
+    if opts.interactive || opts.compare_to.is_some() || opts.drop_leaky_cols {
+        return false;
+    }
+    let (name, packing) = unpacked(&opts.file);
+    let ext = name
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "jsonl" | "ndjson") {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(&opts.file) else {
+        return false;
+    };
+    let len = meta.len();
+    len >= STREAM_DOCTOR_MIN_BYTES
+        || (packing.is_some() && len >= STREAM_DOCTOR_MIN_COMPRESSED_BYTES)
+}
+
+#[derive(Default)]
+struct DocIdArena {
+    bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct DocIdSpan {
+    off: u64,
+    len: u32,
+}
+
+impl DocIdArena {
+    fn push(&mut self, s: &str) -> DocIdSpan {
+        let off = self.bytes.len() as u64;
+        self.bytes.extend_from_slice(s.as_bytes());
+        DocIdSpan {
+            off,
+            len: s.len() as u32,
+        }
+    }
+
+    fn get(&self, span: DocIdSpan) -> &str {
+        let start = span.off as usize;
+        let end = start + span.len as usize;
+        std::str::from_utf8(&self.bytes[start..end]).unwrap_or("")
+    }
+}
+
+#[derive(Default)]
+struct RepairBucket {
+    row_count: usize,
+    last_row: usize,
+    /// Exact row deduplication for rules that may visit rows non-monotonically or across multiple
+    /// questions (e.g. `conflict_majority`, `conflict_newest`, `label_error_*`, `duplicate_id`).
+    seen_rows: Option<HashSet<usize>>,
+    sample_ids: Vec<String>,
+    first_reason: Option<String>,
+}
+
+#[derive(Default)]
+struct RepairCollector {
+    buckets: BTreeMap<(String, Option<String>), RepairBucket>,
+    mappings: BTreeMap<(String, String), LabelMapping>,
+    repairs: Vec<Repair>,
+    total_repairs: usize,
+}
+
+impl RepairCollector {
+    fn push(&mut self, r: Repair) {
+        self.total_repairs += 1;
+        let question = r
+            .field
+            .strip_prefix("ground_truth.")
+            .filter(|_| r.rule.contains("label") || r.rule.contains("score"))
+            .map(String::from);
+        let needs_set = r.rule.starts_with("conflict_")
+            || r.rule.starts_with("label_error_")
+            || r.rule == "duplicate_id";
+        let bucket = self
+            .buckets
+            .entry((r.rule.clone(), question.clone()))
+            .or_default();
+        let is_new_row = if needs_set {
+            bucket
+                .seen_rows
+                .get_or_insert_with(HashSet::new)
+                .insert(r.row)
+        } else {
+            bucket.row_count == 0 || bucket.last_row != r.row
+        };
+        if is_new_row {
+            bucket.row_count += 1;
+            bucket.last_row = r.row;
+            if bucket.sample_ids.len() < 5 {
+                let sample = if r.id.is_empty() {
+                    format!("row {}", r.row)
+                } else {
+                    r.id.clone()
+                };
+                bucket.sample_ids.push(sample);
+            }
+        }
+        if bucket.first_reason.is_none() && r.reason.is_some() {
+            bucket.first_reason = r.reason.clone();
+        }
+        if r.rule == "label_spelling" || r.rule == "label_typo" {
+            let q = r.field.trim_start_matches("ground_truth.").to_string();
+            let from_key = r.before.to_string();
+            self.mappings
+                .entry((q.clone(), from_key))
+                .and_modify(|m| m.rows += 1)
+                .or_insert_with(|| LabelMapping {
+                    question: q,
+                    from: r.before.clone(),
+                    to: r.after.clone(),
+                    rule: r.rule.clone(),
+                    rows: 1,
+                });
+        }
+        if self.repairs.len() < MAX_STORED_REPAIRS {
+            self.repairs.push(r);
+        }
+    }
+
+    fn record_extra_score_offset_rows(&mut self, qid: &str, extra_count: usize) {
+        if extra_count == 0 {
+            return;
+        }
+        self.total_repairs += extra_count;
+        let bucket = self
+            .buckets
+            .entry(("score_offset".to_string(), Some(qid.to_string())))
+            .or_default();
+        bucket.row_count += extra_count;
+    }
+
+    fn has_rule(&self, rule: &str) -> bool {
+        self.buckets.keys().any(|(r, _)| r == rule)
+    }
+
+    fn to_findings(&self) -> Vec<DoctorFinding> {
+        let mut found = Vec::new();
+        for (rule, code, severity, flaw, repair) in RULES {
+            for ((r_name, question), bucket) in &self.buckets {
+                if r_name != rule {
+                    continue;
+                }
+                let about = question
+                    .as_deref()
+                    .map(|q| format!("Question '{q}': "))
+                    .unwrap_or_default();
+                let why = bucket
+                    .first_reason
+                    .as_deref()
+                    .map(|w| format!(" ({w})"))
+                    .unwrap_or_default();
+                found.push(DoctorFinding {
+                    fixable: true,
+                    ..finding(
+                        code,
+                        severity,
+                        bucket.row_count,
+                        format!("{about}{flaw}{why}"),
+                        repair,
+                        bucket.sample_ids.clone(),
+                    )
+                });
+            }
+        }
+        found
+    }
+
+    fn label_mappings(&self) -> Vec<LabelMapping> {
+        self.mappings.values().cloned().collect()
+    }
+}
+
+/// Decodes one raw JSONL line with the exact `MARK`/CP1252 logic of [`decode`].
+fn decode_line_bytes(raw: &[u8]) -> (String, bool, usize, usize) {
+    let trimmed = raw
+        .strip_suffix(b"\n")
+        .unwrap_or(raw)
+        .strip_suffix(b"\r")
+        .unwrap_or(raw.strip_suffix(b"\n").unwrap_or(raw));
+    if let Ok(valid) = std::str::from_utf8(trimmed) {
+        return (valid.to_string(), !valid.is_ascii(), 0, 0);
+    }
+    let has_non_ascii_valid = trimmed.utf8_chunks().any(|c| !c.valid().is_ascii());
+    let mut text = String::with_capacity(trimmed.len() + 8);
+    let (mut run, mut marked, mut in_runs) = (0usize, 0usize, 0usize);
+    for chunk in trimmed.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.valid().is_empty() {
+            run = 0;
+        }
+        if has_non_ascii_valid && chunk.invalid().len() > 1 {
+            text.extend([MARK, char::REPLACEMENT_CHARACTER]);
+            continue;
+        }
+        for &byte in chunk.invalid() {
+            text.extend([MARK, from_cp1252(byte)]);
+            marked += 1;
+            run += 1;
+            in_runs += [0, 0, 0, 3, 1][usize::min(run, 4)];
+        }
+    }
+    (text, has_non_ascii_valid, marked, in_runs)
+}
+
+struct CleanedStreamRow {
+    row_num: usize,
+    id: String,
+    id_hash: [u8; 16],
+    norm_hash: [u8; 16],
+    tmpl_hash: Option<[u8; 16]>,
+    band_hashes: [u64; LSH_BANDS],
+    has_sig: u8,
+    has_multi_label: bool,
+    state_sha256: Option<[u8; 32]>,
+    serialized: Vec<u8>,
+    known_labels: Vec<Option<String>>,
+    score_vals: Vec<(usize, f64, Value)>,
+    has_group_col: bool,
+    time_val: Option<(i64, bool)>,
+    has_time_col: bool,
+}
+
+struct SubchunkResult {
+    rows: Vec<CleanedStreamRow>,
+    repairs: Vec<Repair>,
+    notes: Vec<String>,
+    marked: usize,
+    in_runs: usize,
+    any_marked: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_stream_subchunk(
+    lines: &[(usize, Vec<u8>, usize)],
+    opts: &DoctorOptions,
+    questions: &Questions,
+    q_list: &[(String, Question)],
+    open_cfg: &ImportConfig,
+    stem: &str,
+    place: &str,
+    mh: Option<&MinHashIndex>,
+    need_state_sha: bool,
+) -> Result<SubchunkResult> {
+    let mut marked = 0usize;
+    let mut in_runs = 0usize;
+    let mut any_marked = false;
+    let mut repairs = Vec::new();
+    let mut notes = Vec::new();
+
+    let unreadable = |row: usize, id: &str, before: Value, reason: String| Repair {
+        reason: Some(reason),
+        ..Repair::new(row, id, "unreadable_row", "row", before, Value::Null)
+    };
+
+    type RawParsedRow = (usize, Result<Map<String, Value>, String>);
+    let mut raw_rows: Vec<RawParsedRow> = Vec::with_capacity(lines.len());
+    let mut hidden = Hidden::default();
+    let mut sent: Vec<(usize, usize, Map<String, Value>)> = Vec::with_capacity(lines.len());
+
+    for (line_num, raw_bytes, base_valid_idx) in lines {
+        let (line_text, _, m, r) = decode_line_bytes(raw_bytes);
+        marked += m;
+        in_runs += r;
+        if line_text.contains(MARK) {
+            any_marked = true;
+        }
+        let parsed = match parse_json(&line_text) {
+            Ok(Value::Object(map)) => Ok(map),
+            Ok(other) => Err(format!(
+                "expected a JSON object, got {}",
+                match other {
+                    Value::Null => "null",
+                    Value::Bool(_) => "a boolean",
+                    Value::Number(_) => "a number",
+                    Value::String(_) => "a string",
+                    Value::Array(_) => "a list",
+                    Value::Object(_) => "an object",
+                }
+            )),
+            Err(e) => Err(format!("not valid JSON ({e})")),
+        };
+        match parsed {
+            Ok(map) => {
+                hidden.record = hidden.values.len();
+                let mut record: Map<String, Value> = map
+                    .into_iter()
+                    .map(|(k, v)| match k.as_str() {
+                        "evidence_units" | "source_uri" => (k, v),
+                        _ => (k.replace(MARK, ""), hidden.hide(v)),
+                    })
+                    .collect();
+                let metadata = record.entry("metadata").or_insert(Value::Null);
+                if !metadata.is_object() {
+                    let value = metadata.take();
+                    *metadata = match value {
+                        Value::Null => json!({}),
+                        value => json!({ "metadata": value }),
+                    };
+                }
+                let local_num = sent.len();
+                metadata[NUMBER] = json!(local_num);
+                raw_rows.push((*line_num, Ok(record.clone())));
+                sent.push((*line_num, *base_valid_idx, record));
+            }
+            Err(reason) => {
+                repairs.push(unreadable(
+                    *line_num,
+                    "",
+                    line_text.trim().replace(MARK, "").into(),
+                    reason.clone(),
+                ));
+                raw_rows.push((*line_num, Err(reason)));
+            }
+        }
+    }
+
+    let mut raw_file = RawFile::default();
+    raw_file.rows = raw_rows;
+    let mut loader = Loader::new(open_cfg, false);
+    let items = loader.add(raw_file, stem, place, place)?;
+
+    let mut refused: BTreeMap<usize, String> = BTreeMap::new();
+    for warning in &loader.report.warnings {
+        let text = hidden.show_in(warning.strip_prefix(place).unwrap_or(warning));
+        let text = text.trim_start_matches([':', ' ']);
+        let (line, why) = text.split_once(": ").unwrap_or_default();
+        if let Ok(line) = line.parse() {
+            refused.insert(line, why.to_string());
+        } else if !text.starts_with("skipped ") && !text.contains("fewer values than the header") {
+            notes.push(text.replace(MARK, ""));
+        }
+    }
+
+    let next_text = |text: &str| {
+        TEXT_RULES
+            .iter()
+            .find_map(|(rule, fix)| Some((*rule, fix(text)?)))
+    };
+    let clean_text = |text: &str| {
+        let mut text = text.to_string();
+        while let Some((_, after)) = next_text(&text) {
+            text = after;
+        }
+        text
+    };
+
+    let mut read_flags = vec![false; sent.len()];
+    let mut out_rows = Vec::with_capacity(items.len());
+    let num_q = q_list.len();
+
+    for mut item in items {
+        let number = item
+            .metadata
+            .remove(NUMBER)
+            .and_then(|n| n.as_u64())
+            .context("The loader lost the number of a record")? as usize;
+        read_flags[number] = true;
+        let (row_num, global_row_idx, _) = sent[number];
+
+        item.state = hidden.show(item.state);
+        if opts.text_col.is_some() && !item.state.is_string() {
+            item.state = match &item.state {
+                Value::Null => "".into(),
+                other => other.to_string().into(),
+            };
+        }
+        for v in item
+            .ground_truth
+            .iter_mut()
+            .flat_map(|gt| gt.values_mut())
+            .chain(item.metadata.values_mut())
+        {
+            *v = hidden.show(v.take());
+        }
+
+        let mut id_val = hidden.show(item.id.into());
+        let mut found = Vec::new();
+        let mut clean_marks = |field: &str, value: &mut Value| {
+            let Value::String(text) = value else { return };
+            if let Some(word) = text.strip_prefix(NAN_MARK) {
+                found.push(("nan", field.to_string(), Value::from(word), Value::Null));
+                *value = Value::Null;
+            } else if text.contains(MARK) {
+                let after = text.replace(MARK, "");
+                let mut lost = false;
+                let before: String = text
+                    .chars()
+                    .filter_map(|c| match (c, std::mem::replace(&mut lost, c == MARK)) {
+                        (MARK, _) => None,
+                        (_, true) => Some(char::REPLACEMENT_CHARACTER),
+                        (c, false) => Some(c),
+                    })
+                    .collect();
+                let (before, shown) = difference(&before, &after);
+                found.push(("invalid_utf8", field.to_string(), before, shown));
+                *text = after;
+            }
+        };
+        each_text(&mut id_val, "id", &mut clean_marks);
+        each_text(&mut item.state, "state", &mut clean_marks);
+        for (qid, label) in item.ground_truth.iter_mut().flatten() {
+            each_text(label, &format!("ground_truth.{qid}"), &mut clean_marks);
+        }
+        for (key, value) in &mut item.metadata {
+            each_text(value, &format!("metadata.{key}"), &mut clean_marks);
+        }
+        item.id = match id_val {
+            Value::String(s) if !s.trim().is_empty() => s.trim().to_string(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            _ => format!("{stem}:{global_row_idx}"),
+        };
+        for (rule, field, before, after) in found {
+            repairs.push(Repair::new(row_num, &item.id, rule, &field, before, after));
+        }
+
+        // Per-row text repairs (mojibake, invisible, NFC) + span offset adjustment.
+        let mut row_wrap = Row { row: row_num, item };
+        let old_state = row_wrap.counted_state();
+        {
+            let DataItem { id, state, .. } = &mut row_wrap.item;
+            each_text(state, "state", &mut |field, value| {
+                let Value::String(text) = value else { return };
+                while let Some((rule, after)) = next_text(text) {
+                    let (before, shown) = difference(text, &after);
+                    repairs.push(Repair::new(row_num, id, rule, field, before, shown));
+                    *text = after;
+                }
+            });
+        }
+        row_wrap.move_offsets(old_state, &clean_text)?;
+        let mut item = row_wrap.item;
+
+        // Per-row label repairs (single-question `default`, placeholders, spelling/typo, taxonomy).
+        if let Some(labels) = item.ground_truth.as_mut() {
+            for (qid, q) in q_list {
+                if num_q == 1
+                    && !labels.contains_key(qid)
+                    && let Some(label) = labels.remove("default")
+                {
+                    let field = format!("ground_truth.{qid}");
+                    repairs.push(Repair::new(
+                        row_num,
+                        &item.id,
+                        "label_key",
+                        &field,
+                        "default".into(),
+                        json!(qid),
+                    ));
+                    labels.insert(qid.clone(), label);
+                }
+                let Some(raw) = labels.get(qid) else { continue };
+                let (rule, after) = match read_label(q, raw) {
+                    Label::Missing => ("label_placeholder", Value::Null),
+                    Label::Known(v) => ("label_form", v),
+                    Label::Repaired(v, rule) => (rule, v),
+                    Label::Unknown => continue,
+                };
+                let before = match &after {
+                    Value::Null => labels.remove(qid),
+                    label => labels.insert(qid.clone(), label.clone()),
+                };
+                let before = before.unwrap_or_default();
+                if before != after {
+                    let field = format!("ground_truth.{qid}");
+                    repairs.push(Repair::new(row_num, &item.id, rule, &field, before, after));
+                }
+            }
+            if is_taxonomy(questions) {
+                let given = labels.clone();
+                if label_nodes(labels, questions).is_err() {
+                    for (qid, label) in given {
+                        if questions.contains_key(&qid) && !labels.contains_key(&qid) {
+                            let field = format!("ground_truth.{qid}");
+                            repairs.push(Repair::new(
+                                row_num,
+                                &item.id,
+                                "label_off_path",
+                                &field,
+                                label,
+                                Value::Null,
+                            ));
+                        }
+                    }
+                }
+            }
+            if labels.is_empty() {
+                item.ground_truth = None;
+            }
+        }
+
+        // Drop blank state rows immediately.
+        if blank(&item.state) {
+            repairs.push(Repair::dropped(&Row { row: row_num, item }, "empty_state"));
+            continue;
+        }
+
+        // Collect compact per-row features for global checks.
+        let state_text = item.state_text();
+        let state_sha256 = need_state_sha.then(|| sha256_bytes(state_text.as_bytes()));
+        let norm = normalize_state_for_leakage(&state_text);
+        let norm_hash = sha256_128(norm.as_bytes());
+        let tmpl = normalize_template_from_normalized(&norm);
+        let tmpl_hash = (!tmpl.is_empty()).then(|| sha256_128(tmpl.as_bytes()));
+        let (band_hashes, has_sig) = match mh.and_then(|m| m.band_hashes(&norm)) {
+            Some(bh) => (bh, 1u8),
+            None => ([0u64; LSH_BANDS], 0u8),
+        };
+        let id_hash = sha256_128(item.id.as_bytes());
+
+        let has_multi_label = item
+            .ground_truth
+            .iter()
+            .flat_map(|gt| gt.values())
+            .any(Value::is_array);
+
+        let mut known_labels = Vec::with_capacity(num_q);
+        let mut score_vals = Vec::new();
+        for (qi, (qid, q)) in q_list.iter().enumerate() {
+            known_labels.push(label_key(&item, qid, q));
+            if q.qtype == QuestionType::Score
+                && let Some(raw) = item.ground_truth.as_ref().and_then(|gt| gt.get(qid))
+                && let Some(v) = raw.as_f64()
+            {
+                score_vals.push((qi, v, raw.clone()));
+            }
+        }
+
+        let has_group_col = opts
+            .group_col
+            .as_deref()
+            .is_some_and(|c| column_value(&item, c).is_some());
+        let (has_time_col, time_val) = match opts.time_col.as_deref() {
+            Some(c) => match column_value(&item, c) {
+                Some(v) => (true, parse_time_ms(v)),
+                None => (false, None),
+            },
+            None => (false, None),
+        };
+
+        let serialized = serde_json::to_vec(&item)?;
+        out_rows.push(CleanedStreamRow {
+            row_num,
+            id: item.id,
+            id_hash,
+            norm_hash,
+            tmpl_hash,
+            band_hashes,
+            has_sig,
+            has_multi_label,
+            state_sha256,
+            serialized,
+            known_labels,
+            score_vals,
+            has_group_col,
+            time_val,
+            has_time_col,
+        });
+    }
+
+    for (local_num, (row_num, global_row_idx, record)) in sent.into_iter().enumerate() {
+        if !read_flags[local_num] {
+            let why = refused.get(&row_num).map_or(
+                "the loader refused it: a column that --text-col or --state-cols names is not there",
+                |w| w.as_str(),
+            );
+            let mut record = Value::Object(record);
+            if let Some(metadata) = record["metadata"].as_object_mut() {
+                metadata.remove(NUMBER);
+            }
+            let id = format!("{stem}:{global_row_idx}");
+            repairs.push(unreadable(
+                row_num,
+                &id,
+                hidden.show(record),
+                why.to_string(),
+            ));
+        }
+    }
+
+    Ok(SubchunkResult {
+        rows: out_rows,
+        repairs,
+        notes,
+        marked,
+        in_runs,
+        any_marked,
+    })
+}
+
+/// Streaming truncation audit for large files (tokenizes batches in parallel, retains only `u32`
+/// lengths and compact 40-byte collision buckets instead of full `Vec<Vec<u32>>`).
+struct StreamingTruncation {
+    model_name: String,
+    max_len: usize,
+    strategy: ChunkStrategy,
+    tokenizer: tokenizers::Tokenizer,
+    rooms: Vec<(String, Question, usize)>,
+    lengths: Vec<u32>,
+    truncated_rows: Vec<usize>,
+    buckets: Vec<HashMap<[u8; 16], (u64, u64, u8)>>,
+}
+
+impl StreamingTruncation {
+    fn try_new(
+        spec: &ModelSpec,
+        questions: &Questions,
+        strategy: Option<ChunkStrategy>,
+    ) -> Result<Result<Self, String>> {
+        let name = spec.display_model_id();
+        if spec.family == Checkpoint::AutoRoute {
+            return Ok(Err("route picks a model for each text, so its truncation is not checked. Name one model with --checkpoint.".into()));
+        }
+        let dir = spec.base_weights_dir();
+        if !native::uses_native(spec.family, &dir) {
+            return Ok(Err(format!(
+                "The truncation audit needs the weights of {name}, and they are not installed. Token counts are estimates. Run `lemmata models download {}`.",
+                spec.family
+            )));
+        }
+        let model = native::shared_with_adapter(spec.family, &dir, spec.adapter_dir.as_deref())?;
+        let tok = tokenizer(spec)?.context("The model has no tokenizer.json")?;
+        let encode = |text: &str| -> Result<Vec<u32>> {
+            Ok(tok
+                .encode(text, false)
+                .map_err(|e| anyhow!(e))?
+                .get_ids()
+                .to_vec())
+        };
+        let strategy = strategy
+            .unwrap_or_else(|| super::ClassifierConfig::with_model_spec(spec).chunk_strategy);
+        let mut rooms = Vec::with_capacity(questions.len());
+        for (qid, q) in questions {
+            let room = model
+                .max_len()
+                .saturating_sub(prompt_tokens(&model, q, &encode)?);
+            rooms.push((qid.clone(), q.clone(), room));
+        }
+        let nq = rooms.len();
+        Ok(Ok(Self {
+            model_name: name,
+            max_len: model.max_len(),
+            strategy,
+            tokenizer: tok,
+            rooms,
+            lengths: Vec::new(),
+            truncated_rows: vec![0; nq],
+            buckets: (0..nq).map(|_| HashMap::new()).collect(),
+        }))
+    }
+
+    fn push_batch(&mut self, items: &[DataItem]) -> Result<()> {
+        let tok = &self.tokenizer;
+        let rooms = &self.rooms;
+        let strategy = self.strategy;
+
+        type RowTokResult = (u32, Vec<(bool, Option<([u8; 16], u64, u64)>)>);
+        let per_row: Vec<RowTokResult> = items
+            .par_iter()
+            .map(|item| -> Result<RowTokResult> {
+                let ids: Vec<u32> = tok
+                    .encode(item.state_text().as_ref(), false)
+                    .map_err(|e| anyhow!(e))?
+                    .get_ids()
+                    .to_vec();
+                let len = ids.len() as u32;
+                let mut full_hash = 0u64;
+                let mut per_q = Vec::with_capacity(rooms.len());
+                for (qid, q, room) in rooms {
+                    let cut = ids.len() > *room;
+                    let collision_entry = if let Some(lbl) = label_key(item, qid, q) {
+                        if full_hash == 0 && !ids.is_empty() {
+                            let bytes: Vec<u8> = ids.iter().flat_map(|t| t.to_le_bytes()).collect();
+                            full_hash = fnv1a64(&bytes);
+                        }
+                        let windows = native::state_windows(&ids, *room, strategy);
+                        let mut h = sha2::Sha256::new();
+                        use sha2::Digest;
+                        for w in &windows {
+                            for &t in w {
+                                h.update(t.to_le_bytes());
+                            }
+                            h.update([0xff, 0x00, 0xff, 0x00]);
+                        }
+                        let full: [u8; 32] = h.finalize().into();
+                        let mut key = [0u8; 16];
+                        key.copy_from_slice(&full[..16]);
+                        Some((key, full_hash, fnv1a64(lbl.as_bytes())))
+                    } else {
+                        None
+                    };
+                    per_q.push((cut, collision_entry));
+                }
+                Ok((len, per_q))
+            })
+            .collect::<Result<_>>()?;
+
+        self.lengths.reserve(per_row.len());
+        for (len, per_q) in per_row {
+            self.lengths.push(len);
+            for (qi, (cut, entry)) in per_q.into_iter().enumerate() {
+                if cut {
+                    self.truncated_rows[qi] += 1;
+                }
+                if let Some((vis_key, fh, lh)) = entry {
+                    self.buckets[qi]
+                        .entry(vis_key)
+                        .and_modify(|(first_f, first_l, flags)| {
+                            if fh != *first_f {
+                                *flags |= 1;
+                            }
+                            if lh != *first_l {
+                                *flags |= 2;
+                            }
+                        })
+                        .or_insert((fh, lh, 0));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> TruncationAudit {
+        let total = self.lengths.len().max(1);
+        let mut rooms_out = BTreeMap::new();
+        let mut label_collisions = 0usize;
+        for (qi, (qid, _, room)) in self.rooms.into_iter().enumerate() {
+            let cut = self.truncated_rows[qi];
+            if cut > 0 {
+                label_collisions += self.buckets[qi]
+                    .values()
+                    .filter(|(_, _, flags)| *flags == 3)
+                    .count();
+            }
+            rooms_out.insert(
+                qid,
+                TextRoom {
+                    tokens: room,
+                    truncated_rows: cut,
+                    truncated_share: cut as f64 / total as f64,
+                },
+            );
+        }
+        self.lengths.par_sort_unstable();
+        let pct = |share: f64| -> usize {
+            let at = (self.lengths.len().saturating_sub(1) as f64 * share).round() as usize;
+            self.lengths.get(at).copied().unwrap_or(0) as usize
+        };
+        TruncationAudit {
+            model: self.model_name,
+            max_len: self.max_len,
+            chunk_strategy: self.strategy,
+            text_tokens_p50: pct(0.5),
+            text_tokens_p95: pct(0.95),
+            text_tokens_max: pct(1.0),
+            questions: rooms_out,
+            label_collisions,
+        }
+    }
+}
+
+/// Disk-backed streaming & parallel doctor for large JSONL/NDJSON files (and `.gz`/`.zst`
+/// archives). Keeps peak RSS well under 6 GB and wall time well under 5 min on 1 GB datasets.
+fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<DoctorReport> {
+    let (name, packing) = unpacked(&opts.file);
+    let stem = name
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let place = opts.file.display().to_string();
+    let real = opts.file.canonicalize()?;
+    let need_state_sha = !nearby_manifests(opts, &real).is_empty();
+
+    // Early filename/manifest-path check so a test split is refused before streaming 1 GB.
+    let early_split = split_of(opts, "", false, String::new)?;
+    if let Some((ref sname, _)) = early_split
+        && sname == "test"
+    {
+        check_split(opts, early_split.as_ref())?;
+    }
+
+    let file_bytes = std::fs::metadata(&opts.file)?.len();
+    let pb = bytes_progress(file_bytes, "Doctor pass 1");
+    let (mut raw_stream, sha_hasher) =
+        open_data_stream(&opts.file, packing, true, Some(pb.clone()))?;
+
+    // Peek up to 3 bytes for BOM / UTF-16 detection.
+    let mut prefix = [0u8; 3];
+    let mut prefix_len = 0usize;
+    while prefix_len < 3 {
+        let n = raw_stream.read(&mut prefix[prefix_len..])?;
+        if n == 0 {
+            break;
+        }
+        prefix_len += n;
+    }
+    if prefix_len >= 2 && (prefix[..2] == [0xFF, 0xFE] || prefix[..2] == [0xFE, 0xFF]) {
+        pb.finish_and_clear();
+        let mut no_term = None;
+        return examine_in_memory(opts, questions, &mut no_term);
+    }
+
+    let mut extra_findings: Vec<DoctorFinding> = Vec::new();
+    let leftover = if prefix_len == 3 && prefix == [0xEF, 0xBB, 0xBF] {
+        extra_findings.push(DoctorFinding {
+            fixable: true,
+            ..finding(
+                "UTF8_BOM",
+                Warn,
+                0,
+                "The file starts with a byte order mark, which many tools read as text".into(),
+                "write the output as UTF-8 without a byte order mark",
+                Vec::new(),
+            )
+        });
+        &prefix[0..0]
+    } else {
+        &prefix[..prefix_len]
+    };
+
+    let chained = std::io::Cursor::new(leftover.to_vec()).chain(raw_stream);
+    let mut reader = BufReader::with_capacity(256 * 1024, chained);
+
+    let q_list: Vec<(String, Question)> = questions
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let num_q = q_list.len();
+    let base_label_names = label_names(questions);
+    let build_open_cfg = |excluded_nodes: &BTreeMap<String, String>| -> ImportConfig {
+        let open = |nm: String| (nm, Question::new_choice("", Vec::new()));
+        let mut names = base_label_names.clone();
+        names.retain(|nm| !excluded_nodes.values().any(|node| node == nm));
+        ImportConfig {
+            schema: Some(names.into_iter().map(open).collect()),
+            id_col: opts.id_col.clone(),
+            text_col: opts.text_col.clone(),
+            state_cols: opts.state_cols.clone(),
+            meta_cols: opts.meta_cols.clone(),
+            label_map: opts.label_map.clone(),
+            ..ImportConfig::default()
+        }
+    };
+    let mut open_cfg = build_open_cfg(&BTreeMap::new());
+    let mut taxonomy_nodes_checked = !is_taxonomy(questions);
+
+    let use_lsh = opts.dedup_sim > 0.0 && opts.dedup_sim < 1.0;
+    let mh = use_lsh.then(|| MinHashIndex::new(opts.seed));
+
+    let stage_dir = opts
+        .out
+        .as_deref()
+        .map(folder)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| folder(&opts.file));
+    let mut staging = StagingFile::create_in(stage_dir, "doctor")?;
+
+    let mut id_arena = DocIdArena::default();
+    let mut row_nums: Vec<u32> = Vec::new();
+    let mut stage_offs: Vec<u64> = Vec::new();
+    let mut stage_lens: Vec<u32> = Vec::new();
+    let mut id_spans: Vec<DocIdSpan> = Vec::new();
+    let mut norm_hashes: Vec<[u8; 16]> = Vec::new();
+    let mut tmpl_hashes: Vec<Option<[u8; 16]>> = Vec::new();
+    let mut bands: Vec<[u64; LSH_BANDS]> = Vec::new();
+    let mut has_sig: Vec<u8> = Vec::new();
+    let mut state_shas: Vec<[u8; 32]> = Vec::new();
+    let mut time_vals: Vec<Option<(i64, bool)>> = Vec::new();
+
+    // Compact per-question interned label IDs (`u16::MAX` = None).
+    let mut label_interns: Vec<HashMap<String, u16>> = (0..num_q).map(|_| HashMap::new()).collect();
+    let mut compact_labels: Vec<u16> = Vec::new();
+
+    // Score-base tracking per question (`repair_samples` capped at `MAX_STORED_REPAIRS` so
+    // `doctor_report.json` gets real `score_offset` `Repair` entries when 1-indexed scores shift).
+    struct ScoreAcc {
+        count: usize,
+        top: usize,
+        all_in_1_to_levels: bool,
+        repair_samples: Vec<(usize, usize, Value, f64)>,
+    }
+    let mut score_accs: Vec<ScoreAcc> = (0..num_q)
+        .map(|_| ScoreAcc {
+            count: 0,
+            top: 0,
+            all_in_1_to_levels: true,
+            repair_samples: Vec::new(),
+        })
+        .collect();
+
+    let mut seen_id_hashes: HashSet<[u8; 16]> = HashSet::new();
+    let mut dup_id_indices: Vec<usize> = Vec::new();
+    let mut repairs = RepairCollector::default();
+    let mut notes_set: BTreeSet<String> = BTreeSet::new();
+    let mut notes: Vec<String> = Vec::new();
+
+    let mut any_multi_label = false;
+    let mut group_col_seen = false;
+    let mut time_col_seen = false;
+    let mut total_input_rows = 0usize;
+    let mut total_valid_before_drop = 0usize;
+    let mut total_marked = 0usize;
+    let mut total_in_runs = 0usize;
+    let mut any_marked = false;
+
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut line_num = 0usize;
+    let mut batch: Vec<(usize, Vec<u8>, usize)> = Vec::with_capacity(STREAM_BATCH_ROWS);
+    let mut batch_bytes = 0usize;
+
+    loop {
+        line_buf.clear();
+        let n = reader.read_until(b'\n', &mut line_buf)?;
+        let eof = n == 0;
+        if !eof {
+            line_num += 1;
+            if !line_buf.iter().all(|b| b.is_ascii_whitespace()) {
+                total_input_rows += 1;
+                batch_bytes += line_buf.len();
+                batch.push((
+                    line_num,
+                    std::mem::take(&mut line_buf),
+                    total_valid_before_drop,
+                ));
+                total_valid_before_drop += 1;
+            }
+        }
+
+        if (!batch.is_empty()
+            && (batch.len() >= STREAM_BATCH_ROWS || batch_bytes >= STREAM_BATCH_BYTES))
+            || (eof && !batch.is_empty())
+        {
+            if !taxonomy_nodes_checked {
+                let sample_maps: Vec<Map<String, Value>> = batch
+                    .iter()
+                    .filter_map(|(_, raw, _)| {
+                        let (txt, _, _, _) = decode_line_bytes(raw);
+                        match parse_json(&txt).ok()? {
+                            Value::Object(map) => Some(map),
+                            _ => None,
+                        }
+                    })
+                    .collect();
+                let node_cols = node_columns(sample_maps.iter(), questions, |id, _, value| {
+                    !matches!(read_label(&questions[id], value), Label::Unknown)
+                });
+                let inputs: BTreeMap<String, String> = node_cols
+                    .into_iter()
+                    .filter(|(_, (_, labels))| *labels == Some(false))
+                    .map(|(col, (node, _))| (col, node))
+                    .collect();
+                if !inputs.is_empty() {
+                    open_cfg = build_open_cfg(&inputs);
+                }
+                taxonomy_nodes_checked = true;
+            }
+            const SUBCHUNK: usize = 256;
+            let sub_results: Vec<SubchunkResult> = batch
+                .par_chunks(SUBCHUNK)
+                .map(|slice| {
+                    process_stream_subchunk(
+                        slice,
+                        opts,
+                        questions,
+                        &q_list,
+                        &open_cfg,
+                        &stem,
+                        &place,
+                        mh.as_ref(),
+                        need_state_sha,
+                    )
+                })
+                .collect::<Result<_>>()?;
+
+            for sub in sub_results {
+                total_marked += sub.marked;
+                total_in_runs += sub.in_runs;
+                any_marked |= sub.any_marked;
+                for r in sub.repairs {
+                    repairs.push(r);
+                }
+                for note in sub.notes {
+                    if notes_set.insert(note.clone()) {
+                        notes.push(note);
+                    }
+                }
+                for row in sub.rows {
+                    let idx = row_nums.len();
+                    let (off, len) = staging.append_line(&row.serialized)?;
+                    let id_span = id_arena.push(&row.id);
+                    if !seen_id_hashes.insert(row.id_hash) {
+                        dup_id_indices.push(idx);
+                    }
+                    row_nums.push(row.row_num as u32);
+                    stage_offs.push(off);
+                    stage_lens.push(len);
+                    id_spans.push(id_span);
+                    norm_hashes.push(row.norm_hash);
+                    tmpl_hashes.push(row.tmpl_hash);
+                    if use_lsh {
+                        bands.push(row.band_hashes);
+                        has_sig.push(row.has_sig);
+                    }
+                    if let Some(sha) = row.state_sha256 {
+                        state_shas.push(sha);
+                    }
+                    if opts.time_col.is_some() {
+                        time_vals.push(row.time_val);
+                    }
+                    if row.has_group_col {
+                        group_col_seen = true;
+                    }
+                    if row.has_time_col {
+                        time_col_seen = true;
+                    }
+                    any_multi_label |= row.has_multi_label;
+                    for (qi, opt_lbl) in row.known_labels.into_iter().enumerate() {
+                        let code = match opt_lbl {
+                            Some(lbl) => {
+                                let intern = &mut label_interns[qi];
+                                if let Some(&c) = intern.get(&lbl) {
+                                    c
+                                } else {
+                                    let next = (intern.len().min(u16::MAX as usize - 1)) as u16;
+                                    intern.insert(lbl, next);
+                                    next
+                                }
+                            }
+                            None => u16::MAX,
+                        };
+                        compact_labels.push(code);
+                    }
+                    for (qi, v, raw_val) in row.score_vals {
+                        let levels = q_list[qi].1.render_options().len() as f64;
+                        let acc = &mut score_accs[qi];
+                        acc.count += 1;
+                        if acc.repair_samples.len() < MAX_STORED_REPAIRS {
+                            acc.repair_samples.push((idx, row.row_num, raw_val, v));
+                        }
+                        if v == levels {
+                            acc.top += 1;
+                        }
+                        if !(1.0..=levels).contains(&v) {
+                            acc.all_in_1_to_levels = false;
+                        }
+                    }
+                }
+            }
+            batch.clear();
+            batch_bytes = 0;
+        }
+        if eof {
+            break;
+        }
+    }
+    pb.finish_and_clear();
+    drop(reader);
+
+    let input_sha256 = sha_hasher
+        .map(|h| {
+            use sha2::Digest;
+            let guard = h.lock().unwrap_or_else(|e| e.into_inner());
+            crate::engine::attest::to_hex(&guard.clone().finalize())
+        })
+        .unwrap_or_default();
+
+    if total_in_runs * 2 > total_marked {
+        bail!(
+            "{} is not UTF-8, and it does not look like Windows-1252 or Latin-1 either. Convert it first, for example with `iconv -f <its encoding> -t UTF-8`.",
+            opts.file.display()
+        );
+    }
+    if any_marked && !repairs.has_rule("invalid_utf8") {
+        extra_findings.push(DoctorFinding {
+            fixable: true,
+            ..finding(
+                "INVALID_UTF8",
+                Warn,
+                0,
+                "Column names are not UTF-8".into(),
+                "read them as Windows-1252, which includes Latin-1",
+                Vec::new(),
+            )
+        });
+    }
+
+    let n = row_nums.len();
+    if n == 0 {
+        let why = repairs.repairs.iter().find_map(|r| r.reason.as_deref());
+        bail!(
+            "{} has no row that can be read{}.",
+            opts.file.display(),
+            why.map(|w| format!(": {w}")).unwrap_or_default()
+        );
+    }
+    if let Some(col) = &opts.group_col
+        && !group_col_seen
+    {
+        bail!(
+            "--group-col {col}: no row of {} has this column. Name it in --meta-cols if the file is raw.",
+            opts.file.display()
+        );
+    }
+    if let Some(col) = &opts.time_col
+        && !time_col_seen
+    {
+        bail!(
+            "--time-col {col}: no row of {} has this column. Name it in --meta-cols if the file is raw.",
+            opts.file.display()
+        );
+    }
+
+    staging.finish_writing()?;
+
+    // Full manifest split_of + guards before writing any output files.
+    let split = split_of(opts, &input_sha256, n > 0, || {
+        merkle_hex_from_digests(std::mem::take(&mut state_shas))
+    })?;
+    drop(state_shas);
+    check_split(opts, split.as_ref())?;
+    let writes = opts.fix || opts.find_label_errors || opts.report_dir.is_some();
+    if writes {
+        check_outputs(opts)?;
+    }
+
+    // 1. Global duplicate ID resolution (`fix_ids`).
+    let mut id_overrides: HashMap<usize, String> = HashMap::new();
+    let mut last_dup_n: HashMap<String, usize> = HashMap::new();
+    for idx in dup_id_indices {
+        let old = id_arena.get(id_spans[idx]).to_string();
+        let counter = last_dup_n.entry(old.clone()).or_default();
+        let new_id = loop {
+            *counter += 1;
+            let cand = format!("{old}#{counter}");
+            if seen_id_hashes.insert(sha256_128(cand.as_bytes())) {
+                break cand;
+            }
+        };
+        repairs.push(Repair::new(
+            row_nums[idx] as usize,
+            &new_id,
+            "duplicate_id",
+            "id",
+            old.into(),
+            new_id.clone().into(),
+        ));
+        id_overrides.insert(idx, new_id);
+    }
+    drop(seen_id_hashes);
+    drop(last_dup_n);
+
+    // 2. Global 1-indexed score detection (`fix_score_base`).
+    let mut score_shifted_questions: HashSet<String> = HashSet::new();
+    for (qi, (qid, q)) in q_list.iter().enumerate() {
+        if q.qtype != QuestionType::Score {
+            continue;
+        }
+        let acc = &mut score_accs[qi];
+        if acc.count > 0 && acc.top * 50 >= acc.count && acc.all_in_1_to_levels {
+            score_shifted_questions.insert(qid.clone());
+            // Shift `label_interns[qi]` keys by -1 so `compact_labels` codes match shifted values
+            // during Step 3 conflict resolution and Step 5 near-duplicate conflict checks.
+            let mut shifted_intern = HashMap::with_capacity(label_interns[qi].len());
+            for (k, code) in label_interns[qi].drain() {
+                let new_k = match k.parse::<f64>() {
+                    Ok(v) if v.fract() == 0.0 => (v as i64 - 1).to_string(),
+                    Ok(v) => (v - 1.0).to_string(),
+                    Err(_) => k,
+                };
+                shifted_intern.insert(new_k, code);
+            }
+            label_interns[qi] = shifted_intern;
+
+            let samples = std::mem::take(&mut acc.repair_samples);
+            let pushed = samples.len();
+            let field = format!("ground_truth.{qid}");
+            for (idx, row_num, before, v) in samples {
+                let shifted = if v.fract() == 0.0 {
+                    json!(v as i64 - 1)
+                } else {
+                    json!(v - 1.0)
+                };
+                let id = id_overrides
+                    .get(&idx)
+                    .cloned()
+                    .unwrap_or_else(|| id_arena.get(id_spans[idx]).to_string());
+                repairs.push(Repair::new(
+                    row_num,
+                    &id,
+                    "score_offset",
+                    &field,
+                    before,
+                    shifted,
+                ));
+            }
+            repairs.record_extra_score_offset_rows(qid, acc.count.saturating_sub(pushed));
+        }
+    }
+    drop(score_accs);
+
+    let load_repaired_item = |idx: usize,
+                              id_ovr: &HashMap<usize, String>,
+                              score_shift: &HashSet<String>,
+                              lbl_ovr: &HashMap<(usize, String), Option<Value>>|
+     -> Result<DataItem> {
+        let mut item = staging.read_item(stage_offs[idx], stage_lens[idx])?;
+        if let Some(new_id) = id_ovr.get(&idx) {
+            item.id = new_id.clone();
+        }
+        if !score_shift.is_empty()
+            && let Some(gt) = item.ground_truth.as_mut()
+        {
+            for qid in score_shift {
+                if let Some(val) = gt.get_mut(qid)
+                    && let Some(v) = val.as_f64()
+                {
+                    *val = if v.fract() == 0.0 {
+                        json!(v as i64 - 1)
+                    } else {
+                        json!(v - 1.0)
+                    };
+                }
+            }
+        }
+        if !lbl_ovr.is_empty()
+            && let Some(gt) = item.ground_truth.as_mut()
+        {
+            for (qid, _) in &q_list {
+                if let Some(ovr) = lbl_ovr.get(&(idx, qid.clone())) {
+                    match ovr {
+                        Some(v) => {
+                            gt.insert(qid.clone(), v.clone());
+                        }
+                        None => {
+                            gt.remove(qid);
+                        }
+                    }
+                }
+            }
+            if gt.is_empty() {
+                item.ground_truth = None;
+            }
+        }
+        Ok(item)
+    };
+
+    let row_id_of = |idx: usize, id_ovr: &HashMap<usize, String>| -> String {
+        id_ovr
+            .get(&idx)
+            .cloned()
+            .unwrap_or_else(|| id_arena.get(id_spans[idx]).to_string())
+    };
+
+    let has_disagreement =
+        |group: &[usize], dropped: &HashSet<usize>, labels_flat: &[u16]| -> bool {
+            for qi in 0..num_q {
+                let mut first: Option<u16> = None;
+                for &idx in group {
+                    if dropped.contains(&idx) {
+                        continue;
+                    }
+                    let c = labels_flat[idx * num_q + qi];
+                    if c == u16::MAX {
+                        continue;
+                    }
+                    match first {
+                        None => first = Some(c),
+                        Some(prev) if prev != c => return true,
+                        _ => {}
+                    }
+                }
+            }
+            false
+        };
+
+    // 3. Exact duplicate detection & exact conflict resolution (`by_norm`).
+    let mut dropped_rows: HashSet<usize> = HashSet::new();
+    let mut label_overrides: HashMap<(usize, String), Option<Value>> = HashMap::new();
+    let mut conflicts: Vec<DataItem> = Vec::new();
+
+    {
+        let mut by_norm: Vec<([u8; 16], u32)> = norm_hashes
+            .into_iter()
+            .enumerate()
+            .map(|(i, h)| (h, i as u32))
+            .collect();
+        by_norm.par_sort_unstable();
+
+        let mut conflict_groups: Vec<Vec<usize>> = Vec::new();
+        let mut p = 0usize;
+        while p < by_norm.len() {
+            let h = by_norm[p].0;
+            let mut q = p + 1;
+            while q < by_norm.len() && by_norm[q].0 == h {
+                q += 1;
+            }
+            if q - p > 1 {
+                let grp: Vec<usize> = by_norm[p..q].iter().map(|&(_, idx)| idx as usize).collect();
+                if has_disagreement(&grp, &dropped_rows, &compact_labels) {
+                    conflict_groups.push(grp);
+                }
+            }
+            p = q;
+        }
+        drop(by_norm);
+
+        // Sort conflict groups by first row index for deterministic conflict numbering.
+        conflict_groups.sort();
+        for grp in conflict_groups {
+            let loaded: Vec<DataItem> = grp
+                .iter()
+                .map(|&idx| {
+                    load_repaired_item(
+                        idx,
+                        &id_overrides,
+                        &score_shifted_questions,
+                        &label_overrides,
+                    )
+                })
+                .collect::<Result<_>>()?;
+            let mut disputed: BTreeMap<String, BTreeMap<String, Vec<usize>>> = BTreeMap::new();
+            for (qid, q) in &q_list {
+                let mut by_lbl: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+                for (pos, item) in loaded.iter().enumerate() {
+                    if let Some(lbl) = label_key(item, qid, q) {
+                        by_lbl.entry(lbl).or_default().push(pos);
+                    }
+                }
+                if by_lbl.len() > 1 {
+                    disputed.insert(qid.clone(), by_lbl);
+                }
+            }
+            if disputed.is_empty() {
+                continue;
+            }
+
+            let mut verdicts = Vec::new();
+            for (qid, by_lbl) in &disputed {
+                let pick_value = |n_idx: usize| -> Value {
+                    by_lbl
+                        .values()
+                        .nth(n_idx)
+                        .and_then(|rows| rows.first())
+                        .and_then(|&pos| loaded[pos].ground_truth.as_ref())
+                        .and_then(|gt| gt.get(qid))
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                let verdict = match opts.resolve_conflicts {
+                    None => Verdict::Move,
+                    Some(ConflictPolicy::Drop) => Verdict::Drop,
+                    Some(ConflictPolicy::Majority) => {
+                        let ranks: Vec<i64> = by_lbl.values().map(|v| v.len() as i64).collect();
+                        let best = (0..ranks.len())
+                            .find(|&a| (0..ranks.len()).all(|b| b == a || ranks[a] > ranks[b]));
+                        best.map_or(Verdict::Move, |a| {
+                            Verdict::Use(pick_value(a), "conflict_majority")
+                        })
+                    }
+                    Some(ConflictPolicy::Newest) => {
+                        let time_of = |&pos: &usize| -> Option<(i64, bool)> {
+                            if opts.time_col.is_some() {
+                                time_vals[grp[pos]]
+                            } else {
+                                Some((grp[pos] as i64, true))
+                            }
+                        };
+                        let times: Option<Vec<(i64, bool)>> =
+                            by_lbl.values().flatten().map(time_of).collect();
+                        let kinds: BTreeSet<bool> = times.iter().flatten().map(|t| t.1).collect();
+                        let ranks: Option<Vec<i64>> = by_lbl
+                            .values()
+                            .map(|rows| Some(rows.iter().filter_map(time_of).max()?.0))
+                            .collect();
+                        let ranks = ranks.filter(|_| kinds.len() == 1).unwrap_or_default();
+                        let best = (0..ranks.len())
+                            .find(|&a| (0..ranks.len()).all(|b| b == a || ranks[a] > ranks[b]));
+                        best.map_or(Verdict::Move, |a| {
+                            Verdict::Use(pick_value(a), "conflict_newest")
+                        })
+                    }
+                };
+                verdicts.push((qid, verdict));
+            }
+
+            if verdicts.iter().any(|(_, v)| matches!(v, Verdict::Drop)) {
+                for (pos, &idx) in grp.iter().enumerate() {
+                    dropped_rows.insert(idx);
+                    repairs.push(Repair::dropped(
+                        &Row {
+                            row: row_nums[idx] as usize,
+                            item: loaded[pos].clone(),
+                        },
+                        "conflict_dropped",
+                    ));
+                }
+            } else if verdicts.iter().any(|(_, v)| matches!(v, Verdict::Move)) {
+                let last_g = conflicts
+                    .last()
+                    .and_then(|c| c.metadata["conflict"]["group"].as_u64())
+                    .unwrap_or(0);
+                let labels_summary: BTreeMap<&String, Vec<&String>> = disputed
+                    .iter()
+                    .map(|(qid, m)| (qid, m.keys().collect()))
+                    .collect();
+                for (pos, &idx) in grp.iter().enumerate() {
+                    let mut c_item = loaded[pos].clone();
+                    c_item.metadata.insert(
+                        "conflict".into(),
+                        json!({
+                            "group": last_g + 1,
+                            "duplicates": "exact",
+                            "labels": labels_summary,
+                            "status": "moved",
+                        }),
+                    );
+                    conflicts.push(c_item);
+                    dropped_rows.insert(idx);
+                    repairs.push(Repair::dropped(
+                        &Row {
+                            row: row_nums[idx] as usize,
+                            item: loaded[pos].clone(),
+                        },
+                        "conflict_moved",
+                    ));
+                }
+            } else {
+                for (qid, verdict) in verdicts {
+                    let Verdict::Use(value, rule) = verdict else {
+                        continue;
+                    };
+                    let qi = q_list.iter().position(|(id, _)| id == qid).unwrap();
+                    let new_lbl_code = {
+                        let mut dummy = DataItem::new("", Value::Null, "");
+                        dummy.ground_truth = Some(BTreeMap::from([(qid.clone(), value.clone())]));
+                        match label_key(&dummy, qid, &q_list[qi].1) {
+                            Some(k) => {
+                                let intern = &mut label_interns[qi];
+                                if let Some(&c) = intern.get(&k) {
+                                    c
+                                } else {
+                                    let next = (intern.len().min(u16::MAX as usize - 1)) as u16;
+                                    intern.insert(k, next);
+                                    next
+                                }
+                            }
+                            None => u16::MAX,
+                        }
+                    };
+                    for &pos in disputed[qid].values().flatten() {
+                        let idx = grp[pos];
+                        let before = loaded[pos]
+                            .ground_truth
+                            .as_ref()
+                            .and_then(|gt| gt.get(qid))
+                            .cloned();
+                        if let Some(before) = before
+                            && before != value
+                        {
+                            label_overrides.insert((idx, qid.clone()), Some(value.clone()));
+                            compact_labels[idx * num_q + qi] = new_lbl_code;
+                            repairs.push(Repair::new(
+                                row_nums[idx] as usize,
+                                &loaded[pos].id,
+                                rule,
+                                &format!("ground_truth.{qid}"),
+                                before,
+                                value.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    drop(time_vals);
+
+    // 4. Optional `--find-label-errors` (deterministically sampled to 100,000 rows if larger).
+    let mut label_errors = None;
+    if opts.find_label_errors {
+        let surviving: Vec<usize> = (0..n).filter(|i| !dropped_rows.contains(i)).collect();
+        let chosen_positions = label_errors::sample_indices(
+            surviving.len(),
+            label_errors::MAX_LABEL_ERROR_ROWS,
+            opts.seed,
+        );
+        let sampled_items: Vec<DataItem> = chosen_positions
+            .into_iter()
+            .map(|p| {
+                let idx = surviving[p];
+                load_repaired_item(
+                    idx,
+                    &id_overrides,
+                    &score_shifted_questions,
+                    &label_overrides,
+                )
+            })
+            .collect::<Result<_>>()?;
+        let prepared = prepare_file_items(&opts.file, sampled_items)?;
+        let mut found = label_errors::find_sampled(&prepared, surviving.len(), questions, opts)?;
+
+        if let Some(thresh) = opts.drop_label_errors {
+            let mut id_to_idx: HashMap<String, usize> = HashMap::new();
+            for s in &found.suspects {
+                if s.label_quality_score < thresh {
+                    id_to_idx.insert(s.id.clone(), usize::MAX);
+                }
+            }
+            if !id_to_idx.is_empty() {
+                for &idx in &surviving {
+                    let id = row_id_of(idx, &id_overrides);
+                    if let Some(slot) = id_to_idx.get_mut(&id) {
+                        *slot = idx;
+                    }
+                }
+                for suspect in &mut found.suspects {
+                    if suspect.label_quality_score >= thresh {
+                        continue;
+                    }
+                    let Some(&idx) = id_to_idx.get(&suspect.id).filter(|&&i| i != usize::MAX)
+                    else {
+                        continue;
+                    };
+                    if dropped_rows.contains(&idx) {
+                        continue;
+                    }
+                    suspect.decision = Some("dropped".into());
+                    let item = load_repaired_item(
+                        idx,
+                        &id_overrides,
+                        &score_shifted_questions,
+                        &label_overrides,
+                    )?;
+                    let other_q = item
+                        .ground_truth
+                        .as_ref()
+                        .into_iter()
+                        .flat_map(|gt| gt.keys())
+                        .any(|qid| qid != &suspect.question && questions.contains_key(qid));
+                    if other_q {
+                        let before = item
+                            .ground_truth
+                            .as_ref()
+                            .and_then(|gt| gt.get(&suspect.question))
+                            .cloned()
+                            .unwrap_or_default();
+                        label_overrides.insert((idx, suspect.question.clone()), None);
+                        if let Some(qi) = q_list.iter().position(|(id, _)| id == &suspect.question)
+                        {
+                            compact_labels[idx * num_q + qi] = u16::MAX;
+                        }
+                        repairs.push(Repair::new(
+                            row_nums[idx] as usize,
+                            &item.id,
+                            "label_error_dropped",
+                            &format!("ground_truth.{}", suspect.question),
+                            before,
+                            Value::Null,
+                        ));
+                    } else {
+                        dropped_rows.insert(idx);
+                        repairs.push(Repair::dropped(
+                            &Row {
+                                row: row_nums[idx] as usize,
+                                item,
+                            },
+                            "label_error_dropped",
+                        ));
+                    }
+                }
+            }
+        }
+        label_errors = Some(found);
+    }
+
+    // 5. Near-duplicate conflict check (`NEAR_DUPLICATE_CONFLICT`) via template hash + disk-backed LSH.
+    let mut near_conflict_count = 0usize;
+    let mut near_conflict_samples: Vec<String> = Vec::new();
+    if opts.dedup_sim > 0.0 {
+        let mut uf = DisjointSet::new(n);
+        let mut by_tmpl: Vec<([u8; 16], u32)> = tmpl_hashes
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, opt)| (!dropped_rows.contains(&i)).then_some((opt?, i as u32)))
+            .collect();
+        by_tmpl.par_sort_unstable();
+        let mut p = 0usize;
+        while p < by_tmpl.len() {
+            let h = by_tmpl[p].0;
+            let first = by_tmpl[p].1 as usize;
+            let mut q = p + 1;
+            while q < by_tmpl.len() && by_tmpl[q].0 == h {
+                uf.union(first, by_tmpl[q].1 as usize);
+                q += 1;
+            }
+            p = q;
+        }
+        drop(by_tmpl);
+
+        if let Some(ref m) = mh {
+            for &idx in &dropped_rows {
+                has_sig[idx] = 0;
+            }
+            let stg_ref = &staging;
+            let offs_ref = &stage_offs;
+            let lens_ref = &stage_lens;
+            run_lsh_union(
+                &bands,
+                &has_sig,
+                &mut uf,
+                m,
+                opts.dedup_sim,
+                |idx| {
+                    let item = stg_ref.read_item(offs_ref[idx], lens_ref[idx])?;
+                    Ok(normalize_state_for_leakage(&item.state_text()))
+                },
+                Some("Doctor near-dup LSH"),
+            )?;
+            drop(bands);
+            drop(has_sig);
+        }
+
+        let mut roots: Vec<(u32, u32)> = (0..n)
+            .filter(|i| !dropped_rows.contains(i))
+            .map(|i| (uf.find(i) as u32, i as u32))
+            .collect();
+        roots.par_sort_unstable();
+
+        let mut p = 0usize;
+        while p < roots.len() {
+            let r = roots[p].0;
+            let mut q = p + 1;
+            while q < roots.len() && roots[q].0 == r {
+                q += 1;
+            }
+            if q - p > 1 {
+                let grp: Vec<usize> = roots[p..q].iter().map(|&(_, idx)| idx as usize).collect();
+                if has_disagreement(&grp, &dropped_rows, &compact_labels) {
+                    let loaded: Vec<DataItem> = grp
+                        .iter()
+                        .map(|&idx| {
+                            load_repaired_item(
+                                idx,
+                                &id_overrides,
+                                &score_shifted_questions,
+                                &label_overrides,
+                            )
+                        })
+                        .collect::<Result<_>>()?;
+                    let mut disputed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                    for (qid, q) in &q_list {
+                        let lbls: BTreeSet<String> = loaded
+                            .iter()
+                            .filter_map(|it| label_key(it, qid, q))
+                            .collect();
+                        if lbls.len() > 1 {
+                            disputed.insert(qid.clone(), lbls.into_iter().collect());
+                        }
+                    }
+                    if !disputed.is_empty() {
+                        let last_g = conflicts
+                            .last()
+                            .and_then(|c| c.metadata["conflict"]["group"].as_u64())
+                            .unwrap_or(0);
+                        near_conflict_count += loaded.len();
+                        for mut item in loaded {
+                            if near_conflict_samples.len() < 5 {
+                                near_conflict_samples.push(item.id.clone());
+                            }
+                            item.metadata.insert(
+                                "conflict".into(),
+                                json!({
+                                    "group": last_g + 1,
+                                    "duplicates": "near",
+                                    "labels": disputed,
+                                    "status": "kept",
+                                }),
+                            );
+                            conflicts.push(item);
+                        }
+                    }
+                }
+            }
+            p = q;
+        }
+    } else {
+        drop(tmpl_hashes);
+        drop(bands);
+        drop(has_sig);
+    }
+    drop(compact_labels);
+    drop(label_interns);
+    drop(stage_offs);
+    drop(stage_lens);
+    drop(row_nums);
+    drop(id_spans);
+    drop(id_arena);
+
+    // 6. Pass 2: Sequential stream over `StagingFile` -> post-drop finding checks + atomic
+    //    `--fix` write + VerifyStream + StreamingTruncation + TrajectoryAccumulator.
+    let verify_cfg = DatasetVerifyConfig {
+        checkpoint: opts
+            .model
+            .as_ref()
+            .map_or(Checkpoint::English, |m| m.family),
+        chunk_strategy: opts.chunk_strategy.unwrap_or_default(),
+        multi_label: any_multi_label,
+        dedup_sim: opts.dedup_sim,
+        ..DatasetVerifyConfig::default()
+    };
+    let mut verify_stream = VerifyStream::new(
+        &verify_cfg,
+        questions,
+        vec!["dataset".to_string()],
+        None,
+        None,
+    )?;
+    let mut trunc_acc = match &opts.model {
+        Some(spec) => match StreamingTruncation::try_new(spec, questions, opts.chunk_strategy)? {
+            Ok(acc) => Some(acc),
+            Err(why) => {
+                notes.push(why);
+                None
+            }
+        },
+        None => {
+            notes.push("The truncation audit needs a model: name it with --checkpoint.".into());
+            None
+        }
+    };
+    let mut traj_acc = trajectory::TrajectoryAccumulator::new(opts.model.as_ref())?;
+
+    // Post-drop finding accumulators (computed ONLY over surviving repaired items in Pass 2).
+    struct PostScoreAcc {
+        count: usize,
+        outside_count: usize,
+        outside_samples: Vec<String>,
+        all_ge_one: bool,
+    }
+    let mut post_score_accs: Vec<PostScoreAcc> = (0..num_q)
+        .map(|_| PostScoreAcc {
+            count: 0,
+            outside_count: 0,
+            outside_samples: Vec::new(),
+            all_ge_one: true,
+        })
+        .collect();
+    let mut unknown_label_counts: Vec<BTreeMap<String, usize>> =
+        (0..num_q).map(|_| BTreeMap::new()).collect();
+    let mut unknown_label_rows: Vec<(usize, Vec<String>)> = vec![(0, Vec::new()); num_q];
+    let mut orphan_counts: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
+    let mut leaky_col_counts: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
+    let mut post_node_status: BTreeMap<String, Option<bool>> = BTreeMap::new();
+    let mut lost_char_count = 0usize;
+    let mut lost_char_samples: Vec<String> = Vec::new();
+    let mut seen_post_norm: HashSet<[u8; 16]> = HashSet::new();
+    let mut exact_dup_count = 0usize;
+    let mut exact_dup_samples: Vec<String> = Vec::new();
+
+    let mut run_pass2 = |mut out_writer: Option<
+        &mut HashingWriter<&mut std::io::BufWriter<std::fs::File>>,
+    >|
+     -> Result<usize> {
+        let mut seq = staging.open_seq_reader()?;
+        let mut line = String::new();
+        let mut batch_items: Vec<DataItem> = Vec::with_capacity(STREAM_BATCH_ROWS);
+        let mut batch_bytes = 0usize;
+        let mut kept_rows = 0usize;
+        let pb2 = super::dataset::data_progress(Some(n as u64), "Doctor pass 2");
+
+        let mut flush_batch = |items: &mut Vec<DataItem>,
+                               writer: &mut Option<
+            &mut HashingWriter<&mut std::io::BufWriter<std::fs::File>>,
+        >|
+         -> Result<()> {
+            if items.is_empty() {
+                return Ok(());
+            }
+            if is_taxonomy(questions) {
+                let obj_states = items.iter().filter_map(|it| it.state.as_object());
+                for (col, (_, labels)) in node_columns(obj_states, questions, |id, _, val| {
+                    !matches!(read_label(&questions[id], val), Label::Unknown)
+                }) {
+                    let slot = post_node_status.entry(col).or_insert(None);
+                    if labels == Some(true) {
+                        *slot = Some(true);
+                    } else if slot.is_none() {
+                        *slot = labels;
+                    }
+                }
+            }
+            // Post-drop checks computed in parallel for state text hashes & replacement chars.
+            let batch_norm: Vec<([u8; 16], bool)> = items
+                .par_iter()
+                .map(|it| {
+                    let st = it.state_text();
+                    let h = sha256_128(normalize_state_for_leakage(&st).as_bytes());
+                    (h, st.contains(char::REPLACEMENT_CHARACTER))
+                })
+                .collect();
+            for (item, (nh, has_repl)) in items.iter().zip(batch_norm) {
+                if !seen_post_norm.insert(nh) {
+                    exact_dup_count += 1;
+                    if exact_dup_samples.len() < 5 {
+                        exact_dup_samples.push(item.id.clone());
+                    }
+                }
+                if has_repl {
+                    lost_char_count += 1;
+                    if lost_char_samples.len() < 5 {
+                        lost_char_samples.push(item.id.clone());
+                    }
+                }
+                if let Some(gt) = &item.ground_truth {
+                    for k in gt.keys() {
+                        if !questions.contains_key(k) {
+                            let e = orphan_counts.entry(k.clone()).or_insert((0, Vec::new()));
+                            e.0 += 1;
+                            if e.1.len() < 5 {
+                                e.1.push(item.id.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(obj) = item.state.as_object() {
+                    for key in obj.keys() {
+                        let lower = key.to_lowercase();
+                        let prefixes = ["gt_", "gt:", "label_", "label:", "target_", "target:"];
+                        let bare = prefixes
+                            .iter()
+                            .find_map(|p| lower.strip_prefix(p))
+                            .unwrap_or(&lower);
+                        if matches!(lower.as_str(), "label" | "target" | "ground_truth")
+                            || questions.keys().any(|qid| qid.to_lowercase() == bare)
+                        {
+                            let e = leaky_col_counts
+                                .entry(key.clone())
+                                .or_insert((0, Vec::new()));
+                            e.0 += 1;
+                            if e.1.len() < 5 {
+                                e.1.push(item.id.clone());
+                            }
+                        }
+                    }
+                }
+                for (qi, (qid, q)) in q_list.iter().enumerate() {
+                    let Some(raw) = item.ground_truth.as_ref().and_then(|gt| gt.get(qid)) else {
+                        continue;
+                    };
+                    if matches!(read_label(q, raw), Label::Unknown) {
+                        *unknown_label_counts[qi].entry(raw.to_string()).or_default() += 1;
+                        unknown_label_rows[qi].0 += 1;
+                        if unknown_label_rows[qi].1.len() < 5 {
+                            unknown_label_rows[qi].1.push(item.id.clone());
+                        }
+                    }
+                    if q.qtype == QuestionType::Score
+                        && let Some(v) = raw.as_f64()
+                    {
+                        let levels = q.render_options().len() as f64;
+                        let acc = &mut post_score_accs[qi];
+                        acc.count += 1;
+                        if v < 1.0 {
+                            acc.all_ge_one = false;
+                        }
+                        if !(0.0..=levels - 1.0).contains(&v) {
+                            acc.outside_count += 1;
+                            if acc.outside_samples.len() < 5 {
+                                acc.outside_samples.push(item.id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(hw) = writer.as_deref_mut() {
+                let encoded: Vec<Vec<u8>> = items
+                    .par_iter()
+                    .map(|it| -> Result<Vec<u8>> {
+                        let mut v = serde_json::to_vec(it)?;
+                        v.push(b'\n');
+                        Ok(v)
+                    })
+                    .collect::<Result<_>>()?;
+                for bytes in encoded {
+                    hw.write_all(&bytes)?;
+                }
+            }
+            let base = kept_rows;
+            kept_rows += items.len();
+            let raw_batch = std::mem::take(items);
+            traj_acc.push_batch(&raw_batch)?;
+            let prepared = prepare_file_items(&opts.file, raw_batch)?;
+            verify_stream.push_batch(0, &prepared, base)?;
+            if let Some(ref mut ta) = trunc_acc {
+                ta.push_batch(&prepared)?;
+            }
+            Ok(())
+        };
+
+        for idx in 0..n {
+            line.clear();
+            let bytes_read = seq.read_line(&mut line)?;
+            if bytes_read == 0 {
+                break;
+            }
+            if dropped_rows.contains(&idx) {
+                continue;
+            }
+            let mut item: DataItem = serde_json::from_str(&line)?;
+            if let Some(new_id) = id_overrides.get(&idx) {
+                item.id = new_id.clone();
+            }
+            if !score_shifted_questions.is_empty()
+                && let Some(gt) = item.ground_truth.as_mut()
+            {
+                for qid in &score_shifted_questions {
+                    if let Some(val) = gt.get_mut(qid)
+                        && let Some(v) = val.as_f64()
+                    {
+                        *val = if v.fract() == 0.0 {
+                            json!(v as i64 - 1)
+                        } else {
+                            json!(v - 1.0)
+                        };
+                    }
+                }
+            }
+            if !label_overrides.is_empty()
+                && let Some(gt) = item.ground_truth.as_mut()
+            {
+                for (qid, _) in &q_list {
+                    if let Some(ovr) = label_overrides.get(&(idx, qid.clone())) {
+                        match ovr {
+                            Some(v) => {
+                                gt.insert(qid.clone(), v.clone());
+                            }
+                            None => {
+                                gt.remove(qid);
+                            }
+                        }
+                    }
+                }
+                if gt.is_empty() {
+                    item.ground_truth = None;
+                }
+            }
+            batch_bytes += bytes_read;
+            batch_items.push(item);
+            if batch_items.len() >= STREAM_BATCH_ROWS || batch_bytes >= STREAM_BATCH_BYTES {
+                pb2.inc(batch_items.len() as u64);
+                flush_batch(&mut batch_items, &mut out_writer)?;
+                batch_bytes = 0;
+            }
+        }
+        if !batch_items.is_empty() {
+            pb2.inc(batch_items.len() as u64);
+            flush_batch(&mut batch_items, &mut out_writer)?;
+        }
+        pb2.finish_and_clear();
+        Ok(kept_rows)
+    };
+
+    let mut output_record = None;
+    let kept_rows = if let Some(out) = &opts.out {
+        std::fs::create_dir_all(folder(out))?;
+        let mut sha = String::new();
+        let mut rows_written = 0usize;
+        write_file_atomic_or_direct(out, |buf_writer| {
+            let mut hw = HashingWriter::new(buf_writer);
+            rows_written = run_pass2(Some(&mut hw))?;
+            sha = hw.finish_hex()?;
+            Ok(())
+        })
+        .with_context(|| format!("Failed to write {}", out.display()))?;
+        output_record = Some(FileRecord {
+            path: out.display().to_string(),
+            sha256: sha,
+            rows: rows_written,
+        });
+        rows_written
+    } else {
+        run_pass2(None)?
+    };
+    drop(staging);
+    drop(seen_post_norm);
+
+    // Exclude taxonomy non-label input columns named like nodes from `TARGET_KEY_IN_STATE`.
+    for (col, status) in post_node_status {
+        if status == Some(false) {
+            leaky_col_counts.remove(&col);
+        }
+    }
+
+    let verify_report = verify_stream.finish(Vec::new(), None)?;
+    let truncation = trunc_acc.map(StreamingTruncation::finish);
+    let trajectories = traj_acc.finish().map(|(audit, traj_findings)| {
+        extra_findings.extend(traj_findings);
+        audit
+    });
+
+    // Assemble findings matching in-memory doctor.
+    let mut findings = repairs.to_findings();
+    findings.append(&mut extra_findings);
+
+    // Orphan GT keys
+    let qids: Vec<String> = questions.keys().cloned().collect();
+    for (key, (cnt, samples)) in orphan_counts {
+        let near = nearest(&key, &qids).map(|(i, _)| qids[i].as_str());
+        let (message, remedy) = if is_path_label(&key, questions) {
+            (
+                format!("The labels under '{key}' are no path through the taxonomy"),
+                "write each one as a path of options (`cards/lost_or_stolen`), or as one label per level"
+                    .to_string(),
+            )
+        } else if key == "default" {
+            (
+                "The `label` column does not say which question it answers".to_string(),
+                "name it: `--label-map <question>=label`".to_string(),
+            )
+        } else {
+            (
+                format!("The schema has no question '{key}', but rows have a label for it"),
+                format!(
+                    "map the column to a question with `--label-map {}=<column>`, or add the question to the schema",
+                    near.unwrap_or("<question>")
+                ),
+            )
+        };
+        findings.push(finding(
+            "ORPHAN_GROUND_TRUTH_KEY",
+            Warn,
+            cnt,
+            message,
+            remedy.as_str(),
+            samples,
+        ));
+    }
+
+    // Unknown & score out-of-range labels
+    for (qi, (qid, q)) in q_list.iter().enumerate() {
+        let unknown = &unknown_label_counts[qi];
+        if !unknown.is_empty() {
+            let numbers = q.qtype == QuestionType::Choice
+                && unknown
+                    .keys()
+                    .all(|l| l.trim_matches('"').trim().parse::<usize>().is_ok());
+            let mut labels_sorted: Vec<(&String, &usize)> = unknown.iter().collect();
+            labels_sorted.sort_by_key(|(_, rows)| std::cmp::Reverse(**rows));
+            let more = labels_sorted.len().saturating_sub(8);
+            let shown: Vec<String> = labels_sorted
+                .into_iter()
+                .take(8)
+                .map(|(l, rows)| format!("{l} ({rows})"))
+                .collect();
+            let more_txt = if more > 0 {
+                format!(", and {more} more")
+            } else {
+                String::new()
+            };
+            let (code, remedy) = match q.qtype {
+                QuestionType::Choice if numbers => (
+                    "OOV_CHOICE_LABEL",
+                    format!(
+                        "if they number the options from 0, run `lemmata dataset import --int-labels-from-schema`. Else map each one: `--value-map {qid}:<label>=<option>`"
+                    ),
+                ),
+                QuestionType::Choice => (
+                    "OOV_CHOICE_LABEL",
+                    format!(
+                        "map each one with `lemmata dataset import --value-map {qid}:<label>=<option>`, or add it to the schema"
+                    ),
+                ),
+                _ => (
+                    "MALFORMED_TARGET_VALUE",
+                    format!(
+                        "correct them, or map each one with `lemmata dataset import --value-map {qid}:<label>=<value>`. Other commands skip such rows"
+                    ),
+                ),
+            };
+            findings.push(finding(
+                code,
+                Fail,
+                unknown_label_rows[qi].0,
+                format!(
+                    "Question '{qid}': labels are not options and not close to one: {}{more_txt}",
+                    shown.join(", ")
+                ),
+                remedy.as_str(),
+                unknown_label_rows[qi].1.clone(),
+            ));
+        }
+
+        if q.qtype == QuestionType::Score {
+            let levels = q.render_options().len() as f64;
+            let acc = &post_score_accs[qi];
+            let no_zero = acc.count > 0 && acc.all_ge_one;
+            let from_one =
+                "if the scores count from 1, run `lemmata dataset import --score-offset -1`";
+            if acc.outside_count > 0 {
+                let why = if no_zero {
+                    ""
+                } else {
+                    ", and level 0 is in use"
+                };
+                findings.push(finding(
+                    "SCORE_OUT_OF_RANGE",
+                    Fail,
+                    acc.outside_count,
+                    format!(
+                        "Question '{qid}': scores are outside 0..={}{why}",
+                        levels - 1.0
+                    ),
+                    no_zero.then_some(from_one).or(Some("correct them")),
+                    acc.outside_samples.clone(),
+                ));
+            } else if no_zero {
+                findings.push(finding(
+                    "SCORE_BASE_UNCLEAR",
+                    Warn,
+                    acc.count,
+                    format!(
+                        "Question '{qid}': no row has level 0, and none has {levels}, so the scores may count from 0 or from 1"
+                    ),
+                    from_one,
+                    Vec::new(),
+                ));
+            }
+        }
+    }
+
+    for (column, (cnt, samples)) in leaky_col_counts {
+        findings.push(finding(
+            "TARGET_KEY_IN_STATE",
+            Fail,
+            cnt,
+            format!("The model reads the column '{column}', which is named like a label"),
+            "`--fix --drop-leaky-cols` moves it to `metadata`, which the model does not read",
+            samples,
+        ));
+    }
+    if lost_char_count > 0 {
+        findings.push(finding(
+            "LOST_CHARACTERS",
+            Warn,
+            lost_char_count,
+            "The text has U+FFFD characters: another program lost what was there".into(),
+            "export these rows again from their source",
+            lost_char_samples,
+        ));
+    }
+    if exact_dup_count > 0 {
+        findings.push(finding(
+            "EXACT_DUPLICATES",
+            Warn,
+            exact_dup_count,
+            "Rows repeat the text of an earlier row, with the same labels".into(),
+            "`dataset split` keeps them in one split, and its `--dedup-action drop-exact` drops them",
+            exact_dup_samples,
+        ));
+    }
+    if near_conflict_count > 0 {
+        findings.push(finding(
+            "NEAR_DUPLICATE_CONFLICT",
+            Warn,
+            near_conflict_count,
+            "Almost the same text has different labels. It can be right, so the rows stay".into(),
+            "compare them: `--fix` or `--report-dir` lists them in conflicts.jsonl, with the status `kept`",
+            near_conflict_samples,
+        ));
+    }
+
+    let own = [
+        "DUPLICATE_ITEM_IDS",
+        "EMPTY_STATE_TEXT",
+        "ORPHAN_GROUND_TRUTH_KEY",
+        "OOV_CHOICE_LABEL",
+        "MALFORMED_TARGET_VALUE",
+        "SCORE_ONE_INDEXED",
+        "SCORE_OUT_OF_RANGE",
+        "CONFLICTING_DUPLICATE_LABELS",
+        "TARGET_KEY_IN_STATE",
+    ];
+    let audited = ["STATE_TRUNCATION_DETECTED", "TRUNCATION_LABEL_COLLISION"];
+    let budget = [
+        "OPTION_EXCEEDS_48_TOKENS",
+        "HEAD_BUDGET_TOURNAMENT_FALLBACK",
+    ];
+    let no_model = opts.model.is_none();
+    for f in verify_report.findings {
+        let code = f.code.as_str();
+        if own.contains(&code)
+            || (audited.contains(&code) && (no_model || truncation.is_some()))
+            || (budget.contains(&code) && no_model)
+        {
+            continue;
+        }
+        findings.push(finding(
+            &f.code,
+            f.severity,
+            0,
+            f.message,
+            f.remediation.as_deref(),
+            f.sample_ids,
+        ));
+    }
+    findings.extend(truncation.iter().flat_map(|t| t.findings(kept_rows)));
+
+    for f in &mut findings {
+        f.fixed = f.fixable && opts.fix;
+    }
+    findings.sort_by_key(|f| std::cmp::Reverse(f.severity));
+
+    if repairs.total_repairs > repairs.repairs.len() {
+        notes.push(format!(
+            "Recorded first {} of {} total repairs in doctor_report.json (finding counts reflect all rows).",
+            repairs.repairs.len(),
+            repairs.total_repairs
+        ));
+    }
+
+    let mut report = DoctorReport {
+        kind: REPORT_KIND.into(),
+        input: FileRecord {
+            path: opts.file.display().to_string(),
+            sha256: input_sha256,
+            rows: total_input_rows,
+        },
+        output: output_record,
+        review_files: Vec::new(),
+        findings,
+        label_mappings: repairs.label_mappings(),
+        repairs: repairs.repairs,
+        truncation,
+        trajectories,
+        label_errors,
+        drift: None,
+        notes,
+    };
+
+    if writes {
+        let dir = report_dir(opts);
+        let conflicts_path = dir.join(CONFLICTS_FILE);
+        if !conflicts.is_empty() || conflicts_path.exists() {
+            let rec = write_jsonl_atomic(&conflicts_path, conflicts.iter())?;
+            report.review_files.push(rec);
+        }
+        if let Some(errors) = &report.label_errors {
+            let path = dir.join(SUSPECTS_FILE);
+            let rec = write_jsonl_atomic(&path, errors.suspects.iter())?;
+            report.review_files.push(rec);
+        }
+        write_report_atomic(&dir.join(REPORT_FILE), &report)?;
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -3358,5 +5643,238 @@ mod tests {
         ] {
             assert_eq!(drop_invisible(text).as_deref(), clean, "{text:?}");
         }
+    }
+
+    #[test]
+    fn streaming_doctor_matches_in_memory_doctor_on_messy_jsonl() {
+        let dir = std::env::temp_dir().join(format!(
+            "lemmata_stream_doc_test_{}_{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("messy.jsonl");
+        let mut bytes = Vec::from(&b"\xEF\xBB\xBF"[..]);
+        let lines = [
+            r#"{"id":"a1","text":"cafÃ© order issue with double charge","team":"Billing"}"#,
+            r#"{"id":"a1","text":"broken\u200b login screen on ios app","team":"technicall"}"#,
+            r#"{"id":"a3","text":"   ","team":"billing"}"#,
+            r#"{"id":"a4","text":"exact duplicate text with same label","team":"billing"}"#,
+            r#"{"id":"a5","text":"exact duplicate text with same label","team":"billing"}"#,
+            r#"{"id":"a6","text":"conflicting exact text here","team":"billing"}"#,
+            r#"{"id":"a7","text":"conflicting exact text here","team":"technical"}"#,
+            r#"{"id":"a8","text":"near duplicate payment issue ticket 1001 failed","team":"billing"}"#,
+            r#"{"id":"a9","text":"near duplicate payment issue ticket 1002 failed","team":"technical"}"#,
+        ];
+        for l in lines {
+            bytes.extend_from_slice(l.as_bytes());
+            bytes.push(b'\n');
+        }
+        std::fs::write(&input, bytes).unwrap();
+
+        let out_mem = dir.join("mem_out.jsonl");
+        let dir_mem = dir.join("mem_rep");
+        let mut opts_mem = DoctorOptions::new(&input);
+        opts_mem.fix = true;
+        opts_mem.out = Some(out_mem.clone());
+        opts_mem.report_dir = Some(dir_mem);
+        let mut no_term = None;
+        let rep_mem = examine_in_memory(&opts_mem, &questions(), &mut no_term).unwrap();
+
+        let out_str = dir.join("str_out.jsonl");
+        let dir_str = dir.join("str_rep");
+        let mut opts_str = DoctorOptions::new(&input);
+        opts_str.fix = true;
+        opts_str.out = Some(out_str.clone());
+        opts_str.report_dir = Some(dir_str);
+        let rep_str = examine_streaming(&opts_str, &questions()).unwrap();
+
+        assert_eq!(rep_mem.input.rows, rep_str.input.rows);
+        assert_eq!(rep_mem.input.sha256, rep_str.input.sha256);
+        assert_eq!(
+            rep_mem.output.as_ref().unwrap().rows,
+            rep_str.output.as_ref().unwrap().rows
+        );
+        assert_eq!(
+            std::fs::read_to_string(&out_mem).unwrap(),
+            std::fs::read_to_string(&out_str).unwrap(),
+            "streaming doctor output JSONL must match in-memory doctor byte-for-byte"
+        );
+        let codes = |r: &DoctorReport| -> BTreeSet<(String, usize)> {
+            r.findings
+                .iter()
+                .map(|f| (f.code.clone(), f.rows))
+                .collect()
+        };
+        assert_eq!(codes(&rep_mem), codes(&rep_str));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_doctor_handles_one_indexed_scores_multi_question_conflicts_dropped_findings_and_taxonomy()
+     {
+        let dir = std::env::temp_dir().join(format!(
+            "lemmata_stream_doc_edge_{}_{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. 1-indexed scores (1..=3 on 3-level rubric), multi-question exact conflicts resolved
+        //    by majority, near-duplicate conflict on shifted score, plus a tied exact-conflict pair
+        //    moved/dropped whose bad fields (U+FFFD, orphan GT key, OOV label, leaky col) must NOT
+        //    pollute post-drop findings.
+        let mut qs = Questions::new();
+        qs.insert(
+            "team".into(),
+            Question::new_choice("?", vec!["billing".into(), "technical".into()]),
+        );
+        qs.insert(
+            "urgency".into(),
+            Question::new_score("?", vec!["low".into(), "med".into(), "high".into()]),
+        );
+        let input = dir.join("edge.jsonl");
+        let lines = [
+            // Majority conflict on BOTH `team` and `urgency` (2 vs 1): 1 row repaired across 2 questions!
+            r#"{"id":"m1","text":"duplicate login error on mobile app today","team":"billing","urgency":1}"#,
+            r#"{"id":"m2","text":"duplicate login error on mobile app today","team":"billing","urgency":1}"#,
+            r#"{"id":"m3","text":"duplicate login error on mobile app today","team":"technical","urgency":3}"#,
+            // Near-duplicate of m1..m3 (only ticket number differs), with urgency=3 (shifted 2 vs shifted 0) -> NEAR_DUPLICATE_CONFLICT!
+            r#"{"id":"n1","text":"duplicate login error on mobile app today 999","team":"billing","urgency":3}"#,
+            // Tied exact conflict (1 vs 1) -> moved/dropped! Has U+FFFD, orphan GT, OOV label, leaky state col.
+            r#"{"id":"d1","state":{"text":"tied conflict bad row \uFFFD here","target":"leak"},"ground_truth":{"team":"billing","urgency":2,"bogus":"x"}}"#,
+            r#"{"id":"d2","state":{"text":"tied conflict bad row \uFFFD here","target":"leak"},"ground_truth":{"team":"technical","urgency":2,"bogus":"x"}}"#,
+            // Extra clean row with level 3 so 1-indexed score detection triggers cleanly.
+            r#"{"id":"c1","text":"completely distinct clean ticket about refund","team":"billing","urgency":3}"#,
+        ];
+        std::fs::write(&input, lines.join("\n") + "\n").unwrap();
+
+        let out_mem = dir.join("mem.jsonl");
+        let mut opts_mem = DoctorOptions::new(&input);
+        opts_mem.fix = true;
+        opts_mem.resolve_conflicts = Some(ConflictPolicy::Majority);
+        opts_mem.out = Some(out_mem.clone());
+        opts_mem.report_dir = Some(dir.join("mem_rep"));
+        let mut no_term = None;
+        let rep_mem = examine_in_memory(&opts_mem, &qs, &mut no_term).unwrap();
+
+        let out_str = dir.join("str.jsonl");
+        let mut opts_str = DoctorOptions::new(&input);
+        opts_str.fix = true;
+        opts_str.resolve_conflicts = Some(ConflictPolicy::Majority);
+        opts_str.out = Some(out_str.clone());
+        opts_str.report_dir = Some(dir.join("str_rep"));
+        let rep_str = examine_streaming(&opts_str, &qs).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&out_mem).unwrap(),
+            std::fs::read_to_string(&out_str).unwrap(),
+            "streaming doctor output JSONL must match in-memory on 1-indexed scores + multi-q conflicts"
+        );
+        // `score_offset` repairs must be populated in `report.repairs` (not empty) and formatted cleanly.
+        assert!(
+            rep_str.repairs.iter().any(|r| r.rule == "score_offset"),
+            "score_offset repairs missing from streaming report"
+        );
+        assert!(
+            !format_table(&rep_str).contains("0 repairs"),
+            "format_table must not print 0 repairs"
+        );
+        // Multi-question `conflict_majority` must count row `m3` once, with zero duplicate sample_ids.
+        let mem_conf = rep_mem
+            .findings
+            .iter()
+            .find(|f| f.code == "CONFLICTING_DUPLICATE_LABELS" && f.rows == 1);
+        let str_conf = rep_str
+            .findings
+            .iter()
+            .find(|f| f.code == "CONFLICTING_DUPLICATE_LABELS" && f.rows == 1);
+        assert!(mem_conf.is_some() && str_conf.is_some());
+        assert_eq!(str_conf.unwrap().sample_ids, vec!["m3".to_string()]);
+        // Near-duplicate conflict on shifted urgency score must match in-memory!
+        let mem_near = rep_mem
+            .findings
+            .iter()
+            .find(|f| f.code == "NEAR_DUPLICATE_CONFLICT")
+            .map(|f| f.rows);
+        let str_near = rep_str
+            .findings
+            .iter()
+            .find(|f| f.code == "NEAR_DUPLICATE_CONFLICT")
+            .map(|f| f.rows);
+        assert_eq!(mem_near, str_near);
+        assert!(
+            str_near.unwrap_or(0) >= 2,
+            "expected NEAR_DUPLICATE_CONFLICT"
+        );
+        // Findings from dropped tied rows (`d1`/`d2`) must NOT appear in surviving findings!
+        for dropped_code in [
+            "LOST_CHARACTERS",
+            "ORPHAN_GROUND_TRUTH_KEY",
+            "TARGET_KEY_IN_STATE",
+        ] {
+            assert!(
+                !rep_str.findings.iter().any(|f| f.code == dropped_code),
+                "dropped row leaked finding {dropped_code}: {:?}",
+                rep_str.findings
+            );
+        }
+
+        // 2. Taxonomy with a non-label numeric input column named like a taxonomy node (`cards`).
+        let tree: crate::model::HierarchicalSchema = serde_json::from_value(json!({
+            "coarse": {"type": "choice", "instructions": "?", "criteria": ["cards", "wires"]},
+            "branches": {
+                "cards": {"type": "choice", "instructions": "?", "criteria": ["lost", "pin"]}
+            }
+        }))
+        .unwrap();
+        let tax_qs = tree.node_questions().unwrap();
+        let tax_in = dir.join("tax.jsonl");
+        let tax_lines = [
+            r#"{"id":"t1","text":"lost my debit card","cards":3,"coarse":"cards","fine":"lost"}"#,
+            r#"{"id":"t2","text":"forgot my atm pin","cards":1,"coarse":"cards","fine":"pin"}"#,
+        ];
+        std::fs::write(&tax_in, tax_lines.join("\n") + "\n").unwrap();
+
+        let tax_out_mem = dir.join("tax_mem.jsonl");
+        let mut tax_opts_mem = DoctorOptions::new(&tax_in);
+        tax_opts_mem.fix = true;
+        tax_opts_mem.out = Some(tax_out_mem.clone());
+        tax_opts_mem.report_dir = Some(dir.join("tax_mem_rep"));
+        let tax_rep_mem = examine_in_memory(&tax_opts_mem, &tax_qs, &mut no_term).unwrap();
+
+        let tax_out_str = dir.join("tax_str.jsonl");
+        let mut tax_opts_str = DoctorOptions::new(&tax_in);
+        tax_opts_str.fix = true;
+        tax_opts_str.out = Some(tax_out_str.clone());
+        tax_opts_str.report_dir = Some(dir.join("tax_str_rep"));
+        let tax_rep_str = examine_streaming(&tax_opts_str, &tax_qs).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&tax_out_mem).unwrap(),
+            std::fs::read_to_string(&tax_out_str).unwrap(),
+            "taxonomy input column named like node must be handled identically in streaming mode"
+        );
+        assert!(
+            !tax_rep_str
+                .findings
+                .iter()
+                .any(|f| f.code == "TARGET_KEY_IN_STATE"),
+            "non-label taxonomy node column falsely flagged as TARGET_KEY_IN_STATE: {:?}",
+            tax_rep_str.findings
+        );
+        assert_eq!(
+            tax_rep_mem
+                .findings
+                .iter()
+                .map(|f| (&f.code, f.rows))
+                .collect::<BTreeSet<_>>(),
+            tax_rep_str
+                .findings
+                .iter()
+                .map(|f| (&f.code, f.rows))
+                .collect::<BTreeSet<_>>()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

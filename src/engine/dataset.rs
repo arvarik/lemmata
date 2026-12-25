@@ -3,12 +3,16 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Cursor, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
 use comfy_table::{Cell, Color, ContentArrangement, Table};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
@@ -28,12 +32,12 @@ use crate::engine::conformal::min_calibration_items;
 use crate::engine::doctor::{
     CONFLICTS_FILE, REPORT_FILE, SUSPECTS_FILE, drop_invisible, same_file,
 };
-use crate::engine::hierarchical::{expected_labels, label_nodes, node_columns};
+use crate::engine::hierarchical::{expected_labels, is_taxonomy, label_nodes, node_columns};
 use crate::engine::metrics::{
     fnv1a64, format_utc_iso8601, parse_noul_ground_truth, parse_time_ms,
     resolve_ground_truth_for_question,
 };
-use crate::engine::primitives::offsets::{Cleaned, counts_bytes};
+use crate::engine::primitives::offsets::{Cleaned, counts_bytes, validate_span_offsets};
 use crate::engine::primitives::{is_stand_in, keeps_text};
 use crate::engine::probe::choice_labels;
 use crate::model::{
@@ -53,9 +57,209 @@ const MAX_LAYA_OPTION_TOKENS: usize = 48;
 /// MinHash signature length (number of deterministic 64-bit permutations).
 const MINHASH_NUM_PERM: usize = 128;
 /// Number of LSH bands over the 128 permutations (`16 * 8 = 128`).
-const LSH_BANDS: usize = 16;
+pub(crate) const LSH_BANDS: usize = 16;
 /// Rows per LSH band.
 const LSH_ROWS_PER_BAND: usize = 8;
+/// Rows processed per streaming parallel batch.
+pub(crate) const STREAM_BATCH_ROWS: usize = 4096;
+/// Maximum raw bytes buffered in one streaming batch (~8 MiB keeps memory flat on long rows).
+pub(crate) const STREAM_BATCH_BYTES: usize = 8 << 20;
+
+// ============================================================================
+// Progress Bars, Hashing Writer & Seekable Temp Staging File
+// ============================================================================
+
+/// Live progress bar with ETA on stderr; hidden automatically when stderr is not a terminal.
+pub(crate) fn data_progress(total: Option<u64>, label: &str) -> ProgressBar {
+    if !std::io::stderr().is_terminal() {
+        return ProgressBar::hidden();
+    }
+    let pb = match total {
+        Some(len) => ProgressBar::new(len),
+        None => ProgressBar::new_spinner(),
+    };
+    pb.set_draw_target(ProgressDrawTarget::stderr_with_hz(4));
+    let tmpl = if total.is_some() {
+        "{prefix} [{bar:28}] {pos}/{len} ({per_sec}) ETA {eta}"
+    } else {
+        "{spinner} {prefix} {pos} ({per_sec}) elapsed {elapsed}"
+    };
+    if let Ok(style) = ProgressStyle::with_template(tmpl) {
+        pb.set_style(style.progress_chars("=> "));
+    }
+    pb.set_prefix(label.to_string());
+    pb
+}
+
+/// Byte-based progress bar with throughput and ETA for streaming file readers.
+pub(crate) fn bytes_progress(total_bytes: u64, label: &str) -> ProgressBar {
+    if !std::io::stderr().is_terminal() || total_bytes == 0 {
+        return ProgressBar::hidden();
+    }
+    let pb = ProgressBar::new(total_bytes);
+    pb.set_draw_target(ProgressDrawTarget::stderr_with_hz(4));
+    if let Ok(style) = ProgressStyle::with_template(
+        "{prefix} [{bar:28}] {bytes}/{total_bytes} ({bytes_per_sec}) ETA {eta}",
+    ) {
+        pb.set_style(style.progress_chars("=> "));
+    }
+    pb.set_prefix(label.to_string());
+    pb
+}
+
+/// Wraps any `Write` and computes a streaming SHA-256 digest of everything written through it.
+pub(crate) struct HashingWriter<W: Write> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W: Write> HashingWriter<W> {
+    pub(crate) fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    pub(crate) fn finish_hex(mut self) -> Result<String> {
+        self.inner.flush()?;
+        Ok(to_hex(&self.hasher.finalize()))
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Temporary seekable file holding canonicalized JSONL lines during multi-pass streaming
+/// (`split`, `verify`, `doctor`). Deleted automatically on drop.
+pub(crate) struct StagingFile {
+    path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    #[cfg(unix)]
+    reader: Option<File>,
+    #[cfg(not(unix))]
+    reader: Option<Mutex<File>>,
+    offset: u64,
+}
+
+impl StagingFile {
+    pub(crate) fn create_in(dir: &Path, tag: &str) -> Result<Self> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = if dir.is_dir() {
+            dir.to_path_buf()
+        } else {
+            std::env::temp_dir()
+        };
+        let pid = std::process::id();
+        let nanos = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos());
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".lemmata-{tag}-{pid}-{nanos}-{seq}.stage.tmp");
+        let candidate = dir.join(&name);
+        let (path, file) = match File::create_new(&candidate) {
+            Ok(f) => (candidate, f),
+            Err(_) => {
+                let fallback = std::env::temp_dir().join(&name);
+                let f = File::create_new(&fallback).with_context(|| {
+                    format!("Failed to create staging file {}", fallback.display())
+                })?;
+                (fallback, f)
+            }
+        };
+        Ok(Self {
+            path,
+            writer: Some(BufWriter::with_capacity(256 * 1024, file)),
+            reader: None,
+            offset: 0,
+        })
+    }
+
+    pub(crate) fn append_line(&mut self, json_without_newline: &[u8]) -> Result<(u64, u32)> {
+        let len = u32::try_from(json_without_newline.len())
+            .map_err(|_| anyhow!("Row exceeds maximum single-row size (4 GiB)"))?;
+        let start = self.offset;
+        let w = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| anyhow!("StagingFile already finalized for reading"))?;
+        w.write_all(json_without_newline)?;
+        w.write_all(b"\n")?;
+        self.offset += u64::from(len) + 1;
+        Ok((start, len))
+    }
+
+    pub(crate) fn finish_writing(&mut self) -> Result<()> {
+        if let Some(mut w) = self.writer.take() {
+            w.flush()?;
+        }
+        if self.reader.is_none() {
+            let f = File::open(&self.path).with_context(|| {
+                format!("Failed to reopen staging file {}", self.path.display())
+            })?;
+            #[cfg(unix)]
+            {
+                self.reader = Some(f);
+            }
+            #[cfg(not(unix))]
+            {
+                self.reader = Some(Mutex::new(f));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_slice(&self, offset: u64, len: u32) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; len as usize];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            let f = self
+                .reader
+                .as_ref()
+                .ok_or_else(|| anyhow!("StagingFile not finalized for reading"))?;
+            f.read_exact_at(&mut buf, offset)?;
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Seek, SeekFrom};
+            let lock = self
+                .reader
+                .as_ref()
+                .ok_or_else(|| anyhow!("StagingFile not finalized for reading"))?;
+            let mut f = lock.lock().unwrap_or_else(|e| e.into_inner());
+            f.seek(SeekFrom::Start(offset))?;
+            f.read_exact(&mut buf)?;
+        }
+        Ok(buf)
+    }
+
+    pub(crate) fn read_item(&self, offset: u64, len: u32) -> Result<DataItem> {
+        let bytes = self.read_slice(offset, len)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub(crate) fn open_seq_reader(&self) -> Result<BufReader<File>> {
+        let f = File::open(&self.path)
+            .with_context(|| format!("Failed to open staging file {}", self.path.display()))?;
+        Ok(BufReader::with_capacity(256 * 1024, f))
+    }
+}
+
+impl Drop for StagingFile {
+    fn drop(&mut self) {
+        self.writer.take();
+        self.reader.take();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
 
 // ============================================================================
 // Deterministic PRNG (`SplitMix64` + `Xoshiro256**`)
@@ -151,6 +355,39 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     to_hex(&Sha256::digest(bytes))
 }
 
+#[inline]
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+#[inline]
+pub(crate) fn sha256_128(bytes: &[u8]) -> [u8; 16] {
+    let full = Sha256::digest(bytes);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
+/// Order-invariant SHA-256 over raw 32-byte digests, producing the exact same result as sorting
+/// lowercase hex strings, joining with `"\n"`, and hashing.
+pub(crate) fn merkle_hex_from_digests(mut digests: Vec<[u8; 32]>) -> String {
+    digests.par_sort_unstable();
+    let mut hasher = Sha256::new();
+    let mut hex_buf = [0u8; 64];
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (idx, d) in digests.iter().enumerate() {
+        if idx > 0 {
+            hasher.update(b"\n");
+        }
+        for (i, &b) in d.iter().enumerate() {
+            hex_buf[i * 2] = HEX[(b >> 4) as usize];
+            hex_buf[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+        }
+        hasher.update(hex_buf);
+    }
+    to_hex(&hasher.finalize())
+}
+
 /// The first `n` characters of a digest, for a message. A digest from a file can be any text.
 pub(crate) fn short_digest(digest: &str, n: usize) -> String {
     digest.chars().take(n).collect()
@@ -192,16 +429,60 @@ pub fn sha256_u64_prefix(bytes: &[u8]) -> u64 {
 /// Exact 1-line Python equivalent:
 /// `" ".join(text.replace("\ufeff", "").replace("\x00", "").lower().split())`
 pub fn normalize_state_for_leakage(text: &str) -> String {
-    let mut cleaned = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len());
+    let mut need_space = false;
+    if text.is_ascii() {
+        for &b in text.as_bytes() {
+            if b == 0 {
+                continue;
+            }
+            if b.is_ascii_whitespace() {
+                if !out.is_empty() {
+                    need_space = true;
+                }
+                continue;
+            }
+            if need_space {
+                out.push(' ');
+                need_space = false;
+            }
+            out.push(b.to_ascii_lowercase() as char);
+        }
+        return out;
+    }
     for ch in text.chars() {
         if ch == '\u{FEFF}' || ch == '\0' {
             continue;
         }
-        for lower in ch.to_lowercase() {
-            cleaned.push(lower);
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                need_space = true;
+            }
+            continue;
+        }
+        if ch.is_ascii() {
+            if need_space {
+                out.push(' ');
+                need_space = false;
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            for lower in ch.to_lowercase() {
+                if lower.is_whitespace() {
+                    if !out.is_empty() {
+                        need_space = true;
+                    }
+                } else {
+                    if need_space {
+                        out.push(' ');
+                        need_space = false;
+                    }
+                    out.push(lower);
+                }
+            }
         }
     }
-    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+    out
 }
 
 /// Stronger template-masking normalization for Stage 2 split grouping: masks URLs, emails,
@@ -209,14 +490,37 @@ pub fn normalize_state_for_leakage(text: &str) -> String {
 /// tickets and system logs differing only in numbers/timestamps group into the same split.
 pub fn normalize_template_for_grouping(text: &str) -> String {
     let base = normalize_state_for_leakage(text);
-    let mut masked_tokens = Vec::new();
+    normalize_template_from_normalized(&base)
+}
+
+pub(crate) fn normalize_template_from_normalized(base: &str) -> String {
+    let mut out = String::with_capacity(base.len());
+    let mut last_was_num = false;
+    let mut chars_buf: Vec<char> = Vec::new();
+    let mut sub = String::new();
+
+    let push_piece = |piece: &str, out: &mut String, last_was_num: &mut bool| {
+        if piece == "<num>" {
+            if *last_was_num {
+                return;
+            }
+            *last_was_num = true;
+        } else {
+            *last_was_num = false;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(piece);
+    };
+
     for raw_tok in base.split_whitespace() {
         let tok = raw_tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '@' && c != ':');
         if tok.is_empty() {
             continue;
         }
         if tok.starts_with("http://") || tok.starts_with("https://") || tok.starts_with("www.") {
-            masked_tokens.push("<url>".to_string());
+            push_piece("<url>", &mut out, &mut last_was_num);
             continue;
         }
         if tok.contains('@')
@@ -224,23 +528,30 @@ pub fn normalize_template_for_grouping(text: &str) -> String {
             && !lhs.is_empty()
             && rhs.contains('.')
         {
-            masked_tokens.push("<email>".to_string());
+            push_piece("<email>", &mut out, &mut last_was_num);
             continue;
         }
-        let has_digit = tok.chars().any(|c| c.is_ascii_digit());
-        let all_hex_or_sep = tok
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() || c == '-' || c == '_');
-        if has_digit && all_hex_or_sep && tok.len() >= 8 {
-            masked_tokens.push("<id>".to_string());
+        let has_digit = tok.bytes().any(|b| b.is_ascii_digit());
+        if !has_digit && tok.chars().all(char::is_alphanumeric) {
+            push_piece(tok, &mut out, &mut last_was_num);
+            continue;
+        }
+        let all_hex_or_sep = has_digit
+            && tok.len() >= 8
+            && tok
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b'-' || b == b'_');
+        if all_hex_or_sep {
+            push_piece("<id>", &mut out, &mut last_was_num);
             continue;
         }
         // Replace contiguous numeric/currency/date/version runs (`$1,250.00`, `inv-9921`) -> `inv <num>`
-        let chars: Vec<char> = tok.chars().collect();
-        let mut sub = String::new();
+        chars_buf.clear();
+        chars_buf.extend(tok.chars());
+        sub.clear();
         let mut in_digits = false;
-        for (idx, &ch) in chars.iter().enumerate() {
-            let next_is_digit = chars.get(idx + 1).is_some_and(|c| c.is_ascii_digit());
+        for (idx, &ch) in chars_buf.iter().enumerate() {
+            let next_is_digit = chars_buf.get(idx + 1).is_some_and(|c| c.is_ascii_digit());
             if ch.is_ascii_digit() {
                 if !in_digits {
                     if !sub.ends_with(' ') && !sub.is_empty() {
@@ -261,17 +572,14 @@ pub fn normalize_template_for_grouping(text: &str) -> String {
             }
         }
         for piece in sub.split_whitespace() {
-            if piece == "<num>" && masked_tokens.last().map(String::as_str) == Some("<num>") {
-                continue;
-            }
-            masked_tokens.push(piece.to_string());
+            push_piece(piece, &mut out, &mut last_was_num);
         }
     }
-    masked_tokens.join(" ")
+    out
 }
 
-/// Compute a canonical per-item SHA-256 over `(id, state_text, ground_truth)`.
-pub fn compute_item_digest(item: &DataItem) -> String {
+/// Compute a canonical per-item raw 32-byte SHA-256 over `(id, state_text, ground_truth)`.
+pub(crate) fn compute_item_digest_bytes(item: &DataItem) -> [u8; 32] {
     let state_txt = item.state_text();
     let state_sha = sha256_hex(state_txt.as_bytes());
     let gt_bytes = serde_json::to_vec(&item.ground_truth).unwrap_or_default();
@@ -282,24 +590,27 @@ pub fn compute_item_digest(item: &DataItem) -> String {
     h.update(state_sha.as_bytes());
     h.update([0x1f]);
     h.update(gt_sha.as_bytes());
-    to_hex(&h.finalize())
+    h.finalize().into()
+}
+
+/// Compute a canonical per-item SHA-256 over `(id, state_text, ground_truth)`.
+pub fn compute_item_digest(item: &DataItem) -> String {
+    to_hex(&compute_item_digest_bytes(item))
 }
 
 /// Order-invariant SHA-256 digest of a slice of `DataItem`s (invariant to line shuffling).
 pub fn compute_item_set_digest(items: &[DataItem]) -> String {
-    let mut digests: Vec<String> = items.iter().map(compute_item_digest).collect();
-    digests.sort_unstable();
-    sha256_hex(digests.join("\n").as_bytes())
+    let digests: Vec<[u8; 32]> = items.par_iter().map(compute_item_digest_bytes).collect();
+    merkle_hex_from_digests(digests)
 }
 
 /// Order-invariant Merkle-style SHA-256 over exact model-visible `state_text()` values.
 pub fn compute_state_merkle_sha256(items: &[DataItem]) -> String {
-    let mut hashes: Vec<String> = items
-        .iter()
-        .map(|it| sha256_hex(it.state_text().as_bytes()))
+    let hashes: Vec<[u8; 32]> = items
+        .par_iter()
+        .map(|it| sha256_bytes(it.state_text().as_bytes()))
         .collect();
-    hashes.sort_unstable();
-    sha256_hex(hashes.join("\n").as_bytes())
+    merkle_hex_from_digests(hashes)
 }
 
 /// Overlap result from probing test items against a `TrainedInputsFilter`.
@@ -511,22 +822,45 @@ impl TrainedInputsFilter {
 // Canonical Dataset File I/O
 // ============================================================================
 
-/// Write canonical `DataItem` records as deterministic newline-delimited JSON.
+/// Writes to `path` atomically via `replace_file` for missing or regular files, or directly
+/// through `File::create` for symlinks and special files (`/dev/null`, `/dev/stdout`, FIFOs) so
+/// symlinks are preserved and device/pipe outputs succeed.
+pub(crate) fn write_file_atomic_or_direct<F>(path: &Path, write: F) -> Result<()>
+where
+    F: FnOnce(&mut BufWriter<File>) -> Result<()>,
+{
+    let atomic = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_file(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    };
+    if atomic {
+        replace_file(path, write)
+    } else {
+        let file =
+            File::create(path).with_context(|| format!("Failed to open {}", path.display()))?;
+        let mut writer = BufWriter::new(file);
+        write(&mut writer)?;
+        writer.flush()?;
+        Ok(())
+    }
+}
+
+/// Write canonical `DataItem` records as deterministic newline-delimited JSON atomically
+/// (temporary file + sync + rename for regular files; direct write for symlinks/devices).
 pub fn write_dataset_jsonl(path: &Path, items: &[DataItem]) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let file = File::create(path)
-        .with_context(|| format!("Failed to create dataset file {}", path.display()))?;
-    let mut writer = BufWriter::new(file);
-    for item in items {
-        serde_json::to_writer(&mut writer, item)?;
-        writer.write_all(b"\n")?;
-    }
-    writer.flush()?;
-    Ok(())
+    write_file_atomic_or_direct(path, |writer| {
+        for item in items {
+            serde_json::to_writer(&mut *writer, item)?;
+            writer.write_all(b"\n")?;
+        }
+        Ok(())
+    })
 }
 
 /// The items of a data file in any format that `dataset import` reads. `questions` tells the labels
@@ -619,6 +953,16 @@ impl ImportConfig {
     }
 }
 
+/// Per-split summary emitted in `ImportReport::split_outputs` when `--hf` keeps official splits
+/// separate instead of merging them into one file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SplitImportSummary {
+    pub output_path: Option<String>,
+    pub output_sha256: Option<String>,
+    pub item_set_digest: String,
+    pub items: usize,
+}
+
 /// Summary report emitted by `DatasetImporter::import`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImportReport {
@@ -634,6 +978,9 @@ pub struct ImportReport {
     pub deduplicated_ids: usize,
     pub dry_run_command: Option<String>,
     pub warnings: Vec<String>,
+    /// Per-split output summaries when `--hf` yields multiple official splits (`train`, `val`, `test`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub split_outputs: BTreeMap<String, SplitImportSummary>,
     /// `--trajectory-format` / `--preprocessor` applied to the items (`null` if neither).
     pub preprocessor: Option<PreprocessorRecord>,
     /// Labels whose byte offsets do not fit the cleaned text. A command must not write these.
@@ -700,6 +1047,59 @@ pub fn parse_value_map_specs(
     Ok(out)
 }
 
+/// Sanitizes an arbitrary remote split name into a safe single-component ASCII filename stem
+/// (`[a-z0-9_-]`), preventing path traversal or directory escape.
+fn sanitize_hf_split_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_sep = false;
+    for ch in raw.trim().chars() {
+        let lc = ch.to_ascii_lowercase();
+        if lc.is_ascii_alphanumeric() || lc == '-' {
+            out.push(lc);
+            last_sep = false;
+        } else if !last_sep {
+            out.push('_');
+            last_sep = true;
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '_' || c == '-');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "split".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn canonical_hf_split_name(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "validation" | "val" | "dev" => "val".to_string(),
+        "train" => "train".to_string(),
+        "test" => "test".to_string(),
+        "cal" => "cal".to_string(),
+        other => sanitize_hf_split_name(other),
+    }
+}
+
+/// Output file path for an individual official HF split when multiple splits are present.
+fn hf_split_output_path(base: &Path, split: &str) -> (PathBuf, bool) {
+    let safe_split = sanitize_hf_split_name(split);
+    let ext = base
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let is_jsonl_file = !base.is_dir() && matches!(ext.as_deref(), Some("jsonl" | "ndjson"));
+    if is_jsonl_file {
+        let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("data");
+        let ext = base.extension().and_then(|s| s.to_str()).unwrap_or("jsonl");
+        (
+            base.with_file_name(format!("{stem}.{safe_split}.{ext}")),
+            true,
+        )
+    } else {
+        (base.join(format!("{safe_split}.jsonl")), false)
+    }
+}
+
 pub struct DatasetImporter;
 
 impl DatasetImporter {
@@ -713,6 +1113,16 @@ impl DatasetImporter {
         Self::import_with(config, source, output_path, item_transform())
     }
 
+    /// Stream-import records from `source` without holding all `DataItem`s in memory.
+    pub fn import_streaming(
+        config: &ImportConfig,
+        source: &ImportSource,
+        output_path: Option<&Path>,
+    ) -> Result<ImportReport> {
+        let (_, report) = Self::import_impl(config, source, output_path, item_transform(), false)?;
+        Ok(report)
+    }
+
     /// [`Self::import`] with `transform` in place of `--trajectory-format`/`--preprocessor`.
     pub fn import_with(
         config: &ImportConfig,
@@ -720,8 +1130,19 @@ impl DatasetImporter {
         output_path: Option<&Path>,
         transform: &ItemTransform,
     ) -> Result<(Vec<DataItem>, ImportReport)> {
+        Self::import_impl(config, source, output_path, transform, true)
+    }
+
+    fn import_impl(
+        config: &ImportConfig,
+        source: &ImportSource,
+        output_path: Option<&Path>,
+        transform: &ItemTransform,
+        collect_items: bool,
+    ) -> Result<(Vec<DataItem>, ImportReport)> {
         let mut report = ImportReport::default();
         let mut hf_class_labels: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let is_hf = matches!(source, ImportSource::HuggingFace { .. });
 
         // A Hub file goes by the name of its split, and any other by its own.
         let files: Vec<(PathBuf, Option<String>)> = match source {
@@ -770,6 +1191,30 @@ impl DatasetImporter {
             }
         };
 
+        // Check whether `--hf` returned multiple distinct official splits (`train`, `val`, `test`).
+        let mut hf_groups: BTreeMap<String, Vec<(PathBuf, String)>> = BTreeMap::new();
+        if is_hf {
+            for (path, split) in &files {
+                let raw_tag = split.as_deref().unwrap_or("train");
+                let canon = canonical_hf_split_name(raw_tag);
+                hf_groups
+                    .entry(canon)
+                    .or_default()
+                    .push((path.clone(), raw_tag.to_string()));
+            }
+        }
+        if is_hf && hf_groups.len() > 1 {
+            return Self::import_hf_splits(
+                config,
+                &hf_groups,
+                hf_class_labels,
+                report,
+                output_path,
+                transform,
+                collect_items,
+            );
+        }
+
         if let Some(out) = output_path.filter(|out| out.is_file())
             && files.iter().any(|(file, _)| same_file(file, out))
         {
@@ -779,39 +1224,238 @@ impl DatasetImporter {
             );
         }
 
+        let effective_transform = match source {
+            ImportSource::File(path) => transform.for_file(path)?,
+            _ => transform.clone(),
+        };
+
         let mut loader = Loader::new(config, files.len() > 1);
         loader.class_labels = hf_class_labels;
         loader.report = report;
-        let mut items = Vec::new();
-        for (path, split) in &files {
-            items.extend(match split {
-                Some(split) => {
-                    let uri = format!("{}/{split}", loader.report.source_description);
-                    let file = read_raw_file(path, config.strict)?;
-                    loader.add(file, split, &uri, &path.display().to_string())?
+
+        let mut all_items = Vec::new();
+        let mut all_digests: Vec<[u8; 32]> = Vec::new();
+        let mut imported_count = 0usize;
+
+        let mut write_stream =
+            |writer: &mut Option<HashingWriter<&mut BufWriter<File>>>| -> Result<()> {
+                for (path, split) in &files {
+                    let (stem, uri, place) = match split {
+                        Some(split) => (
+                            split.clone(),
+                            format!("{}/{split}", loader.report.source_description),
+                            path.display().to_string(),
+                        ),
+                        None => {
+                            let (name, _) = unpacked(path);
+                            let stem = name
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("item")
+                                .to_string();
+                            let place = path.display().to_string();
+                            (stem, place.clone(), place)
+                        }
+                    };
+                    loader.stream_file(path, &stem, &uri, &place, &mut |batch| {
+                        let batch = effective_transform.apply(batch)?;
+                        let batch_digests: Vec<[u8; 32]> =
+                            batch.par_iter().map(compute_item_digest_bytes).collect();
+                        imported_count += batch.len();
+                        all_digests.extend(batch_digests);
+                        if let Some(hw) = writer.as_mut() {
+                            let serialized: Vec<Vec<u8>> = batch
+                                .par_iter()
+                                .map(|it| -> Result<Vec<u8>> {
+                                    let mut buf = serde_json::to_vec(it)?;
+                                    buf.push(b'\n');
+                                    Ok(buf)
+                                })
+                                .collect::<Result<_>>()?;
+                            for line in serialized {
+                                hw.write_all(&line)?;
+                            }
+                        }
+                        if collect_items {
+                            all_items.extend(batch);
+                        }
+                        Ok(())
+                    })?;
                 }
-                None => loader.read_file(path)?,
-            });
-        }
-        let mut report = loader.report;
+                if writer.is_some() {
+                    loader.report.refuse_wrong_offsets()?;
+                }
+                Ok(())
+            };
 
-        // Every dataset read (`import`, `split`, `experiment`, `verify`) sees the served text.
-        let items = match source {
-            ImportSource::File(path) => transform.for_file(path)?.apply(items)?,
-            _ => transform.apply(items)?,
-        };
-        report.preprocessor = transform.record();
-        report.imported_items = items.len();
-        report.item_set_digest = compute_item_set_digest(&items);
-
+        let mut out_sha = None;
         if let Some(out) = output_path {
-            report.refuse_wrong_offsets()?;
-            write_dataset_jsonl(out, &items)?;
-            report.output_path = Some(out.display().to_string());
-            report.output_sha256 = Some(file_sha256_hex(out)?);
+            if let Some(parent) = out.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            let write_res = write_file_atomic_or_direct(out, |buf_writer| {
+                let mut hw = Some(HashingWriter::new(buf_writer));
+                write_stream(&mut hw)?;
+                out_sha = Some(hw.take().unwrap().finish_hex()?);
+                Ok(())
+            });
+            loader.report.refuse_wrong_offsets()?;
+            write_res?;
+        } else {
+            let mut none_writer = None;
+            write_stream(&mut none_writer)?;
         }
 
-        Ok((items, report))
+        let mut report = loader.report;
+        report.preprocessor = transform.record();
+        report.imported_items = imported_count;
+        report.item_set_digest = merkle_hex_from_digests(all_digests);
+        if let Some(out) = output_path {
+            report.output_path = Some(out.display().to_string());
+            report.output_sha256 = out_sha;
+        }
+        Ok((all_items, report))
+    }
+
+    /// Imports multi-split Hugging Face datasets into separate per-split files instead of merging
+    /// official `train`/`val`/`test` splits together.
+    fn import_hf_splits(
+        config: &ImportConfig,
+        hf_groups: &BTreeMap<String, Vec<(PathBuf, String)>>,
+        hf_class_labels: ClassLabelMap,
+        mut report: ImportReport,
+        output_path: Option<&Path>,
+        transform: &ItemTransform,
+        collect_items: bool,
+    ) -> Result<(Vec<DataItem>, ImportReport)> {
+        let mut all_items = Vec::new();
+        let mut all_digests: Vec<[u8; 32]> = Vec::new();
+        let mut total_imported = 0usize;
+        let mut wrote_sibling_files = false;
+        let mut written_paths = Vec::new();
+        let mut split_names = Vec::new();
+
+        for (canon_split, split_files) in hf_groups {
+            split_names.push(canon_split.clone());
+            let split_out = output_path.map(|base| {
+                let (p, sibling) = hf_split_output_path(base, canon_split);
+                if sibling {
+                    wrote_sibling_files = true;
+                }
+                p
+            });
+            if let Some(ref out) = split_out
+                && out.is_file()
+                && split_files.iter().any(|(file, _)| same_file(file, out))
+            {
+                bail!(
+                    "--output would replace {}, which this import reads. Choose another path.",
+                    out.display()
+                );
+            }
+
+            let mut loader = Loader::new(config, true);
+            loader.class_labels = hf_class_labels.clone();
+            loader.report.source_description = report.source_description.clone();
+            let mut split_digests: Vec<[u8; 32]> = Vec::new();
+            let mut split_count = 0usize;
+
+            let mut run_split =
+                |writer: &mut Option<HashingWriter<&mut BufWriter<File>>>| -> Result<()> {
+                    for (path, raw_tag) in split_files {
+                        let uri = format!("{}/{raw_tag}", report.source_description);
+                        let place = path.display().to_string();
+                        loader.stream_file(path, raw_tag, &uri, &place, &mut |batch| {
+                            let batch = transform.apply(batch)?;
+                            let digests: Vec<[u8; 32]> =
+                                batch.par_iter().map(compute_item_digest_bytes).collect();
+                            split_count += batch.len();
+                            split_digests.extend(digests);
+                            if let Some(hw) = writer.as_mut() {
+                                let serialized: Vec<Vec<u8>> = batch
+                                    .par_iter()
+                                    .map(|it| -> Result<Vec<u8>> {
+                                        let mut buf = serde_json::to_vec(it)?;
+                                        buf.push(b'\n');
+                                        Ok(buf)
+                                    })
+                                    .collect::<Result<_>>()?;
+                                for line in serialized {
+                                    hw.write_all(&line)?;
+                                }
+                            }
+                            if collect_items {
+                                all_items.extend(batch);
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    if writer.is_some() {
+                        loader.report.refuse_wrong_offsets()?;
+                    }
+                    Ok(())
+                };
+
+            let mut split_sha = None;
+            if let Some(ref out) = split_out {
+                if let Some(parent) = out.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let write_res = write_file_atomic_or_direct(out, |buf_writer| {
+                    let mut hw = Some(HashingWriter::new(buf_writer));
+                    run_split(&mut hw)?;
+                    split_sha = Some(hw.take().unwrap().finish_hex()?);
+                    Ok(())
+                });
+                loader.report.refuse_wrong_offsets()?;
+                write_res?;
+                written_paths.push(out.display().to_string());
+            } else {
+                let mut none_writer = None;
+                run_split(&mut none_writer)?;
+            }
+
+            report.total_rows_read += loader.report.total_rows_read;
+            report.labeled_items += loader.report.labeled_items;
+            report.dropped_empty += loader.report.dropped_empty;
+            report.skipped_malformed += loader.report.skipped_malformed;
+            report.deduplicated_ids += loader.report.deduplicated_ids;
+            report.warnings.extend(loader.report.warnings);
+            report.wrong_offsets.extend(loader.report.wrong_offsets);
+
+            total_imported += split_count;
+            all_digests.extend_from_slice(&split_digests);
+            report.split_outputs.insert(
+                canon_split.clone(),
+                SplitImportSummary {
+                    output_path: split_out.as_ref().map(|p| p.display().to_string()),
+                    output_sha256: split_sha,
+                    item_set_digest: merkle_hex_from_digests(split_digests),
+                    items: split_count,
+                },
+            );
+        }
+
+        report.preprocessor = transform.record();
+        report.imported_items = total_imported;
+        report.item_set_digest = merkle_hex_from_digests(all_digests);
+        if let Some(out) = output_path {
+            if wrote_sibling_files {
+                report.warnings.push(format!(
+                    "Kept official Hugging Face splits separate ({}) instead of merging into {}: wrote {}",
+                    split_names.join(", "),
+                    out.display(),
+                    written_paths.join(", ")
+                ));
+            } else {
+                report.output_path = Some(out.display().to_string());
+            }
+        }
+        Ok((all_items, report))
     }
 
     pub fn format_table(report: &ImportReport) -> String {
@@ -853,7 +1497,15 @@ impl DatasetImporter {
             ]);
         }
         table.add_row(vec!["Item-Set Digest", &report.item_set_digest]);
-        if let Some(out) = &report.output_path {
+        if !report.split_outputs.is_empty() {
+            for (split, info) in &report.split_outputs {
+                let target = info.output_path.as_deref().unwrap_or("(in-memory)");
+                table.add_row(vec![
+                    format!("Split ({split})"),
+                    format!("{} items -> {target}", info.items),
+                ]);
+            }
+        } else if let Some(out) = &report.output_path {
             table.add_row(vec!["Output File", out]);
         }
         let mut out = format!("\n📥 Lemmata Dataset Import Summary\n{table}\n");
@@ -875,7 +1527,8 @@ pub(crate) struct Loader<'a> {
     several_files: bool,
     /// Names for the classes of a file that does not name its own.
     class_labels: ClassLabelMap,
-    seen_ids: HashMap<String, usize>,
+    seen_ids: HashSet<Box<str>>,
+    dup_counts: HashMap<Box<str>, usize>,
     pub(crate) report: ImportReport,
 }
 
@@ -885,18 +1538,206 @@ impl<'a> Loader<'a> {
             config,
             several_files,
             class_labels: BTreeMap::new(),
-            seen_ids: HashMap::new(),
+            seen_ids: HashSet::new(),
+            dup_counts: HashMap::new(),
             report: ImportReport::default(),
         }
     }
 
     /// The items of the file at `path`.
     pub(crate) fn read_file(&mut self, path: &Path) -> Result<Vec<DataItem>> {
-        let file = read_raw_file(path, self.config.strict)?;
         let (name, _) = unpacked(path);
         let stem = name.file_stem().and_then(|s| s.to_str()).unwrap_or("item");
         let place = path.display().to_string();
-        self.add(file, stem, &place, &place)
+        let mut items = Vec::new();
+        self.stream_file(path, stem, &place, &place, &mut |batch| {
+            items.extend(batch);
+            Ok(())
+        })?;
+        Ok(items)
+    }
+
+    /// Streams `path` in parallel batches, passing each canonicalized batch to `on_batch`.
+    pub(crate) fn stream_file(
+        &mut self,
+        path: &Path,
+        stem: &str,
+        uri: &str,
+        place: &str,
+        on_batch: &mut dyn FnMut(Vec<DataItem>) -> Result<()>,
+    ) -> Result<Option<String>> {
+        self.stream_file_inner(path, stem, uri, place, false, on_batch)
+    }
+
+    pub(crate) fn stream_file_with_sha(
+        &mut self,
+        path: &Path,
+        stem: &str,
+        uri: &str,
+        place: &str,
+        on_batch: &mut dyn FnMut(Vec<DataItem>) -> Result<()>,
+    ) -> Result<Option<String>> {
+        self.stream_file_inner(path, stem, uri, place, true, on_batch)
+    }
+
+    fn stream_file_inner(
+        &mut self,
+        path: &Path,
+        stem: &str,
+        uri: &str,
+        place: &str,
+        hash_raw: bool,
+        on_batch: &mut dyn FnMut(Vec<DataItem>) -> Result<()>,
+    ) -> Result<Option<String>> {
+        let config = self.config;
+        let prefix = self.several_files.then_some(stem);
+        let mut total_in_file = 0usize;
+        let mut skipped: Vec<usize> = Vec::new();
+        let mut reasons: Vec<String> = Vec::new();
+        let mut renamed = 0usize;
+        let mut merged_notes = LabelNotes::default();
+        let mut nodes_resolved = !config.schema.as_ref().is_some_and(is_taxonomy);
+        let base_class_labels = self.class_labels.clone();
+
+        let meta = stream_raw_file_chunks(
+            path,
+            config.strict,
+            &|json| serde_json::from_str(json),
+            hash_raw,
+            Some("Reading"),
+            &mut |chunk| {
+                let mut class_labels = base_class_labels.clone();
+                class_labels.extend(chunk.class_labels);
+                if !nodes_resolved {
+                    let records = chunk.rows.iter().filter_map(|(_, r)| r.as_ref().ok());
+                    merged_notes.nodes = columns_of_nodes(records, config, &class_labels);
+                    nodes_resolved = true;
+                }
+                let row_base = chunk.row_offset;
+                let unnamed = chunk.unnamed;
+
+                // Step 1 (sequential, lightweight): extract id/labels/state with one shared
+                // `LabelNotes` so every file-level column/conflict warning stays exact.
+                let mut extracted = Vec::with_capacity(chunk.rows.len());
+                for (local_i, (line, record)) in chunk.rows.into_iter().enumerate() {
+                    total_in_file += 1;
+                    self.report.total_rows_read += 1;
+                    let row = row_base + local_i;
+                    let default_id = match unnamed {
+                        RowName::Line => format!("{stem}:{}", line - 1),
+                        RowName::Row => format!("{stem}:{row}"),
+                        RowName::File => stem.to_string(),
+                    };
+                    match record.map_err(anyhow::Error::msg).and_then(|record| {
+                        extract_record(
+                            record,
+                            &default_id,
+                            prefix,
+                            uri,
+                            config,
+                            &class_labels,
+                            &mut merged_notes,
+                        )
+                    }) {
+                        Ok(rec) => extracted.push((line, rec)),
+                        Err(e) => {
+                            let reason = format!("{place}:{line}: {e:#}");
+                            if config.strict {
+                                bail!("{reason}");
+                            }
+                            if reasons.len() < 5 {
+                                reasons.push(reason);
+                            }
+                            skipped.push(line);
+                        }
+                    }
+                }
+
+                // Step 2 (parallel across all cores): sanitize text, adjust/validate span offsets,
+                // and check blank states.
+                let finalized: Vec<(usize, Result<FinalizedRecord>)> = extracted
+                    .into_par_iter()
+                    .map(|(line, rec)| (line, finalize_extracted_record(rec, config)))
+                    .collect();
+
+                // Step 3 (sequential): merge notes, deduplicate IDs in deterministic input order.
+                let mut batch_items = Vec::with_capacity(finalized.len());
+                for (line, result) in finalized {
+                    match result {
+                        Ok(fin) => {
+                            merged_notes.wrong_offsets.extend(fin.wrong_offsets);
+                            for bad in fin.bad_labels {
+                                merged_notes.add_bad_label(bad);
+                            }
+                            let Some(mut item) = fin.item else {
+                                self.report.dropped_empty += 1;
+                                continue;
+                            };
+                            let id = item.id.clone();
+                            while self.seen_ids.contains(item.id.as_str()) {
+                                if config.strict {
+                                    bail!("Duplicate item id '{id}' encountered in {place}");
+                                }
+                                let count = self
+                                    .dup_counts
+                                    .entry(id.clone().into_boxed_str())
+                                    .or_default();
+                                *count += 1;
+                                item.id = format!("{id}#{count}");
+                            }
+                            renamed += usize::from(item.id != id);
+                            self.seen_ids.insert(item.id.clone().into_boxed_str());
+                            if item.ground_truth.as_ref().is_some_and(|gt| !gt.is_empty()) {
+                                self.report.labeled_items += 1;
+                            }
+                            batch_items.push(item);
+                        }
+                        Err(e) => {
+                            let reason = format!("{place}:{line}: {e:#}");
+                            if config.strict {
+                                bail!("{reason}");
+                            }
+                            if reasons.len() < 5 {
+                                reasons.push(reason);
+                            }
+                            skipped.push(line);
+                        }
+                    }
+                }
+                if !batch_items.is_empty() {
+                    on_batch(batch_items)?;
+                }
+                Ok(())
+            },
+        )?;
+
+        if total_in_file == 0 {
+            self.report.warnings.push(format!("{place}: no rows"));
+        }
+        self.report.skipped_malformed += skipped.len();
+        if !skipped.is_empty() {
+            self.report.warnings.push(format!(
+                "{place}: skipped {} row(s), at line {}",
+                skipped.len(),
+                line_ranges(&skipped)
+            ));
+            self.report.warnings.append(&mut reasons);
+        }
+        self.report.warnings.extend(merged_notes.warnings(place));
+        let wrong = merged_notes
+            .wrong_offsets
+            .iter()
+            .map(|w| format!("{place}, {w}"));
+        self.report.wrong_offsets.extend(wrong);
+        let of_file = meta.warnings.iter().map(|w| format!("{place}: {w}"));
+        self.report.warnings.extend(of_file);
+        if renamed > 0 {
+            self.report.deduplicated_ids += renamed;
+            self.report.warnings.push(format!(
+                "{place}: {renamed} row(s) had the id of an earlier row, and got `#1`, `#2`, and so on after it"
+            ));
+        }
+        Ok(meta.raw_sha256)
     }
 
     /// The items of `file`. `stem` names the rows that have no id, `uri` is where the items come
@@ -944,16 +1785,19 @@ impl<'a> Loader<'a> {
             match result {
                 Ok(Some(mut item)) => {
                     let id = item.id.clone();
-                    while self.seen_ids.contains_key(&item.id) {
+                    while self.seen_ids.contains(item.id.as_str()) {
                         if config.strict {
                             bail!("Duplicate item id '{id}' encountered in {place}");
                         }
-                        let count = self.seen_ids.entry(id.clone()).or_default();
+                        let count = self
+                            .dup_counts
+                            .entry(id.clone().into_boxed_str())
+                            .or_default();
                         *count += 1;
                         item.id = format!("{id}#{count}");
                     }
                     renamed += usize::from(item.id != id);
-                    self.seen_ids.insert(item.id.clone(), 0);
+                    self.seen_ids.insert(item.id.clone().into_boxed_str());
                     if item.ground_truth.as_ref().is_some_and(|gt| !gt.is_empty()) {
                         report.labeled_items += 1;
                     }
@@ -1290,7 +2134,7 @@ impl RawFile {
 
 /// What a row without an id is called, after the name of its file.
 #[derive(Default, Clone, Copy)]
-enum RowName {
+pub(crate) enum RowName {
     /// By its line, or its place in a list.
     #[default]
     Line,
@@ -1300,39 +2144,665 @@ enum RowName {
     File,
 }
 
-/// Reads a file by its extension, without `.gz` or `.zst`.
+/// Reads a file by its extension, without `.gz` or `.zst`, via the streaming chunk reader.
 fn read_raw_file(path: &Path, strict: bool) -> Result<RawFile> {
+    let mut rows = Vec::new();
+    let mut class_labels = ClassLabelMap::new();
+    let mut unnamed = RowName::Line;
+    let meta = stream_raw_file_chunks(
+        path,
+        strict,
+        &|json| serde_json::from_str(json),
+        false,
+        None,
+        &mut |chunk| {
+            unnamed = chunk.unnamed;
+            class_labels.extend(chunk.class_labels);
+            rows.extend(chunk.rows);
+            Ok(())
+        },
+    )?;
+    Ok(RawFile {
+        rows,
+        class_labels,
+        unnamed,
+        short_rows: meta.short_rows,
+        warnings: meta.warnings,
+    })
+}
+
+/// One streamed chunk of parsed records from [`stream_raw_file_chunks`].
+pub(crate) struct RawChunk {
+    pub(crate) rows: Vec<RawRow>,
+    pub(crate) row_offset: usize,
+    pub(crate) class_labels: ClassLabelMap,
+    pub(crate) unnamed: RowName,
+}
+
+/// File-level summary emitted after streaming all chunks of a file.
+pub(crate) struct StreamMeta {
+    pub(crate) short_rows: Vec<usize>,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) raw_sha256: Option<String>,
+}
+
+/// Reads one JSON value. `dataset doctor` has its own, which takes a bare `NaN`.
+type ParseJson<'a> = &'a (dyn Fn(&str) -> serde_json::Result<serde_json::Value> + Sync);
+
+/// Detects `,` vs `;` for a CSV sample, handling headers that mix `;` and `,`
+/// (e.g. `id;text;team,notes`) without misdetecting valid RFC-4180 comma CSVs that contain
+/// quoted semicolons. When `is_truncated` is true, trims any partial trailing line so a mid-row
+/// 64 KiB boundary cannot distort row-consistency scores.
+pub(crate) fn detect_csv_delimiter(
+    sample: &[u8],
+    is_truncated: bool,
+) -> (u8, Option<&'static str>) {
+    let trimmed = if is_truncated {
+        match sample.iter().rposition(|&b| b == b'\n') {
+            Some(pos) => &sample[..=pos],
+            None => sample,
+        }
+    } else {
+        sample
+    };
+    let count_unbalanced = |fields: &csv::ByteRecord| -> usize {
+        fields
+            .iter()
+            .filter(|f| f.iter().filter(|&&b| b == b'"').count() % 2 == 1)
+            .count()
+    };
+    let probe = |delimiter: u8| -> (usize, usize, usize, usize, usize) {
+        let mut rdr = csv::ReaderBuilder::new()
+            .delimiter(delimiter)
+            .flexible(true)
+            .from_reader(trimmed);
+        let Ok(hdr) = rdr.byte_headers() else {
+            return (0, 0, 0, 0, 0);
+        };
+        let header_cols = hdr.len();
+        if header_cols <= 1 {
+            return (header_cols, 0, 0, 0, 0);
+        }
+        let hdr_unbalanced = count_unbalanced(hdr);
+        let mut row_unbalanced = 0usize;
+        let mut consistent = 0usize;
+        let mut total = 0usize;
+        for rec in rdr.byte_records().take(20).flatten() {
+            if rec.iter().all(|f| f.iter().all(u8::is_ascii_whitespace)) {
+                continue;
+            }
+            total += 1;
+            row_unbalanced += count_unbalanced(&rec);
+            if rec.len() == header_cols {
+                consistent += 1;
+            }
+        }
+        (
+            header_cols,
+            consistent,
+            total,
+            hdr_unbalanced,
+            row_unbalanced,
+        )
+    };
+    let (comma_cols, comma_ok, comma_total, comma_hdr_unbal, comma_row_unbal) = probe(b',');
+    let (semi_cols, semi_ok, semi_total, semi_hdr_unbal, semi_row_unbal) = probe(b';');
+
+    if comma_cols == 1 && semi_cols > 1 {
+        return (
+            b';',
+            Some("the header has `;` and no `,` between its columns, so `;` separates them"),
+        );
+    }
+    if semi_cols > 1 {
+        let comma_unbal = comma_hdr_unbal + comma_row_unbal;
+        let semi_unbal = semi_hdr_unbal + semi_row_unbal;
+        let semi_more_consistent = if semi_total > 0 && comma_total > 0 {
+            semi_ok * comma_total > comma_ok * semi_total
+        } else {
+            semi_ok > comma_ok
+        };
+        let same_consistency = if semi_total > 0 && comma_total > 0 {
+            semi_ok * comma_total == comma_ok * semi_total
+        } else {
+            semi_ok == comma_ok
+        };
+        if comma_cols > 1
+            && comma_ok == comma_total
+            && comma_unbal == 0
+            && (semi_hdr_unbal > 0 || (semi_unbal > 0 && !semi_more_consistent))
+        {
+            return (b',', None);
+        }
+        let pick_semi = if semi_total > 0 || comma_total > 0 {
+            (semi_hdr_unbal == 0 && semi_more_consistent)
+                || (semi_unbal < comma_unbal && (semi_more_consistent || same_consistency))
+                || (semi_unbal <= comma_unbal
+                    && (semi_more_consistent || (same_consistency && semi_cols > comma_cols)))
+        } else {
+            semi_hdr_unbal <= comma_hdr_unbal && semi_cols > comma_cols
+        };
+        if pick_semi {
+            return (
+                b';',
+                Some("the header and rows fit `;` better than `,`, so `;` separates them"),
+            );
+        }
+    }
+    (b',', None)
+}
+
+/// Streams a data file chunk-by-chunk (`.jsonl`, `.ndjson`, `.csv`, `.tsv`, `.parquet`, `.json`,
+/// `.txt`, with optional `.gz`/`.zst`) without loading the whole file into memory.
+pub(crate) fn stream_raw_file_chunks(
+    path: &Path,
+    strict: bool,
+    parse: ParseJson,
+    hash_raw: bool,
+    progress_label: Option<&str>,
+    on_chunk: &mut dyn FnMut(RawChunk) -> Result<()>,
+) -> Result<StreamMeta> {
     if !path.exists() {
         bail!("Input file does not exist: {}", path.display());
     }
     let (name, packing) = unpacked(path);
     let format = name.extension().unwrap_or_default();
     let format = format.to_string_lossy().to_ascii_lowercase();
-    let read = || {
-        if packing.is_none() && std::fs::metadata(path)?.len() == 0 {
-            return Ok(RawFile::default());
+    let mut run = || -> Result<StreamMeta> {
+        let file_len = std::fs::metadata(path)?.len();
+        if packing.is_none() && file_len == 0 {
+            let raw_sha256 = hash_raw.then(|| sha256_hex(b""));
+            return Ok(StreamMeta {
+                short_rows: Vec::new(),
+                warnings: Vec::new(),
+                raw_sha256,
+            });
         }
         if matches!(format.as_str(), "parquet" | "pq") {
             if packing.is_some() {
                 bail!("a Parquet file is compressed inside. Expand this one first");
             }
-            return read_parquet_rows(path);
+            let raw_sha256 = if hash_raw {
+                Some(file_sha256_hex(path)?)
+            } else {
+                None
+            };
+            let mut meta = stream_parquet_chunks(path, on_chunk)?;
+            meta.raw_sha256 = raw_sha256;
+            return Ok(meta);
         }
-        let (text, odd_bytes) = decode(read_bytes(path, packing)?)?;
-        let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-        let mut file = read_text_rows(text, &name, strict, &|json| serde_json::from_str(json))?;
-        if odd_bytes > 0 {
-            file.warnings.push(format!(
-                "{odd_bytes} byte(s) are not UTF-8, and were read as Windows-1252. If the text looks wrong, convert the file first, for example with `iconv`"
-            ));
+
+        let pb = progress_label.map(|lbl| bytes_progress(file_len, lbl));
+        let (mut reader, raw_hasher) = open_data_stream(path, packing, hash_raw, pb.clone())?;
+
+        // Peek up to 64 KiB to inspect BOM, encoding header, CSV delimiter, or JSONL-in-.json.
+        let mut head = Vec::with_capacity(64 * 1024);
+        let mut tmp = [0u8; 8192];
+        while head.len() < 64 * 1024 {
+            let n = reader.read(&mut tmp)?;
+            if n == 0 {
+                break;
+            }
+            head.extend_from_slice(&tmp[..n]);
         }
-        Ok(file)
+        if head.starts_with(b"\xFF\xFE") || head.starts_with(b"\xFE\xFF") {
+            bail!("the text is UTF-16. Convert it first: `iconv -f UTF-16 -t UTF-8`");
+        }
+        let start_at = if head.starts_with(b"\xEF\xBB\xBF") {
+            3
+        } else {
+            0
+        };
+        let head_slice = &head[start_at..];
+
+        let looks_like_jsonl = |sample: &[u8]| -> bool {
+            let text = String::from_utf8_lossy(sample);
+            let mut non_empty = text.lines().filter(|l| !l.trim().is_empty());
+            let Some(first) = non_empty.next() else {
+                return false;
+            };
+            let Some(_) = non_empty.next() else {
+                return false;
+            };
+            parse(first).is_ok_and(|row| row.is_object())
+        };
+
+        let meta = match format.as_str() {
+            "jsonl" | "ndjson" => {
+                let chained =
+                    BufReader::with_capacity(256 * 1024, Cursor::new(head_slice).chain(reader));
+                stream_jsonl_chunks(chained, parse, on_chunk)?
+            }
+            "csv" => {
+                let is_truncated = head.len() >= 64 * 1024;
+                let (delimiter, delim_warn) = detect_csv_delimiter(head_slice, is_truncated);
+                let chained = Cursor::new(head_slice).chain(reader);
+                let mut m = stream_delimited_chunks(chained, delimiter, strict, on_chunk)?;
+                if let Some(note) = delim_warn {
+                    m.warnings.push(note.to_string());
+                }
+                m
+            }
+            "tsv" => {
+                let chained = Cursor::new(head_slice).chain(reader);
+                stream_delimited_chunks(chained, b'\t', strict, on_chunk)?
+            }
+            _ if looks_like_jsonl(head_slice) => {
+                let chained =
+                    BufReader::with_capacity(256 * 1024, Cursor::new(head_slice).chain(reader));
+                stream_jsonl_chunks(chained, parse, on_chunk)?
+            }
+            _ => {
+                // Single JSON array/object or plain text document: cap buffered read at 2 GiB so
+                // a compressed archive cannot exhaust RAM.
+                let mut bytes = head_slice.to_vec();
+                let remaining_cap = MAX_BUFFERED_ARCHIVE_BYTES.saturating_sub(bytes.len() as u64);
+                reader
+                    .take(remaining_cap.saturating_add(1))
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_BUFFERED_ARCHIVE_BYTES {
+                    bail!(
+                        "the archive holds more than {MAX_BUFFERED_ARCHIVE_BYTES} bytes. If you trust it, expand it yourself first"
+                    );
+                }
+                let (text, odd_bytes) = decode(bytes)?;
+                let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+                let mut file = read_text_rows(text, &name, strict, parse)?;
+                if odd_bytes > 0 {
+                    file.warnings.push(format!(
+                        "{odd_bytes} byte(s) are not UTF-8, and were read as Windows-1252. If the text looks wrong, convert the file first, for example with `iconv`"
+                    ));
+                }
+                let RawFile {
+                    rows,
+                    class_labels,
+                    unnamed,
+                    short_rows,
+                    warnings,
+                } = file;
+                if !rows.is_empty() {
+                    on_chunk(RawChunk {
+                        rows,
+                        row_offset: 0,
+                        class_labels,
+                        unnamed,
+                    })?;
+                }
+                StreamMeta {
+                    short_rows,
+                    warnings,
+                    raw_sha256: None,
+                }
+            }
+        };
+
+        if let Some(pb) = pb {
+            pb.finish_and_clear();
+        }
+        let raw_sha256 = raw_hasher.map(|h| {
+            let guard = h.lock().unwrap_or_else(|e| e.into_inner());
+            to_hex(&guard.clone().finalize())
+        });
+        Ok(StreamMeta { raw_sha256, ..meta })
     };
-    read().with_context(|| format!("Failed to parse data file: {}", path.display()))
+    run().with_context(|| format!("Failed to parse data file: {}", path.display()))
 }
 
-/// Reads one JSON value. `dataset doctor` has its own, which takes a bare `NaN`.
-type ParseJson<'a> = &'a dyn Fn(&str) -> serde_json::Result<serde_json::Value>;
+/// Decodes one line/record of raw bytes as UTF-8, falling back to Windows-1252 while returning
+/// `(decoded, odd_bytes, run_bytes)` matching whole-file `decode`.
+pub(crate) fn decode_chunk_bytes(bytes: &[u8]) -> (std::borrow::Cow<'_, str>, usize, usize) {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return (std::borrow::Cow::Borrowed(s), 0, 0);
+    }
+    let mut text = String::with_capacity(bytes.len());
+    let (mut odd, mut run, mut in_runs) = (0usize, 0usize, 0usize);
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.valid().is_empty() {
+            run = 0;
+        }
+        for &byte in chunk.invalid() {
+            text.push(match byte {
+                0x80..=0x9F => CP1252[usize::from(byte - 0x80)],
+                _ => char::from(byte),
+            });
+            odd += 1;
+            run += 1;
+            in_runs += [0, 0, 0, 3, 1][usize::min(run, 4)];
+        }
+    }
+    (std::borrow::Cow::Owned(text), odd, in_runs)
+}
+
+fn stream_jsonl_chunks(
+    mut reader: impl BufRead,
+    parse: ParseJson,
+    on_chunk: &mut dyn FnMut(RawChunk) -> Result<()>,
+) -> Result<StreamMeta> {
+    let mut raw_batch: Vec<(usize, Vec<u8>)> = Vec::with_capacity(STREAM_BATCH_ROWS);
+    let mut batch_bytes = 0usize;
+    let mut line_no = 0usize;
+    let mut row_offset = 0usize;
+    let mut total_odd = 0usize;
+    let mut total_in_runs = 0usize;
+    let mut rounded_lines: Vec<usize> = Vec::new();
+    let mut buf = Vec::with_capacity(4096);
+
+    let mut flush_batch = |raw_batch: &mut Vec<(usize, Vec<u8>)>,
+                           batch_bytes: &mut usize,
+                           row_offset: &mut usize,
+                           total_odd: &mut usize,
+                           total_in_runs: &mut usize,
+                           rounded_lines: &mut Vec<usize>|
+     -> Result<()> {
+        if raw_batch.is_empty() {
+            return Ok(());
+        }
+        type ParsedJsonlRow = (usize, Result<RawRecord, String>, usize, usize, bool);
+        let parsed: Vec<ParsedJsonlRow> = raw_batch
+            .par_iter()
+            .map(|(line_idx, raw)| {
+                let (decoded, odd, in_runs) = decode_chunk_bytes(raw);
+                let trimmed = decoded.trim_end_matches(['\r', '\n']);
+                let row = parse(trimmed)
+                    .map_err(|e| format!("invalid JSON ({e})"))
+                    .and_then(json_record);
+                let rounded = row.as_ref().is_ok_and(|r| r.values().any(is_rounded));
+                (*line_idx, row, odd, in_runs, rounded)
+            })
+            .collect();
+
+        let mut rows = Vec::with_capacity(parsed.len());
+        for (line_idx, row, odd, in_runs, rounded) in parsed {
+            *total_odd += odd;
+            *total_in_runs += in_runs;
+            if rounded {
+                rounded_lines.push(line_idx);
+            }
+            rows.push((line_idx, row));
+        }
+        if *total_odd > 1024 && *total_in_runs * 2 > *total_odd {
+            bail!(
+                "the text is not UTF-8, and it does not look like Windows-1252 either. Convert it first: `iconv -f <its encoding> -t UTF-8`"
+            );
+        }
+        let n = rows.len();
+        on_chunk(RawChunk {
+            rows,
+            row_offset: *row_offset,
+            class_labels: BTreeMap::new(),
+            unnamed: RowName::Line,
+        })?;
+        *row_offset += n;
+        raw_batch.clear();
+        *batch_bytes = 0;
+        Ok(())
+    };
+
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        if buf.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        batch_bytes += buf.len();
+        raw_batch.push((line_no, std::mem::take(&mut buf)));
+        if raw_batch.len() >= STREAM_BATCH_ROWS || batch_bytes >= STREAM_BATCH_BYTES {
+            flush_batch(
+                &mut raw_batch,
+                &mut batch_bytes,
+                &mut row_offset,
+                &mut total_odd,
+                &mut total_in_runs,
+                &mut rounded_lines,
+            )?;
+        }
+    }
+    flush_batch(
+        &mut raw_batch,
+        &mut batch_bytes,
+        &mut row_offset,
+        &mut total_odd,
+        &mut total_in_runs,
+        &mut rounded_lines,
+    )?;
+
+    if total_odd > 0 && total_in_runs * 2 > total_odd {
+        bail!(
+            "the text is not UTF-8, and it does not look like Windows-1252 either. Convert it first: `iconv -f <its encoding> -t UTF-8`"
+        );
+    }
+    let mut warnings = Vec::new();
+    if !rounded_lines.is_empty() {
+        warnings.push(format!(
+            "{} row(s), at line {}, have a whole number of 20 digits or more. Only its first 16 or so are kept, and two ids can become the same. Write such numbers as text, in quotes",
+            rounded_lines.len(),
+            line_ranges(&rounded_lines)
+        ));
+    }
+    if total_odd > 0 {
+        warnings.push(format!(
+            "{total_odd} byte(s) are not UTF-8, and were read as Windows-1252. If the text looks wrong, convert the file first, for example with `iconv`"
+        ));
+    }
+    Ok(StreamMeta {
+        short_rows: Vec::new(),
+        warnings,
+        raw_sha256: None,
+    })
+}
+
+type CsvBlankRuns = Arc<Mutex<std::collections::VecDeque<(u64, Vec<u8>)>>>;
+
+struct CsvBlankTracker<R: Read> {
+    inner: R,
+    pos: u64,
+    cur_start: u64,
+    cur_bytes: Vec<u8>,
+    runs: CsvBlankRuns,
+}
+
+impl<R: Read> CsvBlankTracker<R> {
+    fn new(inner: R) -> (Self, CsvBlankRuns) {
+        let runs = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        (
+            Self {
+                inner,
+                pos: 0,
+                cur_start: 0,
+                cur_bytes: Vec::new(),
+                runs: runs.clone(),
+            },
+            runs,
+        )
+    }
+
+    fn flush_cur(&mut self) {
+        if !self.cur_bytes.is_empty() {
+            let bytes = std::mem::take(&mut self.cur_bytes);
+            if bytes.len() > 1 || bytes[0] == b'\r' {
+                self.runs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back((self.cur_start, bytes));
+            }
+        }
+    }
+}
+
+impl<R: Read> Read for CsvBlankTracker<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            self.flush_cur();
+            return Ok(0);
+        }
+        for &b in &buf[..n] {
+            if b == b'\r' || b == b'\n' {
+                if self.cur_bytes.is_empty() {
+                    self.cur_start = self.pos;
+                }
+                self.cur_bytes.push(b);
+            } else if !self.cur_bytes.is_empty() {
+                self.flush_cur();
+            }
+            self.pos += 1;
+        }
+        Ok(n)
+    }
+}
+
+fn stream_delimited_chunks(
+    reader: impl Read,
+    delimiter: u8,
+    strict: bool,
+    on_chunk: &mut dyn FnMut(RawChunk) -> Result<()>,
+) -> Result<StreamMeta> {
+    let (tracked_reader, blank_runs) = CsvBlankTracker::new(reader);
+    let mut rdr = csv::ReaderBuilder::new()
+        .delimiter(delimiter)
+        .flexible(true)
+        .from_reader(tracked_reader);
+
+    let mut total_odd = 0usize;
+    let mut total_in_runs = 0usize;
+    let raw_headers = rdr.byte_headers().context("the header cannot be read")?;
+    let mut headers = Vec::with_capacity(raw_headers.len());
+    for h in raw_headers.iter() {
+        let (decoded, odd, in_runs) = decode_chunk_bytes(h);
+        total_odd += odd;
+        total_in_runs += in_runs;
+        headers.push(decoded.trim().to_string());
+    }
+
+    let unread = |i: usize| headers[i].is_empty() || headers[i + 1..].contains(&headers[i]);
+    let unread: Vec<bool> = (0..headers.len()).map(unread).collect();
+    let mut lost: BTreeSet<usize> = BTreeSet::new();
+    let mut short: Vec<usize> = Vec::new();
+    let mut batch: Vec<RawRow> = Vec::with_capacity(STREAM_BATCH_ROWS);
+    let mut batch_bytes = 0usize;
+    let mut row_offset = 0usize;
+
+    for rec_res in rdr.byte_records() {
+        let start = match &rec_res {
+            Ok(rec) => rec.position(),
+            Err(e) => e.position(),
+        };
+        let line = start.map_or(0, |p| {
+            let byte_off = p.byte();
+            let extra = {
+                let mut runs = blank_runs.lock().unwrap_or_else(|e| e.into_inner());
+                while runs
+                    .front()
+                    .is_some_and(|(s, bytes)| s + bytes.len() as u64 <= byte_off)
+                {
+                    runs.pop_front();
+                }
+                runs.front()
+                    .filter(|(s, bytes)| *s <= byte_off && byte_off < *s + bytes.len() as u64)
+                    .map_or(0, |(s, bytes)| {
+                        bytes[(byte_off - *s) as usize..]
+                            .iter()
+                            .filter(|&&b| b == b'\n')
+                            .count()
+                    })
+            };
+            p.line() as usize + extra
+        });
+        let row = match rec_res {
+            Ok(rec) => {
+                let mut fields: Vec<String> = Vec::with_capacity(rec.len());
+                for f in rec.iter() {
+                    batch_bytes += f.len();
+                    let (decoded, odd, in_runs) = decode_chunk_bytes(f);
+                    total_odd += odd;
+                    total_in_runs += in_runs;
+                    fields.push(decoded.into_owned());
+                }
+                if fields
+                    .iter()
+                    .skip(headers.len())
+                    .any(|v| !v.trim().is_empty())
+                    || (strict && fields.len() != headers.len())
+                {
+                    Err(format!(
+                        "{} values, but the header has {} columns",
+                        fields.len(),
+                        headers.len()
+                    ))
+                } else {
+                    if fields.len() < headers.len() {
+                        short.push(line);
+                    }
+                    let mut record = RawRecord::new();
+                    for (i, (name, value)) in headers.iter().zip(fields).enumerate() {
+                        if !unread[i] {
+                            record.insert(name.clone(), value.into());
+                        } else if !value.trim().is_empty() {
+                            lost.insert(i + 1);
+                        }
+                    }
+                    Ok(record)
+                }
+            }
+            Err(e) => Err(format!("malformed row ({e})")),
+        };
+        batch.push((line, row));
+        if batch.len() >= STREAM_BATCH_ROWS || batch_bytes >= STREAM_BATCH_BYTES {
+            let n = batch.len();
+            on_chunk(RawChunk {
+                rows: std::mem::take(&mut batch),
+                row_offset,
+                class_labels: BTreeMap::new(),
+                unnamed: RowName::Row,
+            })?;
+            row_offset += n;
+            batch_bytes = 0;
+        }
+    }
+    if !batch.is_empty() {
+        on_chunk(RawChunk {
+            rows: batch,
+            row_offset,
+            class_labels: BTreeMap::new(),
+            unnamed: RowName::Row,
+        })?;
+    }
+
+    if total_odd > 0 && total_in_runs * 2 > total_odd {
+        bail!(
+            "the text is not UTF-8, and it does not look like Windows-1252 either. Convert it first: `iconv -f <its encoding> -t UTF-8`"
+        );
+    }
+    let mut warnings = Vec::new();
+    if !lost.is_empty() {
+        let lost: Vec<usize> = lost.into_iter().collect();
+        warnings.push(format!(
+            "column(s) {} have no name, or the name of a later column, and are not read",
+            line_ranges(&lost)
+        ));
+    }
+    if let Some(first) = short.first() {
+        warnings.push(format!(
+            "{} row(s) have fewer values than the header, first at line {first}",
+            short.len()
+        ));
+    }
+    if total_odd > 0 {
+        warnings.push(format!(
+            "{total_odd} byte(s) are not UTF-8, and were read as Windows-1252. If the text looks wrong, convert the file first, for example with `iconv`"
+        ));
+    }
+    Ok(StreamMeta {
+        short_rows: short,
+        warnings,
+        raw_sha256: None,
+    })
+}
 
 /// The rows of a text, by the extension of `name`, which has no `.gz` or `.zst`.
 pub(crate) fn read_text_rows(
@@ -1349,18 +2819,9 @@ pub(crate) fn read_text_rows(
     };
     let file = match format.as_str() {
         "csv" => {
-            // Excel writes `;` between the columns where the comma is the decimal sign.
-            let columns = |delimiter| {
-                let mut reader = csv::ReaderBuilder::new();
-                let mut reader = reader.delimiter(delimiter).from_reader(text.as_bytes());
-                reader.headers().map_or(0, |header| header.len())
-            };
-            let semicolon = columns(b',') == 1 && columns(b';') > 1;
-            let delimiter = if semicolon { b';' } else { b',' };
+            let (delimiter, delim_warn) = detect_csv_delimiter(text.as_bytes(), false);
             let mut file = read_delimited_rows(text, delimiter, strict)?;
-            if semicolon {
-                let note =
-                    "the header has `;` and no `,` between its columns, so `;` separates them";
+            if let Some(note) = delim_warn {
                 file.warnings.push(note.to_string());
             }
             file
@@ -1440,34 +2901,179 @@ pub(crate) fn unpacked(path: &Path) -> (PathBuf, Option<&'static str>) {
     }
 }
 
-/// A few kilobytes can expand to more than the memory holds.
-const MAX_EXPANDED_BYTES: u64 = 2 << 30;
+/// Hard streaming cap on expanded bytes from compressed archives (16 GiB).
+const MAX_EXPANDED_BYTES: u64 = 16 << 30;
+/// Hard cap on buffered in-memory reads of compressed archives (2 GiB, matching pre-streaming cap).
+pub(crate) const MAX_BUFFERED_ARCHIVE_BYTES: u64 = 2 << 30;
+/// Above this expanded size (64 MiB), check the compression ratio to catch decompression bombs.
+const RATIO_CHECK_MIN_BYTES: u64 = 64 << 20;
+/// Maximum allowed expanded / compressed ratio once above `RATIO_CHECK_MIN_BYTES`.
+const MAX_EXPANSION_RATIO: u64 = 100;
 
-pub(crate) fn read_bytes(path: &Path, packing: Option<&str>) -> Result<Vec<u8>> {
-    match packing {
-        None => Ok(std::fs::read(path)?),
-        Some("gz") => expand(
-            flate2::read::MultiGzDecoder::new(File::open(path)?),
-            MAX_EXPANDED_BYTES,
-        ),
-        Some(_) => expand(zstd::Decoder::new(File::open(path)?)?, MAX_EXPANDED_BYTES),
+/// Wraps a raw file `Read` to update an `indicatif` progress bar and optional SHA-256 hasher as
+/// bytes flow through the stream.
+struct TrackingReader<R: Read> {
+    inner: R,
+    hasher: Option<Arc<Mutex<Sha256>>>,
+    progress: Option<ProgressBar>,
+    pending_ticks: u64,
+}
+
+impl<R: Read> Read for TrackingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            if let Some(ref h) = self.hasher {
+                let mut guard = h.lock().unwrap_or_else(|e| e.into_inner());
+                guard.update(&buf[..n]);
+            }
+            if let Some(ref pb) = self.progress {
+                self.pending_ticks += n as u64;
+                if self.pending_ticks >= 512 * 1024 {
+                    pb.inc(self.pending_ticks);
+                    self.pending_ticks = 0;
+                }
+            }
+        } else if self.pending_ticks > 0
+            && let Some(ref pb) = self.progress
+        {
+            pb.inc(self.pending_ticks);
+            self.pending_ticks = 0;
+        }
+        Ok(n)
     }
 }
 
-/// All that an archive holds. One that ends too early is an error, not a short data set.
-fn expand(archive: impl Read, limit: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    archive
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| {
-            anyhow!("the archive is cut off or damaged ({e}). Copy or download it again")
-        })?;
-    if bytes.len() as u64 > limit {
-        bail!(
-            "the archive holds more than {limit} bytes. If you trust it, expand it yourself first"
-        );
+/// Streaming decompression-bomb guard wrapping `.gz`/`.zst` (or raw) streams. Enforces both a hard
+/// byte cap and an expansion-ratio check without buffering the archive in memory.
+pub(crate) struct SafeArchiveReader<R: Read> {
+    inner: R,
+    compressed_size: u64,
+    expanded: u64,
+    hard_limit: u64,
+    is_compressed: bool,
+}
+
+impl<R: Read> SafeArchiveReader<R> {
+    fn new(inner: R, compressed_size: u64, hard_limit: u64, is_compressed: bool) -> Self {
+        Self {
+            inner,
+            compressed_size,
+            expanded: 0,
+            hard_limit,
+            is_compressed,
+        }
     }
+}
+
+impl<R: Read> Read for SafeArchiveReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.is_compressed && self.compressed_size == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the archive is cut off or damaged (empty archive). Copy or download it again",
+            ));
+        }
+        let n = self.inner.read(buf).map_err(|e| {
+            if self.is_compressed {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("the archive is cut off or damaged ({e}). Copy or download it again"),
+                )
+            } else {
+                e
+            }
+        })?;
+        self.expanded = self.expanded.saturating_add(n as u64);
+        if self.expanded > self.hard_limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "the archive holds more than {} bytes. If you trust it, expand it yourself first",
+                    self.hard_limit
+                ),
+            ));
+        }
+        if self.is_compressed && self.expanded >= RATIO_CHECK_MIN_BYTES {
+            let ratio_limit = self
+                .compressed_size
+                .saturating_mul(MAX_EXPANSION_RATIO)
+                .max(RATIO_CHECK_MIN_BYTES);
+            if self.expanded > ratio_limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "the archive expands past {MAX_EXPANSION_RATIO}x its compressed size ({} bytes -> >{} bytes, possible decompression bomb). If you trust it, expand it yourself first",
+                        self.compressed_size, ratio_limit
+                    ),
+                ));
+            }
+        }
+        Ok(n)
+    }
+}
+
+pub(crate) type SharedSha256 = Arc<Mutex<Sha256>>;
+pub(crate) type DataStream = (Box<dyn Read>, Option<SharedSha256>);
+
+/// Opens `path` as a streaming reader (decompressed transparently when `.gz`/`.zst`) with
+/// decompression-bomb protection (`MAX_EXPANDED_BYTES` = 16 GiB), optional raw-file SHA-256
+/// hashing, and optional progress tracking.
+pub(crate) fn open_data_stream(
+    path: &Path,
+    packing: Option<&str>,
+    hash_raw: bool,
+    progress: Option<ProgressBar>,
+) -> Result<DataStream> {
+    open_data_stream_with_limit(path, packing, hash_raw, progress, MAX_EXPANDED_BYTES)
+}
+
+/// Like [`open_data_stream`], with an explicit hard expanded-byte limit (e.g.
+/// [`MAX_BUFFERED_ARCHIVE_BYTES`] = 2 GiB for callers that buffer the full payload in memory).
+pub(crate) fn open_data_stream_with_limit(
+    path: &Path,
+    packing: Option<&str>,
+    hash_raw: bool,
+    progress: Option<ProgressBar>,
+    hard_limit: u64,
+) -> Result<DataStream> {
+    let file = File::open(path)?;
+    let compressed_size = file.metadata()?.len();
+    if packing.is_some() && compressed_size == 0 {
+        bail!("the archive is cut off or damaged (empty archive). Copy or download it again");
+    }
+    let hasher = hash_raw.then(|| Arc::new(Mutex::new(Sha256::new())));
+    let tracked = TrackingReader {
+        inner: file,
+        hasher: hasher.clone(),
+        progress,
+        pending_ticks: 0,
+    };
+    let reader: Box<dyn Read> = match packing {
+        None => Box::new(tracked),
+        Some("gz") => Box::new(SafeArchiveReader::new(
+            flate2::read::MultiGzDecoder::new(tracked),
+            compressed_size,
+            hard_limit,
+            true,
+        )),
+        Some(_) => Box::new(SafeArchiveReader::new(
+            zstd::Decoder::new(tracked)?,
+            compressed_size,
+            hard_limit,
+            true,
+        )),
+    };
+    Ok((reader, hasher))
+}
+
+/// All that an archive holds, up to `limit` bytes. One that ends too early is an error, not a
+/// short data set.
+#[cfg(test)]
+fn expand(archive: impl Read, limit: u64) -> Result<Vec<u8>> {
+    let mut reader = SafeArchiveReader::new(archive, 0, limit, false);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -1703,6 +3309,26 @@ fn read_document(text: &str, name: &Path) -> RawFile {
 /// Stream-convert a `.parquet` file to JSONL records via `python3` (`pyarrow`/`duckdb`),
 /// `duckdb` CLI, or `uv run --no-project --with pyarrow`, keeping `Cargo.toml` free of `arrow` bloat.
 pub(crate) fn read_parquet_rows(path: &Path) -> Result<RawFile> {
+    let mut rows = Vec::new();
+    let mut class_labels = BTreeMap::new();
+    let meta = stream_parquet_chunks(path, &mut |chunk| {
+        class_labels.extend(chunk.class_labels);
+        rows.extend(chunk.rows);
+        Ok(())
+    })?;
+    Ok(RawFile {
+        rows,
+        class_labels,
+        short_rows: meta.short_rows,
+        warnings: meta.warnings,
+        ..RawFile::default()
+    })
+}
+
+pub(crate) fn stream_parquet_chunks(
+    path: &Path,
+    on_chunk: &mut dyn FnMut(RawChunk) -> Result<()>,
+) -> Result<StreamMeta> {
     const PY_SCRIPT: &str = r#"
 import sys
 sys.path[:] = [p for p in sys.path if p]  # not the working folder
@@ -1769,8 +3395,8 @@ for row in rel.fetchall():
     ];
     let mut errors = Vec::new();
     for (bin, args) in &bridges {
-        match run_parquet_bridge(bin, args) {
-            Ok(Some(parsed)) => return Ok(parsed),
+        match run_parquet_bridge_streaming(bin, args, on_chunk) {
+            Ok(Some(meta)) => return Ok(meta),
             Ok(None) => {}
             Err(e) => errors.push(format!("`{bin}`: {e:#}")),
         }
@@ -1783,9 +3409,13 @@ for row in rel.fetchall():
     bail!("Cannot read Parquet file '{file}'. {}", errors.join(". "))
 }
 
-/// Reads the rows that `bin` prints, one JSON object per line. `None` means that `bin` is not
-/// installed, or has no package that reads Parquet.
-fn run_parquet_bridge(bin: &str, args: &[&str]) -> Result<Option<RawFile>> {
+/// Streams the rows that `bin` prints, one JSON object per line, in chunks. `None` means that
+/// `bin` is not installed, or has no package that reads Parquet.
+fn run_parquet_bridge_streaming(
+    bin: &str,
+    args: &[&str],
+    on_chunk: &mut dyn FnMut(RawChunk) -> Result<()>,
+) -> Result<Option<StreamMeta>> {
     let mut child = match Command::new(bin)
         .args(args)
         // Not in the folder of the data: Python imports a `json.py` from its working folder, and
@@ -1812,9 +3442,57 @@ fn run_parquet_bridge(bin: &str, args: &[&str]) -> Result<Option<RawFile>> {
         let _ = stderr.read_to_end(&mut bytes);
         bytes
     });
-    let mut rows = Vec::new();
+
     let mut class_labels = BTreeMap::new();
-    for line_res in BufReader::new(stdout).lines() {
+    let mut raw_lines: Vec<(usize, String)> = Vec::with_capacity(STREAM_BATCH_ROWS);
+    let mut batch_bytes = 0usize;
+    let mut row_num = 0usize;
+    let mut row_offset = 0usize;
+    let mut rounded_lines = Vec::new();
+    let mut callback_err: Option<anyhow::Error> = None;
+
+    let flush_batch = |raw_lines: &mut Vec<(usize, String)>,
+                       batch_bytes: &mut usize,
+                       row_offset: &mut usize,
+                       rounded_lines: &mut Vec<usize>,
+                       class_labels: &ClassLabelMap,
+                       on_chunk: &mut dyn FnMut(RawChunk) -> Result<()>|
+     -> Result<()> {
+        if raw_lines.is_empty() {
+            return Ok(());
+        }
+        let parsed: Vec<(usize, Result<RawRecord, String>, bool)> = raw_lines
+            .par_iter()
+            .map(|(idx, line)| {
+                let row = serde_json::from_str(line)
+                    .or_else(|e| serde_json::from_str(&null_non_finite(line)).map_err(|_| e))
+                    .map_err(|e| format!("invalid JSON from `{bin}` ({e})"))
+                    .and_then(json_record);
+                let rounded = row.as_ref().is_ok_and(|r| r.values().any(is_rounded));
+                (*idx, row, rounded)
+            })
+            .collect();
+        let mut rows = Vec::with_capacity(parsed.len());
+        for (idx, row, rounded) in parsed {
+            if rounded {
+                rounded_lines.push(idx);
+            }
+            rows.push((idx, row));
+        }
+        let n = rows.len();
+        on_chunk(RawChunk {
+            rows,
+            row_offset: *row_offset,
+            class_labels: class_labels.clone(),
+            unnamed: RowName::Line,
+        })?;
+        *row_offset += n;
+        raw_lines.clear();
+        *batch_bytes = 0;
+        Ok(())
+    };
+
+    for line_res in BufReader::with_capacity(256 * 1024, stdout).lines() {
         let line = line_res?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1826,14 +3504,42 @@ fn run_parquet_bridge(bin: &str, args: &[&str]) -> Result<Option<RawFile>> {
             }
             continue;
         }
-        let row = serde_json::from_str(trimmed)
-            .or_else(|e| serde_json::from_str(&null_non_finite(trimmed)).map_err(|_| e))
-            .map_err(|e| format!("invalid JSON from `{bin}` ({e})"))
-            .and_then(json_record);
-        rows.push((rows.len() + 1, row));
+        row_num += 1;
+        batch_bytes += trimmed.len();
+        raw_lines.push((row_num, trimmed.to_string()));
+        if (raw_lines.len() >= STREAM_BATCH_ROWS || batch_bytes >= STREAM_BATCH_BYTES)
+            && let Err(e) = flush_batch(
+                &mut raw_lines,
+                &mut batch_bytes,
+                &mut row_offset,
+                &mut rounded_lines,
+                &class_labels,
+                on_chunk,
+            )
+        {
+            callback_err = Some(e);
+            let _ = child.kill();
+            break;
+        }
     }
+    if callback_err.is_none()
+        && let Err(e) = flush_batch(
+            &mut raw_lines,
+            &mut batch_bytes,
+            &mut row_offset,
+            &mut rounded_lines,
+            &class_labels,
+            on_chunk,
+        )
+    {
+        callback_err = Some(e);
+    }
+
     let status = child.wait()?;
     let messages = messages.join().unwrap_or_default();
+    if let Some(e) = callback_err {
+        return Err(e);
+    }
     if status.code() == Some(42) {
         return Ok(None);
     }
@@ -1844,12 +3550,19 @@ fn run_parquet_bridge(bin: &str, args: &[&str]) -> Result<Option<RawFile>> {
         let last = lines[lines.len().saturating_sub(5)..].join(" ");
         bail!("{status}: {last}");
     }
-    let file = RawFile {
-        rows,
-        class_labels,
-        ..RawFile::default()
-    };
-    Ok(Some(file.warn_of_rounded_numbers()))
+    let mut warnings = Vec::new();
+    if !rounded_lines.is_empty() {
+        warnings.push(format!(
+            "{} row(s), at line {}, have a whole number of 20 digits or more. Only its first 16 or so are kept, and two ids can become the same. Write such numbers as text, in quotes",
+            rounded_lines.len(),
+            line_ranges(&rounded_lines)
+        ));
+    }
+    Ok(Some(StreamMeta {
+        short_rows: Vec::new(),
+        warnings,
+        raw_sha256: None,
+    }))
 }
 
 /// DuckDB's CLI writes NaN and infinity as bare words (`NaN`, `-Infinity`, `1e999`), which are no
@@ -2428,8 +4141,24 @@ fn columns_of_nodes<'a>(
     })
 }
 
+struct ExtractedRecord {
+    id: String,
+    final_uri: String,
+    gt_map: BTreeMap<String, serde_json::Value>,
+    metadata: BTreeMap<String, serde_json::Value>,
+    evidence_units: Vec<crate::datasource::EvidenceUnit>,
+    raw_state: serde_json::Value,
+    keeps_text: bool,
+}
+
+struct FinalizedRecord {
+    item: Option<DataItem>,
+    wrong_offsets: Vec<String>,
+    bad_labels: Vec<String>,
+}
+
 fn canonicalize_record(
-    mut map: RawRecord,
+    map: RawRecord,
     default_id: &str,
     split_prefix: Option<&str>,
     source_uri: &str,
@@ -2437,6 +4166,32 @@ fn canonicalize_record(
     hf_class_labels: &BTreeMap<String, Vec<String>>,
     notes: &mut LabelNotes,
 ) -> Result<Option<DataItem>> {
+    let extracted = extract_record(
+        map,
+        default_id,
+        split_prefix,
+        source_uri,
+        config,
+        hf_class_labels,
+        notes,
+    )?;
+    let fin = finalize_extracted_record(extracted, config)?;
+    notes.wrong_offsets.extend(fin.wrong_offsets);
+    for bad in fin.bad_labels {
+        notes.add_bad_label(bad);
+    }
+    Ok(fin.item)
+}
+
+fn extract_record(
+    mut map: RawRecord,
+    default_id: &str,
+    split_prefix: Option<&str>,
+    source_uri: &str,
+    config: &ImportConfig,
+    hf_class_labels: &BTreeMap<String, Vec<String>>,
+    notes: &mut LabelNotes,
+) -> Result<ExtractedRecord> {
     let mut consumed_cols: HashSet<String> = HashSet::new();
 
     // 1. Resolve ID. The model never reads one: with it, a row and its copy would be two texts.
@@ -2651,22 +4406,45 @@ fn canonicalize_record(
         }
     };
 
-    let mut clean_state = raw_state;
-    if !schema.into_iter().flatten().any(|(_, q)| keeps_text(q)) {
+    Ok(ExtractedRecord {
+        id,
+        final_uri,
+        gt_map,
+        metadata,
+        evidence_units,
+        raw_state,
+        keeps_text: schema.into_iter().flatten().any(|(_, q)| keeps_text(q)),
+    })
+}
+
+fn finalize_extracted_record(
+    mut rec: ExtractedRecord,
+    config: &ImportConfig,
+) -> Result<FinalizedRecord> {
+    let mut wrong_offsets = Vec::new();
+    let mut bad_labels = Vec::new();
+    let mut clean_state = rec.raw_state;
+    if !rec.keeps_text {
         let clean = |s: &str| sanitize_string(s, config);
-        let counted = counts_bytes(Some(&gt_map), &evidence_units);
+        let counted = counts_bytes(Some(&rec.gt_map), &rec.evidence_units);
         let raw_state = counted.then(|| clean_state.clone());
         clean_state = sanitize_json_value(clean_state, config);
         if let Some(raw_state) = raw_state.filter(|raw| *raw != clean_state) {
-            let turns = evidence_units.len();
+            let turns = rec.evidence_units.len();
             let texts = Cleaned::new(&raw_state, &clean_state, &clean);
-            if let Err(e) = texts.move_offsets(Some(&mut gt_map), &mut evidence_units) {
-                notes.wrong_offsets.push(format!("row '{id}': {e}"));
+            if let Err(e) = texts.move_offsets(Some(&mut rec.gt_map), &mut rec.evidence_units) {
+                wrong_offsets.push(format!("row '{}': {e}", rec.id));
             }
-            if evidence_units.len() < turns {
-                notes
-                    .add_bad_label("the cleaning changed a turn, so the turns are left out".into());
+            if rec.evidence_units.len() < turns {
+                bad_labels.push("the cleaning changed a turn, so the turns are left out".into());
             }
+        }
+        // Validate span byte offsets against the final text even when cleaning left text unchanged.
+        for problem in validate_span_offsets(&clean_state, &rec.gt_map) {
+            if config.strict {
+                bail!("Row '{}': {problem}", rec.id);
+            }
+            bad_labels.push(problem);
         }
     }
     let is_blank = match &clean_state {
@@ -2685,22 +4463,30 @@ fn canonicalize_record(
 
     if is_blank {
         if config.drop_empty {
-            return Ok(None);
+            return Ok(FinalizedRecord {
+                item: None,
+                wrong_offsets,
+                bad_labels,
+            });
         }
         if config.strict {
-            bail!("Record '{id}' has an empty model-visible state");
+            bail!("Record '{}' has an empty model-visible state", rec.id);
         }
     }
 
-    let mut item = DataItem::new(id, clean_state, final_uri);
-    if !gt_map.is_empty() {
-        item = item.with_ground_truth(gt_map);
+    let mut item = DataItem::new(rec.id, clean_state, rec.final_uri);
+    if !rec.gt_map.is_empty() {
+        item = item.with_ground_truth(rec.gt_map);
     }
-    if !metadata.is_empty() {
-        item = item.with_metadata(metadata);
+    if !rec.metadata.is_empty() {
+        item = item.with_metadata(rec.metadata);
     }
-    item.evidence_units = evidence_units;
-    Ok(Some(item))
+    item.evidence_units = rec.evidence_units;
+    Ok(FinalizedRecord {
+        item: Some(item),
+        wrong_offsets,
+        bad_labels,
+    })
 }
 
 // ============================================================================
@@ -2916,56 +4702,83 @@ pub struct SplitOutput {
 /// Strings with fewer than 4 whitespace-delimited words return `None` for signatures so tiny
 /// generic utterances (`"Thanks"`, `"Help me"`) never form giant false-positive LSH hubs.
 pub struct MinHashIndex {
-    coeffs: [(u64, u64); MINHASH_NUM_PERM],
+    a: [u64; MINHASH_NUM_PERM],
+    b: [u64; MINHASH_NUM_PERM],
 }
 
 impl MinHashIndex {
     pub fn new(seed: u64) -> Self {
         let mut sm = SplitMix64::new(seed ^ 0x4D49_4E48_4153_4831);
-        let mut coeffs = [(0u64, 0u64); MINHASH_NUM_PERM];
-        for pair in &mut coeffs {
-            pair.0 = sm.next_u64() | 1; // odd multiplier in Z_{2^64}
-            pair.1 = sm.next_u64();
+        let mut a = [0u64; MINHASH_NUM_PERM];
+        let mut b = [0u64; MINHASH_NUM_PERM];
+        for k in 0..MINHASH_NUM_PERM {
+            a[k] = sm.next_u64() | 1; // odd multiplier in Z_{2^64}
+            b[k] = sm.next_u64();
         }
-        Self { coeffs }
+        Self { a, b }
     }
 
     /// Compute 128-permutation MinHash over character 5-grams of `normalized_text`.
     /// Returns `None` if `normalized_text` has fewer than 4 words.
     pub fn signature(&self, normalized_text: &str) -> Option<[u64; MINHASH_NUM_PERM]> {
-        if normalized_text.split_whitespace().count() < 4 {
+        if normalized_text.split_whitespace().take(4).count() < 4 {
             return None;
         }
-        let chars: Vec<char> = normalized_text.chars().collect();
         let mut shingle_hashes = Vec::new();
-        if chars.len() <= 5 {
-            shingle_hashes.push(fnv1a64(normalized_text.as_bytes()));
-        } else {
-            let mut buf = String::with_capacity(20);
-            for win in chars.windows(5) {
-                buf.clear();
-                for &c in win {
-                    buf.push(c);
+        if normalized_text.is_ascii() {
+            let bytes = normalized_text.as_bytes();
+            if bytes.len() <= 5 {
+                shingle_hashes.push(fnv1a64(bytes));
+            } else {
+                shingle_hashes.reserve(bytes.len() - 4);
+                for win in bytes.windows(5) {
+                    shingle_hashes.push(fnv1a64(win));
                 }
-                shingle_hashes.push(fnv1a64(buf.as_bytes()));
+                shingle_hashes.sort_unstable();
+                shingle_hashes.dedup();
             }
-            shingle_hashes.sort_unstable();
-            shingle_hashes.dedup();
+        } else {
+            let mut starts: Vec<usize> = normalized_text.char_indices().map(|(i, _)| i).collect();
+            let char_count = starts.len();
+            if char_count <= 5 {
+                shingle_hashes.push(fnv1a64(normalized_text.as_bytes()));
+            } else {
+                starts.push(normalized_text.len());
+                shingle_hashes.reserve(char_count - 4);
+                let bytes = normalized_text.as_bytes();
+                for i in 0..=char_count - 5 {
+                    shingle_hashes.push(fnv1a64(&bytes[starts[i]..starts[i + 5]]));
+                }
+                shingle_hashes.sort_unstable();
+                shingle_hashes.dedup();
+            }
         }
         if shingle_hashes.is_empty() {
             return None;
         }
 
         let mut sig = [u64::MAX; MINHASH_NUM_PERM];
+        let a = &self.a;
+        let b = &self.b;
         for &sh in &shingle_hashes {
-            for (k, &(a, b)) in self.coeffs.iter().enumerate() {
-                let h = a.wrapping_mul(sh).wrapping_add(b);
+            for k in 0..MINHASH_NUM_PERM {
+                let h = a[k].wrapping_mul(sh).wrapping_add(b[k]);
                 if h < sig[k] {
                     sig[k] = h;
                 }
             }
         }
         Some(sig)
+    }
+
+    /// Compute only the 16 compact 64-bit LSH band hashes, discarding the 1 KiB signature.
+    pub(crate) fn band_hashes(&self, normalized_text: &str) -> Option<[u64; LSH_BANDS]> {
+        let sig = self.signature(normalized_text)?;
+        let mut out = [0u64; LSH_BANDS];
+        for (b, slot) in out.iter_mut().enumerate() {
+            *slot = Self::band_hash(&sig, b);
+        }
+        Some(out)
     }
 
     #[inline]
@@ -2985,48 +4798,691 @@ impl MinHashIndex {
     }
 }
 
-struct DisjointSet {
-    parent: Vec<usize>,
+pub(crate) struct DisjointSet {
+    parent: Vec<u32>,
     rank: Vec<u8>,
 }
 
 impl DisjointSet {
-    fn new(n: usize) -> Self {
+    pub(crate) fn new(n: usize) -> Self {
         Self {
-            parent: (0..n).collect(),
+            parent: (0..n as u32).collect(),
             rank: vec![0; n],
         }
     }
 
-    fn find(&mut self, mut x: usize) -> usize {
-        while self.parent[x] != x {
-            self.parent[x] = self.parent[self.parent[x]];
-            x = self.parent[x];
+    pub(crate) fn find(&mut self, mut x: usize) -> usize {
+        let mut cur = x as u32;
+        while self.parent[cur as usize] != cur {
+            let p = self.parent[cur as usize];
+            let gp = self.parent[p as usize];
+            self.parent[cur as usize] = gp;
+            cur = gp;
         }
+        x = cur as usize;
         x
     }
 
-    fn union(&mut self, a: usize, b: usize) {
+    pub(crate) fn union(&mut self, a: usize, b: usize) {
         let ra = self.find(a);
         let rb = self.find(b);
         if ra == rb {
             return;
         }
         if self.rank[ra] < self.rank[rb] {
-            self.parent[ra] = rb;
+            self.parent[ra] = rb as u32;
         } else if self.rank[ra] > self.rank[rb] {
-            self.parent[rb] = ra;
+            self.parent[rb] = ra as u32;
         } else {
-            self.parent[rb] = ra;
+            self.parent[rb] = ra as u32;
             self.rank[ra] = self.rank[ra].saturating_add(1);
         }
     }
 }
 
+/// Band-by-band LSH near-duplicate union using only compact `[u64; 16]` band hashes in RAM and
+/// recomputing 1 KiB MinHash signatures on demand for LSH candidate pairs only.
+///
+/// Produces the exact same connected components as building all 16 band buckets in a `BTreeMap`
+/// and scanning each bucket's 64-item forward window.
+pub(crate) fn run_lsh_union<F>(
+    bands: &[[u64; LSH_BANDS]],
+    has_sig: &[u8],
+    uf: &mut DisjointSet,
+    mh: &MinHashIndex,
+    dedup_sim: f64,
+    fetch_norm_text: F,
+    progress_label: Option<&str>,
+) -> Result<()>
+where
+    F: Fn(usize) -> Result<String> + Sync,
+{
+    const MAX_SIG_CACHE: usize = 150_000;
+    const PAIR_BATCH: usize = 100_000;
+
+    let n = bands.len();
+    let pb = progress_label.map(|lbl| data_progress(Some(LSH_BANDS as u64), lbl));
+    let mut entries: Vec<(u64, u32)> = Vec::with_capacity(n);
+    let mut sig_cache: HashMap<u32, [u64; MINHASH_NUM_PERM]> = HashMap::new();
+
+    for b in 0..LSH_BANDS {
+        entries.clear();
+        for (idx, (row_bands, &sig)) in bands.iter().zip(has_sig.iter()).enumerate() {
+            if sig != 0 {
+                entries.push((row_bands[b], idx as u32));
+            }
+        }
+        entries.par_sort_unstable();
+
+        let mut candidates: Vec<(u32, u32)> = Vec::new();
+        let mut start = 0usize;
+        while start < entries.len() {
+            let h = entries[start].0;
+            let mut end = start + 1;
+            while end < entries.len() && entries[end].0 == h {
+                end += 1;
+            }
+            let run_len = end - start;
+            if run_len >= 2 {
+                for pos in 0..run_len {
+                    let i = entries[start + pos].1;
+                    let window_end = (pos + 64).min(run_len);
+                    for k in pos + 1..window_end {
+                        let j = entries[start + k].1;
+                        if uf.find(i as usize) != uf.find(j as usize) {
+                            candidates.push((i, j));
+                        }
+                    }
+                }
+            }
+            start = end;
+        }
+
+        for pair_chunk in candidates.chunks(PAIR_BATCH) {
+            let mut missing: Vec<u32> = Vec::new();
+            for &(i, j) in pair_chunk {
+                if !sig_cache.contains_key(&i) {
+                    missing.push(i);
+                }
+                if !sig_cache.contains_key(&j) {
+                    missing.push(j);
+                }
+            }
+            missing.sort_unstable();
+            missing.dedup();
+
+            if sig_cache.len() + missing.len() > MAX_SIG_CACHE {
+                sig_cache.clear();
+                missing.clear();
+                for &(i, j) in pair_chunk {
+                    missing.push(i);
+                    missing.push(j);
+                }
+                missing.sort_unstable();
+                missing.dedup();
+            }
+
+            if !missing.is_empty() {
+                let computed: Vec<(u32, Option<[u64; MINHASH_NUM_PERM]>)> = missing
+                    .par_iter()
+                    .map(|&idx| -> Result<_> {
+                        let norm = fetch_norm_text(idx as usize)?;
+                        Ok((idx, mh.signature(&norm)))
+                    })
+                    .collect::<Result<_>>()?;
+                for (idx, sig) in computed {
+                    if let Some(s) = sig {
+                        sig_cache.insert(idx, s);
+                    }
+                }
+            }
+
+            let matched: Vec<(u32, u32)> = pair_chunk
+                .par_iter()
+                .filter_map(|&(i, j)| {
+                    let sig_i = sig_cache.get(&i)?;
+                    let sig_j = sig_cache.get(&j)?;
+                    (MinHashIndex::jaccard_estimate(sig_i, sig_j) >= dedup_sim).then_some((i, j))
+                })
+                .collect();
+
+            for (i, j) in matched {
+                uf.union(i as usize, j as usize);
+            }
+        }
+
+        if let Some(ref pb) = pb {
+            pb.inc(1);
+        }
+    }
+    if let Some(pb) = pb {
+        pb.finish_and_clear();
+    }
+    Ok(())
+}
+
+/// Computes leakage clusters (explicit `group_col` + template SHA-256 + MinHash LSH) directly on
+/// `items`, numbered by first-seen row (`0, 1, ...`). Shared by `dataset doctor` so it never has
+/// to run a full `DatasetSplitter::split_items` just to obtain cluster IDs.
+pub(crate) fn compute_leakage_clusters(
+    items: &[DataItem],
+    group_col: Option<&str>,
+    dedup_sim: f64,
+    seed: u64,
+) -> Result<Vec<usize>> {
+    let n = items.len();
+    if n < 2 {
+        return Ok(vec![0; n]);
+    }
+    let mut uf = DisjointSet::new(n);
+
+    if let Some(gcol) = group_col {
+        let mut by_group: HashMap<String, usize> = HashMap::new();
+        for (idx, item) in items.iter().enumerate() {
+            let val = item
+                .metadata
+                .get(gcol)
+                .or_else(|| item.state.as_object().and_then(|o| o.get(gcol)));
+            if let Some(gv) = val.and_then(value_to_id_string) {
+                if let Some(&first_idx) = by_group.get(&gv) {
+                    uf.union(first_idx, idx);
+                } else {
+                    by_group.insert(gv, idx);
+                }
+            }
+        }
+    }
+
+    let use_lsh = dedup_sim > 0.0 && dedup_sim < 1.0;
+    let mh = use_lsh.then(|| MinHashIndex::new(seed));
+
+    if dedup_sim > 0.0 {
+        let per_row: Vec<(Option<[u8; 32]>, [u64; LSH_BANDS], u8)> = items
+            .par_iter()
+            .map(|it| {
+                let norm = normalize_state_for_leakage(&it.state_text());
+                let tmpl = normalize_template_from_normalized(&norm);
+                let tmpl_hash = (!tmpl.is_empty()).then(|| sha256_bytes(tmpl.as_bytes()));
+                let (bh, has) = match &mh {
+                    Some(m) => match m.band_hashes(&norm) {
+                        Some(h) => (h, 1u8),
+                        None => ([0u64; LSH_BANDS], 0u8),
+                    },
+                    None => ([0u64; LSH_BANDS], 0u8),
+                };
+                (tmpl_hash, bh, has)
+            })
+            .collect();
+
+        let mut by_template: HashMap<[u8; 32], u32> = HashMap::with_capacity(n);
+        let mut bands = if use_lsh {
+            Vec::with_capacity(n)
+        } else {
+            Vec::new()
+        };
+        let mut has_sig = if use_lsh {
+            Vec::with_capacity(n)
+        } else {
+            Vec::new()
+        };
+        for (idx, (tmpl_h, bh, has)) in per_row.into_iter().enumerate() {
+            if let Some(h) = tmpl_h {
+                if let Some(&first) = by_template.get(&h) {
+                    uf.union(first as usize, idx);
+                } else {
+                    by_template.insert(h, idx as u32);
+                }
+            }
+            if use_lsh {
+                bands.push(bh);
+                has_sig.push(has);
+            }
+        }
+        drop(by_template);
+
+        if let Some(ref m) = mh {
+            run_lsh_union(
+                &bands,
+                &has_sig,
+                &mut uf,
+                m,
+                dedup_sim,
+                |idx| Ok(normalize_state_for_leakage(&items[idx].state_text())),
+                None,
+            )?;
+        }
+    }
+
+    let mut numbers: HashMap<usize, usize> = HashMap::new();
+    let mut cluster = Vec::with_capacity(n);
+    for idx in 0..n {
+        let root = uf.find(idx);
+        let next = numbers.len();
+        cluster.push(*numbers.entry(root).or_insert(next));
+    }
+    Ok(cluster)
+}
+
+/// Compact group unit for stratification without per-group heap allocations.
+struct CompactGroup {
+    det_hash: u64,
+    member_start: u32,
+    member_len: u32,
+    count_start: u32,
+    count_len: u32,
+}
+
+impl CompactGroup {
+    #[inline]
+    fn group_id(&self) -> String {
+        format!("grp_{:012x}", self.det_hash & 0xFFFF_FFFF_FFFF)
+    }
+}
+
+struct SplitPlan {
+    active_splits: Vec<(&'static str, f64, usize)>,
+    /// Per split (in `BTreeMap` alphabetical order): `(item_idx, optional_group_id_for_tag)`.
+    split_assignments: BTreeMap<String, Vec<(u32, Option<String>)>>,
+    split_group_counts: BTreeMap<String, usize>,
+    clusters_found: usize,
+    grouped_items: usize,
+    max_cluster_size: usize,
+    dedup_warnings: Vec<String>,
+    time_cuts: Option<TimeCuts>,
+    /// Per split (by split_idx) -> counts per stratum (for fast `per_question_support`).
+    split_stratum_counts: Vec<Vec<usize>>,
+}
+
+type SplitTimeInfo<'a> = (
+    &'a str,
+    &'a [Option<(i64, bool)>],
+    &'a [Option<serde_json::Value>],
+);
+
+/// Shared deterministic group-formation, stratification / time-cut assignment, and shuffling logic
+/// used by both streaming `split_to_dir` and in-memory `split_items`.
+#[allow(clippy::too_many_arguments)]
+fn build_split_plan(
+    n: usize,
+    uf: &mut DisjointSet,
+    row_ids: &[Box<str>],
+    strata_data: &[u32],
+    strata_offsets: &[u32],
+    num_strata: usize,
+    time_info: Option<SplitTimeInfo<'_>>,
+    config: &SplitConfig,
+    ratios: SplitRatios,
+) -> Result<SplitPlan> {
+    // Materialize atomic leakage groups in ascending root order using flat CSR arrays.
+    let mut roots = vec![0u32; n];
+    let mut root_to_comp: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut comp_sizes: Vec<u32> = Vec::new();
+    for (idx, root_slot) in roots.iter_mut().enumerate() {
+        let r = uf.find(idx) as u32;
+        *root_slot = r;
+        let next_c = comp_sizes.len() as u32;
+        let cid = *root_to_comp.entry(r).or_insert_with(|| {
+            comp_sizes.push(0);
+            next_c
+        });
+        comp_sizes[cid as usize] += 1;
+    }
+
+    let num_comps = comp_sizes.len();
+    let mut comp_starts = vec![0u32; num_comps + 1];
+    for c in 0..num_comps {
+        comp_starts[c + 1] = comp_starts[c] + comp_sizes[c];
+    }
+    let mut write_pos = comp_starts[..num_comps].to_vec();
+    let mut comp_members = vec![0u32; n];
+    for (idx, &r) in roots.iter().enumerate() {
+        let cid = root_to_comp[&r] as usize;
+        let pos = write_pos[cid] as usize;
+        comp_members[pos] = idx as u32;
+        write_pos[cid] += 1;
+    }
+    drop(roots);
+    drop(root_to_comp);
+    drop(write_pos);
+
+    let mut clusters_found = 0usize;
+    let mut grouped_items = 0usize;
+    let mut max_cluster_size = 0usize;
+    for &sz in &comp_sizes {
+        let sz = sz as usize;
+        max_cluster_size = max_cluster_size.max(sz);
+        if sz > 1 {
+            clusters_found += 1;
+            grouped_items += sz;
+        }
+    }
+    let mut dedup_warnings = Vec::new();
+    if max_cluster_size > (n / 20).max(5) {
+        dedup_warnings.push(format!(
+            "Largest near-duplicate/entity group spans {max_cluster_size} items ({:.1}% of dataset)",
+            (max_cluster_size as f64 / n as f64) * 100.0
+        ));
+    }
+
+    // Build compact groups + flat CSR counts (zero per-group BTreeMap heap allocations!).
+    let mut group_counts_data: Vec<(u32, u32)> = Vec::with_capacity(strata_data.len());
+    let mut groups: Vec<CompactGroup> = Vec::with_capacity(num_comps);
+    let mut scratch_counts: Vec<u32> = Vec::new();
+
+    for c in 0..num_comps {
+        let m_start = comp_starts[c];
+        let m_end = comp_starts[c + 1];
+        let members = &comp_members[m_start as usize..m_end as usize];
+        let min_id = members
+            .iter()
+            .map(|&i| row_ids[i as usize].as_ref())
+            .min()
+            .unwrap_or("");
+        let mut seed_buf = Vec::with_capacity(8 + min_id.len());
+        seed_buf.extend_from_slice(&config.seed.to_le_bytes());
+        seed_buf.extend_from_slice(min_id.as_bytes());
+        let det_hash = sha256_u64_prefix(&seed_buf);
+
+        let c_start = group_counts_data.len() as u32;
+        if members.len() == 1 {
+            let i = members[0] as usize;
+            let s0 = strata_offsets[i] as usize;
+            let s1 = strata_offsets[i + 1] as usize;
+            for &s_idx in &strata_data[s0..s1] {
+                group_counts_data.push((s_idx, 1));
+            }
+        } else {
+            scratch_counts.clear();
+            for &i in members {
+                let s0 = strata_offsets[i as usize] as usize;
+                let s1 = strata_offsets[i as usize + 1] as usize;
+                scratch_counts.extend_from_slice(&strata_data[s0..s1]);
+            }
+            scratch_counts.sort_unstable();
+            let mut p = 0;
+            while p < scratch_counts.len() {
+                let s_idx = scratch_counts[p];
+                let mut q = p + 1;
+                while q < scratch_counts.len() && scratch_counts[q] == s_idx {
+                    q += 1;
+                }
+                group_counts_data.push((s_idx, (q - p) as u32));
+                p = q;
+            }
+        }
+        let c_len = group_counts_data.len() as u32 - c_start;
+        groups.push(CompactGroup {
+            det_hash,
+            member_start: m_start,
+            member_len: m_end - m_start,
+            count_start: c_start,
+            count_len: c_len,
+        });
+    }
+
+    // Sort deterministically: `group_id` is a monotone function of `det_hash`, so stable sort on
+    // `det_hash` produces the exact same order as `groups.sort_by_key(|g| (g.det_hash, g.group_id))`.
+    groups.sort_by_key(|g| g.det_hash);
+
+    let mut active_splits: Vec<(&'static str, f64, usize)> = vec![("train", ratios.train, 0)];
+    if ratios.val > 0.0 {
+        active_splits.push(("val", ratios.val, 3));
+    }
+    if ratios.cal > 0.0 {
+        active_splits.push(("cal", ratios.cal, 2));
+    }
+    active_splits.push(("test", ratios.test, 1));
+    let num_splits = active_splits.len();
+    let train_split_idx = 0usize;
+    let test_split_idx = active_splits
+        .iter()
+        .position(|(name, _, _)| *name == "test")
+        .unwrap_or(num_splits - 1);
+
+    let desired_items: Vec<f64> = active_splits
+        .iter()
+        .map(|(_, r, _)| *r * n as f64)
+        .collect();
+    let mut total_per_stratum = vec![0usize; num_strata];
+    let mut groups_per_stratum = vec![0usize; num_strata];
+    for g in &groups {
+        let cs = &group_counts_data[g.count_start as usize..(g.count_start + g.count_len) as usize];
+        for &(l, c) in cs {
+            total_per_stratum[l as usize] += c as usize;
+            groups_per_stratum[l as usize] += 1;
+        }
+    }
+
+    let mut assigned_split: Vec<Option<usize>> = vec![None; groups.len()];
+    let mut assigned_items = vec![0usize; num_splits];
+    let mut assigned_stratum = vec![vec![0usize; num_strata]; num_splits];
+
+    let mut order: Vec<(usize, usize)> = Vec::new();
+    for (gi, g) in groups.iter().enumerate() {
+        let cs = &group_counts_data[g.count_start as usize..(g.count_start + g.count_len) as usize];
+        if let Some(rarest_l) = cs
+            .iter()
+            .map(|&(l, _)| l as usize)
+            .min_by_key(|&l| (total_per_stratum[l], l))
+        {
+            order.push((gi, rarest_l));
+        }
+    }
+    order.par_sort_unstable_by_key(|&(gi, l)| {
+        (
+            std::cmp::Reverse(groups[gi].member_len),
+            total_per_stratum[l],
+            l,
+            gi,
+        )
+    });
+
+    let mut time_cuts = None;
+    if let Some((column, times, raw_vals)) = time_info {
+        let group_slices: Vec<&[u32]> = groups
+            .iter()
+            .map(|g| {
+                &comp_members[g.member_start as usize..(g.member_start + g.member_len) as usize]
+            })
+            .collect();
+        let (by_time, cuts) = split_by_time_compact(
+            column,
+            row_ids,
+            times,
+            raw_vals,
+            &group_slices,
+            &active_splits,
+            &mut dedup_warnings,
+        )?;
+        assigned_split = by_time;
+        time_cuts = Some(cuts);
+        order.clear();
+    }
+
+    // 3-pass chi-square stratified group assignment.
+    for _ in 0..3 {
+        for &(gi, rarest_l) in &order {
+            let g = &groups[gi];
+            let w = g.member_len as usize;
+            let cs =
+                &group_counts_data[g.count_start as usize..(g.count_start + g.count_len) as usize];
+            if let Some(s) = assigned_split[gi].take() {
+                assigned_items[s] -= w;
+                for &(l, c) in cs {
+                    assigned_stratum[s][l as usize] -= c as usize;
+                }
+            }
+
+            let chosen_s = if assigned_stratum[train_split_idx][rarest_l] == 0 {
+                train_split_idx
+            } else if groups_per_stratum[rarest_l] < num_splits
+                && assigned_stratum[test_split_idx][rarest_l] == 0
+            {
+                test_split_idx
+            } else {
+                let growth = |s: usize| -> f64 {
+                    let grow = |add: usize, missing: f64, want: f64| {
+                        add as f64 * (add as f64 - 2.0 * missing) / want
+                    };
+                    let labels: f64 = cs
+                        .iter()
+                        .map(|&(l, c)| {
+                            let want = active_splits[s].1 * total_per_stratum[l as usize] as f64;
+                            grow(
+                                c as usize,
+                                want - assigned_stratum[s][l as usize] as f64,
+                                want,
+                            )
+                        })
+                        .sum();
+                    let missing = desired_items[s] - assigned_items[s] as f64;
+                    labels + grow(w, missing, desired_items[s])
+                };
+                (0..num_splits)
+                    .min_by(|&sa, &sb| {
+                        growth(sa)
+                            .total_cmp(&growth(sb))
+                            .then_with(|| active_splits[sa].2.cmp(&active_splits[sb].2))
+                    })
+                    .unwrap_or(train_split_idx)
+            };
+
+            assigned_split[gi] = Some(chosen_s);
+            assigned_items[chosen_s] += w;
+            for &(l, c) in cs {
+                assigned_stratum[chosen_s][l as usize] += c as usize;
+            }
+        }
+    }
+
+    // Assign unlabeled groups proportionally to remaining deficits.
+    let mut unlabeled_groups: Vec<usize> = (0..groups.len())
+        .filter(|&gi| assigned_split[gi].is_none())
+        .collect();
+    unlabeled_groups.sort_by_key(|&gi| {
+        (
+            std::cmp::Reverse(groups[gi].member_len),
+            groups[gi].det_hash,
+        )
+    });
+    for gi in unlabeled_groups {
+        let w = groups[gi].member_len as usize;
+        let chosen_s = (0..num_splits)
+            .max_by(|&sa, &sb| {
+                let rem_a =
+                    (desired_items[sa] - assigned_items[sa] as f64) / desired_items[sa].max(1.0);
+                let rem_b =
+                    (desired_items[sb] - assigned_items[sb] as f64) / desired_items[sb].max(1.0);
+                rem_a
+                    .total_cmp(&rem_b)
+                    .then_with(|| active_splits[sb].2.cmp(&active_splits[sa].2))
+            })
+            .unwrap_or(train_split_idx);
+        assigned_split[gi] = Some(chosen_s);
+        assigned_items[chosen_s] += w;
+    }
+
+    // Guarantee non-empty train and test when n >= num_splits.
+    if time_cuts.is_none()
+        && assigned_items[test_split_idx] == 0
+        && let Some(donor_gi) = (0..groups.len())
+            .filter(|&gi| assigned_split[gi] == Some(train_split_idx))
+            .min_by_key(|&gi| (groups[gi].member_len, groups[gi].det_hash))
+        && assigned_items[train_split_idx] > groups[donor_gi].member_len as usize
+    {
+        let w = groups[donor_gi].member_len as usize;
+        let cs = &group_counts_data[groups[donor_gi].count_start as usize
+            ..(groups[donor_gi].count_start + groups[donor_gi].count_len) as usize];
+        assigned_split[donor_gi] = Some(test_split_idx);
+        assigned_items[train_split_idx] -= w;
+        assigned_items[test_split_idx] += w;
+        for &(l, c) in cs {
+            assigned_stratum[train_split_idx][l as usize] -= c as usize;
+            assigned_stratum[test_split_idx][l as usize] += c as usize;
+        }
+    }
+
+    // Recompute exact split_stratum_counts when time_cuts was used (since chi2 loop was skipped).
+    if time_cuts.is_some() {
+        for slot in &mut assigned_stratum {
+            slot.fill(0);
+        }
+        for (gi, g) in groups.iter().enumerate() {
+            let s = assigned_split[gi].unwrap_or(train_split_idx);
+            let cs =
+                &group_counts_data[g.count_start as usize..(g.count_start + g.count_len) as usize];
+            for &(l, c) in cs {
+                assigned_stratum[s][l as usize] += c as usize;
+            }
+        }
+    }
+
+    // Build per-split shuffled index lists (in `BTreeMap` alphabetical key order, matching `main`!).
+    let mut split_assignments: BTreeMap<String, Vec<(u32, Option<String>)>> = BTreeMap::new();
+    let mut split_group_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (name, _, _) in &active_splits {
+        split_assignments.insert((*name).to_string(), Vec::new());
+        split_group_counts.insert((*name).to_string(), 0);
+    }
+
+    for (gi, g) in groups.iter().enumerate() {
+        let s_idx = assigned_split[gi].unwrap_or(train_split_idx);
+        let s_name = active_splits[s_idx].0;
+        *split_group_counts.entry(s_name.to_string()).or_insert(0) += 1;
+        let record_group_tag = g.member_len > 1 || config.group_col.is_some();
+        let tag = record_group_tag.then(|| g.group_id());
+        let bucket = split_assignments.get_mut(s_name).unwrap();
+        let members =
+            &comp_members[g.member_start as usize..(g.member_start + g.member_len) as usize];
+        for &item_idx in members {
+            bucket.push((item_idx, tag.clone()));
+        }
+    }
+
+    let empty: Vec<&str> = active_splits
+        .iter()
+        .map(|(name, _, _)| *name)
+        .filter(|name| split_assignments[*name].is_empty())
+        .collect();
+    if !empty.is_empty() {
+        let same_time = match time_cuts {
+            Some(_) => ". Rows of one time stay in one split too",
+            None => "",
+        };
+        let problem = format!(
+            "{}: no rows. Rows that repeat each other stay in one split, and these {n} rows are only {} group(s){same_time}. Add other rows, change `--ratios`, or raise `--dedup-sim`",
+            empty.join(", "),
+            groups.len()
+        );
+        if config.strict {
+            bail!("{problem}");
+        }
+        dedup_warnings.push(problem);
+    }
+
+    let mut rng = DeterministicRng::new(config.seed ^ 0x5350_4C49_545F_5348);
+    for vec in split_assignments.values_mut() {
+        rng.shuffle(vec);
+    }
+
+    Ok(SplitPlan {
+        active_splits,
+        split_assignments,
+        split_group_counts,
+        clusters_found,
+        grouped_items,
+        max_cluster_size,
+        dedup_warnings,
+        time_cuts,
+        split_stratum_counts: assigned_stratum,
+    })
+}
+
 pub struct DatasetSplitter;
 
 impl DatasetSplitter {
-    /// Partition `items` into leakage-free, group-aware stratified splits and write them to `out_dir`.
+    /// Partition `input_path` into leakage-free, group-aware stratified splits and write them
+    /// atomically to `out_dir`, streaming row-by-row with compact per-row metadata and band hashes.
     pub fn split_to_dir(
         config: &SplitConfig,
         input_path: &Path,
@@ -3040,19 +5496,323 @@ impl DatasetSplitter {
                 input_path.display()
             );
         }
+        let ratios = config.ratios.validated()?;
         let reading = ImportConfig {
             strict: config.strict,
             ..ImportConfig::reading(Some(questions))
         };
-        let source = ImportSource::File(input_path.to_path_buf());
-        let (items, report) = DatasetImporter::import(&reading, &source, None)?;
-        report.warn();
-        report.refuse_wrong_offsets()?;
-        let src_sha = file_sha256_hex(input_path).ok();
-        let mut output = Self::split_items(config, &items, questions, src_sha)?;
-        // The `cal.jsonl` of an earlier split can hold rows of the new `train.jsonl`.
+        let transform = item_transform().for_file(input_path)?;
+
+        // Stage canonicalized JSONL lines in `out_dir.parent()` (if existing) or temp dir so we
+        // never create `out_dir` before input validation succeeds.
+        let stage_dir = out_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+            .unwrap_or_else(|| Path::new("."));
+        let mut stage = StagingFile::create_in(stage_dir, "split")?;
+
+        let (name, _) = unpacked(input_path);
+        let stem = name
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("item")
+            .to_string();
+        let place = input_path.display().to_string();
+
+        let use_lsh = config.dedup_sim > 0.0 && config.dedup_sim < 1.0;
+        let mh = use_lsh.then(|| MinHashIndex::new(config.seed));
+
+        // Compact per-row state accumulated during Pass 1.
+        let mut raw_item_digests: Vec<[u8; 32]> = Vec::new();
+        let mut seen_exact: HashSet<[u8; 32]> = HashSet::new();
+        let mut dropped_exact_duplicates = 0usize;
+
+        let mut row_spans: Vec<(u64, u32)> = Vec::new();
+        let mut row_ids: Vec<Box<str>> = Vec::new();
+        let mut item_digests: Vec<[u8; 32]> = Vec::new();
+        let mut state_hashes: Vec<[u8; 32]> = Vec::new();
+        let mut strata_key_to_idx: BTreeMap<(String, String), u32> = BTreeMap::new();
+        let mut strata_keys: Vec<(String, String)> = Vec::new();
+        let mut strata_data: Vec<u32> = Vec::new();
+        let mut strata_offsets: Vec<u32> = vec![0];
+        let mut had_dup_array_label = false;
+
+        let mut uf_edges: Vec<(u32, u32)> = Vec::new();
+        let mut by_group: HashMap<String, u32> = HashMap::new();
+        let mut saw_group_col = false;
+        let mut by_template: HashMap<[u8; 32], u32> = HashMap::new();
+        let mut bands: Vec<[u64; LSH_BANDS]> = Vec::new();
+        let mut has_sig: Vec<u8> = Vec::new();
+        let mut time_parsed: Vec<Option<(i64, bool)>> = Vec::new();
+        let mut time_raw: Vec<Option<serde_json::Value>> = Vec::new();
+
+        let mut loader = Loader::new(&reading, false);
+        let src_sha =
+            loader.stream_file_with_sha(input_path, &stem, &place, &place, &mut |batch| {
+                let batch = transform.apply(batch)?;
+                // Parallel per-batch hashing, serialization, template masking, and LSH band hashes.
+                struct BatchPrecomp {
+                    item_digest: [u8; 32],
+                    state_hash: [u8; 32],
+                    exact_key: Option<[u8; 32]>,
+                    tmpl_hash: Option<[u8; 32]>,
+                    band_hashes: [u64; LSH_BANDS],
+                    has_sig: u8,
+                    json_line: Vec<u8>,
+                }
+                let precomp: Vec<BatchPrecomp> = batch
+                    .par_iter()
+                    .map(|item| -> Result<BatchPrecomp> {
+                        let state_txt = item.state_text();
+                        let state_hash = sha256_bytes(state_txt.as_bytes());
+                        let gt_bytes = serde_json::to_vec(&item.ground_truth).unwrap_or_default();
+                        let state_hex = to_hex(&state_hash);
+                        let gt_hex = sha256_hex(&gt_bytes);
+                        let mut ih = Sha256::new();
+                        ih.update(item.id.as_bytes());
+                        ih.update([0x1f]);
+                        ih.update(state_hex.as_bytes());
+                        ih.update([0x1f]);
+                        ih.update(gt_hex.as_bytes());
+                        let item_digest: [u8; 32] = ih.finalize().into();
+
+                        let need_norm =
+                            config.dedup_action == DedupAction::DropExact || config.dedup_sim > 0.0;
+                        let norm = need_norm.then(|| normalize_state_for_leakage(&state_txt));
+
+                        let exact_key = if config.dedup_action == DedupAction::DropExact {
+                            let mut eh = Sha256::new();
+                            eh.update(norm.as_deref().unwrap_or_default().as_bytes());
+                            eh.update([0x1f]);
+                            eh.update(&gt_bytes);
+                            Some(eh.finalize().into())
+                        } else {
+                            None
+                        };
+
+                        let tmpl_hash = if config.dedup_sim > 0.0 {
+                            let tmpl = normalize_template_from_normalized(
+                                norm.as_deref().unwrap_or_default(),
+                            );
+                            (!tmpl.is_empty()).then(|| sha256_bytes(tmpl.as_bytes()))
+                        } else {
+                            None
+                        };
+
+                        let (band_hashes, has_sig) = match &mh {
+                            Some(m) => match m.band_hashes(norm.as_deref().unwrap_or_default()) {
+                                Some(h) => (h, 1u8),
+                                None => ([0u64; LSH_BANDS], 0u8),
+                            },
+                            None => ([0u64; LSH_BANDS], 0u8),
+                        };
+
+                        let json_line = serde_json::to_vec(item)?;
+                        Ok(BatchPrecomp {
+                            item_digest,
+                            state_hash,
+                            exact_key,
+                            tmpl_hash,
+                            band_hashes,
+                            has_sig,
+                            json_line,
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+
+                for (item, pc) in batch.into_iter().zip(precomp) {
+                    raw_item_digests.push(pc.item_digest);
+                    if let Some(ek) = pc.exact_key
+                        && !seen_exact.insert(ek)
+                    {
+                        dropped_exact_duplicates += 1;
+                        continue;
+                    }
+
+                    let idx = row_spans.len() as u32;
+                    let span = stage.append_line(&pc.json_line)?;
+                    row_spans.push(span);
+                    row_ids.push(item.id.clone().into_boxed_str());
+                    item_digests.push(pc.item_digest);
+                    state_hashes.push(pc.state_hash);
+
+                    // Extract stratification indicators in exact input order so stratum IDs match `main`.
+                    let mut tags: Vec<u32> = Vec::new();
+                    if questions.is_empty() {
+                        if let Some(gt) = &item.ground_truth {
+                            for (k, v) in gt {
+                                for lbl in extract_canonical_labels_from_value(v, None) {
+                                    let key = (k.clone(), lbl);
+                                    let next = strata_keys.len() as u32;
+                                    let s_idx = *strata_key_to_idx
+                                        .entry(key.clone())
+                                        .or_insert_with(|| {
+                                            strata_keys.push(key);
+                                            next
+                                        });
+                                    tags.push(s_idx);
+                                }
+                            }
+                        }
+                    } else {
+                        for (qid, q) in questions {
+                            if let Some(val) = resolve_ground_truth_for_question(
+                                item.ground_truth.as_ref(),
+                                qid,
+                                q,
+                                questions.len(),
+                            ) {
+                                let raw_lbls = extract_canonical_labels_from_value(val, Some(q));
+                                let before_len = tags.len();
+                                for lbl in raw_lbls {
+                                    let key = (qid.clone(), lbl);
+                                    let next = strata_keys.len() as u32;
+                                    let s_idx = *strata_key_to_idx
+                                        .entry(key.clone())
+                                        .or_insert_with(|| {
+                                            strata_keys.push(key);
+                                            next
+                                        });
+                                    tags.push(s_idx);
+                                }
+                                if tags.len() - before_len > 1 {
+                                    let slice = &tags[before_len..];
+                                    let mut uniq = slice.to_vec();
+                                    uniq.sort_unstable();
+                                    uniq.dedup();
+                                    if uniq.len() < slice.len() {
+                                        had_dup_array_label = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    tags.sort_unstable();
+                    tags.dedup();
+                    strata_data.extend_from_slice(&tags);
+                    strata_offsets.push(strata_data.len() as u32);
+
+                    // Stage 1: explicit `--group-col`
+                    if let Some(ref gcol) = config.group_col {
+                        if item.metadata.contains_key(gcol) || item.state.get(gcol).is_some() {
+                            saw_group_col = true;
+                        }
+                        let val = item
+                            .metadata
+                            .get(gcol)
+                            .or_else(|| item.state.as_object().and_then(|o| o.get(gcol)));
+                        if let Some(gv) = val.and_then(value_to_id_string) {
+                            if let Some(&first_idx) = by_group.get(&gv) {
+                                uf_edges.push((first_idx, idx));
+                            } else {
+                                by_group.insert(gv, idx);
+                            }
+                        }
+                    }
+
+                    // Stage 2: template hash
+                    if let Some(th) = pc.tmpl_hash {
+                        if let Some(&first_idx) = by_template.get(&th) {
+                            uf_edges.push((first_idx, idx));
+                        } else {
+                            by_template.insert(th, idx);
+                        }
+                    }
+
+                    // Stage 3: compact band hashes
+                    if use_lsh {
+                        bands.push(pc.band_hashes);
+                        has_sig.push(pc.has_sig);
+                    }
+
+                    // Optional `--time-col`
+                    if let Some(ref tcol) = config.time_col {
+                        let tv = time_value(&item, tcol);
+                        time_parsed.push(tv.and_then(parse_time_ms));
+                        time_raw.push(tv.cloned());
+                    }
+                }
+                Ok(())
+            })?;
+
+        loader.report.warn();
+        loader.report.refuse_wrong_offsets()?;
+        stage.finish_writing()?;
+        drop(seen_exact);
+        drop(by_group);
+        drop(by_template);
+
+        let raw_count = raw_item_digests.len();
+        if raw_count < 2 {
+            bail!(
+                "Dataset must contain at least 2 items to split (got {})",
+                raw_count
+            );
+        }
+        let source_item_set_digest = merkle_hex_from_digests(raw_item_digests);
+
+        let n = row_spans.len();
+        if n < 2 {
+            bail!("Fewer than 2 unique items remain after exact deduplication");
+        }
+        if let Some(ref gcol) = config.group_col
+            && !saw_group_col
+        {
+            bail!(
+                "No row has the --group-col '{gcol}', so nothing would keep the rows of one group in one split"
+            );
+        }
+
+        let mut uf = DisjointSet::new(n);
+        for (a, b) in uf_edges {
+            uf.union(a as usize, b as usize);
+        }
+
+        // Stage 3: Band-by-band LSH, recomputing 1 KiB MinHash signatures only for candidate pairs.
+        if let Some(ref m) = mh {
+            run_lsh_union(
+                &bands,
+                &has_sig,
+                &mut uf,
+                m,
+                config.dedup_sim,
+                |idx| {
+                    let (off, len) = row_spans[idx];
+                    let item = stage.read_item(off, len)?;
+                    Ok(normalize_state_for_leakage(&item.state_text()))
+                },
+                Some("LSH dedup"),
+            )?;
+        }
+        drop(bands);
+        drop(has_sig);
+
+        let time_info = config
+            .time_col
+            .as_deref()
+            .map(|c| (c, time_parsed.as_slice(), time_raw.as_slice()));
+        let plan = build_split_plan(
+            n,
+            &mut uf,
+            &row_ids,
+            &strata_data,
+            &strata_offsets,
+            strata_keys.len(),
+            time_info,
+            config,
+            ratios,
+        )?;
+        drop(uf);
+        drop(row_ids);
+        drop(strata_data);
+        drop(strata_offsets);
+        drop(time_parsed);
+        drop(time_raw);
+
+        // Guard against stale unused split files in `out_dir`.
         let old = ["train", "val", "cal", "test"].iter().find(|name| {
-            !output.splits.contains_key(**name) && out_dir.join(format!("{name}.jsonl")).exists()
+            !plan.split_assignments.contains_key(**name)
+                && out_dir.join(format!("{name}.jsonl")).exists()
         });
         if let Some(name) = old {
             bail!(
@@ -3060,28 +5820,184 @@ impl DatasetSplitter {
                 out_dir.join(format!("{name}.jsonl")).display()
             );
         }
-        for warning in &output.manifest.dedup.warnings {
+        for warning in &plan.dedup_warnings {
             warn(warning);
         }
-        // Split again without the flag, a split file still holds its preprocessor's output.
-        let held = held_rewrite(input_path).ok().flatten();
-        output.manifest.preprocessor = held.or_else(|| item_transform().record());
+
         std::fs::create_dir_all(out_dir)
             .with_context(|| format!("Failed to create split dir {}", out_dir.display()))?;
 
-        for (split_name, split_items) in &output.splits {
-            let fname = format!("{split_name}.jsonl");
-            let fpath = out_dir.join(&fname);
-            write_dataset_jsonl(&fpath, split_items)?;
-            let f_sha = file_sha256_hex(&fpath)?;
-            if let Some(meta) = output.manifest.splits.get_mut(split_name) {
-                meta.sha256 = f_sha;
+        // Pass 2: Stream-write each split atomically via `replace_file` + `HashingWriter`.
+        let write_pb = data_progress(Some(n as u64), "Writing splits");
+        let mut splits_meta = BTreeMap::new();
+        let mut per_question_support: BTreeMap<String, BTreeMap<String, BTreeMap<String, usize>>> =
+            BTreeMap::new();
+        for (qid, q) in questions {
+            let q_entry = per_question_support.entry(qid.clone()).or_default();
+            let expected_keys: Vec<String> = match q.qtype {
+                QuestionType::Choice => choice_labels(q)
+                    .into_iter()
+                    .map(|s| s.to_lowercase())
+                    .collect(),
+                QuestionType::Score => (0..q.render_options().len())
+                    .map(|i| i.to_string())
+                    .collect(),
+                QuestionType::Noul => vec!["false".to_string(), "true".to_string()],
+            };
+            for key in expected_keys {
+                let split_counts = q_entry.entry(key).or_default();
+                for s_name in plan.split_assignments.keys() {
+                    split_counts.insert(s_name.clone(), 0);
+                }
+            }
+        }
+        if !had_dup_array_label {
+            for (s_idx, (s_name, _, _)) in plan.active_splits.iter().enumerate() {
+                for (stratum_idx, &cnt) in plan.split_stratum_counts[s_idx].iter().enumerate() {
+                    if cnt > 0 {
+                        let (ref qid, ref lbl) = strata_keys[stratum_idx];
+                        if questions.contains_key(qid) {
+                            *per_question_support
+                                .entry(qid.clone())
+                                .or_default()
+                                .entry(lbl.clone())
+                                .or_default()
+                                .entry((*s_name).to_string())
+                                .or_insert(0) += cnt;
+                        }
+                    }
+                }
             }
         }
 
+        for (split_name, assigned) in &plan.split_assignments {
+            let fname = format!("{split_name}.jsonl");
+            let fpath = out_dir.join(&fname);
+            let mut split_sha = String::new();
+            write_file_atomic_or_direct(&fpath, |buf_writer| {
+                let mut hw = HashingWriter::new(buf_writer);
+                for chunk in assigned.chunks(STREAM_BATCH_ROWS) {
+                    let lines: Vec<Vec<u8>> = chunk
+                        .par_iter()
+                        .map(|(item_idx, maybe_tag)| -> Result<Vec<u8>> {
+                            let (off, len) = row_spans[*item_idx as usize];
+                            let raw = stage.read_slice(off, len)?;
+                            if let Some(tag) = maybe_tag {
+                                let mut item: DataItem = serde_json::from_slice(&raw)?;
+                                item.metadata.insert(
+                                    "leakage_group_id".to_string(),
+                                    serde_json::Value::String(tag.clone()),
+                                );
+                                let mut out = serde_json::to_vec(&item)?;
+                                out.push(b'\n');
+                                Ok(out)
+                            } else {
+                                let mut out = Vec::with_capacity(raw.len() + 1);
+                                out.extend_from_slice(&raw);
+                                out.push(b'\n');
+                                Ok(out)
+                            }
+                        })
+                        .collect::<Result<_>>()?;
+                    for line in &lines {
+                        if had_dup_array_label {
+                            let item: DataItem = serde_json::from_slice(line)?;
+                            for (qid, q) in questions {
+                                if let Some(val) = resolve_ground_truth_for_question(
+                                    item.ground_truth.as_ref(),
+                                    qid,
+                                    q,
+                                    questions.len(),
+                                ) {
+                                    for lbl in extract_canonical_labels_from_value(val, Some(q)) {
+                                        *per_question_support
+                                            .entry(qid.clone())
+                                            .or_default()
+                                            .entry(lbl)
+                                            .or_default()
+                                            .entry(split_name.clone())
+                                            .or_insert(0) += 1;
+                                    }
+                                }
+                            }
+                        }
+                        hw.write_all(line)?;
+                    }
+                    write_pb.inc(chunk.len() as u64);
+                }
+                split_sha = hw.finish_hex()?;
+                Ok(())
+            })?;
+
+            let s_item_digests: Vec<[u8; 32]> = assigned
+                .iter()
+                .map(|&(idx, _)| item_digests[idx as usize])
+                .collect();
+            let s_state_hashes: Vec<[u8; 32]> = assigned
+                .iter()
+                .map(|&(idx, _)| state_hashes[idx as usize])
+                .collect();
+
+            splits_meta.insert(
+                split_name.clone(),
+                SplitFileMeta {
+                    file: fname,
+                    sha256: split_sha,
+                    item_set_digest: merkle_hex_from_digests(s_item_digests),
+                    state_merkle_sha256: merkle_hex_from_digests(s_state_hashes),
+                    items: assigned.len(),
+                    groups: plan
+                        .split_group_counts
+                        .get(split_name)
+                        .copied()
+                        .unwrap_or(0),
+                },
+            );
+        }
+        write_pb.finish_and_clear();
+
+        let schema_digest = compute_schema_hash(questions);
+        let method = match &config.time_col {
+            Some(column) => format!("time:{column}"),
+            None => "chi2".to_string(),
+        };
+        let split_id_seed = format!(
+            "{source_item_set_digest}|{schema_digest}|{}|{:?}|{method}",
+            config.seed, ratios
+        );
+        let split_id = format!("sp_{}", &sha256_hex(split_id_seed.as_bytes())[..12]);
+        let held = held_rewrite(input_path).ok().flatten();
+
+        let manifest = DatasetManifest {
+            manifest_version: DATASET_MANIFEST_VERSION.to_string(),
+            split_id,
+            created_at: format_utc_iso8601(),
+            source_sha256: src_sha,
+            source_item_set_digest,
+            schema_digest,
+            seed: config.seed,
+            ratios,
+            dedup: DedupSummary {
+                group_col: config.group_col.clone(),
+                threshold: config.dedup_sim,
+                action: config.dedup_action,
+                dropped_exact_duplicates,
+                clusters_found: plan.clusters_found,
+                grouped_items: plan.grouped_items,
+                max_cluster_size: plan.max_cluster_size,
+                warnings: plan.dedup_warnings,
+            },
+            splits: splits_meta,
+            time_cuts: plan.time_cuts,
+            per_question_support,
+            preprocessor: held.or_else(|| item_transform().record()),
+        };
+
         let manifest_path = out_dir.join("dataset_manifest.json");
-        serde_json::to_writer_pretty(File::create(&manifest_path)?, &output.manifest)?;
-        Ok(output.manifest)
+        write_file_atomic_or_direct(&manifest_path, |out| {
+            Ok(serde_json::to_writer_pretty(out, &manifest)?)
+        })?;
+        Ok(manifest)
     }
 
     /// Partition in-memory `items` deterministically into `train` / `val` / (`cal`) / `test`.
@@ -3103,41 +6019,52 @@ impl DatasetSplitter {
 
         // Optional Stage 0: Drop exact `(normalized_state, canonical_gt)` duplicates
         let mut dropped_exact_duplicates = 0usize;
-        let items: Vec<DataItem> = if config.dedup_action == DedupAction::DropExact {
-            let mut seen_exact = HashSet::new();
+        let kept_indices: Vec<usize> = if config.dedup_action == DedupAction::DropExact {
+            let keys: Vec<[u8; 32]> = raw_items
+                .par_iter()
+                .map(|item| {
+                    let norm = normalize_state_for_leakage(&item.state_text());
+                    let gt_bytes = serde_json::to_vec(&item.ground_truth).unwrap_or_default();
+                    let mut h = Sha256::new();
+                    h.update(norm.as_bytes());
+                    h.update([0x1f]);
+                    h.update(&gt_bytes);
+                    h.finalize().into()
+                })
+                .collect();
+            let mut seen_exact = HashSet::with_capacity(raw_items.len());
             let mut kept = Vec::with_capacity(raw_items.len());
-            for item in raw_items {
-                let norm = normalize_state_for_leakage(&item.state_text());
-                let gt_bytes = serde_json::to_vec(&item.ground_truth).unwrap_or_default();
-                let key = (norm, gt_bytes);
-                if seen_exact.insert(key) {
-                    kept.push(item.clone());
+            for (i, k) in keys.into_iter().enumerate() {
+                if seen_exact.insert(k) {
+                    kept.push(i);
                 } else {
                     dropped_exact_duplicates += 1;
                 }
             }
             kept
         } else {
-            raw_items.to_vec()
+            (0..raw_items.len()).collect()
         };
 
-        let n = items.len();
+        let n = kept_indices.len();
         if n < 2 {
             bail!("Fewer than 2 unique items remain after exact deduplication");
         }
+        let item_at = |idx: usize| &raw_items[kept_indices[idx]];
 
         let mut uf = DisjointSet::new(n);
 
-        // Stage 1: Explicit `--group-col` grouping (checks `metadata` first, then structured `state`)
+        // Stage 1: Explicit `--group-col` grouping
         if let Some(gcol) = &config.group_col {
-            let mut by_group: BTreeMap<String, usize> = BTreeMap::new();
+            let mut by_group: HashMap<String, usize> = HashMap::new();
             let has = |i: &DataItem| i.metadata.contains_key(gcol) || i.state.get(gcol).is_some();
-            if !items.iter().any(has) {
+            if !(0..n).any(|idx| has(item_at(idx))) {
                 bail!(
                     "No row has the --group-col '{gcol}', so nothing would keep the rows of one group in one split"
                 );
             }
-            for (idx, item) in items.iter().enumerate() {
+            for idx in 0..n {
+                let item = item_at(idx);
                 let val = item
                     .metadata
                     .get(gcol)
@@ -3152,349 +6079,214 @@ impl DatasetSplitter {
             }
         }
 
-        // Stage 2: Normalized Template SHA-256 grouping (masks emails/URLs/UUIDs/digit runs)
+        // Stage 2 & Stage 3 in parallel: template SHA-256 + compact band hashes
+        let use_lsh = config.dedup_sim > 0.0 && config.dedup_sim < 1.0;
+        let mh = use_lsh.then(|| MinHashIndex::new(config.seed));
         if config.dedup_sim > 0.0 {
-            let mut by_template: HashMap<String, usize> = HashMap::with_capacity(n);
-            for (idx, item) in items.iter().enumerate() {
-                let tmpl = normalize_template_for_grouping(&item.state_text());
-                if !tmpl.is_empty() {
-                    let digest = sha256_hex(tmpl.as_bytes());
-                    if let Some(&first_idx) = by_template.get(&digest) {
-                        uf.union(first_idx, idx);
-                    } else {
-                        by_template.insert(digest, idx);
-                    }
-                }
-            }
-        }
-
-        // Stage 3: 128-hash MinHash + 16x8 Banded LSH near-duplicate clustering (skips <4-word texts)
-        if config.dedup_sim > 0.0 && config.dedup_sim < 1.0 {
-            let mh = MinHashIndex::new(config.seed);
-            let sigs: Vec<Option<[u64; MINHASH_NUM_PERM]>> = items
-                .iter()
-                .map(|it| mh.signature(&normalize_state_for_leakage(&it.state_text())))
+            let per_row: Vec<(Option<[u8; 32]>, [u64; LSH_BANDS], u8)> = kept_indices
+                .par_iter()
+                .map(|&ri| {
+                    let norm = normalize_state_for_leakage(&raw_items[ri].state_text());
+                    let tmpl = normalize_template_from_normalized(&norm);
+                    let tmpl_h = (!tmpl.is_empty()).then(|| sha256_bytes(tmpl.as_bytes()));
+                    let (bh, has) = match &mh {
+                        Some(m) => match m.band_hashes(&norm) {
+                            Some(h) => (h, 1u8),
+                            None => ([0u64; LSH_BANDS], 0u8),
+                        },
+                        None => ([0u64; LSH_BANDS], 0u8),
+                    };
+                    (tmpl_h, bh, has)
+                })
                 .collect();
 
-            let mut buckets: BTreeMap<(usize, u64), Vec<usize>> = BTreeMap::new();
-            for (idx, maybe_sig) in sigs.iter().enumerate() {
-                if let Some(sig) = maybe_sig {
-                    for b in 0..LSH_BANDS {
-                        buckets
-                            .entry((b, MinHashIndex::band_hash(sig, b)))
-                            .or_default()
-                            .push(idx);
+            let mut by_template: HashMap<[u8; 32], usize> = HashMap::with_capacity(n);
+            let mut bands = if use_lsh {
+                Vec::with_capacity(n)
+            } else {
+                Vec::new()
+            };
+            let mut has_sig = if use_lsh {
+                Vec::with_capacity(n)
+            } else {
+                Vec::new()
+            };
+            for (idx, (tmpl_h, bh, has)) in per_row.into_iter().enumerate() {
+                if let Some(h) = tmpl_h {
+                    if let Some(&first_idx) = by_template.get(&h) {
+                        uf.union(first_idx, idx);
+                    } else {
+                        by_template.insert(h, idx);
                     }
+                }
+                if use_lsh {
+                    bands.push(bh);
+                    has_sig.push(has);
                 }
             }
+            drop(by_template);
 
-            for members in buckets.values() {
-                if members.len() < 2 {
-                    continue;
-                }
-                for (pos, &i) in members.iter().enumerate() {
-                    let Some(sig_i) = &sigs[i] else { continue };
-                    // Bound per-member window in huge buckets to stay strictly O(N)
-                    let window_end = (pos + 64).min(members.len());
-                    for &j in &members[pos + 1..window_end] {
-                        if uf.find(i) == uf.find(j) {
-                            continue;
-                        }
-                        if let Some(sig_j) = &sigs[j]
-                            && MinHashIndex::jaccard_estimate(sig_i, sig_j) >= config.dedup_sim
-                        {
-                            uf.union(i, j);
-                        }
-                    }
-                }
+            if let Some(ref m) = mh {
+                run_lsh_union(
+                    &bands,
+                    &has_sig,
+                    &mut uf,
+                    m,
+                    config.dedup_sim,
+                    |idx| Ok(normalize_state_for_leakage(&item_at(idx).state_text())),
+                    None,
+                )?;
             }
         }
 
-        // Materialize atomic leakage groups
-        let mut comp_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        // Build stratification indicators in flat CSR form.
+        let mut key_to_idx: BTreeMap<(String, String), u32> = BTreeMap::new();
+        let mut strata_data: Vec<u32> = Vec::with_capacity(n);
+        let mut strata_offsets: Vec<u32> = Vec::with_capacity(n + 1);
+        strata_offsets.push(0);
         for idx in 0..n {
-            comp_map.entry(uf.find(idx)).or_default().push(idx);
-        }
-
-        let mut clusters_found = 0usize;
-        let mut grouped_items = 0usize;
-        let mut max_cluster_size = 0usize;
-        for members in comp_map.values() {
-            max_cluster_size = max_cluster_size.max(members.len());
-            if members.len() > 1 {
-                clusters_found += 1;
-                grouped_items += members.len();
-            }
-        }
-        let mut dedup_warnings = Vec::new();
-        if max_cluster_size > (n / 20).max(5) {
-            dedup_warnings.push(format!(
-                "Largest near-duplicate/entity group spans {max_cluster_size} items ({:.1}% of dataset)",
-                (max_cluster_size as f64 / n as f64) * 100.0
-            ));
-        }
-
-        // Build multi-question / multi-label binary stratification indicators
-        let (item_strata, num_strata) = extract_stratification_indicators(&items, questions);
-
-        struct GroupUnit {
-            group_id: String,
-            det_hash: u64,
-            member_indices: Vec<usize>,
-            counts: BTreeMap<usize, usize>,
-        }
-
-        let mut groups: Vec<GroupUnit> = comp_map
-            .into_values()
-            .map(|members| {
-                let min_id = members
-                    .iter()
-                    .map(|&i| items[i].id.as_str())
-                    .min()
-                    .unwrap_or("");
-                let mut seed_buf = Vec::with_capacity(8 + min_id.len());
-                seed_buf.extend_from_slice(&config.seed.to_le_bytes());
-                seed_buf.extend_from_slice(min_id.as_bytes());
-                let det_hash = sha256_u64_prefix(&seed_buf);
-                let group_id = format!("grp_{:012x}", det_hash & 0xFFFF_FFFF_FFFF);
-                let mut counts = BTreeMap::new();
-                for &i in &members {
-                    for &s_idx in &item_strata[i] {
-                        *counts.entry(s_idx).or_insert(0) += 1;
+            let item = item_at(idx);
+            let mut tags = Vec::new();
+            if questions.is_empty() {
+                if let Some(gt) = &item.ground_truth {
+                    for (k, v) in gt {
+                        for lbl in extract_canonical_labels_from_value(v, None) {
+                            let next = key_to_idx.len() as u32;
+                            tags.push(*key_to_idx.entry((k.clone(), lbl)).or_insert(next));
+                        }
                     }
                 }
-                GroupUnit {
-                    group_id,
-                    det_hash,
-                    member_indices: members,
-                    counts,
-                }
-            })
-            .collect();
-
-        // Sort deterministically so group indices are 100% platform-invariant
-        groups.sort_by_key(|g| (g.det_hash, g.group_id.clone()));
-
-        let mut active_splits: Vec<(&'static str, f64, usize)> = vec![("train", ratios.train, 0)];
-        if ratios.val > 0.0 {
-            active_splits.push(("val", ratios.val, 3));
-        }
-        if ratios.cal > 0.0 {
-            active_splits.push(("cal", ratios.cal, 2));
-        }
-        active_splits.push(("test", ratios.test, 1));
-        let num_splits = active_splits.len();
-        let train_split_idx = 0usize;
-        let test_split_idx = active_splits
-            .iter()
-            .position(|(name, _, _)| *name == "test")
-            .unwrap_or(num_splits - 1);
-
-        let desired_items: Vec<f64> = active_splits
-            .iter()
-            .map(|(_, r, _)| *r * n as f64)
-            .collect();
-        let mut total_per_stratum = vec![0usize; num_strata];
-        let mut groups_per_stratum = vec![0usize; num_strata];
-        for g in &groups {
-            for (&l, &c) in &g.counts {
-                total_per_stratum[l] += c;
-                groups_per_stratum[l] += 1;
-            }
-        }
-
-        let mut assigned_split: Vec<Option<usize>> = vec![None; groups.len()];
-        let mut assigned_items = vec![0usize; num_splits];
-        let mut assigned_stratum = vec![vec![0usize; num_strata]; num_splits];
-
-        // Every labelled group with its rarest label. The largest clusters come first, while each
-        // split has room to make up for them, then the rarest labels, then the seeded hash order.
-        let mut order: Vec<(usize, usize)> = Vec::new();
-        for (gi, g) in groups.iter().enumerate() {
-            let labels = g.counts.keys().copied();
-            if let Some(rarest_l) = labels.min_by_key(|&l| (total_per_stratum[l], l)) {
-                order.push((gi, rarest_l));
-            }
-        }
-        order.sort_by_key(|&(gi, l)| {
-            let size = groups[gi].member_indices.len();
-            (std::cmp::Reverse(size), total_per_stratum[l], l)
-        });
-        let mut time_cuts = None;
-        if let Some(column) = &config.time_col {
-            let members: Vec<&[usize]> = groups.iter().map(|g| &g.member_indices[..]).collect();
-            let warnings = &mut dedup_warnings;
-            let (by_time, cuts) =
-                split_by_time(column, &items, &members, &active_splits, warnings)?;
-            assigned_split = by_time;
-            time_cuts = Some(cuts);
-            order.clear(); // The time decides, and not the labels.
-        }
-        // The first pass places every group. The others take each one out and put it where it fits
-        // best among all the rest, which evens out what the large clusters left behind.
-        for _ in 0..3 {
-            for &(gi, rarest_l) in &order {
-                let g = &groups[gi];
-                let w = g.member_indices.len();
-                if let Some(s) = assigned_split[gi].take() {
-                    assigned_items[s] -= w;
-                    for (&l, &c) in &g.counts {
-                        assigned_stratum[s][l] -= c;
+            } else {
+                for (qid, q) in questions {
+                    if let Some(val) = resolve_ground_truth_for_question(
+                        item.ground_truth.as_ref(),
+                        qid,
+                        q,
+                        questions.len(),
+                    ) {
+                        for lbl in extract_canonical_labels_from_value(val, Some(q)) {
+                            let next = key_to_idx.len() as u32;
+                            tags.push(*key_to_idx.entry((qid.clone(), lbl)).or_insert(next));
+                        }
                     }
                 }
-
-                // Rare-class train-first floor: never allow a class to land in eval with 0 in train!
-                let chosen_s = if assigned_stratum[train_split_idx][rarest_l] == 0 {
-                    train_split_idx
-                } else if groups_per_stratum[rarest_l] < num_splits
-                    && assigned_stratum[test_split_idx][rarest_l] == 0
-                {
-                    test_split_idx
-                } else {
-                    // The split where the group adds the least to the chi-square error,
-                    // `sum((got - want)^2 / want)` over its labels and its items. A plain sum of what a
-                    // split still wants lets train win on the other questions' labels long after it has
-                    // its share of this one. The square keeps a large cluster out of a small split.
-                    let growth = |s: usize| -> f64 {
-                        let grow = |add: usize, missing: f64, want: f64| {
-                            add as f64 * (add as f64 - 2.0 * missing) / want
-                        };
-                        let labels = g.counts.iter().map(|(&l, &c)| {
-                            let want = active_splits[s].1 * total_per_stratum[l] as f64;
-                            grow(c, want - assigned_stratum[s][l] as f64, want)
-                        });
-                        let missing = desired_items[s] - assigned_items[s] as f64;
-                        labels.sum::<f64>() + grow(w, missing, desired_items[s])
-                    };
-                    (0..num_splits)
-                        .min_by(|&sa, &sb| {
-                            growth(sa)
-                                .total_cmp(&growth(sb))
-                                .then_with(|| active_splits[sa].2.cmp(&active_splits[sb].2))
-                        })
-                        .unwrap_or(train_split_idx)
-                };
-
-                assigned_split[gi] = Some(chosen_s);
-                assigned_items[chosen_s] += w;
-                for (&l, &c) in &g.counts {
-                    assigned_stratum[chosen_s][l] += c;
-                }
             }
+            tags.sort_unstable();
+            tags.dedup();
+            strata_data.extend_from_slice(&tags);
+            strata_offsets.push(strata_data.len() as u32);
         }
+        let num_strata = key_to_idx.len();
 
-        // Assign any completely unlabeled groups proportionally to remaining split deficits
-        let mut unlabeled_groups: Vec<usize> = (0..groups.len())
-            .filter(|&gi| assigned_split[gi].is_none())
+        let row_ids: Vec<Box<str>> = (0..n)
+            .map(|idx| item_at(idx).id.clone().into_boxed_str())
             .collect();
-        unlabeled_groups.sort_by_key(|&gi| {
-            (
-                std::cmp::Reverse(groups[gi].member_indices.len()),
-                groups[gi].det_hash,
-            )
-        });
-        for gi in unlabeled_groups {
-            let w = groups[gi].member_indices.len();
-            let chosen_s = (0..num_splits)
-                .max_by(|&sa, &sb| {
-                    let rem_a = (desired_items[sa] - assigned_items[sa] as f64)
-                        / desired_items[sa].max(1.0);
-                    let rem_b = (desired_items[sb] - assigned_items[sb] as f64)
-                        / desired_items[sb].max(1.0);
-                    rem_a
-                        .total_cmp(&rem_b)
-                        .then_with(|| active_splits[sb].2.cmp(&active_splits[sa].2))
-                })
-                .unwrap_or(train_split_idx);
-            assigned_split[gi] = Some(chosen_s);
-            assigned_items[chosen_s] += w;
-        }
+        let (time_parsed, time_raw) = if let Some(ref col) = config.time_col {
+            let parsed: Vec<Option<(i64, bool)>> = (0..n)
+                .map(|idx| time_value(item_at(idx), col).and_then(parse_time_ms))
+                .collect();
+            let raw: Vec<Option<serde_json::Value>> = (0..n)
+                .map(|idx| time_value(item_at(idx), col).cloned())
+                .collect();
+            (parsed, raw)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let time_info = config
+            .time_col
+            .as_deref()
+            .map(|c| (c, time_parsed.as_slice(), time_raw.as_slice()));
 
-        // Guarantee non-empty train and test when n >= num_splits
-        if time_cuts.is_none()
-            && assigned_items[test_split_idx] == 0
-            && let Some(donor_gi) = (0..groups.len())
-                .filter(|&gi| assigned_split[gi] == Some(train_split_idx))
-                .min_by_key(|&gi| (groups[gi].member_indices.len(), groups[gi].det_hash))
-            && assigned_items[train_split_idx] > groups[donor_gi].member_indices.len()
-        {
-            let w = groups[donor_gi].member_indices.len();
-            assigned_split[donor_gi] = Some(test_split_idx);
-            assigned_items[train_split_idx] -= w;
-            assigned_items[test_split_idx] += w;
-        }
+        let plan = build_split_plan(
+            n,
+            &mut uf,
+            &row_ids,
+            &strata_data,
+            &strata_offsets,
+            num_strata,
+            time_info,
+            config,
+            ratios,
+        )?;
 
-        // Build per-split item vectors (deterministically shuffled by `--seed` within each split)
         let mut split_items_map: BTreeMap<String, Vec<DataItem>> = BTreeMap::new();
-        let mut split_group_counts: BTreeMap<String, usize> = BTreeMap::new();
-        for (name, _, _) in &active_splits {
-            split_items_map.insert((*name).to_string(), Vec::new());
-            split_group_counts.insert((*name).to_string(), 0);
-        }
-
-        for (gi, g) in groups.iter().enumerate() {
-            let s_idx = assigned_split[gi].unwrap_or(train_split_idx);
-            let s_name = active_splits[s_idx].0;
-            *split_group_counts.entry(s_name.to_string()).or_insert(0) += 1;
-            let record_group_tag = g.member_indices.len() > 1 || config.group_col.is_some();
-            let bucket = split_items_map.get_mut(s_name).unwrap();
-            for &item_idx in &g.member_indices {
-                let mut item = items[item_idx].clone();
-                if record_group_tag {
+        for (s_name, assigned) in &plan.split_assignments {
+            let mut bucket = Vec::with_capacity(assigned.len());
+            for (idx, maybe_tag) in assigned {
+                let mut item = item_at(*idx as usize).clone();
+                if let Some(tag) = maybe_tag {
                     item.metadata.insert(
                         "leakage_group_id".to_string(),
-                        serde_json::Value::String(g.group_id.clone()),
+                        serde_json::Value::String(tag.clone()),
                     );
                 }
                 bucket.push(item);
             }
-        }
-
-        let empty: Vec<&str> = active_splits
-            .iter()
-            .map(|(name, _, _)| *name)
-            .filter(|name| split_items_map[*name].is_empty())
-            .collect();
-        if !empty.is_empty() {
-            let same_time = match time_cuts {
-                Some(_) => ". Rows of one time stay in one split too",
-                None => "",
-            };
-            let problem = format!(
-                "{}: no rows. Rows that repeat each other stay in one split, and these {n} rows are only {} group(s){same_time}. Add other rows, change `--ratios`, or raise `--dedup-sim`",
-                empty.join(", "),
-                groups.len()
-            );
-            if config.strict {
-                bail!("{problem}");
-            }
-            dedup_warnings.push(problem);
-        }
-
-        let mut rng = DeterministicRng::new(config.seed ^ 0x5350_4C49_545F_5348);
-        for vec in split_items_map.values_mut() {
-            rng.shuffle(vec);
+            split_items_map.insert(s_name.clone(), bucket);
         }
 
         // Compute per-split metadata and per-question support matrix
         let mut splits_meta = BTreeMap::new();
-        for (name, _, _) in &active_splits {
+        for (name, _, _) in &plan.active_splits {
             let s_items = &split_items_map[*name];
-            let jsonl_bytes = serialize_items_jsonl_bytes(s_items)?;
+            let mut hasher = Sha256::new();
+            for item in s_items {
+                let line = serde_json::to_vec(item)?;
+                hasher.update(&line);
+                hasher.update(b"\n");
+            }
             splits_meta.insert(
                 (*name).to_string(),
                 SplitFileMeta {
                     file: format!("{name}.jsonl"),
-                    sha256: sha256_hex(&jsonl_bytes),
+                    sha256: to_hex(&hasher.finalize()),
                     item_set_digest: compute_item_set_digest(s_items),
                     state_merkle_sha256: compute_state_merkle_sha256(s_items),
                     items: s_items.len(),
-                    groups: split_group_counts.get(*name).copied().unwrap_or(0),
+                    groups: plan.split_group_counts.get(*name).copied().unwrap_or(0),
                 },
             );
         }
 
-        let per_question_support = compute_per_question_support(&split_items_map, questions);
+        let mut per_question_support: BTreeMap<String, BTreeMap<String, BTreeMap<String, usize>>> =
+            BTreeMap::new();
+        for (qid, q) in questions {
+            let q_entry = per_question_support.entry(qid.clone()).or_default();
+            let expected_keys: Vec<String> = match q.qtype {
+                QuestionType::Choice => choice_labels(q)
+                    .into_iter()
+                    .map(|s| s.to_lowercase())
+                    .collect(),
+                QuestionType::Score => (0..q.render_options().len())
+                    .map(|i| i.to_string())
+                    .collect(),
+                QuestionType::Noul => vec!["false".to_string(), "true".to_string()],
+            };
+            for key in expected_keys {
+                let split_counts = q_entry.entry(key).or_default();
+                for s_name in split_items_map.keys() {
+                    split_counts.insert(s_name.clone(), 0);
+                }
+            }
+            for (s_name, s_items) in &split_items_map {
+                for item in s_items {
+                    if let Some(val) = resolve_ground_truth_for_question(
+                        item.ground_truth.as_ref(),
+                        qid,
+                        q,
+                        questions.len(),
+                    ) {
+                        for lbl in extract_canonical_labels_from_value(val, Some(q)) {
+                            *q_entry
+                                .entry(lbl)
+                                .or_default()
+                                .entry(s_name.clone())
+                                .or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
         let schema_digest = compute_schema_hash(questions);
         // `chi2` names the way groups are assigned: change it when the same seed gives other files.
         let method = match &config.time_col {
@@ -3521,13 +6313,13 @@ impl DatasetSplitter {
                 threshold: config.dedup_sim,
                 action: config.dedup_action,
                 dropped_exact_duplicates,
-                clusters_found,
-                grouped_items,
-                max_cluster_size,
-                warnings: dedup_warnings,
+                clusters_found: plan.clusters_found,
+                grouped_items: plan.grouped_items,
+                max_cluster_size: plan.max_cluster_size,
+                warnings: plan.dedup_warnings,
             },
             splits: splits_meta,
-            time_cuts,
+            time_cuts: plan.time_cuts,
             per_question_support,
             preprocessor: None,
         };
@@ -3588,25 +6380,27 @@ fn time_value<'i>(item: &'i DataItem, column: &str) -> Option<&'i serde_json::Va
 /// Gives each group a split by the time of its latest row, so that no split holds a row from after
 /// the start of the next one. Rows of one time stay together, because nothing says which of them
 /// came first.
-fn split_by_time(
+fn split_by_time_compact(
     column: &str,
-    items: &[DataItem],
-    groups: &[&[usize]],
+    row_ids: &[Box<str>],
+    times: &[Option<(i64, bool)>],
+    raw_values: &[Option<serde_json::Value>],
+    groups: &[&[u32]],
     splits: &[(&'static str, f64, usize)],
     warnings: &mut Vec<String>,
 ) -> Result<(Vec<Option<usize>>, TimeCuts)> {
-    let time = |item: &DataItem| time_value(item, column).and_then(parse_time_ms);
-    let times: Vec<Option<(i64, bool)>> = items.iter().map(time).collect();
+    let n = row_ids.len();
     let row = |i: usize| {
-        let value = time_value(&items[i], column);
-        let value = value.map_or("none".to_string(), ToString::to_string);
-        format!("row '{}' has {value}", items[i].id)
+        let value = raw_values[i]
+            .as_ref()
+            .map_or("none".to_string(), ToString::to_string);
+        format!("row '{}' has {value}", row_ids[i])
     };
     if let Some(first) = times.iter().position(Option::is_none) {
         bail!(
             "{} of {} rows have no readable time in --time-col '{column}': {}. Such a row could be from after a cut, so give it a time or take it out. A time is RFC 3339, `YYYY-MM-DD`, or Unix seconds or milliseconds",
             times.iter().filter(|t| t.is_none()).count(),
-            items.len(),
+            n,
             row(first)
         );
     }
@@ -3618,7 +6412,13 @@ fn split_by_time(
             row(without)
         );
     }
-    let latest = |g: usize| groups[g].iter().copied().max_by_key(|&i| times[i]);
+    let latest = |g: usize| {
+        groups[g]
+            .iter()
+            .copied()
+            .max_by_key(|&i| times[i as usize])
+            .map(|i| i as usize)
+    };
     let latest: Vec<usize> = (0..groups.len()).filter_map(latest).collect();
     let at = |g: usize| times[latest[g]];
     let mut order: Vec<usize> = (0..groups.len()).collect();
@@ -3632,7 +6432,7 @@ fn split_by_time(
         let rows: usize = same_time.iter().map(|&g| groups[g].len()).sum();
         // The split that the middle one of these rows falls into. The earliest rows are for train
         // and the latest for test, however many they are.
-        let middle = (before as f64 + rows as f64 / 2.0) / items.len() as f64;
+        let middle = (before as f64 + rows as f64 / 2.0) / n as f64;
         let mut share = 0.0;
         let by_share = splits.iter().position(|(_, ratio, _)| {
             share += ratio;
@@ -3640,18 +6440,18 @@ fn split_by_time(
         });
         let split = match before {
             0 => 0,
-            _ if before + rows == items.len() => splits.len() - 1,
+            _ if before + rows == n => splits.len() - 1,
             _ => by_share.unwrap_or(splits.len() - 1),
         };
         before += rows;
         if split != last {
             (last, start) = (split, at(same_time[0]));
-            let value = time_value(&items[latest[same_time[0]]], column).cloned();
+            let value = raw_values[latest[same_time[0]]].clone();
             starts.insert(splits[split].0.to_string(), value.unwrap_or_default());
         }
         for &g in same_time {
             assigned[g] = Some(split);
-            crossing[split] += usize::from(groups[g].iter().any(|&i| times[i] < start));
+            crossing[split] += usize::from(groups[g].iter().any(|&i| times[i as usize] < start));
         }
     }
     if crossing.iter().any(|&groups| groups > 0) {
@@ -3668,110 +6468,6 @@ fn split_by_time(
     }
     let column = column.to_string();
     Ok((assigned, TimeCuts { column, starts }))
-}
-
-/// The rows on the wrong side of a time cut. A row from before the start of its split is there only
-/// for a later row of its group.
-fn audit_time_cuts(
-    cuts: &TimeCuts,
-    splits: &BTreeMap<String, Vec<DataItem>>,
-    findings: &mut Vec<PreflightFinding>,
-) {
-    const NEVER: (i64, bool) = (i64::MIN, false);
-    // A start that cannot be read lets no row of the split before it pass.
-    let start = |name: &str| Some(parse_time_ms(cuts.starts.get(name)?).unwrap_or(NEVER));
-    let time = |row: &DataItem| time_value(row, &cuts.column).and_then(parse_time_ms);
-    let group = |row: &DataItem| Some(row.metadata.get("leakage_group_id")?.to_string());
-    let names = ["train", "val", "cal", "test"];
-    let mut wrong = Vec::new();
-    for (i, name) in names.into_iter().enumerate() {
-        let rows = splits.get(name).map_or(&[][..], Vec::as_slice);
-        let from = start(name).unwrap_or(NEVER);
-        let until = names[i + 1..].iter().find_map(|next| start(next));
-        let in_time = |row: &DataItem| {
-            time(row).is_some_and(|t| from <= t && until.is_none_or(|until| t < until))
-        };
-        let on_time = rows.iter().filter(|row| in_time(row));
-        let groups: HashSet<String> = on_time.filter_map(group).collect();
-        let is_wrong = |row: &&DataItem| {
-            let early = time(row).is_some_and(|t| t < from);
-            !in_time(row) && !(early && group(row).is_some_and(|g| groups.contains(&g)))
-        };
-        wrong.extend(
-            rows.iter()
-                .filter(is_wrong)
-                .map(|row| format!("{name}:{}", row.id)),
-        );
-    }
-    if !wrong.is_empty() {
-        findings.push(PreflightFinding {
-            stage: "cross_split_leakage".into(),
-            code: "TIME_CUT_CROSSED".into(),
-            severity: CheckSeverity::Fail,
-            message: format!(
-                "{} row(s) are on the wrong side of a time cut in dataset_manifest.json, or have no readable time in '{}'",
-                wrong.len(),
-                cuts.column
-            ),
-            remediation: Some(format!(
-                "Re-run `lemmata dataset split --time-col {}`",
-                cuts.column
-            )),
-            sample_ids: wrong.into_iter().take(5).collect(),
-        });
-    }
-}
-
-fn serialize_items_jsonl_bytes(items: &[DataItem]) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    for item in items {
-        serde_json::to_writer(&mut buf, item)?;
-        buf.push(b'\n');
-    }
-    Ok(buf)
-}
-
-fn extract_stratification_indicators(
-    items: &[DataItem],
-    questions: &BTreeMap<String, Question>,
-) -> (Vec<Vec<usize>>, usize) {
-    let mut key_to_idx: BTreeMap<(String, String), usize> = BTreeMap::new();
-    let mut per_item: Vec<Vec<usize>> = Vec::with_capacity(items.len());
-
-    let mut intern = |q: &str, lbl: String| -> usize {
-        let next = key_to_idx.len();
-        *key_to_idx.entry((q.to_string(), lbl)).or_insert(next)
-    };
-
-    for item in items {
-        let mut tags = Vec::new();
-        if questions.is_empty() {
-            if let Some(gt) = &item.ground_truth {
-                for (k, v) in gt {
-                    for lbl in extract_canonical_labels_from_value(v, None) {
-                        tags.push(intern(k, lbl));
-                    }
-                }
-            }
-        } else {
-            for (qid, q) in questions {
-                if let Some(val) = resolve_ground_truth_for_question(
-                    item.ground_truth.as_ref(),
-                    qid,
-                    q,
-                    questions.len(),
-                ) {
-                    for lbl in extract_canonical_labels_from_value(val, Some(q)) {
-                        tags.push(intern(qid, lbl));
-                    }
-                }
-            }
-        }
-        tags.sort_unstable();
-        tags.dedup();
-        per_item.push(tags);
-    }
-    (per_item, key_to_idx.len())
 }
 
 fn extract_canonical_labels_from_value(
@@ -3815,51 +6511,6 @@ fn extract_canonical_labels_from_value(
                 .unwrap_or_default(),
         },
     }
-}
-
-fn compute_per_question_support(
-    splits: &BTreeMap<String, Vec<DataItem>>,
-    questions: &BTreeMap<String, Question>,
-) -> BTreeMap<String, BTreeMap<String, BTreeMap<String, usize>>> {
-    let mut out: BTreeMap<String, BTreeMap<String, BTreeMap<String, usize>>> = BTreeMap::new();
-    for (qid, q) in questions {
-        let q_entry = out.entry(qid.clone()).or_default();
-        let expected_keys: Vec<String> = match q.qtype {
-            QuestionType::Choice => choice_labels(q)
-                .into_iter()
-                .map(|s| s.to_lowercase())
-                .collect(),
-            QuestionType::Score => (0..q.render_options().len())
-                .map(|i| i.to_string())
-                .collect(),
-            QuestionType::Noul => vec!["false".to_string(), "true".to_string()],
-        };
-        for key in expected_keys {
-            let split_counts = q_entry.entry(key).or_default();
-            for s_name in splits.keys() {
-                split_counts.insert(s_name.clone(), 0);
-            }
-        }
-        for (s_name, items) in splits {
-            for item in items {
-                if let Some(val) = resolve_ground_truth_for_question(
-                    item.ground_truth.as_ref(),
-                    qid,
-                    q,
-                    questions.len(),
-                ) {
-                    for lbl in extract_canonical_labels_from_value(val, Some(q)) {
-                        *q_entry
-                            .entry(lbl)
-                            .or_default()
-                            .entry(s_name.clone())
-                            .or_insert(0) += 1;
-                    }
-                }
-            }
-        }
-    }
-    out
 }
 
 // ============================================================================
@@ -3965,91 +6616,1049 @@ pub struct DatasetVerifyReport {
     pub findings: Vec<PreflightFinding>,
 }
 
-pub struct DatasetVerifier;
+/// Compact arena storing item IDs contiguously with zero per-row heap allocations.
+#[derive(Default)]
+struct IdArena {
+    bytes: Vec<u8>,
+}
 
-impl DatasetVerifier {
-    /// Verify a split directory (`{train,val,cal,test}.jsonl` + optional `dataset_manifest.json`).
-    pub fn verify_dir(
-        config: &DatasetVerifyConfig,
-        split_dir: &Path,
-        questions: &BTreeMap<String, Question>,
-    ) -> Result<DatasetVerifyReport> {
-        if !split_dir.exists() || !split_dir.is_dir() {
-            bail!("Split directory does not exist: {}", split_dir.display());
+#[derive(Clone, Copy)]
+struct IdSpan {
+    off: u64,
+    len: u32,
+}
+
+impl IdArena {
+    fn push(&mut self, s: &str) -> IdSpan {
+        let off = self.bytes.len() as u64;
+        self.bytes.extend_from_slice(s.as_bytes());
+        IdSpan {
+            off,
+            len: s.len() as u32,
         }
-        let manifest_path = split_dir.join("dataset_manifest.json");
-        let manifest: Option<DatasetManifest> = if manifest_path.exists() {
-            Some(serde_json::from_reader(File::open(&manifest_path)?)?)
+    }
+
+    fn get(&self, span: IdSpan) -> &str {
+        let start = span.off as usize;
+        let end = start + span.len as usize;
+        std::str::from_utf8(&self.bytes[start..end]).unwrap_or("")
+    }
+}
+
+/// Compact tally of ground-truth labels observed for one normalized state hash.
+struct NormLabelEntry {
+    first_lbl: u32,
+    first_count: u32,
+    first_id: IdSpan,
+    extra: Option<BTreeMap<u32, (u32, IdSpan)>>,
+}
+
+impl NormLabelEntry {
+    fn new(lbl: u32, id: IdSpan) -> Self {
+        Self {
+            first_lbl: lbl,
+            first_count: 1,
+            first_id: id,
+            extra: None,
+        }
+    }
+
+    fn add(&mut self, lbl: u32, id: IdSpan) {
+        if lbl == self.first_lbl {
+            self.first_count = self.first_count.saturating_add(1);
+        } else {
+            let map = self.extra.get_or_insert_with(BTreeMap::new);
+            map.entry(lbl)
+                .and_modify(|(c, _)| *c = c.saturating_add(1))
+                .or_insert((1, id));
+        }
+    }
+}
+
+/// Compact visible-window bucket for truncation-induced label collision checks.
+struct VisBucket {
+    first_full: u64,
+    first_gt: u64,
+    first_id: IdSpan,
+    second_id: Option<IdSpan>,
+    diff_full: bool,
+    diff_gt: bool,
+}
+
+/// Streaming contingency table for Stage 2 structured-state NMI leakage checks.
+const MAX_NMI_DISTINCT_X: usize = 4096;
+
+#[derive(Default)]
+struct FieldNmiAcc {
+    n: usize,
+    exact_label_matches: usize,
+    cx: HashMap<Box<str>, u32>,
+    cy: HashMap<u32, u32>,
+    cxy: HashMap<(Box<str>, u32), u32>,
+    y_intern: HashMap<String, u32>,
+    overflowed: bool,
+}
+
+impl FieldNmiAcc {
+    fn push(&mut self, x: &str, y: &str) {
+        self.n += 1;
+        if x.trim().eq_ignore_ascii_case(y) {
+            self.exact_label_matches += 1;
+        }
+        let next_y = self.y_intern.len() as u32;
+        let yi = if let Some(&id) = self.y_intern.get(y) {
+            id
+        } else {
+            self.y_intern.insert(y.to_string(), next_y);
+            next_y
+        };
+        *self.cy.entry(yi).or_insert(0) += 1;
+        if self.overflowed {
+            return;
+        }
+        if let Some(cnt) = self.cx.get_mut(x) {
+            *cnt += 1;
+        } else if self.cx.len() >= MAX_NMI_DISTINCT_X {
+            self.overflowed = true;
+            self.cx.clear();
+            self.cx.shrink_to_fit();
+            self.cxy.clear();
+            self.cxy.shrink_to_fit();
+            return;
+        } else {
+            self.cx.insert(x.into(), 1);
+        }
+        if let Some(cnt) = self.cxy.get_mut(&(x.into(), yi)) {
+            *cnt += 1;
+        } else {
+            self.cxy.insert((x.into(), yi), 1);
+        }
+    }
+
+    fn nmi(&self) -> f64 {
+        if self.overflowed || self.n == 0 || self.cx.len() < 2 || self.cy.len() < 2 {
+            return 0.0;
+        }
+        let n = self.n as f64;
+        let hx: f64 = -self
+            .cx
+            .values()
+            .map(|&c| {
+                let p = c as f64 / n;
+                p * p.ln()
+            })
+            .sum::<f64>();
+        let hy: f64 = -self
+            .cy
+            .values()
+            .map(|&c| {
+                let p = c as f64 / n;
+                p * p.ln()
+            })
+            .sum::<f64>();
+        if hx + hy < 1e-12 {
+            return 0.0;
+        }
+        let mut mi = 0.0;
+        for ((x, y), &joint_c) in &self.cxy {
+            let pxy = joint_c as f64 / n;
+            let px = self.cx[x.as_ref()] as f64 / n;
+            let py = self.cy[y] as f64 / n;
+            mi += pxy * (pxy / (px * py)).ln();
+        }
+        ((2.0 * mi) / (hx + hy)).clamp(0.0, 1.0)
+    }
+}
+
+struct QuestionVerifyState {
+    qid: String,
+    q: Question,
+    valid_choices: Vec<String>,
+    valid_lower: HashSet<String>,
+    num_score_levels: usize,
+    all_items_total: usize,
+    labeled_total: usize,
+    oov_samples: Vec<String>,
+    malformed_samples: Vec<String>,
+    score_min: f64,
+    score_max: f64,
+    score_out_of_range_ids: Vec<String>,
+    label_intern: HashMap<String, u32>,
+    label_names: Vec<String>,
+    norm_state_labels: HashMap<[u8; 16], NormLabelEntry>,
+    support: BTreeMap<String, BTreeMap<String, usize>>,
+}
+
+impl QuestionVerifyState {
+    fn new(qid: &str, q: &Question, split_names: &[String]) -> Self {
+        let valid_choices = choice_labels(q);
+        let valid_lower: HashSet<String> = valid_choices.iter().map(|s| s.to_lowercase()).collect();
+        let num_score_levels = q.render_options().len();
+        let mut support: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+        let expected_keys: Vec<String> = match q.qtype {
+            QuestionType::Choice => valid_choices.iter().map(|s| s.to_lowercase()).collect(),
+            QuestionType::Score => (0..num_score_levels).map(|i| i.to_string()).collect(),
+            QuestionType::Noul => vec!["false".to_string(), "true".to_string()],
+        };
+        for key in expected_keys {
+            let split_counts = support.entry(key).or_default();
+            for s_name in split_names {
+                split_counts.insert(s_name.clone(), 0);
+            }
+        }
+        Self {
+            qid: qid.to_string(),
+            q: q.clone(),
+            valid_choices,
+            valid_lower,
+            num_score_levels,
+            all_items_total: 0,
+            labeled_total: 0,
+            oov_samples: Vec::new(),
+            malformed_samples: Vec::new(),
+            score_min: f64::INFINITY,
+            score_max: f64::NEG_INFINITY,
+            score_out_of_range_ids: Vec::new(),
+            label_intern: HashMap::new(),
+            label_names: Vec::new(),
+            norm_state_labels: HashMap::new(),
+            support,
+        }
+    }
+
+    fn intern_label(&mut self, lbl: &str) -> u32 {
+        if let Some(&id) = self.label_intern.get(lbl) {
+            id
+        } else {
+            let id = self.label_names.len() as u32;
+            self.label_names.push(lbl.to_string());
+            self.label_intern.insert(lbl.to_string(), id);
+            id
+        }
+    }
+}
+
+struct TimeCutAuditState {
+    column: String,
+    starts: BTreeMap<String, (i64, bool)>,
+    on_time_groups: HashSet<Box<str>>,
+    early_candidates: Vec<(String, Box<str>)>,
+    wrong_count: usize,
+    wrong_by_split: [Vec<String>; 4],
+}
+
+impl TimeCutAuditState {
+    const NEVER: (i64, bool) = (i64::MIN, false);
+    const ORDER: [&'static str; 4] = ["train", "val", "cal", "test"];
+
+    fn new(cuts: &TimeCuts) -> Self {
+        let mut starts = BTreeMap::new();
+        for (name, val) in &cuts.starts {
+            starts.insert(name.clone(), parse_time_ms(val).unwrap_or(Self::NEVER));
+        }
+        Self {
+            column: cuts.column.clone(),
+            starts,
+            on_time_groups: HashSet::new(),
+            early_candidates: Vec::new(),
+            wrong_count: 0,
+            wrong_by_split: Default::default(),
+        }
+    }
+
+    fn slot_for(split_name: &str) -> usize {
+        Self::ORDER
+            .iter()
+            .position(|&n| n == split_name)
+            .unwrap_or(3)
+    }
+
+    fn bounds_for(&self, split_name: &str) -> ((i64, bool), Option<(i64, bool)>) {
+        let from = self.starts.get(split_name).copied().unwrap_or(Self::NEVER);
+        let until = Self::ORDER
+            .iter()
+            .position(|&n| n == split_name)
+            .and_then(|pos| {
+                Self::ORDER[pos + 1..]
+                    .iter()
+                    .find_map(|next| self.starts.get(*next).copied())
+            });
+        (from, until)
+    }
+
+    fn push_wrong(&mut self, split_name: &str, label: String) {
+        self.wrong_count += 1;
+        let slot = &mut self.wrong_by_split[Self::slot_for(split_name)];
+        if slot.len() < 5 {
+            slot.push(label);
+        }
+    }
+
+    fn observe_item(
+        &mut self,
+        split_name: &str,
+        item: &DataItem,
+        from: (i64, bool),
+        until: Option<(i64, bool)>,
+    ) {
+        let time = time_value(item, &self.column).and_then(parse_time_ms);
+        let in_time = time.is_some_and(|t| from <= t && until.is_none_or(|u| t < u));
+        let group = item.metadata.get("leakage_group_id").map(|v| v.to_string());
+        if in_time {
+            if let Some(g) = group {
+                self.on_time_groups.insert(g.into_boxed_str());
+            }
+            return;
+        }
+        let early = time.is_some_and(|t| t < from);
+        if early && let Some(g) = group {
+            self.early_candidates
+                .push((format!("{split_name}:{}", item.id), g.into_boxed_str()));
+            return;
+        }
+        self.push_wrong(split_name, format!("{split_name}:{}", item.id));
+    }
+
+    fn finish_split(&mut self) {
+        let pending = std::mem::take(&mut self.early_candidates);
+        for (label, g) in pending {
+            if !self.on_time_groups.contains(&g) {
+                let split_name = label.split(':').next().unwrap_or("test").to_string();
+                self.push_wrong(&split_name, label);
+            }
+        }
+        self.on_time_groups.clear();
+    }
+
+    fn samples(self) -> Vec<String> {
+        self.wrong_by_split.into_iter().flatten().take(5).collect()
+    }
+}
+
+fn encode_verify_tokens(tokenizer: Option<&tokenizers::Tokenizer>, text: &str) -> Result<Vec<u32>> {
+    if let Some(tok) = tokenizer {
+        Ok(tok
+            .encode(text, false)
+            .map_err(|e| anyhow!(e))?
+            .get_ids()
+            .to_vec())
+    } else {
+        let mut ids = Vec::new();
+        for word in text.split_whitespace() {
+            let h = fnv1a64(word.as_bytes()) as u32;
+            ids.push(h);
+            if word.len() > 6 {
+                ids.push(h.wrapping_add(1));
+            }
+        }
+        if !text.is_ascii() {
+            for ch in text.chars() {
+                if ch as u32 > 0x024F && !ch.is_whitespace() {
+                    ids.push(ch as u32);
+                }
+            }
+        }
+        if ids.is_empty() && !text.trim().is_empty() {
+            ids.push(fnv1a64(text.as_bytes()) as u32);
+        }
+        Ok(ids)
+    }
+}
+
+struct LshVerifyMeta {
+    split_idx: u8,
+    id_span: IdSpan,
+    stage_off: u64,
+    stage_len: u32,
+}
+
+/// Streaming, parallel 5-stage dataset preflight verifier. Used by `DatasetVerifier::verify_dir`,
+/// `verify_file`, `verify_splits`, `verify_slice`, and streaming `dataset doctor`.
+pub(crate) struct VerifyStream {
+    config: DatasetVerifyConfig,
+    questions: BTreeMap<String, Question>,
+    split_names: Vec<String>,
+    track_cross_split: bool,
+    tokenizer: Option<tokenizers::Tokenizer>,
+    tokenizer_mode: String,
+    max_len: usize,
+    head_max_len: usize,
+    per_question_prefix_tokens: BTreeMap<String, usize>,
+    per_question_state_room: BTreeMap<String, usize>,
+    min_state_room: usize,
+    stage4_option_findings: Vec<PreflightFinding>,
+    dummy_cls: crate::engine::LayaClassifier,
+
+    id_arena: IdArena,
+    split_counts: Vec<usize>,
+    current_split_idx: Option<usize>,
+    current_split_ids: HashSet<[u8; 16]>,
+    dup_ids_per_split: Vec<Vec<String>>,
+    blank_ids_per_split: Vec<Vec<String>>,
+    orphan_keys: BTreeSet<String>,
+    q_states: Vec<QuestionVerifyState>,
+    cal_bucket_counts: BTreeMap<String, usize>,
+
+    // Stage 2 structured-state leakage
+    suspect_key_hits: BTreeSet<String>,
+    label_like_keys: BTreeSet<String>,
+    node_col_status: BTreeMap<String, Option<bool>>,
+    field_non_null_counts: BTreeMap<String, usize>,
+    field_nmi: BTreeMap<(String, String), FieldNmiAcc>,
+
+    // Stage 4 tokenization & truncation collisions
+    lengths: Vec<u32>,
+    truncated_items: usize,
+    truncated_sample_ids: Vec<String>,
+    visible_buckets: HashMap<[u8; 16], VisBucket>,
+
+    // Stage 5 cross-split & time-cut audit
+    time_audit: Option<TimeCutAuditState>,
+    global_ids: HashMap<[u8; 16], u8>,
+    id_leaks: Vec<String>,
+    seen_exact: HashMap<[u8; 16], (u8, IdSpan)>,
+    exact_leaks: Vec<String>,
+    seen_norm: HashMap<[u8; 16], (u8, IdSpan)>,
+    norm_leaks: Vec<String>,
+    mh: Option<MinHashIndex>,
+    lsh_bands: Vec<[u64; LSH_BANDS]>,
+    lsh_meta: Vec<LshVerifyMeta>,
+    lsh_staging: Option<StagingFile>,
+    lsh_in_memory_refs: Vec<(usize, usize)>,
+}
+
+impl VerifyStream {
+    pub(crate) fn new(
+        config: &DatasetVerifyConfig,
+        questions: &BTreeMap<String, Question>,
+        split_names: Vec<String>,
+        time_cuts: Option<&TimeCuts>,
+        lsh_stage_dir: Option<&Path>,
+    ) -> Result<Self> {
+        if questions.is_empty() {
+            bail!("Question schema cannot be empty for dataset verification");
+        }
+        let ckpt = config.checkpoint;
+        let dir = ckpt.local_dir();
+        let tok_path = [
+            dir.join("tokenizer/tokenizer.json"),
+            dir.join("tokenizer.json"),
+        ]
+        .into_iter()
+        .find(|p| p.exists());
+
+        let tokenizer = match tok_path {
+            Some(ref p) => Some(crate::model::native::load_tokenizer(p)?),
+            None => {
+                if config.require_tokenizer {
+                    bail!(
+                        "Tokenizer required (`--require-tokenizer`), but no tokenizer.json found in {}",
+                        dir.display()
+                    );
+                }
+                None
+            }
+        };
+
+        let (max_len, head_max_len) = resolve_ckpt_token_limits(ckpt, &dir);
+        let tokenizer_mode = if tokenizer.is_some() {
+            "checkpoint_tokenizer".to_string()
+        } else {
+            "heuristic_estimate".to_string()
+        };
+
+        let is_laya =
+            Checkpoint::laya_checkpoints().contains(&ckpt) || ckpt == Checkpoint::AutoRoute;
+        let mut per_question_prefix_tokens = BTreeMap::new();
+        let mut per_question_state_room = BTreeMap::new();
+        let mut stage4_option_findings = Vec::new();
+
+        for (qid, q) in questions {
+            let options = q.render_options();
+            let qname = match q.qtype {
+                QuestionType::Choice => "choice",
+                QuestionType::Score => "score",
+                QuestionType::Noul => "noul",
+            };
+            if is_laya {
+                let head_ids = encode_verify_tokens(
+                    tokenizer.as_ref(),
+                    &format!("{qname} question: {}", q.instructions),
+                )?;
+                let mut opt_lens = Vec::with_capacity(options.len());
+                let mut clipped_opts = Vec::new();
+                for opt in &options {
+                    let raw_len = if tokenizer.is_some() {
+                        encode_verify_tokens(tokenizer.as_ref(), &format!(" {opt}"))?.len()
+                    } else {
+                        estimate_tokens(opt)
+                    };
+                    if raw_len > MAX_LAYA_OPTION_TOKENS {
+                        clipped_opts.push(opt.split(':').next().unwrap_or(opt).trim().to_string());
+                    }
+                    opt_lens.push(1 + raw_len.min(MAX_LAYA_OPTION_TOKENS));
+                }
+                if !clipped_opts.is_empty() {
+                    stage4_option_findings.push(PreflightFinding {
+                        stage: "tokenizer_and_truncation".into(),
+                        code: "OPTION_EXCEEDS_48_TOKENS".into(),
+                        severity: CheckSeverity::Warn,
+                        message: format!(
+                            "Question '{qid}' has options exceeding Laya's 48-token per-option cap: {:?}",
+                            clipped_opts
+                        ),
+                        remediation: Some(
+                            "Run `lemmata schema optimize` to compact verbose option criteria".into(),
+                        ),
+                        sample_ids: vec![],
+                    });
+                }
+                let total_opt_tokens: usize = opt_lens.iter().sum();
+                if total_opt_tokens + 16 > head_max_len {
+                    stage4_option_findings.push(PreflightFinding {
+                        stage: "tokenizer_and_truncation".into(),
+                        code: "HEAD_BUDGET_TOURNAMENT_FALLBACK".into(),
+                        severity: CheckSeverity::Warn,
+                        message: format!(
+                            "Question '{qid}' options ({total_opt_tokens} tokens + 16 header > {head_max_len} budget) trigger multi-round tournament scoring"
+                        ),
+                        remediation: Some(
+                            "Run `lemmata schema optimize` or switch to an NLI checkpoint for >20 options"
+                                .into(),
+                        ),
+                        sample_ids: vec![],
+                    });
+                }
+                let avail_for_head = head_max_len.saturating_sub(total_opt_tokens).max(8);
+                let head_len = head_ids.len().min(avail_for_head);
+                let prefix_len = 1 + head_len + 1 + total_opt_tokens + 1;
+                let state_room = max_len.saturating_sub(prefix_len + 1);
+                per_question_prefix_tokens.insert(qid.clone(), prefix_len);
+                per_question_state_room.insert(qid.clone(), state_room);
+            } else {
+                let max_hyp = options
+                    .iter()
+                    .map(|o| {
+                        encode_verify_tokens(tokenizer.as_ref(), o)
+                            .map(|v| v.len())
+                            .unwrap_or(12)
+                    })
+                    .max()
+                    .unwrap_or(12);
+                let prefix_len = max_hyp + 3;
+                let state_room = max_len.saturating_sub(prefix_len);
+                per_question_prefix_tokens.insert(qid.clone(), prefix_len);
+                per_question_state_room.insert(qid.clone(), state_room);
+            }
+        }
+
+        let min_state_room = per_question_state_room
+            .values()
+            .copied()
+            .min()
+            .unwrap_or(max_len.saturating_sub(32))
+            .max(1);
+
+        let num_splits = split_names.len();
+        let track_cross_split = num_splits > 1;
+        let use_lsh = track_cross_split && config.dedup_sim > 0.0 && config.dedup_sim <= 1.0;
+        let lsh_staging = if use_lsh && let Some(dir) = lsh_stage_dir {
+            Some(StagingFile::create_in(dir, "verify")?)
         } else {
             None
         };
 
-        let mut splits = BTreeMap::new();
-        for name in ["train", "val", "cal", "test"] {
-            let p = split_dir.join(format!("{name}.jsonl"));
-            if p.exists() {
-                splits.insert(name.to_string(), read_dataset_items(&p, questions)?);
+        let q_states = questions
+            .iter()
+            .map(|(qid, q)| QuestionVerifyState::new(qid, q, &split_names))
+            .collect();
+
+        Ok(Self {
+            config: config.clone(),
+            questions: questions.clone(),
+            split_names,
+            track_cross_split,
+            tokenizer,
+            tokenizer_mode,
+            max_len,
+            head_max_len,
+            per_question_prefix_tokens,
+            per_question_state_room,
+            min_state_room,
+            stage4_option_findings,
+            dummy_cls: crate::engine::LayaClassifier::with_checkpoint(ckpt),
+            id_arena: IdArena::default(),
+            split_counts: vec![0; num_splits],
+            current_split_idx: None,
+            current_split_ids: HashSet::new(),
+            dup_ids_per_split: vec![Vec::new(); num_splits],
+            blank_ids_per_split: vec![Vec::new(); num_splits],
+            orphan_keys: BTreeSet::new(),
+            q_states,
+            cal_bucket_counts: BTreeMap::new(),
+            suspect_key_hits: BTreeSet::new(),
+            label_like_keys: BTreeSet::new(),
+            node_col_status: BTreeMap::new(),
+            field_non_null_counts: BTreeMap::new(),
+            field_nmi: BTreeMap::new(),
+            lengths: Vec::new(),
+            truncated_items: 0,
+            truncated_sample_ids: Vec::new(),
+            visible_buckets: HashMap::new(),
+            time_audit: time_cuts.map(TimeCutAuditState::new),
+            global_ids: HashMap::new(),
+            id_leaks: Vec::new(),
+            seen_exact: HashMap::new(),
+            exact_leaks: Vec::new(),
+            seen_norm: HashMap::new(),
+            norm_leaks: Vec::new(),
+            mh: use_lsh.then(|| MinHashIndex::new(42)),
+            lsh_bands: Vec::new(),
+            lsh_meta: Vec::new(),
+            lsh_staging,
+            lsh_in_memory_refs: Vec::new(),
+        })
+    }
+
+    pub(crate) fn begin_split(&mut self, split_idx: usize) {
+        if self.current_split_idx != Some(split_idx) {
+            if self.current_split_idx.is_some()
+                && let Some(ref mut ta) = self.time_audit
+            {
+                ta.finish_split();
+            }
+            self.current_split_ids.clear();
+            self.current_split_idx = Some(split_idx);
+        }
+    }
+
+    pub(crate) fn push_batch(
+        &mut self,
+        split_idx: usize,
+        items: &[DataItem],
+        base_item_offset: usize,
+    ) -> Result<()> {
+        self.begin_split(split_idx);
+        if items.is_empty() {
+            return Ok(());
+        }
+        let split_name = self.split_names[split_idx].clone();
+        let is_cal = split_name == "cal";
+        let track_cross = self.track_cross_split;
+        let min_room = self.min_state_room;
+        let strategy = self.config.chunk_strategy;
+        let tok_ref = self.tokenizer.as_ref();
+        let mh_ref = self.mh.as_ref();
+        let need_staging_norm = self.lsh_staging.is_some();
+
+        // Parallel per-row CPU work: normalization, hashes, tokenization, state_windows, MinHash bands.
+        struct RowFeatures {
+            id_hash: [u8; 16],
+            is_blank: bool,
+            norm_hash: [u8; 16],
+            norm_u64: u64,
+            gt_u64: u64,
+            tok_len: usize,
+            vis_digest: [u8; 16],
+            exact_hash: [u8; 16],
+            tmpl_hash: Option<[u8; 16]>,
+            band_hashes: Option<[u64; LSH_BANDS]>,
+            norm_for_stage: Option<String>,
+        }
+
+        let feats: Vec<RowFeatures> = items
+            .par_iter()
+            .map(|item| -> Result<RowFeatures> {
+                let id_hash = sha256_128(item.id.as_bytes());
+                let state_str = item.state_text();
+                let is_blank = state_str.trim().is_empty();
+                let norm = normalize_state_for_leakage(&state_str);
+                let norm_hash = sha256_128(norm.as_bytes());
+                let norm_u64 = fnv1a64(norm.as_bytes());
+                let gt_bytes = serde_json::to_vec(&item.ground_truth).unwrap_or_default();
+                let gt_u64 = fnv1a64(&gt_bytes);
+
+                let ids = encode_verify_tokens(tok_ref, &state_str)?;
+                let tok_len = if tok_ref.is_some() {
+                    ids.len()
+                } else {
+                    estimate_tokens(&state_str).max(ids.len())
+                };
+                let windows = crate::model::native::state_windows(&ids, min_room, strategy);
+                let mut vis_hasher = Sha256::new();
+                for w in &windows {
+                    for &tok in w {
+                        vis_hasher.update(tok.to_le_bytes());
+                    }
+                    vis_hasher.update([0xff, 0x00, 0xff, 0x00]);
+                }
+                let vis_full: [u8; 32] = vis_hasher.finalize().into();
+                let mut vis_digest = [0u8; 16];
+                vis_digest.copy_from_slice(&vis_full[..16]);
+
+                let exact_hash = if track_cross {
+                    sha256_128(state_str.as_bytes())
+                } else {
+                    [0u8; 16]
+                };
+                let tmpl_hash = if track_cross {
+                    let tmpl = normalize_template_from_normalized(&norm);
+                    (!tmpl.is_empty()).then(|| sha256_128(tmpl.as_bytes()))
+                } else {
+                    None
+                };
+                let band_hashes = mh_ref.and_then(|m| m.band_hashes(&norm));
+                let norm_for_stage = (need_staging_norm && band_hashes.is_some()).then_some(norm);
+
+                Ok(RowFeatures {
+                    id_hash,
+                    is_blank,
+                    norm_hash,
+                    norm_u64,
+                    gt_u64,
+                    tok_len,
+                    vis_digest,
+                    exact_hash,
+                    tmpl_hash,
+                    band_hashes,
+                    norm_for_stage,
+                })
+            })
+            .collect::<Result<_>>()?;
+
+        // Taxonomy node columns (only when schema is a taxonomy and states are objects).
+        let cfg_reading = ImportConfig::reading(Some(&self.questions));
+        let obj_states = items.iter().filter_map(|it| it.state.as_object());
+        for (col, (_, labels)) in columns_of_nodes(obj_states, &cfg_reading, &BTreeMap::new()) {
+            let entry = self.node_col_status.entry(col).or_insert(None);
+            if labels == Some(true) {
+                *entry = Some(true);
+            } else if entry.is_none() {
+                *entry = labels;
             }
         }
-        if splits.is_empty() {
-            bail!(
-                "No `{{train,val,cal,test}}.jsonl` split files found in {}",
-                split_dir.display()
-            );
+
+        // Expected labels per question for this batch (handles taxonomy paths cleanly).
+        for qs in &mut self.q_states {
+            qs.all_items_total += expected_labels(&qs.qid, items.iter(), &self.questions);
         }
-        Self::verify_splits(
-            config,
-            &splits,
-            questions,
-            manifest.as_ref(),
-            Some(split_dir),
-        )
+
+        let time_bounds = self
+            .time_audit
+            .as_ref()
+            .map(|ta| ta.bounds_for(&split_name));
+
+        let num_questions = self.questions.len();
+        self.split_counts[split_idx] += items.len();
+        self.lengths.reserve(items.len());
+
+        for (local_i, (item, feat)) in items.iter().zip(feats).enumerate() {
+            let id_span = self.id_arena.push(&item.id);
+
+            // Stage 1: per-split IDs & blank state
+            if !self.current_split_ids.insert(feat.id_hash)
+                && self.dup_ids_per_split[split_idx].len() < 5
+            {
+                self.dup_ids_per_split[split_idx].push(item.id.clone());
+            }
+            if feat.is_blank && self.blank_ids_per_split[split_idx].len() < 5 {
+                self.blank_ids_per_split[split_idx].push(item.id.clone());
+            }
+
+            // Stage 1: orphan GT keys
+            if let Some(gt) = &item.ground_truth {
+                for k in gt.keys() {
+                    if k != "default" && !self.questions.keys().any(|qk| qk.eq_ignore_ascii_case(k))
+                    {
+                        self.orphan_keys.insert(k.clone());
+                    }
+                }
+            }
+
+            // Stage 1 + 3: per-question label validation, support, and Bayes ceiling
+            for qs in &mut self.q_states {
+                let Some(tv) = resolve_ground_truth_for_question(
+                    item.ground_truth.as_ref(),
+                    &qs.qid,
+                    &qs.q,
+                    num_questions,
+                ) else {
+                    continue;
+                };
+                qs.labeled_total += 1;
+
+                for lbl in extract_canonical_labels_from_value(tv, Some(&qs.q)) {
+                    *qs.support
+                        .entry(lbl)
+                        .or_default()
+                        .entry(split_name.clone())
+                        .or_insert(0) += 1;
+                }
+
+                if is_cal {
+                    let bkey = self
+                        .dummy_cls
+                        .get_temperature_bucket(qs.q.qtype, qs.q.render_options().len().max(2));
+                    *self.cal_bucket_counts.entry(bkey).or_insert(0) += 1;
+                }
+
+                let canonical_repr = match qs.q.qtype {
+                    QuestionType::Choice => match tv {
+                        serde_json::Value::String(s) => {
+                            let lower = s.trim().to_lowercase();
+                            if !qs.valid_lower.contains(&lower) {
+                                if qs.oov_samples.len() < 5 {
+                                    qs.oov_samples.push(format!("{}:'{}'", item.id, s));
+                                }
+                                None
+                            } else {
+                                Some(lower)
+                            }
+                        }
+                        serde_json::Value::Array(arr) => {
+                            if !self.config.multi_label && qs.malformed_samples.len() < 5 {
+                                qs.malformed_samples
+                                    .push(format!("{}:array_without_multi_label", item.id));
+                            }
+                            let mut elems = Vec::new();
+                            for el in arr {
+                                if let Some(s) = el.as_str() {
+                                    let lower = s.trim().to_lowercase();
+                                    if !qs.valid_lower.contains(&lower) {
+                                        if qs.oov_samples.len() < 5 {
+                                            qs.oov_samples.push(format!("{}:'{}'", item.id, s));
+                                        }
+                                    } else {
+                                        elems.push(lower);
+                                    }
+                                } else if qs.malformed_samples.len() < 5 {
+                                    qs.malformed_samples.push(item.id.clone());
+                                }
+                            }
+                            elems.sort();
+                            elems.dedup();
+                            (!elems.is_empty()).then(|| elems.join("|"))
+                        }
+                        _ => {
+                            if qs.malformed_samples.len() < 5 {
+                                qs.malformed_samples.push(item.id.clone());
+                            }
+                            None
+                        }
+                    },
+                    QuestionType::Score => {
+                        let parsed = tv
+                            .as_f64()
+                            .or_else(|| tv.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+                        if let Some(v) = parsed
+                            && v.is_finite()
+                        {
+                            qs.score_min = qs.score_min.min(v);
+                            qs.score_max = qs.score_max.max(v);
+                            if (v < -1e-9
+                                || v > (qs.num_score_levels.saturating_sub(1) as f64) + 1e-9)
+                                && qs.score_out_of_range_ids.len() < 5
+                            {
+                                qs.score_out_of_range_ids.push(format!("{}:{v}", item.id));
+                            }
+                            Some(format!("{}", v.round() as i64))
+                        } else {
+                            if qs.malformed_samples.len() < 5 {
+                                qs.malformed_samples.push(item.id.clone());
+                            }
+                            None
+                        }
+                    }
+                    QuestionType::Noul => {
+                        if let Some(bv) = parse_noul_ground_truth(tv) {
+                            Some(bv.to_string())
+                        } else {
+                            if qs.malformed_samples.len() < 5 {
+                                qs.malformed_samples.push(item.id.clone());
+                            }
+                            None
+                        }
+                    }
+                };
+
+                if !feat.is_blank
+                    && let Some(c_lbl) = canonical_repr
+                {
+                    let lbl_id = qs.intern_label(&c_lbl);
+                    qs.norm_state_labels
+                        .entry(feat.norm_hash)
+                        .and_modify(|e| e.add(lbl_id, id_span))
+                        .or_insert_with(|| NormLabelEntry::new(lbl_id, id_span));
+                }
+            }
+
+            // Stage 2: structured state keys & NMI contingency tables
+            if let Some(obj) = item.state.as_object() {
+                for (k, v) in obj {
+                    match classify_column(k, Some(&self.questions)) {
+                        Column::Input if find_question(k, Some(&self.questions)).is_none() => {}
+                        Column::Input | Column::LabelField | Column::LabelOf(_) => {
+                            self.suspect_key_hits.insert(k.clone());
+                        }
+                        Column::MaybeLabelOf(_) => {
+                            self.label_like_keys.insert(k.clone());
+                        }
+                    }
+                    if let Some(s) = value_to_id_string(v) {
+                        *self.field_non_null_counts.entry(k.clone()).or_insert(0) += 1;
+                        for (qid, q) in &self.questions {
+                            if let Some(tv) = resolve_ground_truth_for_question(
+                                item.ground_truth.as_ref(),
+                                qid,
+                                q,
+                                num_questions,
+                            ) && let Some(lbl) = extract_canonical_labels_from_value(tv, Some(q))
+                                .into_iter()
+                                .next()
+                            {
+                                self.field_nmi
+                                    .entry((k.clone(), qid.clone()))
+                                    .or_default()
+                                    .push(&s, &lbl);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Stage 4: token lengths & truncation collision buckets
+            self.lengths.push(feat.tok_len as u32);
+            if feat.tok_len > min_room {
+                self.truncated_items += 1;
+                if self.truncated_sample_ids.len() < 5 {
+                    self.truncated_sample_ids
+                        .push(format!("{}({}t)", item.id, feat.tok_len));
+                }
+            }
+            self.visible_buckets
+                .entry(feat.vis_digest)
+                .and_modify(|b| {
+                    if b.second_id.is_none() {
+                        b.second_id = Some(id_span);
+                    }
+                    if feat.norm_u64 != b.first_full {
+                        b.diff_full = true;
+                    }
+                    if feat.gt_u64 != b.first_gt {
+                        b.diff_gt = true;
+                    }
+                })
+                .or_insert(VisBucket {
+                    first_full: feat.norm_u64,
+                    first_gt: feat.gt_u64,
+                    first_id: id_span,
+                    second_id: None,
+                    diff_full: false,
+                    diff_gt: false,
+                });
+
+            // Stage 5: time-cut audit & cross-split leakage
+            if let (Some(ta), Some((from, until))) = (self.time_audit.as_mut(), time_bounds) {
+                ta.observe_item(&split_name, item, from, until);
+            }
+
+            if track_cross {
+                let s_u8 = split_idx as u8;
+                if let Some(&prev_s) = self.global_ids.get(&feat.id_hash) {
+                    if prev_s != s_u8 && self.id_leaks.len() < 5 {
+                        self.id_leaks.push(format!(
+                            "{}({}<->{split_name})",
+                            item.id, self.split_names[prev_s as usize]
+                        ));
+                    }
+                } else {
+                    self.global_ids.insert(feat.id_hash, s_u8);
+                }
+
+                if let Some(&(prev_s, prev_span)) = self.seen_exact.get(&feat.exact_hash) {
+                    if prev_s != s_u8 && self.exact_leaks.len() < 5 {
+                        self.exact_leaks.push(format!(
+                            "{}:{}<->{split_name}:{}",
+                            self.split_names[prev_s as usize],
+                            self.id_arena.get(prev_span),
+                            item.id
+                        ));
+                    }
+                } else {
+                    self.seen_exact.insert(feat.exact_hash, (s_u8, id_span));
+                }
+
+                if let Some(tm_h) = feat.tmpl_hash {
+                    if let Some(&(prev_s, prev_span)) = self.seen_norm.get(&tm_h) {
+                        if prev_s != s_u8 && self.norm_leaks.len() < 5 {
+                            self.norm_leaks.push(format!(
+                                "{}:{}<->{split_name}:{}",
+                                self.split_names[prev_s as usize],
+                                self.id_arena.get(prev_span),
+                                item.id
+                            ));
+                        }
+                    } else {
+                        self.seen_norm.insert(tm_h, (s_u8, id_span));
+                    }
+                }
+
+                if let Some(bh) = feat.band_hashes {
+                    let (stage_off, stage_len) = if let (Some(stg), Some(norm)) =
+                        (self.lsh_staging.as_mut(), feat.norm_for_stage.as_deref())
+                    {
+                        stg.append_line(norm.as_bytes())?
+                    } else {
+                        (0, 0)
+                    };
+                    self.lsh_bands.push(bh);
+                    self.lsh_meta.push(LshVerifyMeta {
+                        split_idx: s_u8,
+                        id_span,
+                        stage_off,
+                        stage_len,
+                    });
+                    if self.lsh_staging.is_none() {
+                        self.lsh_in_memory_refs
+                            .push((split_idx, base_item_offset + local_i));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
-    /// Verify a single dataset file before splitting or evaluation.
-    pub fn verify_file(
-        config: &DatasetVerifyConfig,
-        file_path: &Path,
-        questions: &BTreeMap<String, Question>,
+    pub(crate) fn finish(
+        mut self,
+        manifest_mismatches: Vec<PreflightFinding>,
+        in_memory_norm_lookup: Option<&(dyn Fn(usize, usize) -> String + Sync)>,
     ) -> Result<DatasetVerifyReport> {
-        let items = read_dataset_items(file_path, questions)?;
-        let mut splits = BTreeMap::new();
-        splits.insert("dataset".to_string(), items);
-        Self::verify_splits(config, &splits, questions, None, None)
-    }
-
-    /// Run all 5 preflight verification stages on in-memory named splits.
-    pub fn verify_splits(
-        config: &DatasetVerifyConfig,
-        splits: &BTreeMap<String, Vec<DataItem>>,
-        questions: &BTreeMap<String, Question>,
-        manifest: Option<&DatasetManifest>,
-        split_dir: Option<&Path>,
-    ) -> Result<DatasetVerifyReport> {
-        if questions.is_empty() {
-            bail!("Question schema cannot be empty for dataset verification");
+        if let Some(ref mut ta) = self.time_audit {
+            ta.finish_split();
         }
+        self.current_split_ids.clear();
 
         let mut findings = Vec::new();
-        let split_item_counts: BTreeMap<String, usize> =
-            splits.iter().map(|(k, v)| (k.clone(), v.len())).collect();
+        let split_item_counts: BTreeMap<String, usize> = self
+            .split_names
+            .iter()
+            .zip(&self.split_counts)
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
 
-        let is_multi_split = splits.contains_key("train") || splits.len() > 1;
-        let primary_train_key = if splits.contains_key("train") {
+        let is_multi_split = split_item_counts.contains_key("train") || split_item_counts.len() > 1;
+        let primary_train_key = if split_item_counts.contains_key("train") {
             "train"
         } else {
-            splits
-                .keys()
-                .next()
+            self.split_names
+                .first()
                 .map(String::as_str)
                 .unwrap_or("dataset")
         };
 
-        // --------------------------------------------------------------------
-        // Stage 1: Schema <-> Label Bijection, Noise & Empirical Bayes Ceiling
-        // --------------------------------------------------------------------
-        for (s_name, s_items) in splits {
-            if s_items.is_empty() {
+        // Stage 1: per-split checks
+        for (si, s_name) in self.split_names.iter().enumerate() {
+            if self.split_counts[si] == 0 {
                 findings.push(PreflightFinding {
                     stage: "schema_bijection".into(),
                     code: "EMPTY_SPLIT".into(),
@@ -4059,18 +7668,7 @@ impl DatasetVerifier {
                     sample_ids: vec![],
                 });
             }
-            let mut seen_ids = HashSet::new();
-            let mut dup_ids = Vec::new();
-            let mut blank_ids = Vec::new();
-            for item in s_items {
-                if !seen_ids.insert(item.id.as_str()) && dup_ids.len() < 5 {
-                    dup_ids.push(item.id.clone());
-                }
-                if item.state_text().trim().is_empty() && blank_ids.len() < 5 {
-                    blank_ids.push(item.id.clone());
-                }
-            }
-            if !dup_ids.is_empty() {
+            if !self.dup_ids_per_split[si].is_empty() {
                 findings.push(PreflightFinding {
                     stage: "schema_bijection".into(),
                     code: "DUPLICATE_ITEM_IDS".into(),
@@ -4079,10 +7677,10 @@ impl DatasetVerifier {
                     remediation: Some(
                         "Run `lemmata dataset import` to canonicalize unique IDs".into(),
                     ),
-                    sample_ids: dup_ids,
+                    sample_ids: std::mem::take(&mut self.dup_ids_per_split[si]),
                 });
             }
-            if !blank_ids.is_empty() {
+            if !self.blank_ids_per_split[si].is_empty() {
                 findings.push(PreflightFinding {
                     stage: "schema_bijection".into(),
                     code: "EMPTY_STATE_TEXT".into(),
@@ -4091,165 +7689,29 @@ impl DatasetVerifier {
                         "Split '{s_name}' contains items with blank model-visible state"
                     ),
                     remediation: Some("Re-import with `--drop-empty`".into()),
-                    sample_ids: blank_ids,
+                    sample_ids: std::mem::take(&mut self.blank_ids_per_split[si]),
                 });
             }
         }
 
-        // Orphan ground-truth keys check
-        let mut orphan_keys: BTreeSet<String> = BTreeSet::new();
-        for s_items in splits.values() {
-            for item in s_items {
-                if let Some(gt) = &item.ground_truth {
-                    for k in gt.keys() {
-                        if k != "default" && !questions.keys().any(|qk| qk.eq_ignore_ascii_case(k))
-                        {
-                            orphan_keys.insert(k.clone());
-                        }
-                    }
-                }
-            }
-        }
-        if !orphan_keys.is_empty() {
+        if !self.orphan_keys.is_empty() {
             findings.push(PreflightFinding {
                 stage: "schema_bijection".into(),
                 code: "ORPHAN_GROUND_TRUTH_KEY".into(),
                 severity: CheckSeverity::Warn,
                 message: format!(
                     "Ground-truth contains keys absent from schema: {:?}",
-                    orphan_keys
+                    self.orphan_keys
                 ),
                 remediation: Some("Map target keys with `--label-map <qid>=<col>`".into()),
                 sample_ids: vec![],
             });
         }
 
-        let support_map = compute_per_question_support(splits, questions);
         let mut q_stats_map = BTreeMap::new();
-
-        for (qid, q) in questions {
-            let valid_choices: Vec<String> = choice_labels(q);
-            let valid_lower: HashSet<String> =
-                valid_choices.iter().map(|s| s.to_lowercase()).collect();
-            let num_score_levels = q.render_options().len();
-
-            let items = splits.values().flatten();
-            let all_items_total = expected_labels(qid, items, questions);
-            let mut labeled_total = 0usize;
-            let mut oov_samples = Vec::new();
-            let mut malformed_samples = Vec::new();
-            let mut score_min = f64::INFINITY;
-            let mut score_max = f64::NEG_INFINITY;
-            let mut score_out_of_range_ids = Vec::new();
-            let mut norm_state_labels: HashMap<String, BTreeMap<String, Vec<String>>> =
-                HashMap::new();
-
-            for s_items in splits.values() {
-                for item in s_items {
-                    let Some(tv) = resolve_ground_truth_for_question(
-                        item.ground_truth.as_ref(),
-                        qid,
-                        q,
-                        questions.len(),
-                    ) else {
-                        continue;
-                    };
-                    labeled_total += 1;
-
-                    let canonical_repr = match q.qtype {
-                        QuestionType::Choice => match tv {
-                            serde_json::Value::String(s) => {
-                                let lower = s.trim().to_lowercase();
-                                if !valid_lower.contains(&lower) {
-                                    if oov_samples.len() < 5 {
-                                        oov_samples.push(format!("{}:'{}'", item.id, s));
-                                    }
-                                    None
-                                } else {
-                                    Some(lower)
-                                }
-                            }
-                            serde_json::Value::Array(arr) => {
-                                if !config.multi_label && malformed_samples.len() < 5 {
-                                    malformed_samples
-                                        .push(format!("{}:array_without_multi_label", item.id));
-                                }
-                                let mut elems = Vec::new();
-                                for el in arr {
-                                    if let Some(s) = el.as_str() {
-                                        let lower = s.trim().to_lowercase();
-                                        if !valid_lower.contains(&lower) {
-                                            if oov_samples.len() < 5 {
-                                                oov_samples.push(format!("{}:'{}'", item.id, s));
-                                            }
-                                        } else {
-                                            elems.push(lower);
-                                        }
-                                    } else if malformed_samples.len() < 5 {
-                                        malformed_samples.push(item.id.clone());
-                                    }
-                                }
-                                elems.sort();
-                                elems.dedup();
-                                (!elems.is_empty()).then(|| elems.join("|"))
-                            }
-                            _ => {
-                                if malformed_samples.len() < 5 {
-                                    malformed_samples.push(item.id.clone());
-                                }
-                                None
-                            }
-                        },
-                        QuestionType::Score => {
-                            let parsed = tv
-                                .as_f64()
-                                .or_else(|| tv.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
-                            if let Some(v) = parsed
-                                && v.is_finite()
-                            {
-                                score_min = score_min.min(v);
-                                score_max = score_max.max(v);
-                                if (v < -1e-9
-                                    || v > (num_score_levels.saturating_sub(1) as f64) + 1e-9)
-                                    && score_out_of_range_ids.len() < 5
-                                {
-                                    score_out_of_range_ids.push(format!("{}:{v}", item.id));
-                                }
-                                Some(format!("{}", v.round() as i64))
-                            } else {
-                                if malformed_samples.len() < 5 {
-                                    malformed_samples.push(item.id.clone());
-                                }
-                                None
-                            }
-                        }
-                        QuestionType::Noul => {
-                            if let Some(bv) = parse_noul_ground_truth(tv) {
-                                Some(bv.to_string())
-                            } else {
-                                if malformed_samples.len() < 5 {
-                                    malformed_samples.push(item.id.clone());
-                                }
-                                None
-                            }
-                        }
-                    };
-
-                    if let Some(c_lbl) = canonical_repr {
-                        let norm_st = normalize_state_for_leakage(&item.state_text());
-                        if !norm_st.is_empty() {
-                            norm_state_labels
-                                .entry(norm_st)
-                                .or_default()
-                                .entry(c_lbl)
-                                .or_default()
-                                .push(item.id.clone());
-                        }
-                    }
-                }
-            }
-
-            if labeled_total == 0 {
+        for qs in self.q_states {
+            let qid = qs.qid;
+            if qs.labeled_total == 0 {
                 findings.push(PreflightFinding {
                     stage: "schema_bijection".into(),
                     code: "NO_GROUND_TRUTH_FOR_QUESTION".into(),
@@ -4260,34 +7722,38 @@ impl DatasetVerifier {
                     )),
                     sample_ids: vec![],
                 });
-            } else if !config.allow_partial_gt && labeled_total < all_items_total {
+            } else if !self.config.allow_partial_gt && qs.labeled_total < qs.all_items_total {
                 findings.push(PreflightFinding {
                     stage: "schema_bijection".into(),
                     code: "PARTIAL_GROUND_TRUTH".into(),
                     severity: CheckSeverity::Warn,
                     message: format!(
-                        "Question '{qid}' is labeled on {labeled_total}/{all_items_total} items ({:.1}%)",
-                        (labeled_total as f64 / all_items_total.max(1) as f64) * 100.0
+                        "Question '{qid}' is labeled on {}/{} items ({:.1}%)",
+                        qs.labeled_total,
+                        qs.all_items_total,
+                        (qs.labeled_total as f64 / qs.all_items_total.max(1) as f64) * 100.0
                     ),
-                    remediation: Some("Pass `--allow-partial-gt` if unlabeled rows are expected".into()),
+                    remediation: Some(
+                        "Pass `--allow-partial-gt` if unlabeled rows are expected".into(),
+                    ),
                     sample_ids: vec![],
                 });
             }
 
-            if !oov_samples.is_empty() {
+            if !qs.oov_samples.is_empty() {
                 findings.push(PreflightFinding {
                     stage: "schema_bijection".into(),
                     code: "OOV_CHOICE_LABEL".into(),
                     severity: CheckSeverity::Fail,
                     message: format!(
                         "Question '{qid}' has ground-truth labels absent from schema options {:?}",
-                        valid_choices
+                        qs.valid_choices
                     ),
                     remediation: Some("Use `--value-map` or update schema criteria keys".into()),
-                    sample_ids: oov_samples,
+                    sample_ids: qs.oov_samples,
                 });
             }
-            if !malformed_samples.is_empty() {
+            if !qs.malformed_samples.is_empty() {
                 findings.push(PreflightFinding {
                     stage: "schema_bijection".into(),
                     code: "MALFORMED_TARGET_VALUE".into(),
@@ -4298,18 +7764,20 @@ impl DatasetVerifier {
                     remediation: Some(
                         "Run `lemmata dataset import --strict` to normalize types".into(),
                     ),
-                    sample_ids: malformed_samples,
+                    sample_ids: qs.malformed_samples,
                 });
             }
-            if !score_out_of_range_ids.is_empty() {
-                let is_one_indexed = (score_min - 1.0).abs() < 1e-9
-                    && (score_max - num_score_levels as f64).abs() < 1e-9;
+            if !qs.score_out_of_range_ids.is_empty() {
+                let is_one_indexed = (qs.score_min - 1.0).abs() < 1e-9
+                    && (qs.score_max - qs.num_score_levels as f64).abs() < 1e-9;
                 let (code, hint) = if is_one_indexed {
                     (
                         "SCORE_ONE_INDEXED",
                         format!(
-                            "Scores span 1..={num_score_levels} for a {num_score_levels}-level rubric (expected 0..={}). Re-import with `--score-offset -1`.",
-                            num_score_levels.saturating_sub(1)
+                            "Scores span 1..={} for a {}-level rubric (expected 0..={}). Re-import with `--score-offset -1`.",
+                            qs.num_score_levels,
+                            qs.num_score_levels,
+                            qs.num_score_levels.saturating_sub(1)
                         ),
                     )
                 } else {
@@ -4317,7 +7785,7 @@ impl DatasetVerifier {
                         "SCORE_OUT_OF_RANGE",
                         format!(
                             "Ensure score targets fall within 0..={}",
-                            num_score_levels.saturating_sub(1)
+                            qs.num_score_levels.saturating_sub(1)
                         ),
                     )
                 };
@@ -4326,30 +7794,37 @@ impl DatasetVerifier {
                     code: code.into(),
                     severity: CheckSeverity::Fail,
                     message: format!(
-                        "Score question '{qid}' has targets outside [0, {}] (observed min={score_min}, max={score_max})",
-                        num_score_levels.saturating_sub(1)
+                        "Score question '{qid}' has targets outside [0, {}] (observed min={}, max={})",
+                        qs.num_score_levels.saturating_sub(1),
+                        qs.score_min,
+                        qs.score_max
                     ),
                     remediation: Some(hint),
-                    sample_ids: score_out_of_range_ids,
+                    sample_ids: qs.score_out_of_range_ids,
                 });
             }
 
-            // Conflicting duplicate labels & Empirical Bayes Ceiling
             let mut max_consistent = 0usize;
             let mut total_grouped = 0usize;
             let mut conflict_ids = Vec::new();
-            for by_lbl in norm_state_labels.values() {
-                let sum_here: usize = by_lbl.values().map(Vec::len).sum();
-                let best_here: usize = by_lbl.values().map(Vec::len).max().unwrap_or(0);
-                total_grouped += sum_here;
-                max_consistent += best_here;
-                if by_lbl.len() > 1 && conflict_ids.len() < 6 {
-                    for ids in by_lbl.values() {
-                        if let Some(first) = ids.first() {
-                            conflict_ids.push(first.clone());
+            for entry in qs.norm_state_labels.values() {
+                let mut sum_here = entry.first_count as usize;
+                let mut best_here = entry.first_count as usize;
+                if let Some(ref extra) = entry.extra {
+                    for &(c, _) in extra.values() {
+                        let c = c as usize;
+                        sum_here += c;
+                        best_here = best_here.max(c);
+                    }
+                    if conflict_ids.len() < 6 {
+                        conflict_ids.push(self.id_arena.get(entry.first_id).to_string());
+                        for &(_, id_span) in extra.values() {
+                            conflict_ids.push(self.id_arena.get(id_span).to_string());
                         }
                     }
                 }
+                total_grouped += sum_here;
+                max_consistent += best_here;
             }
             let empirical_bayes_ceiling = if total_grouped > 0 {
                 max_consistent as f64 / total_grouped as f64
@@ -4365,17 +7840,17 @@ impl DatasetVerifier {
                         "Question '{qid}' has identical normalized states with conflicting ground-truth labels (empirical Bayes accuracy ceiling: {:.2}%)",
                         empirical_bayes_ceiling * 100.0
                     ),
-                    remediation: Some("Audit contradictory annotations on identical text inputs".into()),
+                    remediation: Some(
+                        "Audit contradictory annotations on identical text inputs".into(),
+                    ),
                     sample_ids: conflict_ids,
                 });
             }
 
-            // Dead schema options & unseen eval classes + imbalance metrics
-            let q_sup = support_map.get(qid).cloned().unwrap_or_default();
+            let q_sup = qs.support;
             let mut class_totals = Vec::new();
             let mut dead_options = Vec::new();
             let mut unseen_eval = Vec::new();
-
             for (lbl, by_split) in &q_sup {
                 let train_cnt = by_split.get(primary_train_key).copied().unwrap_or(0);
                 let all_cnt: usize = by_split.values().sum();
@@ -4400,7 +7875,9 @@ impl DatasetVerifier {
                         "Question '{qid}' has classes in val/cal/test with 0 training examples: {:?}",
                         unseen_eval
                     ),
-                    remediation: Some("Re-partition with `lemmata dataset split` (train-first floor)".into()),
+                    remediation: Some(
+                        "Re-partition with `lemmata dataset split` (train-first floor)".into(),
+                    ),
                     sample_ids: vec![],
                 });
             }
@@ -4423,9 +7900,6 @@ impl DatasetVerifier {
             let (imbalance_ratio, normalized_entropy) =
                 compute_imbalance_and_entropy(&class_totals, q_sup.len().max(2));
 
-            // ----------------------------------------------------------------
-            // Stage 3 (per-question part): Support Floors & Imbalance Warnings
-            // ----------------------------------------------------------------
             for (lbl, by_split) in &q_sup {
                 let all_cnt: usize = by_split.values().sum();
                 if all_cnt == 0 {
@@ -4440,7 +7914,9 @@ impl DatasetVerifier {
                         message: format!(
                             "Question '{qid}' class '{lbl}' has only {tr} example in '{primary_train_key}' (minimum 2)"
                         ),
-                        remediation: Some("Add examples or merge ultra-rare label into `other`".into()),
+                        remediation: Some(
+                            "Add examples or merge ultra-rare label into `other`".into(),
+                        ),
                         sample_ids: vec![],
                     });
                 } else if (2..20).contains(&tr) {
@@ -4483,7 +7959,9 @@ impl DatasetVerifier {
                     message: format!(
                         "Question '{qid}' exhibits severe class imbalance (IR = {imbalance_ratio:.1}:1, H_norm = {normalized_entropy:.3})"
                     ),
-                    remediation: Some("Enable class-weighted loss during fine-tuning and gate on Macro-F1".into()),
+                    remediation: Some(
+                        "Enable class-weighted loss during fine-tuning and gate on Macro-F1".into(),
+                    ),
                     sample_ids: vec![],
                 });
             } else if imbalance_ratio > 10.0 || normalized_entropy < 0.35 {
@@ -4502,14 +7980,14 @@ impl DatasetVerifier {
             q_stats_map.insert(
                 qid.clone(),
                 QuestionPreflightStats {
-                    question_id: qid.clone(),
-                    question_type: match q.qtype {
+                    question_id: qid,
+                    question_type: match qs.q.qtype {
                         QuestionType::Choice => "choice",
                         QuestionType::Score => "score",
                         QuestionType::Noul => "noul",
                     }
                     .to_string(),
-                    labeled_count: labeled_total,
+                    labeled_count: qs.labeled_total,
                     imbalance_ratio: (imbalance_ratio * 100.0).round() / 100.0,
                     normalized_entropy: (normalized_entropy * 10000.0).round() / 10000.0,
                     empirical_bayes_ceiling: (empirical_bayes_ceiling * 10000.0).round() / 10000.0,
@@ -4518,10 +7996,9 @@ impl DatasetVerifier {
             );
         }
 
-        // Calibration split exact downstream engine minimums (`calibrate`, `conformal`, `defer`)
-        if let Some(cal_items) = splits.get("cal") {
-            let n_cal = cal_items.len();
-            let min_conformal = min_calibration_items(config.alpha.clamp(1e-4, 0.5));
+        // Calibration floors
+        if let Some(&n_cal) = split_item_counts.get("cal") {
+            let min_conformal = min_calibration_items(self.config.alpha.clamp(1e-4, 0.5));
             if n_cal < min_conformal {
                 findings.push(PreflightFinding {
                     stage: "support_and_imbalance".into(),
@@ -4529,7 +8006,7 @@ impl DatasetVerifier {
                     severity: CheckSeverity::Fail,
                     message: format!(
                         "Calibration split has {n_cal} items, below conformal floor {min_conformal} for alpha={:.3} (quantile q_hat degenerates to 1.0)",
-                        config.alpha
+                        self.config.alpha
                     ),
                     remediation: Some("Increase `cal` split ratio or use 3-way `--no-cal`".into()),
                     sample_ids: vec![],
@@ -4548,9 +8025,9 @@ impl DatasetVerifier {
             }
 
             let alpha_bonf =
-                (1.0 - config.defer_confidence.clamp(0.01, 0.9999)) / RISK_GRID.len() as f64;
-            let min_defer =
-                (alpha_bonf.ln() / config.target_accuracy.clamp(0.01, 0.9999).ln()).ceil() as usize;
+                (1.0 - self.config.defer_confidence.clamp(0.01, 0.9999)) / RISK_GRID.len() as f64;
+            let min_defer = (alpha_bonf.ln() / self.config.target_accuracy.clamp(0.01, 0.9999).ln())
+                .ceil() as usize;
             if n_cal < min_defer {
                 findings.push(PreflightFinding {
                     stage: "support_and_imbalance".into(),
@@ -4558,8 +8035,8 @@ impl DatasetVerifier {
                     severity: CheckSeverity::Warn,
                     message: format!(
                         "Calibration split ({n_cal} items) is below `lemmata defer fit` certification floor ({min_defer} items at {:.0}% target acc / {:.0}% confidence)",
-                        config.target_accuracy * 100.0,
-                        config.defer_confidence * 100.0
+                        self.config.target_accuracy * 100.0,
+                        self.config.defer_confidence * 100.0
                     ),
                     remediation: Some(
                         "Allocate >= 120 items to `cal` if certifying System 1 -> System 2 deferral thresholds".into(),
@@ -4568,25 +8045,7 @@ impl DatasetVerifier {
                 });
             }
 
-            let dummy_cls = crate::engine::LayaClassifier::with_checkpoint(config.checkpoint);
-            let mut bucket_counts: BTreeMap<String, usize> = BTreeMap::new();
-            for item in cal_items {
-                for (qid, q) in questions {
-                    if resolve_ground_truth_for_question(
-                        item.ground_truth.as_ref(),
-                        qid,
-                        q,
-                        questions.len(),
-                    )
-                    .is_some()
-                    {
-                        let bkey = dummy_cls
-                            .get_temperature_bucket(q.qtype, q.render_options().len().max(2));
-                        *bucket_counts.entry(bkey).or_insert(0) += 1;
-                    }
-                }
-            }
-            for (bkey, bcnt) in bucket_counts {
+            for (bkey, bcnt) in self.cal_bucket_counts {
                 if bcnt < DEFAULT_MIN_BUCKET_SAMPLES {
                     findings.push(PreflightFinding {
                         stage: "support_and_imbalance".into(),
@@ -4595,57 +8054,396 @@ impl DatasetVerifier {
                         message: format!(
                             "Calibration bucket '{bkey}' has {bcnt} labeled decisions (< {DEFAULT_MIN_BUCKET_SAMPLES} minimum for temperature fitting)"
                         ),
-                        remediation: Some("Bucket will retain prior temperature during `lemmata calibrate`".into()),
+                        remediation: Some(
+                            "Bucket will retain prior temperature during `lemmata calibrate`"
+                                .into(),
+                        ),
                         sample_ids: vec![],
                     });
                 }
             }
         }
 
-        // --------------------------------------------------------------------
-        // Stage 2: Structured State -> Target Mutual Information Leakage Audit
-        // --------------------------------------------------------------------
-        audit_structured_state_leakage(splits, questions, &mut findings);
+        // Stage 2: Structured State -> Target Mutual Information Leakage
+        for (col, labels) in self.node_col_status {
+            if labels == Some(true) {
+                self.suspect_key_hits.insert(col);
+            }
+        }
+        if !self.suspect_key_hits.is_empty() {
+            findings.push(PreflightFinding {
+                stage: "feature_leakage".into(),
+                code: "TARGET_KEY_IN_STATE".into(),
+                severity: CheckSeverity::Fail,
+                message: format!(
+                    "Model-visible `state` contains target-named keys: {:?}",
+                    self.suspect_key_hits
+                ),
+                remediation: Some(
+                    "Re-import with explicit `--text-col` / `--state-cols` or `--label-map` so labels do not leak into `state`".into(),
+                ),
+                sample_ids: vec![],
+            });
+        }
+        if !self.label_like_keys.is_empty() {
+            findings.push(PreflightFinding {
+                stage: "feature_leakage".into(),
+                code: "LABEL_LIKE_KEY_IN_STATE".into(),
+                severity: CheckSeverity::Warn,
+                message: format!(
+                    "Model-visible `state` contains keys that may be labels of an unknown question: {:?}",
+                    self.label_like_keys
+                ),
+                remediation: Some(
+                    "Nothing to do if they are inputs. If one is a label, re-import with `--label-map <question>=<column>`".into(),
+                ),
+                sample_ids: vec![],
+            });
+        }
+        for ((field_name, qid), acc) in &self.field_nmi {
+            if self
+                .field_non_null_counts
+                .get(field_name)
+                .copied()
+                .unwrap_or(0)
+                < 10
+                || acc.n < 10
+                || acc.cy.len() < 2
+            {
+                continue;
+            }
+            let exact_match_rate = acc.exact_label_matches as f64 / acc.n as f64;
+            if acc.overflowed {
+                if exact_match_rate > 0.90 {
+                    findings.push(PreflightFinding {
+                        stage: "feature_leakage".into(),
+                        code: "HIGH_STATE_TARGET_NMI".into(),
+                        severity: CheckSeverity::Warn,
+                        message: format!(
+                            "Structured state field '{field_name}' has near-deterministic correlation with '{qid}' (NMI=1.000, exact_match={:.1}%)",
+                            exact_match_rate * 100.0
+                        ),
+                        remediation: Some(format!(
+                            "Verify '{field_name}' is genuinely available at production inference time; otherwise move to `--meta-cols {field_name}`"
+                        )),
+                        sample_ids: vec![],
+                    });
+                }
+                continue;
+            }
+            let unique_x = acc.cx.len();
+            let unique_y = acc.cy.len();
+            if unique_x < 2 {
+                continue;
+            }
+            if unique_x > (unique_y * 3).max(acc.n / 2) && exact_match_rate < 0.80 {
+                continue;
+            }
+            let nmi = acc.nmi();
+            if nmi > 0.95 || exact_match_rate > 0.90 {
+                findings.push(PreflightFinding {
+                    stage: "feature_leakage".into(),
+                    code: "HIGH_STATE_TARGET_NMI".into(),
+                    severity: CheckSeverity::Warn,
+                    message: format!(
+                        "Structured state field '{field_name}' has near-deterministic correlation with '{qid}' (NMI={nmi:.3}, exact_match={:.1}%)",
+                        exact_match_rate * 100.0
+                    ),
+                    remediation: Some(format!(
+                        "Verify '{field_name}' is genuinely available at production inference time; otherwise move to `--meta-cols {field_name}`"
+                    )),
+                    sample_ids: vec![],
+                });
+            }
+        }
 
-        // --------------------------------------------------------------------
-        // Stage 4: Checkpoint Tokenizer, Head Budget & Truncation Collision Audit
-        // --------------------------------------------------------------------
-        let tokenizer_stats =
-            audit_tokenizer_and_truncation(config, splits, questions, &mut findings)?;
+        // Stage 4: Tokenizer & Truncation Collisions
+        findings.extend(self.stage4_option_findings);
+        let mut truncation_label_collisions = 0usize;
+        let mut collision_ids = Vec::new();
+        for b in self.visible_buckets.values() {
+            if b.diff_full && b.diff_gt {
+                truncation_label_collisions += 1;
+                if collision_ids.len() < 6 {
+                    collision_ids.push(self.id_arena.get(b.first_id).to_string());
+                    if let Some(sec) = b.second_id {
+                        collision_ids.push(self.id_arena.get(sec).to_string());
+                    }
+                }
+            }
+        }
+        drop(self.visible_buckets);
 
-        // --------------------------------------------------------------------
-        // Stage 5: Cross-Split Contamination & Manifest Integrity Audit
-        // --------------------------------------------------------------------
-        if let (Some(man), Some(dir)) = (manifest, split_dir) {
-            for meta in man.splits.values() {
-                let p = dir.join(&meta.file);
-                if p.exists()
-                    && let Ok(actual_sha) = file_sha256_hex(&p)
-                    && actual_sha != meta.sha256
-                {
+        self.lengths.par_sort_unstable();
+        let total_items = self.lengths.len();
+        let pct_idx = |p: f64| -> usize {
+            if self.lengths.is_empty() {
+                return 0;
+            }
+            let idx = ((self.lengths.len() - 1) as f64 * p).round() as usize;
+            self.lengths[idx.min(self.lengths.len() - 1)] as usize
+        };
+        let truncated_pct = if total_items == 0 {
+            0.0
+        } else {
+            (self.truncated_items as f64 / total_items as f64) * 100.0
+        };
+        if self.truncated_items > 0 && self.config.chunk_strategy == ChunkStrategy::TruncatePrefix {
+            findings.push(PreflightFinding {
+                stage: "tokenizer_and_truncation".into(),
+                code: "STATE_TRUNCATION_DETECTED".into(),
+                severity: CheckSeverity::Warn,
+                message: format!(
+                    "{}/{total_items} items ({truncated_pct:.1}%) exceed checkpoint state_room ({} tokens after prefix, max_len={}) under `truncate-prefix`",
+                    self.truncated_items, self.min_state_room, self.max_len
+                ),
+                remediation: Some(
+                    "Use `--chunk-strategy head-tail` or `sliding-window` so tail incidents are not clipped".into(),
+                ),
+                sample_ids: self.truncated_sample_ids,
+            });
+        }
+        if truncation_label_collisions > 0 {
+            findings.push(PreflightFinding {
+                stage: "tokenizer_and_truncation".into(),
+                code: "TRUNCATION_LABEL_COLLISION".into(),
+                severity: CheckSeverity::Fail,
+                message: format!(
+                    "{truncation_label_collisions} group(s) of distinct inputs collapse to identical visible tokens within {} state_room while carrying opposing ground-truth labels",
+                    self.min_state_room
+                ),
+                remediation: Some(
+                    "Switch to `--chunk-strategy head-tail` / `sliding-window` or a longer-context checkpoint (`multilingual` / `typed-decisions` / `neobert`)".into(),
+                ),
+                sample_ids: collision_ids,
+            });
+        }
+
+        let tokenizer_stats = TokenizerAuditStats {
+            checkpoint: self.config.checkpoint.repo_id().to_string(),
+            tokenizer_mode: self.tokenizer_mode,
+            max_len: self.max_len,
+            head_max_len: self.head_max_len,
+            per_question_prefix_tokens: self.per_question_prefix_tokens,
+            per_question_state_room: self.per_question_state_room,
+            min_state_room: self.min_state_room,
+            state_tokens_p50: pct_idx(0.50),
+            state_tokens_p90: pct_idx(0.90),
+            state_tokens_p95: pct_idx(0.95),
+            state_tokens_p99: pct_idx(0.99),
+            state_tokens_max: self.lengths.last().copied().unwrap_or(0) as usize,
+            truncated_items: self.truncated_items,
+            truncated_pct: (truncated_pct * 100.0).round() / 100.0,
+            truncation_label_collisions,
+        };
+
+        // Stage 5: Manifest digests, time cuts, and cross-split contamination
+        findings.extend(manifest_mismatches);
+
+        if let Some(ta) = self.time_audit
+            && ta.wrong_count > 0
+        {
+            let column = ta.column.clone();
+            let wrong_count = ta.wrong_count;
+            findings.push(PreflightFinding {
+                stage: "cross_split_leakage".into(),
+                code: "TIME_CUT_CROSSED".into(),
+                severity: CheckSeverity::Fail,
+                message: format!(
+                    "{wrong_count} row(s) are on the wrong side of a time cut in dataset_manifest.json, or have no readable time in '{column}'"
+                ),
+                remediation: Some(format!("Re-run `lemmata dataset split --time-col {column}`")),
+                sample_ids: ta.samples(),
+            });
+        }
+
+        if self.track_cross_split {
+            if !self.id_leaks.is_empty() {
+                findings.push(PreflightFinding {
+                    stage: "cross_split_leakage".into(),
+                    code: "CROSS_SPLIT_ID_OVERLAP".into(),
+                    severity: CheckSeverity::Fail,
+                    message: "Identical item IDs appear in multiple splits".into(),
+                    remediation: Some("Re-partition dataset using `lemmata dataset split`".into()),
+                    sample_ids: self.id_leaks,
+                });
+            }
+            if !self.exact_leaks.is_empty() {
+                findings.push(PreflightFinding {
+                    stage: "cross_split_leakage".into(),
+                    code: "CROSS_SPLIT_EXACT_LEAKAGE".into(),
+                    severity: CheckSeverity::Fail,
+                    message: "Exact duplicate state texts straddle multiple splits".into(),
+                    remediation: Some(
+                        "Re-run `lemmata dataset split` so duplicate clusters stay in one split"
+                            .into(),
+                    ),
+                    sample_ids: self.exact_leaks,
+                });
+            }
+            if !self.norm_leaks.is_empty() {
+                findings.push(PreflightFinding {
+                    stage: "cross_split_leakage".into(),
+                    code: "CROSS_SPLIT_NORMALIZED_LEAKAGE".into(),
+                    severity: CheckSeverity::Fail,
+                    message: "Normalized template duplicates (differing only in numbers/emails/URLs/casing) straddle splits".into(),
+                    remediation: Some(
+                        "Re-run `lemmata dataset split` to group template variants together".into(),
+                    ),
+                    sample_ids: self.norm_leaks,
+                });
+            }
+            drop(self.global_ids);
+            drop(self.seen_exact);
+            drop(self.seen_norm);
+
+            // Band-by-band cross-split MinHash LSH with on-demand signature recomputation.
+            if let Some(ref mh) = self.mh
+                && self.lsh_bands.len() >= 2
+            {
+                if let Some(ref mut stg) = self.lsh_staging {
+                    stg.finish_writing()?;
+                }
+                let m = self.lsh_bands.len();
+                let mut entries: Vec<(u64, u32)> = Vec::with_capacity(m);
+                let mut seen_pair: HashSet<(u32, u32)> = HashSet::new();
+                let mut sig_cache: HashMap<u32, [u64; MINHASH_NUM_PERM]> = HashMap::new();
+                let mut near_leaks: Vec<String> = Vec::new();
+                let pb = (m >= 100_000).then(|| {
+                    data_progress(
+                        Some(LSH_BANDS as u64),
+                        "Checking cross-split near-duplicates",
+                    )
+                });
+
+                for b in 0..LSH_BANDS {
+                    if near_leaks.len() >= 5 {
+                        break;
+                    }
+                    entries.clear();
+                    for (idx, bh) in self.lsh_bands.iter().enumerate() {
+                        entries.push((bh[b], idx as u32));
+                    }
+                    entries.par_sort_unstable();
+
+                    let mut candidates: Vec<(u32, u32)> = Vec::new();
+                    let mut p = 0usize;
+                    while p < entries.len() {
+                        let h = entries[p].0;
+                        let mut q = p + 1;
+                        while q < entries.len() && entries[q].0 == h {
+                            q += 1;
+                        }
+                        if q - p >= 2 {
+                            for pos in p..q {
+                                let i = entries[pos].1;
+                                let sa = self.lsh_meta[i as usize].split_idx;
+                                let win_end = (pos + 64).min(q);
+                                for &(_, j) in &entries[pos + 1..win_end] {
+                                    if sa == self.lsh_meta[j as usize].split_idx {
+                                        continue;
+                                    }
+                                    let key = if i < j { (i, j) } else { (j, i) };
+                                    if seen_pair.insert(key) {
+                                        candidates.push(key);
+                                    }
+                                }
+                            }
+                        }
+                        p = q;
+                    }
+
+                    const PAIR_CHUNK: usize = 32_768;
+                    const MAX_SIG_CACHE: usize = 150_000;
+                    for pair_chunk in candidates.chunks(PAIR_CHUNK) {
+                        if near_leaks.len() >= 5 {
+                            break;
+                        }
+                        if sig_cache.len() > MAX_SIG_CACHE {
+                            sig_cache.clear();
+                        }
+                        let mut missing: Vec<u32> = Vec::new();
+                        for &(i, j) in pair_chunk {
+                            if !sig_cache.contains_key(&i) {
+                                missing.push(i);
+                            }
+                            if !sig_cache.contains_key(&j) {
+                                missing.push(j);
+                            }
+                        }
+                        missing.sort_unstable();
+                        missing.dedup();
+                        if !missing.is_empty() {
+                            let stg_ref = self.lsh_staging.as_ref();
+                            let meta_ref = &self.lsh_meta;
+                            let mem_refs = &self.lsh_in_memory_refs;
+                            let computed: Vec<(u32, Option<[u64; MINHASH_NUM_PERM]>)> = missing
+                                .par_iter()
+                                .map(|&idx| -> Result<_> {
+                                    let norm = if let Some(stg) = stg_ref {
+                                        let mt = &meta_ref[idx as usize];
+                                        let raw = stg.read_slice(mt.stage_off, mt.stage_len)?;
+                                        String::from_utf8(raw).unwrap_or_default()
+                                    } else if let Some(lookup) = in_memory_norm_lookup {
+                                        let (si, ii) = mem_refs[idx as usize];
+                                        lookup(si, ii)
+                                    } else {
+                                        String::new()
+                                    };
+                                    Ok((idx, mh.signature(&norm)))
+                                })
+                                .collect::<Result<_>>()?;
+                            for (idx, sig) in computed {
+                                if let Some(s) = sig {
+                                    sig_cache.insert(idx, s);
+                                }
+                            }
+                        }
+                        for &(i, j) in pair_chunk {
+                            if near_leaks.len() >= 5 {
+                                break;
+                            }
+                            if let (Some(siga), Some(sigb)) = (sig_cache.get(&i), sig_cache.get(&j))
+                            {
+                                let sim = MinHashIndex::jaccard_estimate(siga, sigb);
+                                if sim >= self.config.dedup_sim {
+                                    let ma = &self.lsh_meta[i as usize];
+                                    let mb = &self.lsh_meta[j as usize];
+                                    let sa = &self.split_names[ma.split_idx as usize];
+                                    let sb = &self.split_names[mb.split_idx as usize];
+                                    let ida = self.id_arena.get(ma.id_span);
+                                    let idb = self.id_arena.get(mb.id_span);
+                                    near_leaks.push(format!("{sa}:{ida}<->{sb}:{idb}(J={sim:.2})"));
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(ref pb) = pb {
+                        pb.inc(1);
+                    }
+                }
+                if let Some(pb) = pb {
+                    pb.finish_and_clear();
+                }
+
+                if !near_leaks.is_empty() {
                     findings.push(PreflightFinding {
                         stage: "cross_split_leakage".into(),
-                        code: "MANIFEST_DIGEST_MISMATCH".into(),
+                        code: "CROSS_SPLIT_NEAR_DUPLICATE_LEAKAGE".into(),
                         severity: CheckSeverity::Fail,
                         message: format!(
-                            "Split file '{}' SHA-256 differs from dataset_manifest.json (expected {}..., got {}...)",
-                            meta.file,
-                            short_digest(&meta.sha256, 12),
-                            short_digest(&actual_sha, 12)
+                            "Near-duplicate texts (MinHash Jaccard >= {:.2}) straddle splits",
+                            self.config.dedup_sim
                         ),
-                        remediation: Some("Re-run `lemmata dataset split` instead of editing split files in place".into()),
-                        sample_ids: vec![],
+                        remediation: Some(format!(
+                            "Re-run `lemmata dataset split --dedup-sim {:.2}`",
+                            self.config.dedup_sim
+                        )),
+                        sample_ids: near_leaks,
                     });
                 }
             }
-        }
-
-        if let Some(cuts) = manifest.and_then(|m| m.time_cuts.as_ref()) {
-            audit_time_cuts(cuts, splits, &mut findings);
-        }
-
-        if splits.len() > 1 {
-            audit_cross_split_leakage(splits, config.dedup_sim, &mut findings);
         }
 
         let fail_count = findings
@@ -4656,11 +8454,11 @@ impl DatasetVerifier {
             .iter()
             .filter(|f| f.severity == CheckSeverity::Warn)
             .count();
-        let ready = fail_count == 0 && (!config.strict || warn_count == 0);
+        let ready = fail_count == 0 && (!self.config.strict || warn_count == 0);
 
         Ok(DatasetVerifyReport {
             ready,
-            strict: config.strict,
+            strict: self.config.strict,
             fail_count,
             warn_count,
             split_item_counts,
@@ -4668,6 +8466,218 @@ impl DatasetVerifier {
             tokenizer: tokenizer_stats,
             findings,
         })
+    }
+}
+
+pub struct DatasetVerifier;
+
+impl DatasetVerifier {
+    /// Verify a split directory (`{train,val,cal,test}.jsonl` + optional `dataset_manifest.json`)
+    /// by streaming each split file row-by-row with parallel chunk verification.
+    pub fn verify_dir(
+        config: &DatasetVerifyConfig,
+        split_dir: &Path,
+        questions: &BTreeMap<String, Question>,
+    ) -> Result<DatasetVerifyReport> {
+        if !split_dir.exists() || !split_dir.is_dir() {
+            bail!("Split directory does not exist: {}", split_dir.display());
+        }
+        let manifest_path = split_dir.join("dataset_manifest.json");
+        let manifest: Option<DatasetManifest> = if manifest_path.exists() {
+            Some(serde_json::from_reader(File::open(&manifest_path)?)?)
+        } else {
+            None
+        };
+
+        let mut split_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for name in ["train", "val", "cal", "test"] {
+            let p = split_dir.join(format!("{name}.jsonl"));
+            if p.exists() {
+                split_files.insert(name.to_string(), p);
+            }
+        }
+        if split_files.is_empty() {
+            bail!(
+                "No `{{train,val,cal,test}}.jsonl` split files found in {}",
+                split_dir.display()
+            );
+        }
+
+        let split_names: Vec<String> = split_files.keys().cloned().collect();
+        let mut acc = VerifyStream::new(
+            config,
+            questions,
+            split_names.clone(),
+            manifest.as_ref().and_then(|m| m.time_cuts.as_ref()),
+            Some(split_dir),
+        )?;
+        let import_cfg = ImportConfig::reading(Some(questions));
+        let transform = item_transform();
+        let mut streamed_shas: HashMap<String, String> = HashMap::new();
+
+        for (split_idx, name) in split_names.iter().enumerate() {
+            let p = &split_files[name];
+            let effective_transform = transform.for_file(p)?;
+            acc.begin_split(split_idx);
+            let mut loader = Loader::new(&import_cfg, false);
+            let stem = unpacked(p)
+                .0
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("split")
+                .to_string();
+            let place = p.display().to_string();
+            let mut row_base = 0usize;
+            let raw_sha = loader.stream_file_with_sha(p, &stem, &place, &place, &mut |chunk| {
+                let items = effective_transform.apply(chunk)?;
+                let n = items.len();
+                acc.push_batch(split_idx, &items, row_base)?;
+                row_base += n;
+                Ok(())
+            })?;
+            loader.report.warn();
+            if let (Some(sha), Some(file_name)) = (raw_sha, p.file_name().and_then(|s| s.to_str()))
+            {
+                streamed_shas.insert(file_name.to_string(), sha);
+            }
+        }
+
+        let mut manifest_mismatches = Vec::new();
+        if let Some(man) = manifest.as_ref() {
+            for meta in man.splits.values() {
+                let actual = if let Some(sha) = streamed_shas.get(&meta.file) {
+                    Some(sha.clone())
+                } else {
+                    let p = split_dir.join(&meta.file);
+                    p.exists().then(|| file_sha256_hex(&p).ok()).flatten()
+                };
+                if let Some(actual_sha) = actual
+                    && actual_sha != meta.sha256
+                {
+                    manifest_mismatches.push(PreflightFinding {
+                        stage: "cross_split_leakage".into(),
+                        code: "MANIFEST_DIGEST_MISMATCH".into(),
+                        severity: CheckSeverity::Fail,
+                        message: format!(
+                            "Split file '{}' SHA-256 differs from dataset_manifest.json (expected {}..., got {}...)",
+                            meta.file,
+                            short_digest(&meta.sha256, 12),
+                            short_digest(&actual_sha, 12)
+                        ),
+                        remediation: Some(
+                            "Re-run `lemmata dataset split` instead of editing split files in place"
+                                .into(),
+                        ),
+                        sample_ids: vec![],
+                    });
+                }
+            }
+        }
+
+        acc.finish(manifest_mismatches, None)
+    }
+
+    /// Verify a single dataset file before splitting or evaluation by streaming row-by-row.
+    pub fn verify_file(
+        config: &DatasetVerifyConfig,
+        file_path: &Path,
+        questions: &BTreeMap<String, Question>,
+    ) -> Result<DatasetVerifyReport> {
+        let mut acc =
+            VerifyStream::new(config, questions, vec!["dataset".to_string()], None, None)?;
+        let import_cfg = ImportConfig::reading(Some(questions));
+        let transform = item_transform().for_file(file_path)?;
+        let stem = unpacked(file_path)
+            .0
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("dataset")
+            .to_string();
+        let place = file_path.display().to_string();
+        let mut loader = Loader::new(&import_cfg, false);
+        let mut row_base = 0usize;
+        loader.stream_file(file_path, &stem, &place, &place, &mut |chunk| {
+            let items = transform.apply(chunk)?;
+            let n = items.len();
+            acc.push_batch(0, &items, row_base)?;
+            row_base += n;
+            Ok(())
+        })?;
+        loader.report.warn();
+        acc.finish(Vec::new(), None)
+    }
+
+    /// Verify a single in-memory slice without cloning items.
+    pub(crate) fn verify_slice(
+        config: &DatasetVerifyConfig,
+        split_name: &str,
+        items: &[DataItem],
+        questions: &BTreeMap<String, Question>,
+    ) -> Result<DatasetVerifyReport> {
+        let mut acc =
+            VerifyStream::new(config, questions, vec![split_name.to_string()], None, None)?;
+        for (chunk_i, chunk) in items.chunks(STREAM_BATCH_ROWS).enumerate() {
+            acc.push_batch(0, chunk, chunk_i * STREAM_BATCH_ROWS)?;
+        }
+        acc.finish(Vec::new(), None)
+    }
+
+    /// Run all 5 preflight verification stages on in-memory named splits.
+    pub fn verify_splits(
+        config: &DatasetVerifyConfig,
+        splits: &BTreeMap<String, Vec<DataItem>>,
+        questions: &BTreeMap<String, Question>,
+        manifest: Option<&DatasetManifest>,
+        split_dir: Option<&Path>,
+    ) -> Result<DatasetVerifyReport> {
+        let split_names: Vec<String> = splits.keys().cloned().collect();
+        let split_slices: Vec<&[DataItem]> = splits.values().map(Vec::as_slice).collect();
+        let mut acc = VerifyStream::new(
+            config,
+            questions,
+            split_names,
+            manifest.and_then(|m| m.time_cuts.as_ref()),
+            None,
+        )?;
+        for (split_idx, slice) in split_slices.iter().enumerate() {
+            acc.begin_split(split_idx);
+            for (chunk_i, chunk) in slice.chunks(STREAM_BATCH_ROWS).enumerate() {
+                acc.push_batch(split_idx, chunk, chunk_i * STREAM_BATCH_ROWS)?;
+            }
+        }
+
+        let mut manifest_mismatches = Vec::new();
+        if let (Some(man), Some(dir)) = (manifest, split_dir) {
+            for meta in man.splits.values() {
+                let p = dir.join(&meta.file);
+                if p.exists()
+                    && let Ok(actual_sha) = file_sha256_hex(&p)
+                    && actual_sha != meta.sha256
+                {
+                    manifest_mismatches.push(PreflightFinding {
+                        stage: "cross_split_leakage".into(),
+                        code: "MANIFEST_DIGEST_MISMATCH".into(),
+                        severity: CheckSeverity::Fail,
+                        message: format!(
+                            "Split file '{}' SHA-256 differs from dataset_manifest.json (expected {}..., got {}...)",
+                            meta.file,
+                            short_digest(&meta.sha256, 12),
+                            short_digest(&actual_sha, 12)
+                        ),
+                        remediation: Some(
+                            "Re-run `lemmata dataset split` instead of editing split files in place"
+                                .into(),
+                        ),
+                        sample_ids: vec![],
+                    });
+                }
+            }
+        }
+
+        let lookup = |si: usize, ii: usize| -> String {
+            normalize_state_for_leakage(&split_slices[si][ii].state_text())
+        };
+        acc.finish(manifest_mismatches, Some(&lookup))
     }
 
     pub fn format_table(report: &DatasetVerifyReport) -> String {
@@ -4796,443 +8806,6 @@ fn compute_imbalance_and_entropy(counts: &[usize], num_classes: usize) -> (f64, 
     (ir, (ent / denom).clamp(0.0, 1.0))
 }
 
-fn audit_structured_state_leakage(
-    splits: &BTreeMap<String, Vec<DataItem>>,
-    questions: &BTreeMap<String, Question>,
-    findings: &mut Vec<PreflightFinding>,
-) {
-    let all_items: Vec<&DataItem> = splits.values().flat_map(|v| v.iter()).collect();
-    let mut suspect_key_hits: BTreeSet<String> = BTreeSet::new();
-    let mut label_like_keys: BTreeSet<String> = BTreeSet::new();
-    let mut field_values: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
-
-    for (idx, item) in all_items.iter().enumerate() {
-        let Some(obj) = item.state.as_object() else {
-            continue;
-        };
-        for (k, v) in obj {
-            match classify_column(k, Some(questions)) {
-                Column::Input if find_question(k, Some(questions)).is_none() => {}
-                Column::Input | Column::LabelField | Column::LabelOf(_) => {
-                    suspect_key_hits.insert(k.clone());
-                }
-                Column::MaybeLabelOf(_) => {
-                    label_like_keys.insert(k.clone());
-                }
-            }
-            if let Some(s) = value_to_id_string(v) {
-                field_values.entry(k.clone()).or_default().push((idx, s));
-            }
-        }
-    }
-
-    let states = all_items.iter().filter_map(|item| item.state.as_object());
-    let config = ImportConfig::reading(Some(questions));
-    let nodes = columns_of_nodes(states, &config, &BTreeMap::new()).into_iter();
-    let labels = nodes.filter(|(_, (_, labels))| *labels == Some(true));
-    suspect_key_hits.extend(labels.map(|(k, _)| k));
-
-    if !suspect_key_hits.is_empty() {
-        findings.push(PreflightFinding {
-            stage: "feature_leakage".into(),
-            code: "TARGET_KEY_IN_STATE".into(),
-            severity: CheckSeverity::Fail,
-            message: format!(
-                "Model-visible `state` contains target-named keys: {:?}",
-                suspect_key_hits
-            ),
-            remediation: Some(
-                "Re-import with explicit `--text-col` / `--state-cols` or `--label-map` so labels do not leak into `state`".into(),
-            ),
-            sample_ids: vec![],
-        });
-    }
-
-    if !label_like_keys.is_empty() {
-        findings.push(PreflightFinding {
-            stage: "feature_leakage".into(),
-            code: "LABEL_LIKE_KEY_IN_STATE".into(),
-            severity: CheckSeverity::Warn,
-            message: format!(
-                "Model-visible `state` contains keys that may be labels of an unknown question: {label_like_keys:?}"
-            ),
-            remediation: Some(
-                "Nothing to do if they are inputs. If one is a label, re-import with `--label-map <question>=<column>`".into(),
-            ),
-            sample_ids: vec![],
-        });
-    }
-
-    // NMI check for categorical/discrete structured state fields against each question's ground truth
-    for (field_name, indexed_vals) in &field_values {
-        if indexed_vals.len() < 10 {
-            continue;
-        }
-        for (qid, q) in questions {
-            let mut pairs: Vec<(&str, String)> = Vec::new();
-            let mut exact_label_matches = 0usize;
-            for (item_idx, fval) in indexed_vals {
-                let item = all_items[*item_idx];
-                if let Some(tv) = resolve_ground_truth_for_question(
-                    item.ground_truth.as_ref(),
-                    qid,
-                    q,
-                    questions.len(),
-                ) && let Some(lbl) = extract_canonical_labels_from_value(tv, Some(q))
-                    .into_iter()
-                    .next()
-                {
-                    if fval.trim().eq_ignore_ascii_case(&lbl) {
-                        exact_label_matches += 1;
-                    }
-                    pairs.push((fval.as_str(), lbl));
-                }
-            }
-            if pairs.len() < 10 {
-                continue;
-            }
-            let n = pairs.len();
-            let unique_x: HashSet<&str> = pairs.iter().map(|(x, _)| *x).collect();
-            let unique_y: HashSet<&str> = pairs.iter().map(|(_, y)| y.as_str()).collect();
-            if unique_x.len() < 2 || unique_y.len() < 2 {
-                continue;
-            }
-            let exact_match_rate = exact_label_matches as f64 / n as f64;
-            // Skip high-cardinality unique ID/free-text fields unless they literally match label strings
-            if unique_x.len() > (unique_y.len() * 3).max(n / 2) && exact_match_rate < 0.80 {
-                continue;
-            }
-            let nmi = normalized_mutual_information(&pairs);
-            if nmi > 0.95 || exact_match_rate > 0.90 {
-                findings.push(PreflightFinding {
-                    stage: "feature_leakage".into(),
-                    code: "HIGH_STATE_TARGET_NMI".into(),
-                    severity: CheckSeverity::Warn,
-                    message: format!(
-                        "Structured state field '{field_name}' has near-deterministic correlation with '{qid}' (NMI={nmi:.3}, exact_match={:.1}%)",
-                        exact_match_rate * 100.0
-                    ),
-                    remediation: Some(format!(
-                        "Verify '{field_name}' is genuinely available at production inference time; otherwise move to `--meta-cols {field_name}`"
-                    )),
-                    sample_ids: vec![],
-                });
-            }
-        }
-    }
-}
-
-fn normalized_mutual_information(pairs: &[(&str, String)]) -> f64 {
-    let n = pairs.len() as f64;
-    let mut cx: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut cy: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut cxy: BTreeMap<(&str, &str), usize> = BTreeMap::new();
-    for (x, y) in pairs {
-        *cx.entry(*x).or_insert(0) += 1;
-        *cy.entry(y.as_str()).or_insert(0) += 1;
-        *cxy.entry((*x, y.as_str())).or_insert(0) += 1;
-    }
-    let hx: f64 = -cx
-        .values()
-        .map(|&c| {
-            let p = c as f64 / n;
-            p * p.ln()
-        })
-        .sum::<f64>();
-    let hy: f64 = -cy
-        .values()
-        .map(|&c| {
-            let p = c as f64 / n;
-            p * p.ln()
-        })
-        .sum::<f64>();
-    if hx + hy < 1e-12 {
-        return 0.0;
-    }
-    let mut mi = 0.0;
-    for (&(x, y), &joint_c) in &cxy {
-        let pxy = joint_c as f64 / n;
-        let px = cx[x] as f64 / n;
-        let py = cy[y] as f64 / n;
-        mi += pxy * (pxy / (px * py)).ln();
-    }
-    ((2.0 * mi) / (hx + hy)).clamp(0.0, 1.0)
-}
-
-fn audit_tokenizer_and_truncation(
-    config: &DatasetVerifyConfig,
-    splits: &BTreeMap<String, Vec<DataItem>>,
-    questions: &BTreeMap<String, Question>,
-    findings: &mut Vec<PreflightFinding>,
-) -> Result<TokenizerAuditStats> {
-    let ckpt = config.checkpoint;
-    let dir = ckpt.local_dir();
-    let tok_path = [
-        dir.join("tokenizer/tokenizer.json"),
-        dir.join("tokenizer.json"),
-    ]
-    .into_iter()
-    .find(|p| p.exists());
-
-    let tokenizer = match tok_path {
-        Some(ref p) => Some(crate::model::native::load_tokenizer(p)?),
-        None => {
-            if config.require_tokenizer {
-                bail!(
-                    "Tokenizer required (`--require-tokenizer`), but no tokenizer.json found in {}",
-                    dir.display()
-                );
-            }
-            None
-        }
-    };
-
-    let (max_len, head_max_len) = resolve_ckpt_token_limits(ckpt, &dir);
-    let tokenizer_mode = if tokenizer.is_some() {
-        "checkpoint_tokenizer".to_string()
-    } else {
-        "heuristic_estimate".to_string()
-    };
-
-    let count_tokens = |text: &str| -> Result<Vec<u32>> {
-        if let Some(tok) = &tokenizer {
-            Ok(tok
-                .encode(text, false)
-                .map_err(|e| anyhow!(e))?
-                .get_ids()
-                .to_vec())
-        } else {
-            // Deterministic pseudo-token sequence matching `estimate_tokens` length for collision checks
-            let mut ids = Vec::new();
-            for word in text.split_whitespace() {
-                let h = fnv1a64(word.as_bytes()) as u32;
-                ids.push(h);
-                if word.len() > 6 {
-                    ids.push(h.wrapping_add(1));
-                }
-            }
-            for ch in text.chars() {
-                if ch as u32 > 0x024F && !ch.is_whitespace() {
-                    ids.push(ch as u32);
-                }
-            }
-            if ids.is_empty() && !text.trim().is_empty() {
-                ids.push(fnv1a64(text.as_bytes()) as u32);
-            }
-            Ok(ids)
-        }
-    };
-
-    let is_laya = Checkpoint::laya_checkpoints().contains(&ckpt) || ckpt == Checkpoint::AutoRoute;
-    let mut per_question_prefix_tokens = BTreeMap::new();
-    let mut per_question_state_room = BTreeMap::new();
-
-    for (qid, q) in questions {
-        let options = q.render_options();
-        let qname = match q.qtype {
-            QuestionType::Choice => "choice",
-            QuestionType::Score => "score",
-            QuestionType::Noul => "noul",
-        };
-        if is_laya {
-            let head_ids = count_tokens(&format!("{qname} question: {}", q.instructions))?;
-            let mut opt_lens = Vec::with_capacity(options.len());
-            let mut clipped_opts = Vec::new();
-            for opt in &options {
-                let raw_len = if tokenizer.is_some() {
-                    count_tokens(&format!(" {opt}"))?.len()
-                } else {
-                    estimate_tokens(opt)
-                };
-                if raw_len > MAX_LAYA_OPTION_TOKENS {
-                    clipped_opts.push(opt.split(':').next().unwrap_or(opt).trim().to_string());
-                }
-                opt_lens.push(1 + raw_len.min(MAX_LAYA_OPTION_TOKENS));
-            }
-            if !clipped_opts.is_empty() {
-                findings.push(PreflightFinding {
-                    stage: "tokenizer_and_truncation".into(),
-                    code: "OPTION_EXCEEDS_48_TOKENS".into(),
-                    severity: CheckSeverity::Warn,
-                    message: format!(
-                        "Question '{qid}' has options exceeding Laya's 48-token per-option cap: {:?}",
-                        clipped_opts
-                    ),
-                    remediation: Some("Run `lemmata schema optimize` to compact verbose option criteria".into()),
-                    sample_ids: vec![],
-                });
-            }
-            let total_opt_tokens: usize = opt_lens.iter().sum();
-            if total_opt_tokens + 16 > head_max_len {
-                findings.push(PreflightFinding {
-                    stage: "tokenizer_and_truncation".into(),
-                    code: "HEAD_BUDGET_TOURNAMENT_FALLBACK".into(),
-                    severity: CheckSeverity::Warn,
-                    message: format!(
-                        "Question '{qid}' options ({total_opt_tokens} tokens + 16 header > {head_max_len} budget) trigger multi-round tournament scoring"
-                    ),
-                    remediation: Some(
-                        "Run `lemmata schema optimize` or switch to an NLI checkpoint for >20 options".into(),
-                    ),
-                    sample_ids: vec![],
-                });
-            }
-            let avail_for_head = head_max_len.saturating_sub(total_opt_tokens).max(8);
-            let head_len = head_ids.len().min(avail_for_head);
-            // `[CLS]` + head + `[SEP]` + options + `[SEP]`
-            let prefix_len = 1 + head_len + 1 + total_opt_tokens + 1;
-            let state_room = max_len.saturating_sub(prefix_len + 1);
-            per_question_prefix_tokens.insert(qid.clone(), prefix_len);
-            per_question_state_room.insert(qid.clone(), state_room);
-        } else {
-            // NLI / MLM: `[CLS] premise [SEP] hypothesis [SEP]`
-            let max_hyp = options
-                .iter()
-                .map(|o| count_tokens(o).map(|v| v.len()).unwrap_or(12))
-                .max()
-                .unwrap_or(12);
-            let prefix_len = max_hyp + 3;
-            let state_room = max_len.saturating_sub(prefix_len);
-            per_question_prefix_tokens.insert(qid.clone(), prefix_len);
-            per_question_state_room.insert(qid.clone(), state_room);
-        }
-    }
-
-    let min_state_room = per_question_state_room
-        .values()
-        .copied()
-        .min()
-        .unwrap_or(max_len.saturating_sub(32))
-        .max(1);
-
-    let all_items: Vec<&DataItem> = splits.values().flat_map(|v| v.iter()).collect();
-    let mut lengths = Vec::with_capacity(all_items.len());
-    let mut truncated_items = 0usize;
-    let mut truncated_sample_ids = Vec::new();
-
-    // Map `visible_window_digest -> (full_state_norm_set, canonical_gt_map, sample_id)`
-    let mut visible_buckets: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
-
-    for item in &all_items {
-        let state_str = item.state_text();
-        let ids = count_tokens(&state_str)?;
-        let len = if tokenizer.is_some() {
-            ids.len()
-        } else {
-            estimate_tokens(&state_str).max(ids.len())
-        };
-        lengths.push(len);
-
-        if len > min_state_room {
-            truncated_items += 1;
-            if truncated_sample_ids.len() < 5 {
-                truncated_sample_ids.push(format!("{}({len}t)", item.id));
-            }
-        }
-
-        let windows =
-            crate::model::native::state_windows(&ids, min_state_room, config.chunk_strategy);
-        let mut vis_hasher = Sha256::new();
-        for w in &windows {
-            for &tok in w {
-                vis_hasher.update(tok.to_le_bytes());
-            }
-            vis_hasher.update([0xff, 0x00, 0xff, 0x00]);
-        }
-        let vis_digest = to_hex(&vis_hasher.finalize());
-        let full_norm = normalize_state_for_leakage(&state_str);
-        let gt_canon = serde_json::to_string(&item.ground_truth).unwrap_or_default();
-        visible_buckets
-            .entry(vis_digest)
-            .or_default()
-            .push((full_norm, gt_canon, item.id.clone()));
-    }
-
-    let mut truncation_label_collisions = 0usize;
-    let mut collision_ids = Vec::new();
-    for group in visible_buckets.values() {
-        if group.len() < 2 {
-            continue;
-        }
-        let distinct_full: HashSet<&str> = group.iter().map(|(f, _, _)| f.as_str()).collect();
-        let distinct_gt: HashSet<&str> = group.iter().map(|(_, g, _)| g.as_str()).collect();
-        // Collision specifically induced by truncation/chunking: full texts differed, yet visible
-        // truncated windows are identical and carry opposing labels!
-        if distinct_full.len() > 1 && distinct_gt.len() > 1 {
-            truncation_label_collisions += 1;
-            if collision_ids.len() < 6 {
-                for (_, _, id) in group.iter().take(2) {
-                    collision_ids.push(id.clone());
-                }
-            }
-        }
-    }
-
-    lengths.sort_unstable();
-    let pct_idx = |p: f64| -> usize {
-        if lengths.is_empty() {
-            return 0;
-        }
-        let idx = ((lengths.len() - 1) as f64 * p).round() as usize;
-        lengths[idx.min(lengths.len() - 1)]
-    };
-
-    let truncated_pct = if all_items.is_empty() {
-        0.0
-    } else {
-        (truncated_items as f64 / all_items.len() as f64) * 100.0
-    };
-
-    if truncated_items > 0 && config.chunk_strategy == ChunkStrategy::TruncatePrefix {
-        findings.push(PreflightFinding {
-            stage: "tokenizer_and_truncation".into(),
-            code: "STATE_TRUNCATION_DETECTED".into(),
-            severity: CheckSeverity::Warn,
-            message: format!(
-                "{truncated_items}/{} items ({truncated_pct:.1}%) exceed checkpoint state_room ({min_state_room} tokens after prefix, max_len={max_len}) under `truncate-prefix`",
-                all_items.len()
-            ),
-            remediation: Some(
-                "Use `--chunk-strategy head-tail` or `sliding-window` so tail incidents are not clipped".into(),
-            ),
-            sample_ids: truncated_sample_ids,
-        });
-    }
-
-    if truncation_label_collisions > 0 {
-        findings.push(PreflightFinding {
-            stage: "tokenizer_and_truncation".into(),
-            code: "TRUNCATION_LABEL_COLLISION".into(),
-            severity: CheckSeverity::Fail,
-            message: format!(
-                "{truncation_label_collisions} group(s) of distinct inputs collapse to identical visible tokens within {min_state_room} state_room while carrying opposing ground-truth labels"
-            ),
-            remediation: Some(
-                "Switch to `--chunk-strategy head-tail` / `sliding-window` or a longer-context checkpoint (`multilingual` / `typed-decisions` / `neobert`)".into(),
-            ),
-            sample_ids: collision_ids,
-        });
-    }
-
-    Ok(TokenizerAuditStats {
-        checkpoint: ckpt.repo_id().to_string(),
-        tokenizer_mode,
-        max_len,
-        head_max_len,
-        per_question_prefix_tokens,
-        per_question_state_room,
-        min_state_room,
-        state_tokens_p50: pct_idx(0.50),
-        state_tokens_p90: pct_idx(0.90),
-        state_tokens_p95: pct_idx(0.95),
-        state_tokens_p99: pct_idx(0.99),
-        state_tokens_max: lengths.last().copied().unwrap_or(0),
-        truncated_items,
-        truncated_pct: (truncated_pct * 100.0).round() / 100.0,
-        truncation_label_collisions,
-    })
-}
-
 pub(super) fn resolve_ckpt_token_limits(ckpt: Checkpoint, dir: &Path) -> (usize, usize) {
     let agent_cfg_path = dir.join("rl_agent_config.json");
     if let Ok(text) = std::fs::read_to_string(&agent_cfg_path)
@@ -5256,149 +8829,6 @@ pub(super) fn resolve_ckpt_token_limits(ckpt: Checkpoint, dir: &Path) -> (usize,
         other => other.context_window(),
     };
     (max_len, ckpt.head_budget())
-}
-
-fn audit_cross_split_leakage(
-    splits: &BTreeMap<String, Vec<DataItem>>,
-    dedup_sim: f64,
-    findings: &mut Vec<PreflightFinding>,
-) {
-    let split_names: Vec<&String> = splits.keys().collect();
-    let mut id_leaks = Vec::new();
-    let mut exact_leaks = Vec::new();
-    let mut norm_leaks = Vec::new();
-
-    // Map hashes to `(first_split, first_item_id)`
-    let mut seen_ids: HashMap<&str, (&str, &str)> = HashMap::new();
-    let mut seen_exact: HashMap<String, (&str, &str)> = HashMap::new();
-    let mut seen_norm: HashMap<String, (&str, &str)> = HashMap::new();
-
-    for s_name in &split_names {
-        for item in &splits[*s_name] {
-            if let Some(&(prev_s, _)) = seen_ids.get(item.id.as_str()) {
-                if prev_s != s_name.as_str() && id_leaks.len() < 5 {
-                    id_leaks.push(format!("{}({prev_s}<->{s_name})", item.id));
-                }
-            } else {
-                seen_ids.insert(item.id.as_str(), (s_name.as_str(), item.id.as_str()));
-            }
-
-            let raw = item.state_text();
-            let ex_h = sha256_hex(raw.as_bytes());
-            if let Some(&(prev_s, prev_id)) = seen_exact.get(&ex_h) {
-                if prev_s != s_name.as_str() && exact_leaks.len() < 5 {
-                    exact_leaks.push(format!("{prev_s}:{prev_id}<->{s_name}:{}", item.id));
-                }
-            } else {
-                seen_exact.insert(ex_h, (s_name.as_str(), item.id.as_str()));
-            }
-
-            let tmpl = normalize_template_for_grouping(&raw);
-            if !tmpl.is_empty() {
-                let tm_h = sha256_hex(tmpl.as_bytes());
-                if let Some(&(prev_s, prev_id)) = seen_norm.get(&tm_h) {
-                    if prev_s != s_name.as_str() && norm_leaks.len() < 5 {
-                        norm_leaks.push(format!("{prev_s}:{prev_id}<->{s_name}:{}", item.id));
-                    }
-                } else {
-                    seen_norm.insert(tm_h, (s_name.as_str(), item.id.as_str()));
-                }
-            }
-        }
-    }
-
-    if !id_leaks.is_empty() {
-        findings.push(PreflightFinding {
-            stage: "cross_split_leakage".into(),
-            code: "CROSS_SPLIT_ID_OVERLAP".into(),
-            severity: CheckSeverity::Fail,
-            message: "Identical item IDs appear in multiple splits".into(),
-            remediation: Some("Re-partition dataset using `lemmata dataset split`".into()),
-            sample_ids: id_leaks,
-        });
-    }
-    if !exact_leaks.is_empty() {
-        findings.push(PreflightFinding {
-            stage: "cross_split_leakage".into(),
-            code: "CROSS_SPLIT_EXACT_LEAKAGE".into(),
-            severity: CheckSeverity::Fail,
-            message: "Exact duplicate state texts straddle multiple splits".into(),
-            remediation: Some(
-                "Re-run `lemmata dataset split` so duplicate clusters stay in one split".into(),
-            ),
-            sample_ids: exact_leaks,
-        });
-    }
-    if !norm_leaks.is_empty() {
-        findings.push(PreflightFinding {
-            stage: "cross_split_leakage".into(),
-            code: "CROSS_SPLIT_NORMALIZED_LEAKAGE".into(),
-            severity: CheckSeverity::Fail,
-            message: "Normalized template duplicates (differing only in numbers/emails/URLs/casing) straddle splits".into(),
-            remediation: Some("Re-run `lemmata dataset split` to group template variants together".into()),
-            sample_ids: norm_leaks,
-        });
-    }
-
-    if dedup_sim > 0.0 && dedup_sim <= 1.0 {
-        let mh = MinHashIndex::new(42);
-        let mut all_sigs: Vec<(&str, &str, [u64; MINHASH_NUM_PERM])> = Vec::new();
-        for s_name in &split_names {
-            for item in &splits[*s_name] {
-                if let Some(sig) = mh.signature(&normalize_state_for_leakage(&item.state_text())) {
-                    all_sigs.push((s_name.as_str(), item.id.as_str(), sig));
-                }
-            }
-        }
-        let mut buckets: BTreeMap<(usize, u64), Vec<usize>> = BTreeMap::new();
-        for (idx, (_, _, sig)) in all_sigs.iter().enumerate() {
-            for b in 0..LSH_BANDS {
-                buckets
-                    .entry((b, MinHashIndex::band_hash(sig, b)))
-                    .or_default()
-                    .push(idx);
-            }
-        }
-        let mut seen_pair = HashSet::new();
-        let mut near_leaks = Vec::new();
-        for members in buckets.values() {
-            if members.len() < 2 {
-                continue;
-            }
-            for (pos, &i) in members.iter().enumerate() {
-                let window_end = (pos + 64).min(members.len());
-                for &j in &members[pos + 1..window_end] {
-                    let (sa, ida, ref siga) = all_sigs[i];
-                    let (sb, idb, ref sigb) = all_sigs[j];
-                    if sa == sb {
-                        continue;
-                    }
-                    let pair_key = if i < j { (i, j) } else { (j, i) };
-                    if !seen_pair.insert(pair_key) {
-                        continue;
-                    }
-                    let sim = MinHashIndex::jaccard_estimate(siga, sigb);
-                    if sim >= dedup_sim && near_leaks.len() < 5 {
-                        near_leaks.push(format!("{sa}:{ida}<->{sb}:{idb}(J={sim:.2})"));
-                    }
-                }
-            }
-        }
-        if !near_leaks.is_empty() {
-            findings.push(PreflightFinding {
-                stage: "cross_split_leakage".into(),
-                code: "CROSS_SPLIT_NEAR_DUPLICATE_LEAKAGE".into(),
-                severity: CheckSeverity::Fail,
-                message: format!(
-                    "Near-duplicate texts (MinHash Jaccard >= {dedup_sim:.2}) straddle splits"
-                ),
-                remediation: Some(format!(
-                    "Re-run `lemmata dataset split --dedup-sim {dedup_sim:.2}`"
-                )),
-                sample_ids: near_leaks,
-            });
-        }
-    }
 }
 
 #[cfg(test)]
@@ -5432,5 +8862,75 @@ mod tests {
             assert_eq!(labels["default"], names[1]);
             assert_eq!(labels["stars"], 1);
         }
+    }
+
+    #[test]
+    fn hf_split_name_sanitization_prevents_path_traversal() {
+        let base_dir = Path::new("/tmp/lemmata_hf_out");
+        let base_file = Path::new("/tmp/lemmata_hf_out/data.jsonl");
+        for (raw, expected) in [
+            ("train", "train"),
+            ("validation", "val"),
+            ("../../etc/passwd", "etc_passwd"),
+            ("foo/bar\\baz", "foo_bar_baz"),
+            ("..", "split"),
+            (".", "split"),
+            ("///", "split"),
+            ("dev.v2", "dev_v2"),
+        ] {
+            let canon = canonical_hf_split_name(raw);
+            assert_eq!(canon, expected, "raw={raw}");
+            let (dir_p, _) = hf_split_output_path(base_dir, raw);
+            assert_eq!(dir_p.parent(), Some(base_dir), "escaped dir for {raw}");
+            assert!(!dir_p.to_string_lossy().contains(".."), "{dir_p:?}");
+            let (file_p, sibling) = hf_split_output_path(base_file, raw);
+            assert!(sibling);
+            assert_eq!(
+                file_p.parent(),
+                base_file.parent(),
+                "escaped file for {raw}"
+            );
+            assert!(!file_p.to_string_lossy().contains(".."), "{file_p:?}");
+        }
+    }
+
+    #[test]
+    fn detect_csv_delimiter_handles_quoted_semicolons_and_truncated_tail() {
+        // Valid RFC-4180 comma CSV with quoted semicolons must stay comma-delimited.
+        let quoted_semi = b"id,\"a;b;c;d\"\n1,\"hello;world;foo;bar\"\n2,\"foo;bar;baz;qux\"\n";
+        assert_eq!(detect_csv_delimiter(quoted_semi, false).0, b',');
+
+        // Header-only comma CSV with quoted semicolons must also stay comma-delimited.
+        let hdr_only = b"id,\"notes;a;b\"";
+        assert_eq!(detect_csv_delimiter(hdr_only, false).0, b',');
+
+        // Mixed `;` and `,` header (`id;text;team,notes`) still picks `;`.
+        let mixed = b"id;text;team,notes\n1;billing issue;billing\n2;server down;technical\n";
+        assert_eq!(detect_csv_delimiter(mixed, false).0, b';');
+
+        // Truncated 64 KiB peek cut mid-row must ignore the incomplete final line.
+        let truncated = b"id;text;team,notes\n1;hello;billing\n2;partial_cut_with,commas,only";
+        assert_eq!(detect_csv_delimiter(truncated, true).0, b';');
+
+        // Valid semicolon CSVs containing escaped literal quotes (e.g. `24"" monitor`) must stay `;`.
+        let semi_escaped_quote = b"id;title;label\n1;\"24\"\" monitor\";tech\n";
+        assert_eq!(detect_csv_delimiter(semi_escaped_quote, false).0, b';');
+
+        let mixed_escaped_quote =
+            b"id;text;team,notes\n1;\"24\"\" monitor\";billing\n2;hello, world;tech\n";
+        assert_eq!(detect_csv_delimiter(mixed_escaped_quote, false).0, b';');
+
+        // Single-column quoted header with semicolons stays `,`.
+        let single_quoted = b"\"a;b;c\"\n\"1;2;3\"\n";
+        assert_eq!(detect_csv_delimiter(single_quoted, false).0, b',');
+
+        // Comma CSV with unquoted `;` in header and multiline quoted field stays `,`.
+        let multiline_comma = b"id,team;notes\n1,\"line1;\nline2;x\"\n";
+        assert_eq!(detect_csv_delimiter(multiline_comma, false).0, b',');
+    }
+
+    #[test]
+    fn buffered_archive_cap_stays_at_2_gib() {
+        assert_eq!(MAX_BUFFERED_ARCHIVE_BYTES, 2u64 << 30);
     }
 }
