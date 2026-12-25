@@ -32,6 +32,16 @@ pub(super) fn finish_trained_run(
     report: lemmata::finetune::ArtifactVerificationReport,
     billed_usd: Option<f64>,
 ) -> Result<()> {
+    finish_trained_run_with_html(post, artifacts, report, billed_usd, None)
+}
+
+fn finish_trained_run_with_html(
+    post: &PostTrain,
+    artifacts: std::path::PathBuf,
+    report: lemmata::finetune::ArtifactVerificationReport,
+    billed_usd: Option<f64>,
+    html_out: Option<&std::path::Path>,
+) -> Result<()> {
     let ckpt = post.checkpoint.trim();
     let (art, schema) = (artifacts.display(), post.schema.display());
     let val = post
@@ -127,7 +137,19 @@ pub(super) fn finish_trained_run(
     );
     let training = rec.as_ref().ok().and_then(|r| r.training.as_ref());
     let cost = training.map(|t| t.estimated_train_cost_usd);
-    let page = lemmata::ui::report_html::write_training_report(&artifacts, cost);
+    let report_ctx = lemmata::ui::report_html::ReportContext {
+        checkpoint: ckpt.to_string(),
+        schema: post.schema.clone(),
+        split_dir: post.split_dir.clone(),
+        val: val.clone(),
+        artifacts: artifacts.clone(),
+    };
+    let page = lemmata::ui::report_html::write_training_report_with_options(
+        &artifacts,
+        cost,
+        html_out,
+        Some(&report_ctx),
+    );
     match rec {
         Ok(rec) => record_run(&post.ledger, &rec),
         Err(e) => eprintln!(
@@ -139,12 +161,22 @@ pub(super) fn finish_trained_run(
         "\n✅ {}: {art}",
         lemmata::finetune::verified_summary(&report)
     );
+    let mut html_err = None;
     match page {
         Ok(page) => println!("📈 Training report: {}", page.display()),
-        Err(e) => eprintln!("⚠️  No training report: {}", clean(&format!("{e:#}"))),
+        Err(e) => {
+            if html_out.is_some() {
+                html_err = Some(e);
+            } else {
+                eprintln!("⚠️  No training report: {}", clean(&format!("{e:#}")));
+            }
+        }
     }
     if post.out.join("bundle/external.json").exists() {
-        return Ok(()); // lemmata cannot run the models of an external trainer yet
+        return match html_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }; // lemmata cannot run the models of an external trainer yet
     }
     println!("Next:");
     println!("  lemmata classify -c {ckpt} --adapter {art} --schema {schema} \"<text>\"");
@@ -157,11 +189,91 @@ pub(super) fn finish_trained_run(
             dir.display()
         );
     }
+    if let Some(e) = html_err {
+        return Err(e);
+    }
     unreported.map_or(Ok(()), |e| bail!(e))
+}
+
+/// Fail fast when `--html-out` points at a directory, an input split/schema, or a run artifact.
+fn validate_html_out(run: &lemmata::cli::FinetuneRunArgs) -> Result<()> {
+    let Some(html_out) = run.html_out.as_deref() else {
+        return Ok(());
+    };
+    if run.remote.detach {
+        bail!(
+            "--html-out cannot be combined with --detach because detached jobs finish later; \
+             `lemmata provider aws attach` writes <out>/training_report.html when the job finishes."
+        );
+    }
+    if html_out.is_dir() {
+        bail!(
+            "--html-out {} is a directory; pass a file path.",
+            html_out.display()
+        );
+    }
+    let prep = &run.prepare;
+    let split_paths: Vec<std::path::PathBuf> = prep
+        .split_dir
+        .as_ref()
+        .map(|d| {
+            [
+                "train.jsonl",
+                "val.jsonl",
+                "cal.jsonl",
+                "test.jsonl",
+                "dataset_manifest.json",
+            ]
+            .into_iter()
+            .map(|f| d.join(f))
+            .collect()
+        })
+        .unwrap_or_default();
+    let mut inputs: Vec<super::FileFlag<'_>> = vec![
+        ("--schema", Some(prep.schema.as_path())),
+        ("--train", prep.train.as_deref()),
+        ("--val", prep.val.as_deref()),
+        ("--cal", prep.cal.as_deref()),
+        ("--forbid-test", prep.forbid_test.as_deref()),
+    ];
+    for p in &split_paths {
+        inputs.push(("--split-dir", Some(p.as_path())));
+    }
+    let art_dir = prep.out.join("artifacts");
+    let protected_outputs = [
+        (
+            "training_manifest.json",
+            art_dir.join("training_manifest.json"),
+        ),
+        ("events.jsonl", art_dir.join("events.jsonl")),
+        (
+            "metrics_history.jsonl",
+            art_dir.join("metrics_history.jsonl"),
+        ),
+        (
+            "lemmata_calibration.json",
+            art_dir.join("lemmata_calibration.json"),
+        ),
+        ("training_report.md", prep.out.join("training_report.md")),
+        ("val_report.json", prep.out.join("val_report.json")),
+    ];
+    let mut outputs: Vec<super::FileFlag<'_>> = protected_outputs
+        .iter()
+        .map(|(lbl, p)| (*lbl, Some(p.as_path())))
+        .collect();
+    if let Some(m_out) = prep.trainer.metrics_out.as_deref() {
+        outputs.push(("--metrics-out", Some(m_out)));
+    }
+    if !run.ledger.no_ledger {
+        outputs.push(("--ledger", Some(run.ledger.ledger.as_path())));
+    }
+    outputs.push(("--html-out", Some(html_out)));
+    super::keep_inputs(&outputs, &inputs)
 }
 
 /// `finetune run`: train on this host or on a provider's, then verify, and print what to run next.
 fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>) -> Result<()> {
+    validate_html_out(&run)?;
     let prep = &run.prepare;
     if run.progress != lemmata::ui::progress::ProgressMode::None
         && let Ok(preview) = lemmata::finetune::preview_for_run_args(&run, max_len)
@@ -194,7 +306,13 @@ fn handle_finetune_run(run: lemmata::cli::FinetuneRunArgs, max_len: Option<u32>)
                 smoke_test: run.smoke_test,
                 ledger: run.ledger.clone(),
             };
-            finish_trained_run(&post, artifacts, *report, billed_usd)
+            finish_trained_run_with_html(
+                &post,
+                artifacts,
+                *report,
+                billed_usd,
+                run.html_out.as_deref(),
+            )
         }
         lemmata::finetune::RunOutcome::Interrupted { .. } if billed_usd.is_some() => {
             println!(

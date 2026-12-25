@@ -25,6 +25,7 @@
 //! and events that arrive twice or out of order. [`Event::parse`], [`EventTail`], and
 //! [`Dashboard`] do.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -56,6 +57,54 @@ pub enum EventKind {
     OomBackoff,
     Done,
     Failed,
+}
+
+/// Per-question validation metrics emitted by `train.py` on `eval` and `done` events.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct QuestionMetrics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loss: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub true_nll: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accuracy: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macro_f1: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ece: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub n: Option<u64>,
+}
+
+/// Non-overlapping wall-clock seconds spent per training activity.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ActivitySecs {
+    #[serde(default)]
+    pub forward_backward: f64,
+    #[serde(default)]
+    pub load_setup: f64,
+    #[serde(default)]
+    pub batching_tokens: f64,
+    #[serde(default)]
+    pub validation: f64,
+    #[serde(default)]
+    pub checkpoints: f64,
+}
+
+impl ActivitySecs {
+    /// Sum of finite, non-negative activity durations in seconds.
+    pub fn total(&self) -> f64 {
+        [
+            self.forward_backward,
+            self.load_setup,
+            self.batching_tokens,
+            self.validation,
+            self.checkpoints,
+        ]
+        .into_iter()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .sum()
+    }
 }
 
 /// One line of the event stream. A field the line did not have is `None`. A number that was `NaN`
@@ -111,6 +160,14 @@ pub struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grad_accum: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub val_scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_question: Option<BTreeMap<String, QuestionMetrics>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub train_loss_per_question: Option<BTreeMap<String, f64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity_secs: Option<ActivitySecs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -132,6 +189,64 @@ impl Event {
                 .map(|n| n as u64)
         };
         let text = |key: &str| map.get(key)?.as_str().map(clean);
+        let num_val = |v: &Value| match v {
+            Value::String(s) => s.parse().ok(),
+            v => v.as_f64(),
+        };
+        let int_val = |v: &Value| {
+            num_val(v)
+                .filter(|n| (0.0..1e15).contains(n))
+                .map(|n| n as u64)
+        };
+        let per_question = map
+            .get("per_question")
+            .and_then(Value::as_object)
+            .and_then(|obj| {
+                let mut out = BTreeMap::new();
+                for (qid, v) in obj {
+                    let Some(qm) = v.as_object() else { continue };
+                    let q = QuestionMetrics {
+                        loss: qm.get("loss").and_then(num_val),
+                        true_nll: qm.get("true_nll").and_then(num_val),
+                        accuracy: qm.get("accuracy").and_then(num_val),
+                        macro_f1: qm.get("macro_f1").and_then(num_val),
+                        ece: qm.get("ece").and_then(num_val),
+                        n: qm.get("n").and_then(int_val),
+                    };
+                    out.insert(clean(qid), q);
+                }
+                (!out.is_empty()).then_some(out)
+            });
+        let train_loss_per_question = map
+            .get("train_loss_per_question")
+            .and_then(Value::as_object)
+            .and_then(|obj| {
+                let mut out = BTreeMap::new();
+                for (qid, v) in obj {
+                    if let Some(loss) = num_val(v) {
+                        out.insert(clean(qid), loss);
+                    }
+                }
+                (!out.is_empty()).then_some(out)
+            });
+        let activity_secs = map
+            .get("activity_secs")
+            .and_then(Value::as_object)
+            .map(|obj| {
+                let get = |k: &str| {
+                    obj.get(k)
+                        .and_then(num_val)
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .unwrap_or(0.0)
+                };
+                ActivitySecs {
+                    forward_backward: get("forward_backward"),
+                    load_setup: get("load_setup"),
+                    batching_tokens: get("batching_tokens"),
+                    validation: get("validation"),
+                    checkpoints: get("checkpoints"),
+                }
+            });
         Some(Self {
             kind: serde_json::from_value(map.get("event")?.clone()).ok()?,
             run_id: text("run_id"),
@@ -157,6 +272,10 @@ impl Event {
             patience: int("patience"),
             batch_size: int("batch_size"),
             grad_accum: int("grad_accum"),
+            val_scope: text("val_scope"),
+            per_question,
+            train_loss_per_question,
+            activity_secs,
             error: text("error"),
         })
     }
@@ -499,6 +618,67 @@ impl Job {
             add(8, Some(format!(" | {}", plain(&self.note))));
         }
         fit(parts, cols)
+    }
+
+    /// Compact per-question validation line (<= `cols`, frameless) when `per_question` is present.
+    fn question_line(&self, cols: usize) -> Option<String> {
+        let eval = self.progress.newest(EventKind::Eval)?;
+        let pq = eval.per_question.as_ref().filter(|m| !m.is_empty())?;
+        let mut parts = vec![(0u8, "  val:".to_string())];
+        let mut rank = 1u8;
+        for (qid, qm) in pq {
+            let name = shorten(&plain(qid), 18);
+            let metric = if let Some(acc) = qm.accuracy.filter(|v| v.is_finite()) {
+                if let Some(loss) = qm.loss.filter(|v| v.is_finite()) {
+                    format!("{name} {:.1}% ({loss:.3})", acc * 100.0)
+                } else {
+                    format!("{name} {:.1}%", acc * 100.0)
+                }
+            } else if let Some(loss) = qm.loss.filter(|v| v.is_finite()) {
+                format!("{name} loss {loss:.3}")
+            } else {
+                continue;
+            };
+            let sep = if parts.len() == 1 { " " } else { " | " };
+            parts.push((rank, format!("{sep}{metric}")));
+            rank = rank.saturating_add(1);
+        }
+        if parts.len() <= 1 {
+            return None;
+        }
+        let line = fit(parts, cols);
+        (line.trim() != "val:").then_some(line)
+    }
+
+    /// Compact time-by-activity line (<= `cols`, frameless) when `activity_secs` is present.
+    fn activity_line(&self, cols: usize) -> Option<String> {
+        let act = [EventKind::Step, EventKind::Eval, EventKind::Done]
+            .into_iter()
+            .filter_map(|kind| self.progress.newest(kind)?.activity_secs.as_ref())
+            .filter(|a| {
+                let t = a.total();
+                t.is_finite() && t > 0.0
+            })
+            .max_by(|a, b| a.total().total_cmp(&b.total()))?;
+        let total = act.total();
+        if !total.is_finite() || total <= 0.0 {
+            return None;
+        }
+        let pct = |s: f64| {
+            if s.is_finite() && s > 0.0 {
+                ((s / total) * 100.0).round() as u64
+            } else {
+                0
+            }
+        };
+        let parts = vec![
+            (0u8, format!("  time: train {}%", pct(act.forward_backward))),
+            (2, format!(" | load {}%", pct(act.load_setup))),
+            (3, format!(" | data {}%", pct(act.batching_tokens))),
+            (1, format!(" | val {}%", pct(act.validation))),
+            (4, format!(" | ckpt {}%", pct(act.checkpoints))),
+        ];
+        Some(fit(parts, cols))
     }
 
     /// The line that stays on the terminal for a job that ended, or that was not seen to end.
@@ -982,6 +1162,17 @@ impl Dashboard {
                 .iter()
                 .map(|j| j.live_line(self.now, pad, cols)),
         );
+        if live.len() == 1 && shown == 1 && rows >= 5 {
+            let j = live[0];
+            if let Some(ql) = j.question_line(cols) {
+                lines.push(ql);
+            }
+            if lines.len() < rows.saturating_sub(1)
+                && let Some(al) = j.activity_line(cols)
+            {
+                lines.push(al);
+            }
+        }
         if shown < live.len() {
             lines.push(format!("… and {} more", live.len() - shown));
         }

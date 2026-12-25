@@ -315,13 +315,23 @@ td.heat.zero { color: var(--muted); }
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 20px 40px;
-  align-items: start;
+  align-items: stretch;
 }
 .multiples-3 {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 20px 32px;
+  align-items: stretch;
 }
+.charts-2 > div, .multiples-3 > div {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.charts-2 > div > figure, .multiples-3 > div > figure { margin-top: auto; }
+.time-panel-solo { max-width: 680px; }
+.time-bar .bar-track { height: 8px; border-radius: 1px; }
+.nw { white-space: nowrap; }
 .curve-fig { max-width: 680px; }
 .chart-solo { max-width: 520px; }
 .len-fig { max-width: 640px; }
@@ -499,7 +509,7 @@ button[type="submit"]:hover { opacity: 0.9; }
 .bar-lbl { color: var(--muted); overflow-wrap: anywhere; }
 .bar-lbl.top { color: var(--ink); font-weight: 600; }
 .bar-track { height: 8px; background: var(--rule); border-radius: 1px; overflow: hidden; }
-.bar-fill { height: 100%; background: var(--base); }
+.bar-fill { height: 100%; width: calc(var(--share, 0) * 100%); background: var(--base); }
 .bar-fill.top { background: var(--new); }
 .bar-pct { text-align: right; color: var(--muted); white-space: nowrap; }
 .bar-pct.top { color: var(--ink); font-weight: 600; }
@@ -571,14 +581,17 @@ body.compact main:has(> .folded:last-child) + footer.next-step {
   .metric-strip-5 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 860px) {
-  .charts-2, .multiples-3, .results-grid { grid-template-columns: 1fr; }
-  .charts-2 > figure, .charts-2 > .seed-box { max-width: 520px; }
+  .charts-2, .results-grid { grid-template-columns: 1fr; }
+  .multiples-3, .charts-2.curves-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px 24px; }
+  .charts-2 > figure, .charts-2 > .seed-box, .charts-2 > .time-panel { max-width: 520px; }
+  .charts-2.curves-2 > figure { max-width: none; }
   .matrix-wrap { flex: 1 1 100%; }
   .metric-strip-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 640px) {
   body, body.compact { padding: 24px 16px 40px; }
   h1 { font-size: 24px; }
+  .multiples-3, .charts-2.curves-2 { grid-template-columns: 1fr; }
   .metric-strip, .metric-strip-5, .metric-strip-4 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px 16px;
@@ -614,6 +627,8 @@ body.compact main:has(> .folded:last-child) + footer.next-step {
   }
   table.track-table td.base-cell::before { content: "Base: "; }
   table.track-table td.new-cell::before { content: "New: "; color: var(--muted); font-weight: 400; }
+  .training-track table.track-table td.base-cell[data-label]::before { content: attr(data-label) ": "; }
+  .training-track table.track-table td.new-cell[data-label]::before { content: attr(data-label) ": "; color: var(--muted); font-weight: 400; }
   table.track-table td.ci-cell,
   table.track-table td.support-cell {
     grid-column: 1 / -1;
@@ -679,7 +694,7 @@ body.compact main:has(> .folded:last-child) + footer.next-step {
   main > section, body.compact main > section { margin-top: 18px; }
   h1 { font-size: 21px; }
   h2 { font-size: 15px; margin-bottom: 6px; }
-  h2, h3, .section-head, summary, .details-body > h3 + p.note {
+  h2, h3, .section-head, summary, .details-body > h3 + p.note, .track-legend {
     break-after: avoid;
     page-break-after: avoid;
   }
@@ -703,7 +718,8 @@ body.compact main:has(> .folded:last-child) + footer.next-step {
   .charts-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 24px; }
   .results-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 20px; }
   .label-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); font-size: 11px; }
-  figure, tr, .matrix-wrap, .example-row, .diff-item, .metric-strip { break-inside: avoid; }
+  figure, tr, .matrix-wrap, .example-row, .diff-item, .metric-strip,
+  .charts-2 > div, .multiples-3 > div, .training-track { break-inside: avoid; page-break-inside: avoid; }
   .filter-bar, button[type="submit"] { display: none; }
   .changes .example-row[data-kind="fixed"],
   .changes .example-row[data-kind="broken"] { display: grid !important; }
@@ -1402,6 +1418,7 @@ pub struct Page {
     sections: Vec<String>,
     folded: Vec<Details>,
     next_commands: Vec<String>,
+    nowrap_next_flags: bool,
     constant_script: Option<&'static str>,
 }
 
@@ -1425,6 +1442,7 @@ impl Page {
             sections: Vec::new(),
             folded: Vec::new(),
             next_commands: Vec::new(),
+            nowrap_next_flags: false,
             constant_script: None,
         }
     }
@@ -1528,6 +1546,12 @@ impl Page {
         self
     }
 
+    /// Prevents mid-flag line breaks (`-` / `-schema`, `--` / `file`) inside `Next:` commands.
+    pub fn nowrap_next_flags(mut self, enabled: bool) -> Self {
+        self.nowrap_next_flags = enabled;
+        self
+    }
+
     /// Attaches ONE constant inline `<script>` (allowed strictly by its SHA-256 CSP hash).
     ///
     /// Taking `&'static str` guarantees runtime user data can never be interpolated into a script.
@@ -1602,7 +1626,12 @@ impl Page {
         if !self.next_commands.is_empty() {
             out.push_str("<footer class=\"next-step\">\n<div class=\"next-label\">Next:</div>\n");
             for cmd in &self.next_commands {
-                let _ = writeln!(out, "<code class=\"cmd\">{}</code>", escape(cmd));
+                if self.nowrap_next_flags {
+                    let rendered = format_cmd_nowrap_flags(cmd);
+                    let _ = writeln!(out, "<code class=\"cmd\">{rendered}</code>");
+                } else {
+                    let _ = writeln!(out, "<code class=\"cmd\">{}</code>", escape(cmd));
+                }
             }
             out.push_str("</footer>\n");
         }
@@ -2395,21 +2424,38 @@ pub struct ProportionRow {
     pub aria_label: String,
 }
 
-/// Renders a single compact `viewBox="0 0 200 12"` horizontal meter bar.
+/// Renders a single fixed-height horizontal meter bar (`8 px` across desktop, mobile, and print).
 pub fn meter_bar(share: f64, highlight: bool, aria_label: &str) -> String {
-    let w = if share.is_finite() {
-        (share.clamp(0.0, 1.0) * 200.0).clamp(0.0, 200.0)
+    let s = if share.is_finite() {
+        share.clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let cls = if highlight { "bar-new" } else { "bar-base" };
+    let cls = if highlight {
+        "bar-fill top"
+    } else {
+        "bar-fill"
+    };
     format!(
-        "<svg class=\"track\" viewBox=\"0 0 200 12\" role=\"img\" aria-label=\"{}\">\
-         <rect x=\"0\" y=\"2\" width=\"200\" height=\"8\" rx=\"1\" class=\"bar-track-bg\"/>\
-         <rect x=\"0\" y=\"2\" width=\"{w:.1}\" height=\"8\" rx=\"1\" class=\"{cls}\"/>\
-         </svg>",
+        "<div class=\"bar-track\" role=\"img\" aria-label=\"{}\">\
+         <div class=\"{cls}\" style=\"--share:{s:.4}\"></div></div>",
         escape(aria_label)
     )
+}
+
+fn format_cmd_nowrap_flags(cmd: &str) -> String {
+    let mut out = String::with_capacity(cmd.len() + 32);
+    for (idx, tok) in cmd.split(' ').enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if tok.starts_with('-') && tok.len() <= 20 && tok.len() >= 2 {
+            let _ = write!(out, "<span class=\"nw\">{}</span>", escape(tok));
+        } else {
+            out.push_str(&escape(tok));
+        }
+    }
+    out
 }
 
 /// Renders a stack of horizontal proportion / time-breakdown bars.
