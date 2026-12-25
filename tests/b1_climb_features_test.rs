@@ -2062,13 +2062,13 @@ fn board_no_fake_learning_curve_and_variant_edge_cases() {
         dv_sec.contains("class=\"dot-new\""),
         "when `raw` wins, Data variants table must still render a blue winning dot:\n{dv_sec}"
     );
-    // RTL variant & run names wrapped in `<bdi>`
+    // RTL variant & run names wrapped in `<bdi>` with `<wbr/>` after underscores
     assert!(
-        dv_sec.contains("<bdi>البيانات_المنقحة</bdi>"),
+        dv_sec.contains("<bdi>البيانات_<wbr/>المنقحة</bdi>"),
         "RTL data variant should be isolated with <bdi>: {dv_sec}"
     );
     assert!(
-        dv_sec.contains("<bdi>توجيه_الفواتير_العاجلة</bdi>_<wbr/>run"),
+        dv_sec.contains("<bdi>توجيه_<wbr/>الفواتير_<wbr/>العاجلة</bdi>_<wbr/>run"),
         "mixed RTL+ASCII run name should isolate RTL segment in <bdi>: {dv_sec}"
     );
 
