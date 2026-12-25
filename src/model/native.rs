@@ -161,7 +161,7 @@ pub const DEFAULT_CUDA_BATCH_SIZE: usize = 32;
 /// True when the process CLI args or environment explicitly specified `--gpu-batch` /
 /// `LEMMATA_GPU_BATCH`.
 fn batch_flag_in_env_or_args() -> bool {
-    if std::env::var_os("LEMMATA_GPU_BATCH").is_some() {
+    if std::env::var_os("LEMMATA_GPU_BATCH").is_some_and(|v| !v.is_empty()) {
         return true;
     }
     std::env::args_os().any(|arg| {
@@ -252,12 +252,6 @@ const MAX_PASS_TOKENS: usize = 16 * 1024;
 /// scores stay compact in VRAM/L2 instead of thrashing HBM on large batches.
 const MAX_PASS_ATTN_CELLS: usize = 2_000_000;
 
-/// Compute dtype for native models. Pure F32 keeps every built-in checkpoint within `1e-4`
-/// probability parity of single-row CPU/GPU reference outputs.
-pub(super) fn model_dtype(_device: &Device) -> DType {
-    DType::F32
-}
-
 /// `run` over `seqs` in groups sorted by length, keeping `count * longest <= MAX_PASS_TOKENS`,
 /// `count * longest^2 <= MAX_PASS_ATTN_CELLS`, `count <= max_batch`, and avoiding extreme padding
 /// jumps. Results keep input order.
@@ -311,7 +305,8 @@ pub(super) fn in_passes_bounded<S: Clone, R>(
 
 /// `run` over `seqs` in groups that keep `count x longest` under MAX_PASS_TOKENS. Groups are
 /// cut from the sequences sorted by length, so a pass pads little. Results keep input order.
-pub(super) fn in_passes<S: Clone, R>(
+#[cfg(test)]
+fn in_passes<S: Clone, R>(
     seqs: &[S],
     len: impl Fn(&S) -> usize,
     run: impl FnMut(&[S]) -> Result<Vec<R>>,
@@ -432,28 +427,6 @@ pub fn runnable_checkpoints() -> Vec<Checkpoint> {
     ready
 }
 
-fn open_model_vb_dtype(
-    dir: &Path,
-    adapter_dir: Option<&Path>,
-    dtype: DType,
-    device: &Device,
-) -> Result<(
-    VarBuilder<'static>,
-    Option<Arc<super::adapter::PeftBackend>>,
-)> {
-    let st_path = weights_file(dir)?;
-    if let Some(adir) = adapter_dir {
-        let peft = Arc::new(super::adapter::PeftBackend::open(&st_path, adir)?);
-        let vb = peft.into_var_builder(dtype, device);
-        Ok((vb, Some(peft)))
-    } else {
-        // SAFETY: the file is memory-mapped read-only and is not modified while lemmata runs.
-        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[st_path], dtype, device)? };
-        Ok((vb, None))
-    }
-}
-
-#[allow(dead_code)]
 fn open_model_vb(
     dir: &Path,
     adapter_dir: Option<&Path>,
@@ -462,7 +435,16 @@ fn open_model_vb(
     VarBuilder<'static>,
     Option<Arc<super::adapter::PeftBackend>>,
 )> {
-    open_model_vb_dtype(dir, adapter_dir, DType::F32, device)
+    let st_path = weights_file(dir)?;
+    if let Some(adir) = adapter_dir {
+        let peft = Arc::new(super::adapter::PeftBackend::open(&st_path, adir)?);
+        let vb = peft.into_var_builder(DType::F32, device);
+        Ok((vb, Some(peft)))
+    } else {
+        // SAFETY: the file is memory-mapped read-only and is not modified while lemmata runs.
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[st_path], DType::F32, device)? };
+        Ok((vb, None))
+    }
 }
 
 /// Load the model in `dir` once per process and share it across threads.
@@ -690,27 +672,9 @@ impl NativeModel {
     ) -> Result<Vec<Scored>> {
         match self {
             Self::Laya(m) => m.score_batch_bounded(reqs, max_batch, temperatures, on_progress),
-            Self::Nli(m) => {
-                let out = m.score_batch_bounded(reqs, max_batch)?;
-                if let Some(cb) = on_progress {
-                    cb(out.len());
-                }
-                Ok(out)
-            }
-            Self::Mlm(m) => {
-                let out = m.score_batch_bounded(reqs, max_batch)?;
-                if let Some(cb) = on_progress {
-                    cb(out.len());
-                }
-                Ok(out)
-            }
-            Self::Direct(m) => {
-                let out = m.score_batch(reqs)?;
-                if let Some(cb) = on_progress {
-                    cb(out.len());
-                }
-                Ok(out)
-            }
+            Self::Nli(m) => m.score_batch_bounded(reqs, max_batch, on_progress),
+            Self::Mlm(m) => m.score_batch_bounded(reqs, max_batch, on_progress),
+            Self::Direct(m) => m.score_batch_bounded(reqs, max_batch, on_progress),
         }
     }
 }
@@ -934,7 +898,7 @@ impl RotaryTables {
         let t = Tensor::arange(0u32, max_seq_len as u32, dev)?
             .to_dtype(DType::F32)?
             .reshape((max_seq_len, 1))?;
-        let freqs = t.matmul(&inv_freq)?;
+        let freqs = t.broadcast_mul(&inv_freq)?;
         Ok(Self {
             cos: freqs.cos()?.to_dtype(dtype)?,
             sin: freqs.sin()?.to_dtype(dtype)?,
@@ -1009,41 +973,67 @@ impl Drop for Tf32Guard {
     }
 }
 
-/// True when TF32 logit perturbation (`<= ~0.012` across 24 layers) could move any
-/// post-temperature probability by more than `1e-4`, so the sequence must be re-scored in strict
-/// IEEE-754 F32.
-fn needs_f32_refinement(logits: &[f64], temp: f64, multi_label: bool) -> bool {
+/// True when TF32 logit perturbation across 24 encoder + head layers could move any
+/// post-temperature probability (or `Score` expectation / entropy confidence) by more than `1e-4`,
+/// so the sequence must be re-scored in strict IEEE-754 F32.
+fn needs_f32_refinement(logits: &[f64], temp: f64, multi_label: bool, qtype: QuestionType) -> bool {
     if !(temp > 0.0 && temp.is_finite()) || logits.len() < 2 {
         return true;
     }
-    // Softmax/sigmoid derivative w.r.t. raw logit is `p*(1-p)/T`. With max TF32 logit drift
-    // `<= 0.015`, keeping off-peak mass `<= 0.006 * min(T, 1.0)` guarantees `|dp| <= 9e-5 < 1e-4`.
-    let max_tail = 0.006 * temp.min(1.0);
-    if multi_label {
-        logits.iter().any(|&z| {
-            let az = (z / temp).abs();
-            !az.is_finite() || (-az).exp() > max_tail
-        })
-    } else {
-        let mut max_z = f64::NEG_INFINITY;
-        let mut max_idx = 0usize;
-        for (i, &z) in logits.iter().enumerate() {
-            if !z.is_finite() {
-                return true;
-            }
-            if z > max_z {
-                max_z = z;
-                max_idx = i;
-            }
-        }
-        let tail: f64 = logits
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| i != max_idx)
-            .map(|(_, &z)| ((z - max_z) / temp).exp())
-            .sum();
-        !tail.is_finite() || tail > max_tail
+    // Match `classifier.rs`'s temperature floor (`temp.max(0.01)`). Softmax depends on
+    // `z_i - z_max` (up to `2ε` for per-logit drift `±ε`), multiplying the off-peak tail by
+    // `exp(Δ / t)`. With `Δ = 0.025` (~2x worst-case 24-layer TF32 drift), keeping
+    // `tail * (exp(0.025 / t) - 1) <= 7.5e-5` and capping `tail <= 0.003` keeps unrounded `|dp|`
+    // well below `1e-4` across small/large `t`, entropy confidence, and `Score` expectations.
+    let t = temp.max(0.01);
+    let amp = (0.025 / t).exp_m1();
+    if !amp.is_finite() || amp <= 0.0 {
+        return true;
     }
+    let score_scale = if qtype == QuestionType::Score {
+        (logits.len() - 1) as f64
+    } else {
+        1.0
+    };
+    let max_tail = (7.5e-5 / (amp * score_scale)).min(0.003 / score_scale);
+
+    // Always check the softmax tail (used by Choice/Score/Noul probabilities AND by
+    // confidence/act_probability even when `multi_label` is active on Choice).
+    let mut max_z = f64::NEG_INFINITY;
+    let mut max_idx = 0usize;
+    for (i, &z) in logits.iter().enumerate() {
+        if !z.is_finite() {
+            return true;
+        }
+        if z > max_z {
+            max_z = z;
+            max_idx = i;
+        }
+    }
+    let softmax_tail: f64 = logits
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != max_idx)
+        .map(|(_, &z)| ((z - max_z) / t).exp())
+        .sum();
+    if !softmax_tail.is_finite() || softmax_tail > max_tail {
+        return true;
+    }
+    if multi_label {
+        // Multi-label Choice also computes independent per-option sigmoids.
+        let sig_amp = (0.015 / t).exp_m1();
+        if !sig_amp.is_finite() || sig_amp <= 0.0 {
+            return true;
+        }
+        let sig_tail = (7.5e-5 / sig_amp).min(0.003);
+        if logits.iter().any(|&z| {
+            let az = (z / t).abs();
+            !az.is_finite() || (-az).exp() > sig_tail
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 struct FastModernBertAttention {
@@ -1153,9 +1143,7 @@ fn fused_layer_norm_no_bias(
 
 /// Finite large negative mask value that zeroes masked attention weights without producing
 /// `-inf + -inf` NaN rows when a padded query has no unmasked tokens inside its local window.
-fn attention_mask_neg(dtype: DType) -> f32 {
-    if dtype == DType::F16 { -1e4 } else { -1e9 }
-}
+const ATTENTION_MASK_NEG: f32 = -1e9;
 
 fn build_local_mask(
     seq_len: usize,
@@ -1163,7 +1151,7 @@ fn build_local_mask(
     dtype: DType,
     device: &Device,
 ) -> candle_core::Result<Tensor> {
-    let neg = attention_mask_neg(dtype);
+    let neg = ATTENTION_MASK_NEG;
     let mut mask = vec![0f32; seq_len * seq_len];
     for i in 0..seq_len {
         let row = i * seq_len;
@@ -1252,7 +1240,7 @@ impl FastModernBert {
 
     pub(super) fn forward(&self, xs: &Tensor, mask: &Tensor) -> candle_core::Result<Tensor> {
         let (b, t) = xs.dims2()?;
-        let neg = f64::from(attention_mask_neg(self.dtype));
+        let neg = f64::from(ATTENTION_MASK_NEG);
         let key_bias = mask
             .to_dtype(self.dtype)?
             .affine(-neg, neg)?
@@ -1481,12 +1469,19 @@ struct CachedPrefix {
     markers: Vec<usize>,
 }
 
+struct Stage1Filter<'a> {
+    temps: &'a [f64],
+    multi_labels: &'a [bool],
+    qtypes: &'a [QuestionType],
+    win_counts: &'a [usize],
+}
+
 struct PassProgress<'a> {
     owner: &'a [usize],
     remaining: &'a mut [usize],
     /// Optional Stage-1 acceptance filter: only tick progress when a single-window request does
     /// not need Stage-2 strict-F32 refinement (Stage 2 ticks the rest monotonically).
-    stage1_filter: Option<(&'a [f64], &'a [bool], &'a [usize])>,
+    stage1_filter: Option<Stage1Filter<'a>>,
     cb: &'a (dyn Fn(usize) + Sync),
 }
 
@@ -1606,8 +1601,9 @@ impl LayaModel {
         let (_, pad_id) = special("pad_token")?;
 
         let device = device()?;
-        let dtype = model_dtype(&device);
-        let (vb, peft) = open_model_vb_dtype(dir, adapter_dir, dtype, &device)?;
+        let _f32 = cuda_f32_guard();
+        let dtype = DType::F32;
+        let (vb, peft) = open_model_vb(dir, adapter_dir, &device)?;
         // candle names the encoder weights `model.*`. Laya stores them as `encoder.*`.
         let encoder = FastModernBert::load(
             vb.clone()
@@ -2087,7 +2083,12 @@ impl LayaModel {
             && self.device.is_cuda()
             && seqs.len() > 1
         {
-            let multi_labels: Vec<bool> = reqs.iter().map(|(r, _)| r.multi_label).collect();
+            // train.py fine-tunes only choice questions as multi-label.
+            let multi_labels: Vec<bool> = reqs
+                .iter()
+                .map(|(r, _)| r.multi_label && r.question.qtype == QuestionType::Choice)
+                .collect();
+            let qtypes: Vec<QuestionType> = reqs.iter().map(|(r, _)| r.question.qtype).collect();
             let mut remaining = window_counts.clone();
             let mut stage1 = {
                 let _tf32 = Tf32Guard::enter();
@@ -2097,7 +2098,12 @@ impl LayaModel {
                     on_progress.map(|cb| PassProgress {
                         owner: &owner[..],
                         remaining: &mut remaining[..],
-                        stage1_filter: Some((temps, &multi_labels[..], &window_counts[..])),
+                        stage1_filter: Some(Stage1Filter {
+                            temps,
+                            multi_labels: &multi_labels[..],
+                            qtypes: &qtypes[..],
+                            win_counts: &window_counts[..],
+                        }),
                         cb,
                     }),
                 )?
@@ -2106,7 +2112,12 @@ impl LayaModel {
                 .filter(|&si| {
                     let ri = owner[si];
                     window_counts[ri] > 1
-                        || needs_f32_refinement(&stage1[si], temps[ri], multi_labels[ri])
+                        || needs_f32_refinement(
+                            &stage1[si],
+                            temps[ri],
+                            multi_labels[ri],
+                            qtypes[ri],
+                        )
                 })
                 .collect();
             if !refine_seq_idx.is_empty() {
@@ -2204,13 +2215,14 @@ impl LayaModel {
                         let req_idx = p.owner[orig_idx];
                         p.remaining[req_idx] = p.remaining[req_idx].saturating_sub(1);
                         if p.remaining[req_idx] == 0 {
-                            let accepted = match p.stage1_filter {
-                                Some((temps, multi_labels, win_counts)) => {
-                                    win_counts[req_idx] == 1
+                            let accepted = match &p.stage1_filter {
+                                Some(f) => {
+                                    f.win_counts[req_idx] == 1
                                         && !needs_f32_refinement(
                                             &row,
-                                            temps[req_idx],
-                                            multi_labels[req_idx],
+                                            f.temps[req_idx],
+                                            f.multi_labels[req_idx],
+                                            f.qtypes[req_idx],
                                         )
                                 }
                                 None => true,
@@ -2281,7 +2293,7 @@ impl LayaModel {
         } else {
             Vec::new()
         };
-        let neg = attention_mask_neg(self.dtype);
+        let neg = ATTENTION_MASK_NEG;
         for (seq, _, _) in seqs {
             ids.extend_from_slice(seq);
             let pad = t - seq.len();
@@ -2442,11 +2454,9 @@ impl NliModel {
         }
 
         let device = device()?;
-        let dtype = match model_type {
-            Some("modernbert") => model_dtype(&device),
-            _ => DType::F32,
-        };
-        let (vb, peft) = open_model_vb_dtype(dir, adapter_dir, dtype, &device)?;
+        let _f32 = cuda_f32_guard();
+        let dtype = DType::F32;
+        let (vb, peft) = open_model_vb(dir, adapter_dir, &device)?;
         let backbone = match model_type {
             Some("modernbert") => {
                 let enc_cfg = encoder_config(&cfg)?;
@@ -2692,7 +2702,12 @@ impl NliModel {
     /// not-entailment, so a sigmoid gives the pipeline's per-label probability.
     /// Scores several requests. On a GPU every option pair of every window of every request goes
     /// into one batched forward call; on the CPU each window is its own call (see `nli_calls`).
-    fn score_batch_bounded(&self, reqs: &[ScoreRequest], max_batch: usize) -> Result<Vec<Scored>> {
+    fn score_batch_bounded(
+        &self,
+        reqs: &[ScoreRequest],
+        max_batch: usize,
+        on_progress: Option<&(dyn Fn(usize) + Sync)>,
+    ) -> Result<Vec<Scored>> {
         let hyps_per_req: Vec<Arc<(Vec<Vec<u32>>, bool)>> = reqs
             .iter()
             .map(|req| self.cached_hypotheses(req))
@@ -2730,12 +2745,25 @@ impl NliModel {
         };
 
         let mut pairs = Vec::new();
+        let mut pair_owner = Vec::new();
+        let mut remaining = vec![0usize; reqs.len()];
         // Per request: its windows, its hypotheses, and whether it is a single-statement `noul`.
         let mut shapes = Vec::with_capacity(reqs.len());
-        for ((req, entry), (windows, spans)) in reqs.iter().zip(&hyps_per_req).zip(tokenized) {
+        for (ri, ((req, entry), (windows, spans))) in
+            reqs.iter().zip(&hyps_per_req).zip(tokenized).enumerate()
+        {
             let (hyp_ids, single) = (&entry.0, entry.1);
             for window in &windows {
-                pairs.extend(hyp_ids.iter().map(|h| self.join(window, h)));
+                for h in hyp_ids {
+                    pairs.push(self.join(window, h));
+                    pair_owner.push(ri);
+                    remaining[ri] += 1;
+                }
+            }
+            if remaining[ri] == 0
+                && let Some(cb) = on_progress
+            {
+                cb(1);
             }
             // train.py fine-tunes only choice questions as multi-label.
             let multi_label = req.multi_label && req.question.qtype == QuestionType::Choice;
@@ -2744,7 +2772,32 @@ impl NliModel {
         let wh: Vec<(usize, usize)> = shapes.iter().map(|&(w, h, ..)| (w, h)).collect();
         let mut rows = Vec::with_capacity(pairs.len());
         for call in nli_calls(&wh, runs_on_gpu()) {
-            rows.extend(self.forward_batch_bounded(&pairs[call], max_batch)?);
+            let call_indices: Vec<usize> = call.collect();
+            let part = in_passes_bounded(
+                &call_indices,
+                max_batch,
+                |&idx| pairs[idx].len(),
+                |chunk_idx| {
+                    let chunk: Vec<Vec<u32>> =
+                        chunk_idx.iter().map(|&idx| pairs[idx].clone()).collect();
+                    let out = self.forward_pass(&chunk)?;
+                    if let Some(cb) = on_progress {
+                        let mut done = 0usize;
+                        for &idx in chunk_idx {
+                            let ri = pair_owner[idx];
+                            remaining[ri] = remaining[ri].saturating_sub(1);
+                            if remaining[ri] == 0 {
+                                done += 1;
+                            }
+                        }
+                        if done > 0 {
+                            cb(done);
+                        }
+                    }
+                    Ok(out)
+                },
+            )?;
+            rows.extend(part);
         }
         let mut rows = rows.into_iter().zip(pairs.iter().map(Vec::len));
         let mut out = Vec::with_capacity(reqs.len());
@@ -2881,8 +2934,8 @@ impl MlmModel {
             .ok_or_else(|| anyhow!("cannot locate the text inside a special-token encoding"))?;
 
         let device = device()?;
-        let dtype = model_dtype(&device);
-        let (vb, peft) = open_model_vb_dtype(dir, adapter_dir, dtype, &device)?;
+        let _f32 = cuda_f32_guard();
+        let (vb, peft) = open_model_vb(dir, adapter_dir, &device)?;
         let encoder = match ckpt {
             Checkpoint::EuroBert => {
                 MlmEncoder::EuroBert(super::eurobert::EuroBertMlm::load_with_vb(dir, vb, device)?)
@@ -3062,9 +3115,21 @@ impl MlmModel {
     }
 
     /// Score several requests together in padded forward passes on GPU (single-item on CPU).
-    fn score_batch_bounded(&self, reqs: &[ScoreRequest], max_batch: usize) -> Result<Vec<Scored>> {
+    fn score_batch_bounded(
+        &self,
+        reqs: &[ScoreRequest],
+        max_batch: usize,
+        on_progress: Option<&(dyn Fn(usize) + Sync)>,
+    ) -> Result<Vec<Scored>> {
         if reqs.len() <= 1 || !runs_on_gpu() {
-            return reqs.iter().map(|r| self.score(r)).collect();
+            let mut out = Vec::with_capacity(reqs.len());
+            for r in reqs {
+                out.push(self.score(r)?);
+                if let Some(cb) = on_progress {
+                    cb(1);
+                }
+            }
+            return Ok(out);
         }
         struct PreparedMlm {
             question: Vec<u32>,
@@ -3158,6 +3223,7 @@ impl MlmModel {
 
         // Flatten every `(req_idx, win_idx, mask_len)` sequence into one length-sorted GPU batch.
         let mut jobs: Vec<MlmJob> = Vec::new();
+        let mut remaining = vec![0usize; reqs.len()];
         let mut per_req: Vec<(Vec<Vec<f64>>, usize)> = prepared
             .iter()
             .map(|p| (vec![vec![0.0; p.labels.len()]; p.windows.len()], 0))
@@ -3174,6 +3240,7 @@ impl MlmModel {
                     ids.extend_from_slice(&self.suffix);
                     per_req[ri].1 += ids.len();
                     let positions: Vec<usize> = (first_mask..first_mask + n).collect();
+                    remaining[ri] += 1;
                     jobs.push(MlmJob {
                         ids,
                         positions,
@@ -3182,6 +3249,11 @@ impl MlmModel {
                         mask_len: n,
                     });
                 }
+            }
+            if remaining[ri] == 0
+                && let Some(cb) = on_progress
+            {
+                cb(1);
             }
         }
 
@@ -3192,7 +3264,20 @@ impl MlmModel {
             |chunk| {
                 let seqs: Vec<Vec<u32>> = chunk.iter().map(|j| j.ids.clone()).collect();
                 let pos: Vec<Vec<usize>> = chunk.iter().map(|j| j.positions.clone()).collect();
-                self.encoder.logits_at_batch(&seqs, &pos)
+                let out = self.encoder.logits_at_batch(&seqs, &pos)?;
+                if let Some(cb) = on_progress {
+                    let mut done = 0usize;
+                    for j in chunk {
+                        remaining[j.req_idx] = remaining[j.req_idx].saturating_sub(1);
+                        if remaining[j.req_idx] == 0 {
+                            done += 1;
+                        }
+                    }
+                    if done > 0 {
+                        cb(done);
+                    }
+                }
+                Ok(out)
             },
         )?;
 
@@ -3600,17 +3685,99 @@ mod tests {
 
     #[test]
     fn needs_f32_refinement_flags_uncertain_and_accepts_high_margin() {
-        // High-margin single-label at T=1.0 -> off-peak tail ~ 0.001 < 0.006 -> accepted.
-        assert!(!needs_f32_refinement(&[-3.5, 3.5], 1.0, false));
-        // Same logits at T=2.0 -> off-peak tail ~ 0.030 > 0.006 -> refined in strict F32.
-        assert!(needs_f32_refinement(&[-3.5, 3.5], 2.0, false));
-        // Borderline single-label at T=1.0 -> refined in strict F32.
-        assert!(needs_f32_refinement(&[-1.0, 1.2], 1.0, false));
+        // High-margin single-label Choice at T=1.0: gap=8.0 -> tail ~ 0.00034 < 0.00296 -> accepted.
+        assert!(!needs_f32_refinement(
+            &[-4.0, 4.0],
+            1.0,
+            false,
+            QuestionType::Choice
+        ));
+        // Marginal gap=5.0 at T=1.0 -> tail ~ 0.0067 > 0.00296 -> refined in strict F32.
+        assert!(needs_f32_refinement(
+            &[-2.5, 2.5],
+            1.0,
+            false,
+            QuestionType::Choice
+        ));
+        // Same high-margin logits at T=2.0 -> tail ~ 0.018 > 0.003 -> refined in strict F32.
+        assert!(needs_f32_refinement(
+            &[-4.0, 4.0],
+            2.0,
+            false,
+            QuestionType::Choice
+        ));
+        // Very high-margin logits at T=2.0 -> gap=14.0 -> tail ~ 0.00091 < 0.003 -> accepted.
+        assert!(!needs_f32_refinement(
+            &[-7.0, 7.0],
+            2.0,
+            false,
+            QuestionType::Choice
+        ));
+        // Small T=0.1 amplifies perturbation exponentially: gap=0.75 (tail=0.00055 > 0.00026) refines.
+        assert!(needs_f32_refinement(
+            &[0.0, 0.75],
+            0.1,
+            false,
+            QuestionType::Choice
+        ));
+        assert!(!needs_f32_refinement(
+            &[0.0, 1.0],
+            0.1,
+            false,
+            QuestionType::Choice
+        ));
+        // Sub-floor temp (0.001) clamps to 0.01 (matching classifier.rs), forcing F32 refinement.
+        assert!(needs_f32_refinement(
+            &[0.0, 0.1],
+            0.001,
+            false,
+            QuestionType::Choice
+        ));
         // Non-positive or non-finite temp (probe / cost-weighted) -> always refined in strict F32.
-        assert!(needs_f32_refinement(&[-10.0, 10.0], 0.0, false));
-        assert!(needs_f32_refinement(&[-10.0, 10.0], f64::NAN, false));
-        // Multi-label: every label must be strongly confident to skip refinement.
-        assert!(!needs_f32_refinement(&[-6.0, 6.5], 1.0, true));
-        assert!(needs_f32_refinement(&[-6.0, 1.5], 1.0, true));
+        assert!(needs_f32_refinement(
+            &[-10.0, 10.0],
+            0.0,
+            false,
+            QuestionType::Choice
+        ));
+        assert!(needs_f32_refinement(
+            &[-10.0, 10.0],
+            f64::NAN,
+            false,
+            QuestionType::Choice
+        ));
+        // Multi-label Choice checks BOTH sigmoid AND softmax tails: close large logits [8.0, 8.1]
+        // have saturated sigmoids but uncertain softmax (used by confidence/act_probability) -> refined!
+        assert!(needs_f32_refinement(
+            &[8.0, 8.1],
+            1.0,
+            true,
+            QuestionType::Choice
+        ));
+        assert!(!needs_f32_refinement(
+            &[-8.0, 8.0],
+            1.0,
+            true,
+            QuestionType::Choice
+        ));
+        assert!(needs_f32_refinement(
+            &[-8.0, 1.5],
+            1.0,
+            true,
+            QuestionType::Choice
+        ));
+        // Score questions tighten the tail bound by (K - 1) to protect weighted score expectations.
+        assert!(needs_f32_refinement(
+            &[0.0, 0.0, 0.0, 0.0, 7.5],
+            1.0,
+            false,
+            QuestionType::Score
+        ));
+        assert!(!needs_f32_refinement(
+            &[0.0, 0.0, 0.0, 0.0, 10.5],
+            1.0,
+            false,
+            QuestionType::Score
+        ));
     }
 }

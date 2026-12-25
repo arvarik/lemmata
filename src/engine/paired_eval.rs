@@ -1491,7 +1491,7 @@ impl PairedExperimentRunner {
             };
             let cal = match cal_items {
                 Some(items) => {
-                    let results = p.classifier.classify_batch(items, asked)?;
+                    let results = p.classifier.classify_batch_exact(items, asked)?;
                     crate::model::native::release_models();
                     Some(answers(items, &results)?)
                 }
@@ -2048,12 +2048,17 @@ fn run_paired_inference_and_timing(
     let mut base_final = Vec::new();
     let mut cand_final = Vec::new();
 
+    let needs_exact_logits = config.calibration_mode != CalibrationMode::Raw;
     // ABBA interleaved passes so CPU thermal/cache state treats both models symmetrically
     for round in 0..iters {
         let base_first = round % 2 == 0;
         let run_one = |cls: &LayaClassifier, questions| -> Result<SinglePassTiming> {
             let t_batch = Instant::now();
-            let out = cls.classify_batch(test_items, questions)?;
+            let out = if needs_exact_logits {
+                cls.classify_batch_exact(test_items, questions)?
+            } else {
+                cls.classify_batch(test_items, questions)?
+            };
             let elapsed = t_batch.elapsed().as_secs_f64();
             let lats: Vec<f64> = out.iter().map(|(_, dec)| dec.latency_ms).collect();
             Ok((out, lats, elapsed))
@@ -2651,7 +2656,7 @@ impl<'a> Resampler<'a> {
         } else {
             let perm_seed = config.seed ^ salt ^ 0x5045_524D_5445_5354;
             let abs_delta = delta.abs() - 1e-12;
-            let extreme: usize = if config.permutations * self.units < 200_000 {
+            let extreme: usize = if config.permutations.saturating_mul(self.units) < 200_000 {
                 let mut rng = Xoshiro256::new(perm_seed);
                 let mut swapped = vec![false; self.units];
                 let mut count = 0usize;
@@ -2738,7 +2743,7 @@ impl<'a> Resampler<'a> {
             };
         let mut rng = Xoshiro256::new(seed);
         let mut resampled = Vec::with_capacity(samples);
-        if samples * units < 200_000 {
+        if samples.saturating_mul(units) < 200_000 {
             let mut times = vec![0u32; units];
             for _ in 0..samples {
                 times.fill(0);
@@ -2818,11 +2823,12 @@ impl<'a> Resampler<'a> {
             |times, _swapped| {
                 let mut diff_sum = 0.0f64;
                 if let Some(c0) = const_count {
+                    let mut t_sum = 0u64;
                     for (&d, &t) in diffs.iter().zip(times) {
+                        t_sum += u64::from(t);
                         diff_sum += f64::from(t) * d;
                     }
-                    let denom = (self.units as f64) * f64::from(c0);
-                    Some([0.0, diff_sum / denom])
+                    (t_sum > 0).then_some([0.0, diff_sum / ((t_sum as f64) * f64::from(c0))])
                 } else {
                     let mut n = 0u64;
                     for ((&c, &d), &t) in counts.iter().zip(&diffs).zip(times) {
@@ -2839,7 +2845,7 @@ impl<'a> Resampler<'a> {
         } else {
             let perm_seed = config.seed ^ salt ^ 0x5045_524D_5445_5354;
             let abs_threshold = (delta.abs() - 1e-12) * total_n as f64;
-            let extreme: usize = if config.permutations * self.units < 200_000 {
+            let extreme: usize = if config.permutations.saturating_mul(self.units) < 200_000 {
                 let mut rng = Xoshiro256::new(perm_seed);
                 let mut count = 0usize;
                 for _ in 0..config.permutations {
@@ -3059,6 +3065,8 @@ impl<'a> Resampler<'a> {
         while i < raw.len() {
             let prob = raw[i].0;
             let start = i as u32;
+            entries.push(raw[i].1);
+            i += 1;
             while i < raw.len() && raw[i].0 == prob {
                 entries.push(raw[i].1);
                 i += 1;
@@ -4155,5 +4163,82 @@ mod tests {
             let exact: f64 = (lo + 1..=hi).map(|k| 1.0 / k as f64).sum();
             assert!((harmonic_diff(&h, lo, hi) - exact).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn ranked_runs_handles_nan_probabilities_without_hanging() {
+        let cfg = PairedExperimentConfig {
+            bootstrap_samples: 8,
+            permutations: 8,
+            ..Default::default()
+        };
+        let resampler = Resampler::new(&cfg, vec![0, 1, 2, 3], 4);
+        let dummy = DecisionAnswer::default();
+        let make_ans = |row: usize, conf: f64, correct: bool| JudgedAnswer {
+            row,
+            question_id: "q",
+            answer: &dummy,
+            judged: Judged {
+                predicted: vec![0],
+                gold: vec![0],
+                multi_label: false,
+                correct,
+                confidence: conf,
+                top_probability: conf,
+                p_gold: Some(conf),
+                nll: Some(0.0),
+                brier: Some(0.0),
+                soft_accuracy: if correct { 1.0 } else { 0.0 },
+                score_error: None,
+            },
+        };
+        let pairs = [
+            Pair {
+                base: make_ans(0, f64::NAN, true),
+                cand: make_ans(0, f64::NAN, false),
+            },
+            Pair {
+                base: make_ans(1, 0.8, true),
+                cand: make_ans(1, 0.9, true),
+            },
+            Pair {
+                base: make_ans(2, -0.0, false),
+                cand: make_ans(2, 0.0, true),
+            },
+            Pair {
+                base: make_ans(3, 0.0, true),
+                cand: make_ans(3, -0.0, false),
+            },
+        ];
+        let ranked = resampler.ranked_runs(pairs.iter(), |j| j.top_probability, true);
+        assert_eq!(ranked.entries.len(), 8);
+        // Each NaN forms its own 1-element run (2 NaNs -> 2 runs); -0.0 and 0.0 merge into 1 run.
+        let nan_runs = ranked.runs.iter().filter(|(p, _, _)| p.is_nan()).count();
+        assert_eq!(nan_runs, 2);
+        let zero_runs: Vec<_> = ranked.runs.iter().filter(|&&(p, _, _)| p == 0.0).collect();
+        assert_eq!(zero_runs.len(), 1);
+        assert_eq!(zero_runs[0].2 - zero_runs[0].1, 4);
+    }
+
+    #[test]
+    fn resampler_mean_const_count_jackknife_matches_general_path() {
+        // 4 equal-sized units where jackknife leaves one unit out (t_sum = 3, not 4).
+        let cfg = PairedExperimentConfig {
+            bootstrap_samples: 32,
+            permutations: 16,
+            seed: 42,
+            ..Default::default()
+        };
+        let resampler = Resampler::new(&cfg, vec![0, 1, 2, 3], 4);
+        // Tiny diffs near the BCa den_sq = 1e-18 threshold where (3/4)^2 error used to distort den_sq.
+        let vals = [
+            (0usize, [0.5, 0.5 + 1.0e-9]),
+            (1, [0.5, 0.5 + 1.5e-9]),
+            (2, [0.5, 0.5 + 2.0e-9]),
+            (3, [0.5, 0.5 + 2.5e-9]),
+        ];
+        let ci = resampler.mean(0x1234, true, vals.into_iter()).unwrap();
+        assert!(ci.ci_low.is_finite() && ci.ci_high.is_finite());
+        assert_eq!(ci.units, 4);
     }
 }

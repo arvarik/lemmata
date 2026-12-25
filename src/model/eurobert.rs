@@ -214,7 +214,7 @@ impl EuroBert {
         self.forward_unpinned(ids, mask)
     }
 
-    fn forward_unpinned(&self, ids: &Tensor, mask: Option<&Tensor>) -> Result<Tensor> {
+    pub(super) fn forward_unpinned(&self, ids: &Tensor, mask: Option<&Tensor>) -> Result<Tensor> {
         let (b, t) = ids.dims2()?;
         if t == 0 {
             bail!("EuroBERT needs at least one token");
@@ -222,9 +222,8 @@ impl EuroBert {
         let mut h = self.embed_tokens.forward(ids)?;
         let dtype = h.dtype();
         let (cos, sin) = self.rope_tables(t, dtype)?;
-        let neg = if dtype == DType::F16 { 1e4 } else { 1e9 };
         let key_bias = mask
-            .map(|m| m.to_dtype(dtype)?.affine(neg, -neg)?.reshape((b, 1, 1, t)))
+            .map(|m| m.to_dtype(dtype)?.affine(1e9, -1e9)?.reshape((b, 1, 1, t)))
             .transpose()?;
         for layer in &self.layers {
             h = layer.forward(&h, &cos, &sin, key_bias.as_ref())?;
@@ -310,6 +309,13 @@ impl EuroBertMlm {
         seqs: &[Vec<u32>],
         positions: &[Vec<usize>],
     ) -> Result<Vec<Vec<Vec<f32>>>> {
+        if seqs.len() != positions.len() {
+            bail!(
+                "expected one position list per sequence ({} vs {})",
+                seqs.len(),
+                positions.len()
+            );
+        }
         if seqs.is_empty() {
             return Ok(Vec::new());
         }

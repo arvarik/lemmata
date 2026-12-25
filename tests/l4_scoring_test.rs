@@ -16,8 +16,8 @@ use indicatif::{ProgressDrawTarget, TermLike};
 use lemmata::datasource::DataItem;
 use lemmata::engine::classifier::ScoringProgress;
 use lemmata::engine::{
-    CalibrationMode, ClassifierConfig, LayaClassifier, PairedExperimentConfig,
-    PairedExperimentRunner,
+    CalibrationMode, ClassifierConfig, ExperimentParticipant, LayaClassifier,
+    PairedExperimentConfig, PairedExperimentRunner,
 };
 use lemmata::model::native::{
     Backend, DEFAULT_BATCH_SIZE, DEFAULT_CUDA_BATCH_SIZE, batch_size, native_available,
@@ -745,4 +745,255 @@ fn native_batched_matches_single_row_within_1e4_all_installed_checkpoints() {
         }
         lemmata::model::native::release_models();
     }
+}
+
+#[test]
+fn native_batched_parity_across_temperatures_multilabel_score_noul_and_calibrated_compare() {
+    let _guard = BATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_backend(Backend::Native);
+    let ckpt = [Checkpoint::Multilingual, Checkpoint::English]
+        .into_iter()
+        .find(|&c| native_available(c));
+    let Some(ckpt) = ckpt else {
+        eprintln!("skipping temperature/multilabel/calibrated parity: no Laya weights installed");
+        return;
+    };
+
+    let questions: BTreeMap<String, Question> = serde_json::from_value(serde_json::json!({
+        "sentiment": {
+            "type": "choice",
+            "instructions": "Is this product review positive or negative?",
+            "criteria": {
+                "negative": "dissatisfied review, complaint, defect, or low rating",
+                "positive": "satisfied review, praise, recommendation, or high rating"
+            }
+        },
+        "quality": {
+            "type": "score",
+            "instructions": "Rate the product quality from 0 (terrible) to 4 (excellent).",
+            "criteria": {
+                "0": "completely broken or unusable",
+                "1": "poor quality with major flaws",
+                "2": "mediocre or average quality",
+                "3": "good quality with minor flaws",
+                "4": "excellent quality, flawless"
+            }
+        },
+        "recommend": {
+            "type": "noul",
+            "instructions": "The reviewer recommends buying this product."
+        }
+    }))
+    .unwrap();
+
+    let texts = [
+        (
+            "r0",
+            "Great! Best purchase I have made all year.",
+            "positive",
+            "4",
+            "true",
+        ),
+        (
+            "r1",
+            "Terrible quality, broke on the first day and refused a refund.",
+            "negative",
+            "0",
+            "false",
+        ),
+        (
+            "r2",
+            "Works fine, nothing special but decent for the price.",
+            "positive",
+            "2",
+            "true",
+        ),
+        ("r3", "OK.", "positive", "2", "false"),
+        (
+            "r4",
+            "Noisy motor, flimsy plastic handle, and battery dies in ten minutes.",
+            "negative",
+            "1",
+            "false",
+        ),
+        (
+            "r5",
+            "Five stars! Solid build quality and arrived early.",
+            "positive",
+            "4",
+            "true",
+        ),
+        (
+            "r6",
+            "Arrived scratched and missing screws, very disappointed.",
+            "negative",
+            "1",
+            "false",
+        ),
+        (
+            "r7",
+            "Good value overall, minor quirks but I would buy again.",
+            "positive",
+            "3",
+            "true",
+        ),
+    ];
+    let items: Vec<DataItem> = texts
+        .iter()
+        .map(|(id, text, sent, qual, rec)| {
+            let mut item = DataItem::new(*id, serde_json::json!(text), "test");
+            item.ground_truth = Some(BTreeMap::from([
+                ("sentiment".to_string(), serde_json::json!(sent)),
+                ("quality".to_string(), serde_json::json!(qual)),
+                ("recommend".to_string(), serde_json::json!(rec)),
+            ]));
+            item
+        })
+        .collect();
+
+    const TOL: f64 = 1e-4 + 1e-9;
+
+    for (label, temp, multi_label) in [
+        ("T=0.1", 0.1, false),
+        ("T=2.0", 2.0, false),
+        ("multi_label_T=1.0", 1.0, true),
+    ] {
+        let mut cfg = ClassifierConfig::with_checkpoint(ckpt);
+        cfg.temperature = temp;
+        cfg.multi_label = multi_label;
+        let clf = LayaClassifier::new(cfg);
+
+        set_batch_size(1);
+        let singles: Vec<DecisionResult> = items
+            .iter()
+            .map(|it| clf.classify(&it.state, &questions).unwrap())
+            .collect();
+
+        set_batch_size(8);
+        let batched: Vec<(String, DecisionResult)> = clf
+            .classify_in_batches(&items, &questions, 8)
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+
+        for ((id, b), s) in batched.iter().zip(&singles) {
+            for qid in ["sentiment", "quality", "recommend"] {
+                let sa = &s.answers[qid];
+                let ba = &b.answers[qid];
+                assert_eq!(sa.choice, ba.choice, "{label}/{id}/{qid} choice mismatch");
+                for (lbl, &sp) in &sa.probabilities {
+                    let bp = ba.probabilities[lbl];
+                    assert!(
+                        (sp - bp).abs() <= TOL,
+                        "{label}/{id}/{qid}/{lbl}: batched {bp} vs single {sp}"
+                    );
+                }
+                if let (Some(ss), Some(bs)) = (sa.score, ba.score) {
+                    assert!(
+                        (ss - bs).abs() <= TOL,
+                        "{label}/{id}/{qid} score: {bs} vs {ss}"
+                    );
+                }
+                if let (Some(sn), Some(bn)) = (sa.noul, ba.noul) {
+                    assert!(
+                        (sn - bn).abs() <= TOL,
+                        "{label}/{id}/{qid} noul: {bn} vs {sn}"
+                    );
+                }
+                assert!(
+                    (sa.confidence - ba.confidence).abs() <= TOL,
+                    "{label}/{id}/{qid} confidence: {} vs {}",
+                    ba.confidence,
+                    sa.confidence
+                );
+                if let (Some(sa_act), Some(ba_act)) = (sa.act_probability, ba.act_probability) {
+                    assert!(
+                        (sa_act - ba_act).abs() <= TOL,
+                        "{label}/{id}/{qid} act_probability: {ba_act} vs {sa_act}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Calibrated `compare --paired` (`CalibrationMode::Both`): strict F32 logits guarantee
+    // identical post-hoc recalibrated metrics between `--gpu-batch 1` and `--gpu-batch 8`.
+    let cmp_questions: BTreeMap<String, Question> =
+        BTreeMap::from([("sentiment".into(), questions["sentiment"].clone())]);
+    let cmp_cfg = PairedExperimentConfig {
+        calibration_mode: CalibrationMode::Both,
+        bootstrap_samples: 40,
+        permutations: 60,
+        seed: 7,
+        warmup_runs: 0,
+        timing_iterations: 1,
+        ..Default::default()
+    };
+    let make_pair = || {
+        let mut c1 = ClassifierConfig::with_checkpoint(ckpt);
+        c1.temperature = 1.0;
+        let mut c2 = ClassifierConfig::with_checkpoint(ckpt);
+        c2.temperature = 0.5;
+        (
+            ExperimentParticipant::new("base", LayaClassifier::new(c1)),
+            ExperimentParticipant::new("cand", LayaClassifier::new(c2)),
+        )
+    };
+    let (b1, c1) = make_pair();
+    set_batch_size(1);
+    let rep_single = PairedExperimentRunner::run_paired(
+        &cmp_cfg,
+        &b1,
+        &c1,
+        &items,
+        Some(&items),
+        &cmp_questions,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let (b8, c8) = make_pair();
+    set_batch_size(8);
+    let rep_batch = PairedExperimentRunner::run_paired(
+        &cmp_cfg,
+        &b8,
+        &c8,
+        &items,
+        Some(&items),
+        &cmp_questions,
+        None,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(rep_single.verdict, rep_batch.verdict);
+    let cal_single = rep_single.calibrated_comparison.as_ref().unwrap();
+    let cal_batch = rep_batch.calibrated_comparison.as_ref().unwrap();
+    let nll_single = cal_single.nll.as_ref().unwrap();
+    let nll_batch = cal_batch.nll.as_ref().unwrap();
+    let brier_single = cal_single.brier.as_ref().unwrap();
+    let brier_batch = cal_batch.brier.as_ref().unwrap();
+    assert!(
+        (nll_single.base - nll_batch.base).abs() <= TOL,
+        "calibrated base NLL: {} vs {}",
+        nll_single.base,
+        nll_batch.base
+    );
+    assert!(
+        (nll_single.candidate - nll_batch.candidate).abs() <= TOL,
+        "calibrated cand NLL: {} vs {}",
+        nll_single.candidate,
+        nll_batch.candidate
+    );
+    assert!(
+        (brier_single.candidate - brier_batch.candidate).abs() <= TOL,
+        "calibrated cand Brier: {} vs {}",
+        brier_single.candidate,
+        brier_batch.candidate
+    );
+
+    set_batch_size(DEFAULT_CUDA_BATCH_SIZE);
+    lemmata::model::native::release_models();
 }

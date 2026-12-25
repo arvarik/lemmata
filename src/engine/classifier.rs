@@ -45,13 +45,19 @@ impl ScoringProgress {
         let mut args = std::env::args_os().skip(1);
         while let Some(arg) = args.next() {
             let s = arg.to_string_lossy();
-            if matches!(s.as_ref(), "--json" | "--quiet" | "-q" | "--progress=none") {
+            if matches!(s.as_ref(), "--json" | "--quiet" | "-q") {
+                return true;
+            }
+            if let Some(val) = s.strip_prefix("--progress=")
+                && (val.eq_ignore_ascii_case("none") || val.eq_ignore_ascii_case("jsonl"))
+            {
                 return true;
             }
             if s == "--progress"
-                && args
-                    .next()
-                    .is_some_and(|v| v.to_string_lossy().eq_ignore_ascii_case("none"))
+                && args.next().is_some_and(|v| {
+                    let v = v.to_string_lossy();
+                    v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("jsonl")
+                })
             {
                 return true;
             }
@@ -745,7 +751,7 @@ impl LayaClassifier {
         plans: &[Plan],
         questions: &BTreeMap<String, Question>,
     ) -> Result<Vec<Vec<Option<crate::model::native::Scored>>>> {
-        self.score_plans_bounded(plans, questions, usize::MAX, None)
+        self.score_plans_bounded(plans, questions, usize::MAX, true, None)
     }
 
     fn effective_temperature(
@@ -802,6 +808,7 @@ impl LayaClassifier {
         plans: &[Plan],
         questions: &BTreeMap<String, Question>,
         max_batch: usize,
+        allow_two_stage_tf32: bool,
         on_req_progress: Option<&(dyn Fn(usize) + Sync)>,
     ) -> Result<Vec<Vec<Option<crate::model::native::Scored>>>> {
         let all: Vec<&Question> = questions.values().collect();
@@ -816,7 +823,8 @@ impl LayaClassifier {
                 ckpts.push(p.active_ckpt);
             }
         }
-        let allow_two_stage = plans.len() > 1 && self.config.cost_weights.is_empty();
+        let allow_two_stage =
+            allow_two_stage_tf32 && plans.len() > 1 && self.config.cost_weights.is_empty();
         for ckpt in ckpts {
             let mut slots = Vec::new();
             let mut reqs = Vec::new();
@@ -1195,12 +1203,33 @@ impl LayaClassifier {
         self.classify_each(items, questions)?.into_iter().collect()
     }
 
+    /// Like [`Self::classify_batch`], pinning GPU scoring to strict IEEE-754 F32 so stored raw
+    /// logits can be safely post-hoc recalibrated at arbitrary temperatures.
+    pub(crate) fn classify_batch_exact(
+        &self,
+        items: &[DataItem],
+        questions: &BTreeMap<String, Question>,
+    ) -> Result<Vec<(String, DecisionResult)>> {
+        self.classify_each_with_precision(items, questions, false)?
+            .into_iter()
+            .collect()
+    }
+
     /// [`Self::classify_batch`] with one result per item, so one without an answer does not take
     /// the others' answers away. An ensemble answers every item, or none.
     pub fn classify_each(
         &self,
         items: &[DataItem],
         questions: &BTreeMap<String, Question>,
+    ) -> Result<Vec<Result<(String, DecisionResult)>>> {
+        self.classify_each_with_precision(items, questions, true)
+    }
+
+    fn classify_each_with_precision(
+        &self,
+        items: &[DataItem],
+        questions: &BTreeMap<String, Question>,
+        allow_two_stage_tf32: bool,
     ) -> Result<Vec<Result<(String, DecisionResult)>>> {
         if let Some(ensemble) = &self.config.ensemble {
             let results = ensemble.classify_batch(items, questions)?;
@@ -1215,7 +1244,12 @@ impl LayaClassifier {
         let Some(remote) = &self.config.remote else {
             let size = crate::model::native::batch_size();
             if crate::model::native::runs_on_gpu() && size > 1 {
-                return self.classify_in_batches(items, questions, size);
+                return self.classify_in_batches_with_precision(
+                    items,
+                    questions,
+                    size,
+                    allow_two_stage_tf32,
+                );
             }
             // This loads the model. One that does not load stops here, and not once per item.
             if let Some(first) = items.first() {
@@ -1293,6 +1327,16 @@ impl LayaClassifier {
         questions: &BTreeMap<String, Question>,
         size: usize,
     ) -> Result<Vec<Result<(String, DecisionResult)>>> {
+        self.classify_in_batches_with_precision(items, questions, size, true)
+    }
+
+    fn classify_in_batches_with_precision(
+        &self,
+        items: &[DataItem],
+        questions: &BTreeMap<String, Question>,
+        size: usize,
+        allow_two_stage_tf32: bool,
+    ) -> Result<Vec<Result<(String, DecisionResult)>>> {
         if questions.is_empty() {
             bail!("No questions provided for classification");
         }
@@ -1348,7 +1392,13 @@ impl LayaClassifier {
             let progress_cb: Option<&(dyn Fn(usize) + Sync)> = progress
                 .is_visible()
                 .then_some(&on_req as &(dyn Fn(usize) + Sync));
-            let scores = self.score_plans_bounded(&plans, questions, max_pass_seqs, progress_cb)?;
+            let scores = self.score_plans_bounded(
+                &plans,
+                questions,
+                max_pass_seqs,
+                allow_two_stage_tf32,
+                progress_cb,
+            )?;
             // Each item's latency is its share of the batch, so latencies still add up to the run.
             let share = t0.elapsed() / chunk.len() as u32;
             for ((item, plan), batched) in chunk.iter().zip(&plans).zip(scores) {
