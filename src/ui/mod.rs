@@ -1,6 +1,7 @@
-//! What a person watches and reads: the live training dashboard ([`progress`]) and the report
-//! files ([`report_html`]).
+//! What a person watches and reads: the live training dashboard ([`progress`]), the shared HTML
+//! report kit ([`html`]), and the training report ([`report_html`]).
 
+pub mod html;
 pub mod progress;
 pub mod report_html;
 

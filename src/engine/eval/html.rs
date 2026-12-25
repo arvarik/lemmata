@@ -1,423 +1,796 @@
-//! A report as one HTML page: the tables of the text report, with charts as inline SVG. The page
-//! has no script and loads nothing, so it opens offline.
+//! Evaluation report as one standalone offline HTML page, built on [`crate::ui::html`].
+//!
+//! Zero JavaScript, zero external requests, strict Content Security Policy, and all untrusted
+//! model/label/dataset strings passed through [`crate::ui::html::escape`].
 
-use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use anyhow::Result;
 
 use super::Evaluation;
-use super::render::{COVERAGE_TITLE, RELIABILITY_TITLE, Section, number, thresholds_title};
-use super::report::{CoverageLevel, Curve, Interval, Metrics, ReliabilityBin, Thresholds};
+use super::report::{
+    CoverageLevel, Curve, EvalReport, Metrics, OperatingPoint, QuestionReport, ReliabilityBin,
+    Thresholds,
+};
+use crate::ui::html::{
+    self, ChartUnit, ConfusionMatrix, CoveragePoint, LegendKind, LineChart, LineSeries, MetricItem,
+    MixupPair, Page, ReliabilityBinPoint, TableCol, TableRow, TrackBaseStyle, TrackCell,
+    TrackLegendItem, TrackRow, TrackScale, confusion_matrix, data_table, escape,
+    examples_omitted_note, figure, fmt_count, fmt_ms, fmt_pct, fmt_pct_interval, fmt_pct_opt,
+    fmt_ratio_of_100, fmt_score, fmt_score_opt, ident, kv_table, line_chart, metric_strip,
+    reliability_chart, selective_accuracy_chart, top_mixup_pairs, track_legend, track_table,
+};
 
-/// Size of a chart, and the space around its plot for the ticks and the axis titles.
-const WIDTH: f64 = 380.0;
-const HEIGHT: f64 = 290.0;
-const LEFT: f64 = 56.0;
-const RIGHT: f64 = 16.0;
-const TOP: f64 = 12.0;
-const BOTTOM: f64 = 44.0;
-
-const STYLE: &str = "
-:root { color-scheme: light dark; --page: #f9f9f9; --surface: #ffffff; --ink: #191919;
-  --muted: #666666; --grid: #e7e7e7; --axis: #c2c2c2; --series: #257de0; }
-@media (prefers-color-scheme: dark) { :root { --page: #0b0b0b; --surface: #191919;
-  --ink: #efefef; --muted: #9c9c9c; --grid: #303030; --axis: #474747; --series: #338ced; } }
-body { margin: 0 auto; max-width: 1100px; padding: 24px 16px; background: var(--page);
-  color: var(--ink); font: 14px/1.5 system-ui, -apple-system, 'Segoe UI', sans-serif; }
-h1 { font-size: 22px; overflow-wrap: anywhere; }
-h2 { font-size: 16px; margin: 0 0 8px; overflow-wrap: anywhere; }
-section, .tile { background: var(--surface); border: 1px solid var(--grid); border-radius: 8px; }
-section { padding: 16px; margin: 16px 0; }
-.tiles, .row { display: flex; flex-wrap: wrap; gap: 16px 32px; }
-.tiles { gap: 16px; }
-.tile { flex: 1 1 140px; padding: 12px 16px; }
-.tile b { display: block; font-size: 26px; font-weight: 600; }
-.tile, small, figcaption, li { color: var(--muted); }
-.tile b, figcaption b { color: var(--ink); }
-ul { margin: 0 0 12px; padding-left: 18px; }
-figure { flex: 0 1 380px; margin: 0; }
-figcaption ul { list-style: none; margin: 4px 0 0; padding: 0; }
-li svg { width: 24px; height: 24px; vertical-align: middle; }
-.scroll { overflow-x: auto; }
-table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
-th { color: var(--muted); font-weight: 500; }
-th, td { padding: 5px 10px; text-align: right; border-bottom: 1px solid var(--grid); }
-th:first-child, td:first-child { text-align: left; }
-.heat { text-align: center; border: 2px solid var(--surface);
-  background: color-mix(in srgb, var(--series) calc(var(--share) * 75%), transparent); }
-svg { width: 100%; height: auto; }
-svg text { fill: var(--muted); font-size: 11px; }
-.grid { stroke: var(--grid); }
-.axis { stroke: var(--axis); }
-.reference { stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 6 4; fill: none; }
-.line { stroke: var(--series); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round;
-  fill: none; }
-.area { fill: var(--series); fill-opacity: 0.1; }
-.bar { fill: var(--series); }
-.dot { fill: var(--series); stroke: var(--surface); stroke-width: 2; }
-.point { fill: var(--ink); stroke: var(--surface); stroke-width: 2; }
-.ring { fill: transparent; stroke: var(--ink); stroke-width: 1.5; }
-";
+/// Questions with at most this many labels show a full `N x N` mix-up matrix; higher-cardinality
+/// questions show top mix-up pairs, hardest labels, and a folded full label list.
+const MAX_MATRIX_LABELS: usize = 10;
 
 impl Evaluation {
-    /// The report as a web page, with charts of the calibration, the risk, and the thresholds.
+    /// Renders the evaluation report as a standalone offline HTML page.
     pub fn to_html(&self) -> Result<String> {
         let report = &self.report;
-        let mut charts = HashMap::from([
-            (
-                RELIABILITY_TITLE.to_string(),
-                reliability_chart(&report.reliability),
+        let display_model = short_model_name(&report.model);
+        let kicker_right = format!(
+            "eval · {} items, {} answers, {} groups",
+            fmt_count(report.items as u64),
+            fmt_count(report.overall.sample_count as u64),
+            fmt_count(report.clusters as u64)
+        );
+        let headline = match (report.overall.accuracy, &report.latency) {
+            (Some(acc), Some(lat)) => format!(
+                "Right on {} answers, at {} per item.",
+                fmt_ratio_of_100(acc),
+                fmt_ms(lat.p50_ms)
             ),
-            (
-                COVERAGE_TITLE.to_string(),
-                risk_chart(&report.risk_coverage),
-            ),
-        ]);
-        let (judged, _) = self.predictions.judged()?;
-        for (qid, question) in &report.questions {
-            let curve = Curve::new(judged.iter().filter(|a| a.question_id == qid));
-            // Without both classes, the rates of the curves have nothing to divide by.
-            let curve = curve.filter(Curve::has_both_classes);
-            if let Some((curve, thresholds)) = curve.zip(question.thresholds.as_ref()) {
-                let html = threshold_charts(&curve, thresholds, &question.metrics);
-                charts.insert(thresholds_title(qid), html);
-            }
+            (Some(acc), None) => format!("Right on {} answers.", fmt_ratio_of_100(acc)),
+            (None, _) => "No judged answers on this split.".to_string(),
+        };
+
+        let mut page = Page::new(
+            format!("Evaluation: {display_model} | lemmata"),
+            &display_model,
+            kicker_right,
+            headline,
+        )
+        .compact(true);
+
+        if let Some(warning) = report.label_warning() {
+            page = page.hint(format!("! {warning}"));
+        } else if report.unanswered > 0 {
+            page = page.hint(format!(
+                "! The model left {} questions without an answer; metrics leave them out.",
+                fmt_count(report.unanswered as u64)
+            ));
+        }
+        if report.unlabelled > 0 {
+            page = page.lead_note(format!(
+                "{} answers had no gold label and were excluded from metrics.",
+                fmt_count(report.unlabelled as u64)
+            ));
         }
 
-        let mut sections = report.sections();
-        let title = escape(&sections[0].title);
-        let notes = notes_html(&std::mem::take(&mut sections[0].notes));
-        sections[0].title = "Accuracy".to_string();
-        let sections: String = sections
-            .iter()
-            .map(|s| {
-                let chart = charts.get(&s.title).map_or("", String::as_str);
+        // Section 1: Unified accuracy track table + plain-language 5-metric glossary strip
+        let lead = build_lead_section(report);
+        page = page.section_sr_heading("questions", "Accuracy by question", lead);
+
+        // Section 2: Mix-ups (<= 10 labels -> heat matrices; > 10 labels -> top pairs + hardest)
+        let mixups = build_mixups_section(report);
+        if !mixups.is_empty() {
+            page = page.section("mixups", "Mix-ups", mixups);
+        }
+
+        // Section 3: Confidence & deferral side-by-side charts
+        let calibration = build_calibration_section(report);
+        if !calibration.is_empty() {
+            page = page.section("calibration", "Confidence and deferral", calibration);
+        }
+
+        // Section 4: Wrong answers disclosure (privacy-safe default: no user rows embedded)
+        if report.overall.sample_count > 0 {
+            let wrong_total = total_wrong_answers(report);
+            let wrong_html = if wrong_total == 0 {
                 format!(
-                    "<section><h2>{}</h2>{}<div class=\"row\">{chart}{}</div></section>\n",
-                    escape(&s.title),
-                    notes_html(&s.notes),
-                    table_html(s)
+                    "<p><span class=\"good\">✓ No wrong answers on this split.</span> \
+                     All {} items ({} answers) matched the ground-truth labels.</p>\n",
+                    fmt_count(report.items as u64),
+                    fmt_count(report.overall.sample_count as u64)
                 )
+            } else {
+                examples_omitted_note("wrong answers", None)
+            };
+            page = page.section("wrong", "Wrong answers", wrong_html);
+        }
+
+        // Folded <details>: All numbers (full metrics, per-label, slices, binary ROC/PR curves)
+        let (judged, _) = self.predictions.judged()?;
+        let all_numbers = build_all_numbers_details(report, &judged);
+        if !all_numbers.is_empty() {
+            page = page.details("All numbers", all_numbers);
+        }
+
+        // Folded <details>: Settings and fingerprints
+        page = page.details(
+            "Settings and fingerprints",
+            build_fingerprints_details(report),
+        );
+
+        Ok(page.render())
+    }
+}
+
+/// Strips raw adapter hash suffixes (`+ft:...`) for the quiet page kicker while keeping the full
+/// identifier in `Settings and fingerprints`.
+fn short_model_name(model: &str) -> String {
+    if let Some((base, _)) = model.split_once("+ft:") {
+        let short = base.rsplit('/').next().unwrap_or(base);
+        format!("{short} (fine-tuned)")
+    } else {
+        model.to_string()
+    }
+}
+
+fn majority_baseline(q: &QuestionReport) -> Option<f64> {
+    if q.metrics.sample_count == 0 {
+        return None;
+    }
+    let max_support = q.labels.iter().map(|l| l.support).max()?;
+    if max_support == 0 {
+        return None;
+    }
+    Some(max_support as f64 / q.metrics.sample_count as f64)
+}
+
+fn overall_majority_baseline(report: &EvalReport) -> Option<f64> {
+    let mut num = 0usize;
+    let mut den = 0usize;
+    for q in report.questions.values() {
+        if let Some(max_s) = q.labels.iter().map(|l| l.support).max()
+            && q.metrics.sample_count > 0
+            && max_s > 0
+        {
+            num += max_s;
+            den += q.metrics.sample_count;
+        }
+    }
+    (den > 0).then_some(num as f64 / den as f64)
+}
+
+fn total_wrong_answers(report: &EvalReport) -> usize {
+    let acc = report.overall.accuracy.unwrap_or(0.0);
+    let n = report.overall.sample_count;
+    ((1.0 - acc) * n as f64).round().max(0.0) as usize
+}
+
+fn format_ci(m: &Metrics) -> (Option<[f64; 2]>, String) {
+    let ci = m.accuracy_ci95.or(m.accuracy_wilson95);
+    let text = ci.map_or_else(
+        || html::DASH.to_string(),
+        |[lo, hi]| fmt_pct_interval(lo, hi),
+    );
+    (ci, text)
+}
+
+fn build_lead_section(report: &EvalReport) -> String {
+    let mut out = String::new();
+    let has_majority = overall_majority_baseline(report).is_some();
+    let mut legend = Vec::new();
+    if has_majority {
+        legend.push(TrackLegendItem::new(
+            LegendKind::BaseTick,
+            "always the most common label",
+        ));
+    }
+    legend.push(TrackLegendItem::new(
+        LegendKind::NewDotInterval,
+        "model accuracy and 95 % interval",
+    ));
+    out.push_str(&track_legend(&legend));
+
+    let mut rows = Vec::new();
+    let overall_base = overall_majority_baseline(report);
+    let (overall_ci, overall_ci_str) = format_ci(&report.overall);
+    rows.push(TrackRow {
+        label: "All answers".to_string(),
+        value: report.overall.accuracy,
+        interval: overall_ci,
+        base: overall_base,
+        is_summary: true,
+        selected: true,
+        value_text: fmt_pct_opt(report.overall.accuracy),
+        extra_cells: vec![TrackCell::num(overall_ci_str.clone(), "ci-cell")],
+        aria_label: format!(
+            "All answers: {} accuracy, 95 percent interval {}, most common label baseline {}.",
+            fmt_pct_opt(report.overall.accuracy),
+            overall_ci_str,
+            fmt_pct_opt(overall_base)
+        ),
+    });
+
+    let mut questions: Vec<(&String, &QuestionReport)> = report.questions.iter().collect();
+    questions.sort_by(|a, b| {
+        b.1.metrics
+            .accuracy
+            .unwrap_or(-1.0)
+            .total_cmp(&a.1.metrics.accuracy.unwrap_or(-1.0))
+            .then_with(|| a.0.cmp(b.0))
+    });
+    for (qid, q) in questions {
+        let base = majority_baseline(q);
+        let (ci, ci_str) = format_ci(&q.metrics);
+        rows.push(TrackRow {
+            label: qid.clone(),
+            value: q.metrics.accuracy,
+            interval: ci,
+            base,
+            is_summary: false,
+            selected: true,
+            value_text: fmt_pct_opt(q.metrics.accuracy),
+            extra_cells: vec![TrackCell::num(ci_str.clone(), "ci-cell")],
+            aria_label: format!(
+                "{qid}: {} accuracy, 95 percent interval {}, most common label baseline {}.",
+                fmt_pct_opt(q.metrics.accuracy),
+                ci_str,
+                fmt_pct_opt(base)
+            ),
+        });
+    }
+
+    let base_style = if has_majority {
+        TrackBaseStyle::Tick
+    } else {
+        TrackBaseStyle::None
+    };
+    out.push_str(&track_table(
+        "Question",
+        TrackScale::Percent,
+        base_style,
+        Some("Accuracy"),
+        &[("95 % interval", true)],
+        &rows,
+    ));
+
+    let m = &report.overall;
+    let strip_items = vec![
+        MetricItem::new("Macro-F1", fmt_score_opt(m.macro_f1)),
+        MetricItem::new("ECE", fmt_score_opt(m.ece)),
+        MetricItem::new("NLL", fmt_score_opt(m.nll)),
+        MetricItem::new("Brier", fmt_score_opt(m.brier_score)),
+        MetricItem::new("AURC", fmt_score_opt(m.aurc)),
+    ];
+    out.push_str(&metric_strip(&strip_items));
+    out
+}
+
+fn build_mixups_section(report: &EvalReport) -> String {
+    let mut matrices = Vec::new();
+    let mut high_card = String::new();
+
+    for (qid, q) in &report.questions {
+        if q.metrics.sample_count == 0 {
+            continue;
+        }
+        if let Some(counts) = &q.confusion
+            && q.labels.len() <= MAX_MATRIX_LABELS
+            && counts.len() == q.labels.len()
+        {
+            matrices.push(ConfusionMatrix {
+                title: qid.clone(),
+                labels: q.labels.iter().map(|l| l.label.clone()).collect(),
+                counts: counts.clone(),
+                link_question: None,
+            });
+        } else if q.labels.len() > MAX_MATRIX_LABELS {
+            let _ = writeln!(high_card, "<h3>{}</h3>", ident(qid));
+            let _ = writeln!(
+                high_card,
+                "<p class=\"note\">{} labels: showing the top mix-up pairs and lowest-F1 labels instead of an N×N matrix.</p>",
+                fmt_count(q.labels.len() as u64)
+            );
+            if !q.confused_pairs.is_empty() {
+                let pairs: Vec<MixupPair> = q
+                    .confused_pairs
+                    .iter()
+                    .take(10)
+                    .map(|p| {
+                        let support = q
+                            .labels
+                            .iter()
+                            .find(|l| l.label == p.truth)
+                            .map_or(0, |l| l.support);
+                        MixupPair {
+                            truth: p.truth.clone(),
+                            predicted: p.predicted.clone(),
+                            count: p.count,
+                            share_of_truth: if support > 0 {
+                                p.count as f64 / support as f64
+                            } else {
+                                0.0
+                            },
+                            href_id: None,
+                        }
+                    })
+                    .collect();
+                high_card.push_str(&top_mixup_pairs(
+                    &pairs,
+                    &format!("Top mix-up pairs for {qid}"),
+                ));
+            }
+            let mut hardest: Vec<_> = q.labels.iter().filter(|l| l.support > 0).collect();
+            hardest.sort_by(|a, b| {
+                a.f1.unwrap_or(1.0)
+                    .total_cmp(&b.f1.unwrap_or(1.0))
+                    .then_with(|| a.label.cmp(&b.label))
+            });
+            hardest.truncate(5);
+            if !hardest.is_empty() {
+                high_card.push_str("<h3>Hardest labels (lowest F1)</h3>\n");
+                let track_rows: Vec<TrackRow> = hardest
+                    .iter()
+                    .map(|l| {
+                        let f1_str = fmt_score_opt(l.f1);
+                        let sup_str = format!("{} items", fmt_count(l.support as u64));
+                        TrackRow {
+                            label: l.label.clone(),
+                            value: l.f1,
+                            interval: None,
+                            base: None,
+                            is_summary: false,
+                            selected: true,
+                            value_text: f1_str.clone(),
+                            extra_cells: vec![TrackCell::num(sup_str, "support-cell")],
+                            aria_label: format!(
+                                "{}: F1 {f1_str} across {} items.",
+                                l.label, l.support
+                            ),
+                        }
+                    })
+                    .collect();
+                high_card.push_str(&track_table(
+                    "Label",
+                    TrackScale::Unit,
+                    TrackBaseStyle::None,
+                    Some("F1"),
+                    &[("Support", true)],
+                    &track_rows,
+                ));
+            }
+        }
+    }
+
+    if matrices.is_empty() && high_card.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    if !matrices.is_empty() {
+        out.push_str(
+            "<p class=\"note\">Rows are the right label, columns are what the model predicted.</p>\n",
+        );
+        out.push_str("<div class=\"mixups-grid\">\n");
+        for m in &matrices {
+            out.push_str(&confusion_matrix(m));
+        }
+        out.push_str("</div>\n");
+    }
+    out.push_str(&high_card);
+    out
+}
+
+fn build_calibration_section(report: &EvalReport) -> String {
+    let mut figs = Vec::new();
+    let has_rel = report.reliability.iter().any(|b| b.count > 0);
+    if has_rel {
+        let bins: Vec<ReliabilityBinPoint> = report
+            .reliability
+            .iter()
+            .map(|b: &ReliabilityBin| ReliabilityBinPoint {
+                low: b.low,
+                high: b.high,
+                count: b.count,
+                mean_confidence: b.mean_confidence,
+                accuracy: b.accuracy,
             })
             .collect();
-        Ok(format!(
-            "<!DOCTYPE html>
-<html lang=\"en\">
-<head>
-<meta charset=\"utf-8\">
-<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
-<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">
-<title>{title}</title>
-<style>{STYLE}</style>
-</head>
-<body>
-<h1>{title}</h1>
-{notes}
-<div class=\"tiles\">{}</div>
-{sections}</body>
-</html>
-",
-            tiles(&report.overall)
-        ))
+        let top_note = report
+            .reliability
+            .iter()
+            .filter(|b| b.count > 0)
+            .max_by_key(|b| b.count)
+            .map(|b| {
+                format!(
+                    "Dots on the dashed line are well calibrated; grey bars show answers per bin ({} in {:.0}–{:.0} %).",
+                    fmt_count(b.count as u64),
+                    b.low * 100.0,
+                    b.high * 100.0
+                )
+            })
+            .unwrap_or_else(|| {
+                "Dots on the dashed line are well calibrated; grey bars show answers per bin."
+                    .to_string()
+            });
+        figs.push(figure(
+            &reliability_chart(&bins),
+            "Confidence against truth.",
+            &top_note,
+        ));
+    }
+    if !report.risk_coverage.is_empty() {
+        let pts: Vec<CoveragePoint> = report
+            .risk_coverage
+            .iter()
+            .map(|l: &CoverageLevel| CoveragePoint {
+                coverage: l.coverage,
+                accuracy: l.accuracy,
+                lower_bound: None,
+                min_probability: Some(l.min_probability),
+                count: l.count,
+                chosen: false,
+            })
+            .collect();
+        let aria = build_coverage_aria(&report.risk_coverage);
+        let caption_rest = report
+            .risk_coverage
+            .iter()
+            .find(|l| (l.coverage - 0.8).abs() < 0.06)
+            .or_else(|| report.risk_coverage.first())
+            .map(|l| {
+                format!(
+                    "Keeping the {} most confident answers gives {} accuracy (confidence at least {}).",
+                    fmt_pct(l.coverage),
+                    fmt_pct(l.accuracy),
+                    fmt_pct(l.min_probability)
+                )
+            })
+            .unwrap_or_default();
+        figs.push(figure(
+            &selective_accuracy_chart(&pts, None, 0.0, &aria),
+            "Accuracy when answering alone.",
+            &caption_rest,
+        ));
+    }
+    if figs.is_empty() {
+        return String::new();
+    }
+    if figs.len() == 2 {
+        format!("<div class=\"charts-2\">\n{}{}</div>\n", figs[0], figs[1])
+    } else {
+        figs.concat()
     }
 }
 
-/// Labels, ids, and model names come from the user's files, so all text goes through here.
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-
-fn tiles(m: &Metrics) -> String {
-    let tile = |(name, value, interval): (&str, Option<f64>, Option<Interval>)| {
-        let interval = interval.map_or(String::new(), |[low, high]| {
-            format!("<small>95%: {low:.4} to {high:.4}</small>")
-        });
-        format!(
-            "<div class=\"tile\">{name}<b>{}</b>{interval}</div>",
-            number(value)
-        )
-    };
-    [
-        ("Accuracy", m.accuracy, m.accuracy_ci95),
-        ("Macro-F1", m.macro_f1, m.macro_f1_ci95),
-        ("NLL", m.nll, m.nll_ci95),
-        ("ECE", m.ece, None),
-        ("AURC", m.aurc, None),
-    ]
-    .map(tile)
-    .concat()
-}
-
-fn notes_html(notes: &[String]) -> String {
-    let notes: String = notes
-        .iter()
-        .map(|note| format!("<li>{}</li>", escape(note)))
-        .collect();
-    match notes.is_empty() {
-        true => notes,
-        false => format!("<ul>{notes}</ul>"),
+fn build_coverage_aria(levels: &[CoverageLevel]) -> String {
+    let mut parts = Vec::new();
+    for l in levels {
+        parts.push(format!(
+            "{} at {} kept",
+            fmt_pct(l.accuracy),
+            fmt_pct(l.coverage)
+        ));
     }
-}
-
-fn table_html(section: &Section) -> String {
-    let row = |cells: String| format!("<tr>{cells}</tr>");
-    let header = section.header.iter();
-    let header = header.map(|h| format!("<th>{}</th>", escape(h))).collect();
-    let rows: String = section
-        .rows
-        .iter()
-        .map(|cells| {
-            // The counts of the confusion matrix are darker the larger their share of the row is.
-            let count = |cell: &String| cell.parse().unwrap_or(0.0);
-            let matrix = section.matrix_from.unwrap_or(cells.len());
-            let sum: f64 = cells[matrix..].iter().map(count).sum();
-            let cell = |(i, cell): (usize, &String)| match i >= matrix {
-                true => format!(
-                    "<td class=\"heat\" style=\"--share: {:.3}\">{cell}</td>",
-                    count(cell) / f64::max(sum, 1.0)
-                ),
-                false => format!("<td>{}</td>", escape(cell)),
-            };
-            row(cells.iter().enumerate().map(cell).collect())
-        })
-        .collect();
     format!(
-        "<div class=\"scroll\"><table><thead>{}</thead><tbody>{rows}</tbody></table></div>",
-        row(header)
+        "Accuracy of kept answers against share answered alone: {}.",
+        parts.join(", ")
     )
 }
 
-/// A plot with x from 0 to 1 and y from 0 to `top`.
-struct Plot {
-    top: f64,
-    marks: String,
-}
+fn build_all_numbers_details(
+    report: &EvalReport,
+    judged: &[super::predictions::JudgedAnswer<'_>],
+) -> String {
+    let mut out = String::new();
 
-impl Plot {
-    /// `x_title` and `y_title` name the axes.
-    fn new(top: f64, x_title: &str, y_title: &str) -> Self {
-        let mut plot = Self {
-            top,
-            marks: String::new(),
-        };
-        let [left, bottom] = plot.at([0.0, 0.0]);
-        let right = plot.at([1.0, 0.0])[0];
-        for i in 0..=5 {
-            let share = f64::from(i) / 5.0;
-            let [x, y] = plot.at([share, share * top]);
-            let class = if i == 0 { "axis" } else { "grid" };
-            let decimals = if top < 0.5 { 2 } else { 1 };
-            plot.marks += &format!(
-                "<line class=\"{class}\" x1=\"{left}\" x2=\"{right}\" y1=\"{y:.1}\" y2=\"{y:.1}\"/>\
-                 <text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{share:.1}</text>\
-                 <text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\">{:.decimals$}</text>",
-                bottom + 16.0,
-                left - 14.0,
-                y + 4.0,
-                share * top
-            );
+    // Per-question full metrics table
+    if report.overall.sample_count > 0 || !report.questions.is_empty() {
+        let has_mae = report.overall.score_mae.is_some()
+            || report
+                .questions
+                .values()
+                .any(|q| q.metrics.score_mae.is_some());
+        let mut cols = vec![
+            TableCol::text("Question"),
+            TableCol::num("Judged"),
+            TableCol::num("Accuracy"),
+            TableCol::num("Wilson 95 %"),
+            TableCol::num("Macro-F1"),
+            TableCol::num("NLL"),
+            TableCol::num("Brier"),
+            TableCol::num("ECE"),
+            TableCol::num("AURC"),
+        ];
+        if has_mae {
+            cols.push(TableCol::num("Score MAE"));
         }
-        let middle = (left + right) / 2.0;
-        plot.marks += &format!(
-            "<text x=\"{middle}\" y=\"{:.1}\" text-anchor=\"middle\">{x_title}</text>\
-             <text transform=\"translate(12 {:.1}) rotate(-90)\" text-anchor=\"middle\">{y_title}</text>",
-            bottom + 34.0,
-            (bottom + TOP) / 2.0
-        );
-        plot
-    }
-
-    fn at(&self, [x, y]: [f64; 2]) -> [f64; 2] {
-        [
-            LEFT + x * (WIDTH - LEFT - RIGHT),
-            TOP + (1.0 - y / self.top) * (HEIGHT - TOP - BOTTOM),
-        ]
-    }
-
-    /// A line through `points`. It leaves out a point that is too close to the one before to see.
-    fn line(&mut self, class: &str, points: &[[f64; 2]]) {
-        let mut kept: Vec<[f64; 2]> = Vec::new();
-        for (i, point) in points.iter().enumerate() {
-            let [x, y] = self.at(*point);
-            let far = kept
-                .last()
-                .is_none_or(|l| (l[0] - x).abs().max((l[1] - y).abs()) > 0.3);
-            if far || i + 1 == points.len() {
-                kept.push([x, y]);
+        let make_row = |name: &str, m: &Metrics, summary: bool| {
+            let mut cells = vec![
+                name.to_string(),
+                fmt_count(m.sample_count as u64),
+                fmt_pct_opt(m.accuracy),
+                m.accuracy_wilson95.map_or_else(
+                    || html::DASH.to_string(),
+                    |[lo, hi]| fmt_pct_interval(lo, hi),
+                ),
+                fmt_score_opt(m.macro_f1),
+                fmt_score_opt(m.nll),
+                fmt_score_opt(m.brier_score),
+                fmt_score_opt(m.ece),
+                fmt_score_opt(m.aurc),
+            ];
+            if has_mae {
+                cells.push(fmt_score_opt(m.score_mae));
             }
-        }
-        let points: Vec<String> = kept.iter().map(|[x, y]| format!("{x:.1},{y:.1}")).collect();
-        self.marks += &format!(
-            "<polyline class=\"{class}\" points=\"{}\"/>",
-            points.join(" ")
-        );
-    }
-
-    /// The line of the data, and the area under it.
-    fn curve(&mut self, points: &[[f64; 2]]) {
-        let (Some(first), Some(last)) = (points.first(), points.last()) else {
-            return;
+            let r = TableRow::new(cells);
+            if summary { r.summary() } else { r }
         };
-        let mut area = points.to_vec();
-        area.extend([[last[0], 0.0], [first[0], 0.0]]);
-        self.line("area", &area);
-        self.line("line", points);
+        let mut rows = vec![make_row("all", &report.overall, true)];
+        for (qid, q) in &report.questions {
+            rows.push(make_row(qid, &q.metrics, false));
+        }
+        out.push_str("<h3>Per-question metrics</h3>\n");
+        out.push_str(&data_table(
+            "Full per-question metrics",
+            &cols,
+            &rows,
+            false,
+        ));
     }
 
-    /// A circle that shows `tip` under the pointer.
-    fn circle(&mut self, class: &str, radius: f64, point: [f64; 2], tip: &str) {
-        let [x, y] = self.at(point);
-        self.marks += &format!(
-            "<circle class=\"{class}\" cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"{radius}\"><title>{}</title></circle>",
-            escape(tip)
+    // Per-label precision, recall, F1
+    let mut label_rows = Vec::new();
+    for (qid, q) in &report.questions {
+        for l in &q.labels {
+            label_rows.push(TableRow::new(vec![
+                format!("{qid} · {}", l.label),
+                fmt_count(l.support as u64),
+                fmt_pct_opt(l.precision),
+                fmt_pct_opt(l.recall),
+                fmt_score_opt(l.f1),
+            ]));
+        }
+    }
+    if !label_rows.is_empty() {
+        out.push_str("<h3>Per-label precision, recall, and F1</h3>\n");
+        let cols = [
+            TableCol::text("Question · label"),
+            TableCol::num("Support"),
+            TableCol::num("Precision"),
+            TableCol::num("Recall"),
+            TableCol::num("F1"),
+        ];
+        out.push_str(&data_table("Per-label metrics", &cols, &label_rows, false));
+    }
+
+    // Slices table when slice_by is enabled
+    if !report.slices.is_empty() {
+        out.push_str("<h3>Slices</h3>\n");
+        let cols = [
+            TableCol::text("Slice"),
+            TableCol::num("Judged"),
+            TableCol::num("Accuracy"),
+            TableCol::num("Macro-F1"),
+            TableCol::num("NLL"),
+            TableCol::num("ECE"),
+        ];
+        let rows: Vec<TableRow> = report
+            .slices
+            .iter()
+            .map(|s| {
+                TableRow::new(vec![
+                    s.slice.clone(),
+                    fmt_count(s.metrics.sample_count as u64),
+                    fmt_pct_opt(s.metrics.accuracy),
+                    fmt_score_opt(s.metrics.macro_f1),
+                    fmt_score_opt(s.metrics.nll),
+                    fmt_score_opt(s.metrics.ece),
+                ])
+            })
+            .collect();
+        out.push_str(&data_table("Slice metrics", &cols, &rows, false));
+    }
+
+    // Binary noul thresholds + ROC / Precision-Recall charts
+    for (qid, q) in &report.questions {
+        let Some(thresholds) = &q.thresholds else {
+            continue;
+        };
+        let curve = Curve::new(judged.iter().filter(|a| a.question_id == qid))
+            .filter(Curve::has_both_classes);
+        let Some(curve) = curve else {
+            continue;
+        };
+        let _ = writeln!(out, "<h3>Binary thresholds ({})</h3>", ident(qid));
+        out.push_str(&threshold_charts(&curve, thresholds, &q.metrics));
+        out.push_str(&threshold_table(qid, thresholds));
+    }
+
+    // Latency & escalation footer note
+    if let (Some(mean), Some(l)) = (report.avg_latency_ms, &report.latency) {
+        let esc = report
+            .act_escalate_rate
+            .map(|r| format!(", escalated answers {}", fmt_pct(r)))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "<p class=\"note\">Latency per item: p50 {}, p90 {}, p95 {}, p99 {} (mean {}{esc}).</p>",
+            escape(&fmt_ms(l.p50_ms)),
+            escape(&fmt_ms(l.p90_ms)),
+            escape(&fmt_ms(l.p95_ms)),
+            escape(&fmt_ms(l.p99_ms)),
+            escape(&fmt_ms(mean))
         );
     }
 
-    /// `name` is the accessible name of the chart, and `caption` is HTML.
-    fn figure(&self, name: &str, caption: &str) -> String {
-        format!(
-            "<figure><svg viewBox=\"0 0 {WIDTH} {HEIGHT}\" role=\"img\" aria-label=\"{name}\">{}</svg>\
-             <figcaption>{caption}</figcaption></figure>",
-            self.marks
-        )
-    }
+    out
 }
 
-fn reliability_chart(bins: &[ReliabilityBin]) -> String {
-    let mut plot = Plot::new(1.0, "Confidence", "Accuracy");
-    plot.line("reference", &[[0.0, 0.0], [1.0, 1.0]]);
-    let mut counts = String::new();
-    let most = bins.iter().map(|b| b.count).max().unwrap_or(0).max(1);
-    let filled = || {
-        bins.iter()
-            .filter_map(|b| Some((b, b.mean_confidence?, b.accuracy?)))
-    };
-    for (_, confidence, accuracy) in filled() {
-        plot.line("line", &[[confidence, confidence], [confidence, accuracy]]);
-    }
-    for (bin, confidence, accuracy) in filled() {
-        let tip = format!(
-            "{} answers: mean confidence {confidence:.4}, accuracy {accuracy:.4}",
-            bin.count
-        );
-        plot.circle("dot", 5.0, [confidence, accuracy], &tip);
-        let height = (60.0 * bin.count as f64 / most as f64).max(1.0);
-        let x = plot.at([(bin.low + bin.high) / 2.0, 0.0])[0] - 12.0;
-        let radius = height.min(4.0);
-        counts += &format!(
-            "<path class=\"bar\" d=\"M{x:.1} 80v{:.1}q0 -{radius:.1} {radius:.1} -{radius:.1}h{:.1}\
-             q{radius:.1} 0 {radius:.1} {radius:.1}v{:.1}z\"><title>{} answers from {:.1} to {:.1}</title></path>\
-             <text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{}</text>",
-            radius - height,
-            24.0 - 2.0 * radius,
-            height - radius,
-            bin.count,
-            bin.low,
-            bin.high,
-            x + 12.0,
-            76.0 - height,
-            bin.count
-        );
-    }
-    let [left, right] = [plot.at([0.0; 2])[0], plot.at([1.0, 0.0])[0]];
-    let caption = format!(
-        "<b>Accuracy against confidence.</b> A dot on the dashed line is calibrated. Below it, the \
-         model is too confident.<svg viewBox=\"0 0 {WIDTH} 100\" role=\"img\" \
-         aria-label=\"Answers in each confidence bin\">{counts}<line class=\"axis\" x1=\"{left}\" \
-         x2=\"{right}\" y1=\"80\" y2=\"80\"/><text x=\"{left}\" y=\"96\" text-anchor=\"middle\">0.0</text>\
-         <text x=\"{right}\" y=\"96\" text-anchor=\"middle\">1.0</text></svg>\
-         <b>Answers in each confidence bin</b>"
-    );
-    plot.figure("Reliability diagram", &caption)
-}
-
-fn risk_chart(levels: &[CoverageLevel]) -> String {
-    let risk: Vec<[f64; 2]> = levels
-        .iter()
-        .map(|l| [l.coverage, 1.0 - l.accuracy])
-        .collect();
-    let highest = risk.iter().map(|p| p[1]).fold(0.0, f64::max);
-    let tops = [0.05, 0.1, 0.2, 0.5, 1.0];
-    let top = tops.into_iter().find(|t| highest <= *t).unwrap_or(1.0);
-    let mut plot = Plot::new(top, "Share of the answers that is kept", "Error rate");
-    plot.curve(&risk);
-    for (level, point) in levels.iter().zip(&risk) {
-        let tip = format!(
-            "The {} most confident answers: error rate {:.4}, lowest probability {:.4}",
-            level.count, point[1], level.min_probability
-        );
-        plot.circle("dot", 5.0, *point, &tip);
-    }
-    let caption = "<b>Error rate of the most confident answers.</b> Lower is better.";
-    plot.figure("Risk-coverage curve", caption)
-}
-
-/// The ROC curve and the precision-recall curve of a `noul` question, with its thresholds.
 fn threshold_charts(curve: &Curve, thresholds: &Thresholds, metrics: &Metrics) -> String {
     let (negatives, positives) = (curve.negatives as f64, curve.positives as f64);
-    let mut roc = Plot::new(1.0, "False positive rate", "True positive rate (recall)");
-    roc.line("reference", &[[0.0, 0.0], [1.0, 1.0]]);
-    let mut rates = vec![[0.0, 0.0]];
-    let mut precisions = Vec::new();
+    let mut roc_pts = vec![(0.0, 0.0)];
+    let mut pr_pts = Vec::new();
     for ([_, right_before], [wrong, right]) in curve.steps() {
-        rates.push([wrong / negatives, right / positives]);
+        roc_pts.push((wrong / negatives, right / positives));
         let precision = right / (wrong + right);
-        precisions.push([right_before / positives, precision]);
-        precisions.push([right / positives, precision]);
+        pr_pts.push((right_before / positives, precision));
+        pr_pts.push((right / positives, precision));
     }
-    roc.curve(&rates);
     let share = positives / (negatives + positives);
-    let mut pr = Plot::new(1.0, "Recall", "Precision");
-    pr.line("reference", &[[0.0, share], [1.0, share]]);
-    pr.curve(&precisions);
 
-    // Thresholds can fall on one point, so their marks fit around each other.
-    let points = [
-        ("used by the model", Some(&thresholds.at_half), "point", 4.0),
-        ("best F1", thresholds.best_f1.as_ref(), "ring", 8.0),
-        ("lowest cost", Some(&thresholds.lowest_cost), "ring", 11.0),
-    ];
-    let mut legend = String::new();
-    // The largest first, so that every mark can have the pointer.
-    for (name, point, class, radius) in points.into_iter().rev() {
-        let Some(point) = point else { continue };
-        let from = point.threshold;
-        let (wrong, right) = curve.at(from);
-        let tip = format!("{name}: true from {from:.4}");
-        roc.circle(
-            class,
-            radius,
-            [wrong as f64 / negatives, right as f64 / positives],
-            &tip,
-        );
-        if let Some((precision, recall)) = point.precision.zip(point.recall) {
-            pr.circle(class, radius, [recall, precision], &tip);
-        }
-        legend.insert_str(
-            0,
+    let roc_svg = line_chart(&LineChart {
+        x_title: "False positive rate".to_string(),
+        y_title: "True positive rate".to_string(),
+        x_unit: ChartUnit::Percent,
+        y_unit: ChartUnit::Percent,
+        x_bounds: Some((0.0, 1.0)),
+        y_bounds: Some((0.0, 1.0)),
+        series: vec![
+            LineSeries {
+                name: "Chance".to_string(),
+                points: vec![(0.0, 0.0), (1.0, 1.0)],
+                highlight: false,
+                dashed: true,
+                show_dots: false,
+            },
+            LineSeries {
+                name: "ROC".to_string(),
+                points: roc_pts,
+                highlight: true,
+                dashed: false,
+                show_dots: false,
+            },
+        ],
+        aria_label: format!(
+            "ROC curve with area {}, comparing true positive rate against false positive rate.",
+            fmt_score_opt(metrics.roc_auc)
+        ),
+        ..LineChart::default()
+    })
+    .unwrap_or_default();
+
+    let pr_svg = line_chart(&LineChart {
+        x_title: "Recall".to_string(),
+        y_title: "Precision".to_string(),
+        x_unit: ChartUnit::Percent,
+        y_unit: ChartUnit::Percent,
+        x_bounds: Some((0.0, 1.0)),
+        y_bounds: Some((0.0, 1.0)),
+        series: vec![
+            LineSeries {
+                name: "Base rate".to_string(),
+                points: vec![(0.0, share), (1.0, share)],
+                highlight: false,
+                dashed: true,
+                show_dots: false,
+            },
+            LineSeries {
+                name: "PR".to_string(),
+                points: pr_pts,
+                highlight: true,
+                dashed: false,
+                show_dots: false,
+            },
+        ],
+        aria_label: format!(
+            "Precision-recall curve with area {} against positive base rate {}.",
+            fmt_score_opt(metrics.pr_auc),
+            fmt_pct(share)
+        ),
+        ..LineChart::default()
+    })
+    .unwrap_or_default();
+
+    let roc_cap = format!(
+        "The dashed line is chance. Used threshold {}, best F1 {}, lowest cost {}.",
+        fmt_score(thresholds.at_half.threshold),
+        thresholds
+            .best_f1
+            .as_ref()
+            .map_or_else(|| html::DASH.to_string(), |p| fmt_score(p.threshold)),
+        fmt_score(thresholds.lowest_cost.threshold)
+    );
+    let pr_cap = format!(
+        "The dashed line is the share of true answers ({}).",
+        fmt_pct(share)
+    );
+    format!(
+        "<div class=\"charts-2\">\n{}{}</div>\n",
+        figure(
+            &roc_svg,
+            &format!("ROC curve, area {}.", fmt_score_opt(metrics.roc_auc)),
+            &roc_cap
+        ),
+        figure(
+            &pr_svg,
             &format!(
-                "<li><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><circle class=\"{class}\" cx=\"12\" \
-                 cy=\"12\" r=\"{radius}\"/></svg> {tip}</li>"
+                "Precision-recall curve, area {}.",
+                fmt_score_opt(metrics.pr_auc)
             ),
-        );
+            &pr_cap
+        )
+    )
+}
+
+fn threshold_table(qid: &str, t: &Thresholds) -> String {
+    let row = |name: &str, p: &OperatingPoint| {
+        TableRow::new(vec![
+            name.to_string(),
+            fmt_score(p.threshold),
+            fmt_pct_opt(p.precision),
+            fmt_pct_opt(p.recall),
+            fmt_score_opt(p.f1),
+            fmt_score(p.cost),
+        ])
+    };
+    let mut rows = vec![row("used by the model", &t.at_half)];
+    if let Some(best) = &t.best_f1 {
+        rows.push(row("best F1", best));
     }
-    let roc = roc.figure(
-        "ROC curve",
-        &format!(
-            "<b>ROC curve, area {}.</b> The dashed line is chance.<ul>{legend}</ul>",
-            number(metrics.roc_auc)
-        ),
+    rows.push(row("lowest cost", &t.lowest_cost));
+    let cols = [
+        TableCol::text("Threshold"),
+        TableCol::num("True from"),
+        TableCol::num("Precision"),
+        TableCol::num("Recall"),
+        TableCol::num("F1"),
+        TableCol::num("Mean cost"),
+    ];
+    let tbl = data_table(&format!("Thresholds of {qid}"), &cols, &rows, false);
+    let note = format!(
+        "<p class=\"note\">A wrong true costs {}, and a missed true costs {}.</p>\n",
+        escape(&fmt_score(t.false_positive_cost)),
+        escape(&fmt_score(t.false_negative_cost))
     );
-    let pr = pr.figure(
-        "Precision-recall curve",
-        &format!(
-            "<b>Precision-recall curve, area {}.</b> The dashed line is the share of true answers, {share:.4}.",
-            number(metrics.pr_auc)
+    format!("{tbl}{note}")
+}
+
+fn build_fingerprints_details(report: &EvalReport) -> String {
+    let mut rows = vec![
+        ("Model".to_string(), report.model.clone(), true),
+        (
+            "Model fingerprint".to_string(),
+            report.model_fingerprint.clone(),
+            true,
         ),
-    );
-    roc + &pr
+        (
+            "Schema SHA-256".to_string(),
+            report.schema_sha256.clone(),
+            true,
+        ),
+    ];
+    if let Some(sha) = &report.data_sha256 {
+        rows.push(("Data file SHA-256".to_string(), sha.clone(), true));
+    }
+    rows.push((
+        "Items SHA-256".to_string(),
+        report.items_sha256.clone(),
+        true,
+    ));
+    rows.push((
+        "Bootstrap".to_string(),
+        format!(
+            "{} resamples over {} independent groups, seed {}",
+            fmt_count(report.bootstrap_samples as u64),
+            fmt_count(report.clusters as u64),
+            report.bootstrap_seed
+        ),
+        false,
+    ));
+    kv_table(&rows)
 }

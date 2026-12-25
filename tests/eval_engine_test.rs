@@ -1421,16 +1421,21 @@ fn the_web_page_draws_the_curves_and_runs_nothing() {
     ];
     let page = evaluate(&urgent, &answers.map(|(gold, p)| (json!(gold), noul(p))));
     let page = page.to_html().unwrap();
-    // The ROC curve goes straight up to (0, 1), and then to (1, 1).
-    let [left, right, top, bottom] = [56, 364, 12, 246];
-    let roc = format!("points=\"{left}.0,{bottom}.0 {left}.0,");
-    assert!(page.contains(&roc), "{page}");
-    assert!(page.contains(&format!("{left}.0,{top}.0 ")));
-    assert!(page.contains(&format!("{right}.0,{top}.0\"/>")));
-    assert!(page.contains("ROC curve, area 1.0000") && page.contains("Reliability diagram"));
+    // ROC curve, Precision-Recall curve, Reliability diagram, and Accuracy-Coverage curve are drawn.
+    assert!(
+        page.contains("ROC curve, area 1.000")
+            && page.contains("Precision-recall curve, area 1.000")
+            && page.contains("Confidence against truth.")
+            && page.contains("Accuracy when answering alone.")
+            && page.contains("Equal-weight precision-recall score across labels. 1 is perfect."),
+        "{page}"
+    );
+    // Track table uses unified 0 % .. 100 % scale and strict CSP.
+    assert!(page.contains("class=\"track-table\""));
+    assert!(page.contains("default-src 'none'"));
 
     // Text of the data stays text, and the page loads nothing.
-    let bad = "<script>alert('1')</script>";
+    let bad = "<script>alert('1')</script>\" onmouseover=\"x javascript:alert(1)";
     let choice_of = Question::new_choice("Pick.", vec![bad.to_string(), "b".to_string()]);
     let answer = choice(&[(bad, 0.7), ("b", 0.3)]);
     let page = evaluate(
@@ -1439,16 +1444,54 @@ fn the_web_page_draws_the_curves_and_runs_nothing() {
     );
     let page = page.to_html().unwrap();
     assert!(page.contains("&lt;script&gt;alert(&#39;1&#39;)&lt;/script&gt;"));
-    for active in ["<script", "http://", "https://", "src=", "url(", "@import"] {
-        assert!(!page.contains(active), "{active}");
+    assert!(page.contains("--html-examples"));
+    for active in [
+        "<script",
+        "http://",
+        "https://",
+        "src=",
+        "url(",
+        "@import",
+        "onmouseover=\"x",
+    ] {
+        assert!(!page.contains(active), "found disallowed {active}");
     }
-    assert!(page.contains("default-src 'none'"));
 
-    // Without a gold label there is nothing to draw, and no metric is 0.
+    // Without a gold label there is nothing to draw, and no metric is 0 or NaN.
     let unlabelled = evaluate(
         &urgent,
         &[(Value::Null, noul(0.9)), (Value::Null, noul(0.2))],
     );
     let page = unlabelled.to_html().unwrap();
-    assert!(page.contains("N/A") && !page.contains("NaN") && !page.contains("ROC curve"));
+    assert!(
+        page.contains("No judged answers on this split.")
+            && page.contains("–")
+            && !page.contains("NaN")
+            && !page.contains("ROC curve")
+    );
+
+    // High-cardinality (> 10 labels) replaces the N x N matrix with top mix-ups + 0.0..1.0 F1 track.
+    let labels: Vec<String> = (0..12).map(|i| format!("category_label_{i:02}")).collect();
+    let many = Question::new_choice("Topic?", labels.clone());
+    let rows: Vec<_> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, lbl)| {
+            let pred_idx = (i + 1) % labels.len();
+            let probs: Vec<(&str, f64)> = labels
+                .iter()
+                .enumerate()
+                .map(|(j, l)| (l.as_str(), if j == pred_idx { 0.89 } else { 0.01 }))
+                .collect();
+            (json!(lbl), choice(&probs))
+        })
+        .collect();
+    let page = evaluate(&many, &rows).to_html().unwrap();
+    assert!(
+        page.contains("Hardest labels (lowest F1)")
+            && page.contains("Top mix-up pairs")
+            && page.contains("0.25")
+            && page.contains("0.75")
+            && !page.contains("<table class=\"matrix\">")
+    );
 }
