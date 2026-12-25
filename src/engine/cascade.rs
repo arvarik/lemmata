@@ -9,6 +9,7 @@
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use crate::datasource::DataItem;
 use crate::engine::attest::model_provenance_id;
@@ -17,6 +18,13 @@ use crate::engine::eval::{JudgedAnswer, Predictions};
 use crate::engine::hierarchical::deciding_answers;
 use crate::engine::metrics::label_warning;
 use crate::model::{DecisionAnswer, DecisionResult, Question};
+use crate::ui::html::{
+    self, ChartUnit, CoveragePoint, ExampleRow, LegendKind, LineChart, LineSeries, Page, TableCol,
+    TableRow, Tone, TrackBaseStyle, TrackLegendItem, data_table, escape, example_list,
+    examples_included_note, examples_omitted_note, figure, fmt_cost_usd, fmt_count, fmt_pct,
+    fmt_pct_opt, fmt_ratio_of_100, fmt_score, kv_table, line_chart, metric_glossary,
+    selective_accuracy_chart_titled, track_legend, track_svg,
+};
 
 /// Where an item goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -284,6 +292,29 @@ impl CascadeRouter {
         confidence: f64,
         system2_cost: f64,
     ) -> Result<DeferFit> {
+        Self::fit_with_examples(
+            items,
+            questions,
+            classifier,
+            target_accuracy,
+            confidence,
+            system2_cost,
+            false,
+        )
+        .map(|(fit, _)| fit)
+    }
+
+    /// Like [`Self::fit`], and when `collect_examples` is `true`, also returns deferred/abstained
+    /// items (sorted abstained first, then highest risk first) without scoring the dataset twice.
+    pub fn fit_with_examples(
+        items: &[DataItem],
+        questions: &BTreeMap<String, Question>,
+        classifier: &LayaClassifier,
+        target_accuracy: f64,
+        confidence: f64,
+        system2_cost: f64,
+        collect_examples: bool,
+    ) -> Result<(DeferFit, Vec<DeferredExample>)> {
         if !(target_accuracy > 0.0 && target_accuracy < 1.0)
             || !(confidence > 0.0 && confidence < 1.0)
         {
@@ -298,12 +329,14 @@ impl CascadeRouter {
         if let Some(warning) = label_warning(&invalid) {
             eprintln!("⚠️  {warning}");
         }
-        let rows = predictions.rows.iter().map(|row| row.cluster.as_str());
-        let samples: Vec<(&str, f64, bool)> = rows
-            .zip(defer_samples(&predictions, &judged))
-            .filter_map(|(group, s)| {
-                let (risk, correct) = s?;
-                Some((group, risk, correct))
+        let raw_samples = defer_samples(&predictions, &judged);
+        let samples: Vec<(&str, f64, bool)> = predictions
+            .rows
+            .iter()
+            .zip(&raw_samples)
+            .filter_map(|(row, s)| {
+                let (risk, correct) = (*s)?;
+                Some((row.cluster.as_str(), risk, correct))
             })
             .collect();
         if samples.is_empty() {
@@ -314,10 +347,41 @@ impl CascadeRouter {
             Some(id) => id,
             None => model_provenance_id(&cfg.model_spec())?,
         };
-        Ok(DeferFit {
+        let fit = DeferFit {
             latencies_ms: results.iter().map(|(_, r)| r.latency_ms).collect(),
             ..fit_grouped_samples(&samples, target_accuracy, confidence, system2_cost, &name)
-        })
+        };
+        let examples = if collect_examples {
+            let threshold = fit.policy.as_ref().map(|p| p.threshold);
+            let mut out = Vec::new();
+            for ((item, pred), sample) in items.iter().zip(&predictions.rows).zip(&raw_samples) {
+                let Some((risk, correct)) = *sample else {
+                    continue;
+                };
+                let abstained = risk.is_infinite();
+                let deferred = match threshold {
+                    Some(tau) => abstained || risk.is_nan() || risk > tau,
+                    None => true,
+                };
+                if !deferred {
+                    continue;
+                }
+                let reason = defer_example_reason(pred);
+                out.push(DeferredExample {
+                    item_id: item.id.clone(),
+                    text: display_item_text(item),
+                    risk,
+                    abstained,
+                    correct,
+                    reason,
+                });
+            }
+            sort_deferred_examples(&mut out);
+            out
+        } else {
+            Vec::new()
+        };
+        Ok((fit, examples))
     }
 }
 
@@ -569,6 +633,958 @@ fn format_priors(res: &DecisionResult) -> String {
         out.push(format!("- {}: [{}]", qid, prob_list.join(", ")));
     }
     out.join("\n")
+}
+
+// ============================================================================
+// Standalone offline HTML page for `defer fit` (built strictly on `crate::ui::html`)
+// ============================================================================
+
+/// Maximum number of deferred-item rows embedded when `--html-examples` is enabled.
+const MAX_DEFERRED_EXAMPLES: usize = 500;
+
+/// Deferred-item rows shown outside `<details>` before folding the remainder.
+const VISIBLE_DEFERRED_EXAMPLES: usize = 4;
+
+/// Character cap per displayed user-text excerpt so even 500 hostile rows stay well under 2 MB.
+const MAX_EXAMPLE_CHARS: usize = 360;
+
+/// One deferred or abstained calibration item shown when `--html-examples` is passed.
+#[derive(Debug, Clone)]
+pub struct DeferredExample {
+    pub item_id: String,
+    pub text: String,
+    /// `1.0 - min_top_prob`, or `f64::INFINITY` when the model abstained.
+    pub risk: f64,
+    pub abstained: bool,
+    /// Whether System 1 answered all judged questions of this item correctly.
+    pub correct: bool,
+    /// Concise summary of the least-certain question (e.g. `"department: account 62.1 %"`).
+    pub reason: String,
+}
+
+/// Context and display options for [`render_defer_html`].
+#[derive(Debug, Clone)]
+pub struct DeferHtmlContext {
+    pub checkpoint: String,
+    pub questions: Vec<String>,
+    pub val_data: String,
+    pub val_data_sha256: Option<String>,
+    pub target_accuracy: f64,
+    pub confidence: f64,
+    pub system2_cost: f64,
+    pub include_examples: bool,
+    pub deferred_examples: Vec<DeferredExample>,
+    pub rerun_cmd: Option<String>,
+    pub next_cmd: Option<String>,
+}
+
+fn short_checkpoint_name(checkpoint: &str) -> String {
+    if let Some((base, _)) = checkpoint.split_once("+ft:") {
+        let base = base.split_once('@').map_or(base, |(b, _)| b);
+        let short = base.rsplit('/').next().unwrap_or(base);
+        format!("{short} (fine-tuned)")
+    } else if let Some((base, _)) = checkpoint.split_once('@') {
+        base.rsplit('/').next().unwrap_or(base).to_string()
+    } else if let Some(short) = checkpoint.strip_prefix("convaiinnovations/") {
+        short.to_string()
+    } else {
+        checkpoint.to_string()
+    }
+}
+
+fn display_item_text(item: &DataItem) -> String {
+    let raw = item
+        .state
+        .as_object()
+        .and_then(|map| map.get("text"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let text = match raw {
+        Some(s) => s.to_string(),
+        None => item.state_text().into_owned(),
+    };
+    let mut iter = text.chars();
+    let head: String = iter.by_ref().take(MAX_EXAMPLE_CHARS).collect();
+    if iter.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn defer_example_reason(pred: &crate::engine::eval::Prediction) -> String {
+    let deciding = pred.deciding_answers();
+    if let Some((qid, _)) = deciding.iter().find(|(_, a)| a.abstained == Some(true)) {
+        return format!("{qid}: abstained");
+    }
+    let least = deciding
+        .iter()
+        .min_by(|a, b| top_probability(a.1).total_cmp(&top_probability(b.1)));
+    let Some((qid, ans)) = least else {
+        return String::new();
+    };
+    let prob = top_probability(ans);
+    let label = pred
+        .answers
+        .get(*qid)
+        .map(|p| match &p.predicted {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+        .unwrap_or_default();
+    if label.is_empty() {
+        format!("{qid}: top confidence {}", nbsp_pct(prob))
+    } else {
+        format!("{qid}: {label} ({})", nbsp_pct(prob))
+    }
+}
+
+fn nbsp_pct(share: f64) -> String {
+    fmt_pct(share).replace(" %", "\u{00A0}%")
+}
+
+fn nbsp_nonzero_pct(share: f64) -> String {
+    if !share.is_finite() {
+        return html::DASH.to_string();
+    }
+    if share > 0.0 && share * 100.0 < 0.05 {
+        "<\u{00A0}0.1\u{00A0}%".to_string()
+    } else {
+        nbsp_pct(share)
+    }
+}
+
+fn format_alpha(alpha: f64) -> String {
+    if !alpha.is_finite() || alpha < 0.0 {
+        return html::DASH.to_string();
+    }
+    if alpha > 0.0 && alpha < 0.0001 {
+        format!("{alpha:.2e}")
+    } else {
+        format!("{alpha:.4}")
+    }
+}
+
+fn is_exact_full_coverage(fit: &DeferFit, policy: &DeferPolicy) -> bool {
+    if fit.abstain_rate > 0.0 || policy.abstain_rate > 0.0 {
+        return false;
+    }
+    if let Some(chosen) = fit
+        .points
+        .iter()
+        .find(|p| (p.threshold - policy.threshold).abs() < 1e-12)
+    {
+        chosen.kept == fit.labelled_items
+    } else {
+        policy.coverage >= 1.0 - 1e-12 && policy.deferral_rate <= 1e-12
+    }
+}
+
+fn sort_deferred_examples(examples: &mut [DeferredExample]) {
+    examples.sort_by(|a, b| {
+        b.abstained
+            .cmp(&a.abstained)
+            .then_with(|| b.risk.total_cmp(&a.risk))
+            .then_with(|| a.item_id.cmp(&b.item_id))
+    });
+}
+
+fn format_conf_pct(confidence: f64) -> String {
+    if !confidence.is_finite() {
+        return html::DASH.to_string();
+    }
+    let pct = confidence * 100.0;
+    if (pct - pct.round()).abs() < 0.05 {
+        format!("{:.0}\u{00A0}%", pct.round())
+    } else {
+        nbsp_pct(confidence)
+    }
+}
+
+/// Renders a `defer fit` report as one standalone offline HTML page using [`crate::ui::html`].
+pub fn render_defer_html(fit: &DeferFit, ctx: &DeferHtmlContext) -> String {
+    let display_model = short_checkpoint_name(&ctx.checkpoint);
+    let (title, kicker_left, scope_word) = match ctx.questions.as_slice() {
+        [one] => (
+            format!("Deferral policy: {one} | lemmata"),
+            format!("{display_model} · {one}"),
+            format!("{one} "),
+        ),
+        [] => (
+            format!("Deferral policy: {display_model} | lemmata"),
+            display_model.clone(),
+            String::new(),
+        ),
+        many => (
+            format!("Deferral policy: {display_model} | lemmata"),
+            format!("{display_model} · {} questions", many.len()),
+            String::new(),
+        ),
+    };
+    let item_word = if fit.labelled_items == 1 {
+        "item"
+    } else {
+        "items"
+    };
+    let counts = match fit.labelled_groups {
+        Some(g) => {
+            let grp_word = if g == 1 { "group" } else { "groups" };
+            format!(
+                "{} {item_word}, {} {grp_word}",
+                fmt_count(fit.labelled_items as u64),
+                fmt_count(g as u64)
+            )
+        }
+        None => format!("{} {item_word}", fmt_count(fit.labelled_items as u64)),
+    };
+    let kicker_right = format!("defer fit · {} ({counts})", ctx.val_data);
+
+    let conf_str = format_conf_pct(ctx.confidence);
+    let target_str = nbsp_pct(ctx.target_accuracy);
+    let unit = if fit.labelled_groups.is_some() {
+        "group"
+    } else {
+        "item"
+    };
+    let eff_n = fit.labelled_groups.unwrap_or(fit.labelled_items);
+
+    let (verdict_tone, verdict_word, headline, lead_note, hint_line) = if let Some(policy) =
+        &fit.policy
+    {
+        let full = is_exact_full_coverage(fit, policy);
+        let (word, headline, lead) = if full {
+            (
+                "Certified at full coverage.".to_string(),
+                format!(
+                    "The model can answer every {scope_word}item alone and hold above the {target_str} accuracy promise."
+                ),
+                format!(
+                    "Fitted at {conf_str} confidence across {} candidate thresholds.",
+                    fmt_count(fit.points.len() as u64),
+                ),
+            )
+        } else if policy.abstain_rate > 0.0 {
+            (
+                "Certified.".to_string(),
+                format!(
+                    "The model answers {} {scope_word}items alone (abstain rate {}) to hold above the {target_str} accuracy promise.",
+                    fmt_ratio_of_100(policy.coverage),
+                    nbsp_nonzero_pct(policy.abstain_rate),
+                ),
+                format!(
+                    "Fitted at {conf_str} confidence across {} candidate thresholds (abstained items go to System 2 before the risk limit).",
+                    fmt_count(fit.points.len() as u64)
+                ),
+            )
+        } else if policy.coverage >= 0.995 {
+            (
+                "Certified.".to_string(),
+                format!(
+                    "The model answers {} of {scope_word}items alone (deferring {}) to hold above the {target_str} accuracy promise.",
+                    nbsp_pct(policy.coverage),
+                    nbsp_nonzero_pct(policy.deferral_rate)
+                ),
+                format!(
+                    "Fitted at {conf_str} confidence across {} candidate thresholds.",
+                    fmt_count(fit.points.len() as u64),
+                ),
+            )
+        } else {
+            (
+                "Certified.".to_string(),
+                format!(
+                    "The model answers {} {scope_word}items alone to hold above the {target_str} accuracy promise.",
+                    fmt_ratio_of_100(policy.coverage),
+                ),
+                format!(
+                    "Fitted at {conf_str} confidence across {} candidate thresholds.",
+                    fmt_count(fit.points.len() as u64),
+                ),
+            )
+        };
+        let hint = (eff_n < 120).then(|| {
+            format!(
+                "! Small calibration split ({} {unit}s). Allocate at least 120 labelled {unit}s to certify stricter targets with tighter bounds.",
+                fmt_count(eff_n as u64)
+            )
+        });
+        (Tone::Good, word, headline, lead, hint)
+    } else {
+        let has_kept = fit.points.iter().any(|p| p.kept > 0);
+        let headline = if has_kept {
+            format!("Nothing reaches the {target_str} accuracy promise at {conf_str} confidence.")
+        } else {
+            format!(
+                "No tested threshold kept any labelled item against the {target_str} accuracy promise at {conf_str} confidence."
+            )
+        };
+        let abstain_suffix = if fit.abstain_rate > 0.0 {
+            format!(" Abstain rate: {}.", nbsp_nonzero_pct(fit.abstain_rate))
+        } else {
+            String::new()
+        };
+        let lead = format!(
+            "Tested {} candidate thresholds; certifying this target needs at least {} kept {unit}s with zero errors.{abstain_suffix}",
+            fmt_count(fit.points.len() as u64),
+            fmt_count(fit.min_items_needed as u64),
+        );
+        let hint = Some(
+            "! Add labelled calibration data, or lower --target-accuracy or --confidence."
+                .to_string(),
+        );
+        (
+            Tone::Bad,
+            "No threshold certified.".to_string(),
+            headline,
+            lead,
+            hint,
+        )
+    };
+
+    let mut page = Page::new(title, &kicker_left, kicker_right, headline)
+        .verdict(verdict_tone, verdict_word)
+        .lead_note(lead_note);
+    if let Some(hint) = hint_line {
+        page = page.hint(hint);
+    }
+
+    // Section 1: Operating curve (selective accuracy vs coverage)
+    let curve_html = build_defer_curve_section(fit, ctx, &conf_str);
+    page = page.section(
+        "curve",
+        "Accuracy of kept items against share answered alone",
+        curve_html,
+    );
+
+    // Section 2: Key operating points (chosen in blue, alternatives strictly in grey --base)
+    let points_html = build_key_points_section(fit, ctx, &conf_str);
+    page = page.section("points", "Key operating points", points_html);
+
+    // Section 3: Deferred items (privacy-safe default; opt-in via --html-examples, capped at 500)
+    let (deferred_html, folded_deferred) = build_deferred_examples_section(fit, ctx);
+    page = page.section("deferred", "Deferred items", deferred_html);
+
+    // Folded <details>: remaining deferred examples (if > 4), all 20 thresholds, settings
+    if let Some((summary, body)) = folded_deferred {
+        page = page.details(summary, body);
+    }
+    let all_thresholds = build_all_thresholds_details(fit, &conf_str);
+    if !all_thresholds.is_empty() {
+        page = page.details("All threshold points", all_thresholds);
+    }
+    page = page.details(
+        "Settings and fingerprints",
+        build_defer_settings_details(fit, ctx, &conf_str, &target_str, unit),
+    );
+
+    if let Some(cmd) = &ctx.next_cmd {
+        page = page.next_cmd(cmd);
+    }
+
+    page.render()
+}
+
+fn build_defer_curve_section(fit: &DeferFit, ctx: &DeferHtmlContext, conf_str: &str) -> String {
+    let chosen_threshold = fit.policy.as_ref().map(|p| p.threshold);
+    let non_empty: Vec<&DeferPoint> = fit
+        .points
+        .iter()
+        .filter(|p| p.kept > 0 && p.kept_accuracy.is_some())
+        .collect();
+    if non_empty.is_empty() {
+        return "<p class=\"note\">No tested threshold kept any labelled item (all items abstained or exceeded every risk limit).</p>\n"
+            .to_string();
+    }
+
+    // Group identical (kept, kept_correct) points while preserving coverage order and keeping the
+    // chosen operating point highlighted.
+    let mut curve_points: Vec<CoveragePoint> = Vec::new();
+    let mut i = 0;
+    while i < non_empty.len() {
+        let key = (non_empty[i].kept, non_empty[i].kept_correct);
+        let start = i;
+        while i < non_empty.len() && (non_empty[i].kept, non_empty[i].kept_correct) == key {
+            i += 1;
+        }
+        let group = &non_empty[start..i];
+        let chosen_pt = group
+            .iter()
+            .copied()
+            .find(|p| chosen_threshold.is_some_and(|tau| (p.threshold - tau).abs() < 1e-12));
+        let rep = chosen_pt.unwrap_or(group[group.len() - 1]);
+        curve_points.push(CoveragePoint {
+            coverage: rep.coverage,
+            accuracy: rep.kept_accuracy.unwrap_or(0.0),
+            lower_bound: Some(rep.accuracy_lower_bound),
+            min_probability: Some((1.0 - rep.threshold).clamp(0.0, 1.0)),
+            count: rep.kept,
+            chosen: chosen_pt.is_some(),
+        });
+    }
+
+    let min_val = curve_points
+        .iter()
+        .flat_map(|p| [p.accuracy, p.lower_bound.unwrap_or(1.0)])
+        .chain([ctx.target_accuracy])
+        .fold(1.0_f64, f64::min);
+    let y_min = if min_val >= 0.50 { 0.50 } else { 0.0 };
+
+    let min_acc = curve_points
+        .iter()
+        .map(|p| p.accuracy)
+        .fold(1.0_f64, f64::min);
+    let max_acc = curve_points
+        .iter()
+        .map(|p| p.accuracy)
+        .fold(0.0_f64, f64::max);
+    let min_lb = curve_points
+        .iter()
+        .filter_map(|p| p.lower_bound)
+        .fold(1.0_f64, f64::min);
+    let max_lb = curve_points
+        .iter()
+        .filter_map(|p| p.lower_bound)
+        .fold(0.0_f64, f64::max);
+    let scale_desc = if y_min >= 0.49 {
+        "50 to 100 % accuracy scale"
+    } else {
+        "0 to 100 % accuracy scale"
+    };
+    let chosen_desc = match &fit.policy {
+        Some(p) => format!(
+            "chosen operating point is {} coverage at risk limit {}",
+            fmt_pct(p.coverage),
+            fmt_score(p.threshold)
+        ),
+        None => "no operating point reaches the accuracy promise".to_string(),
+    };
+    let aria = format!(
+        "Kept accuracy versus share answered alone on a {scale_desc}: kept accuracy spans {} to {}; {conf_str} certified lower bound spans {} to {} against the {} promise line; {chosen_desc}.",
+        fmt_pct(min_acc),
+        fmt_pct(max_acc),
+        fmt_pct(min_lb),
+        fmt_pct(max_lb),
+        fmt_pct(ctx.target_accuracy),
+    );
+
+    let legend = track_legend(&[
+        TrackLegendItem::new(LegendKind::ValLine, "kept accuracy"),
+        TrackLegendItem::new(
+            LegendKind::BoundLine,
+            format!("{conf_str} certified lower bound"),
+        ),
+        TrackLegendItem::new(LegendKind::RefLine, "accuracy promise"),
+    ]);
+    let svg = selective_accuracy_chart_titled(
+        &curve_points,
+        Some(ctx.target_accuracy),
+        y_min,
+        "Share answered alone",
+        &aria,
+    );
+    let cap_lead = if y_min >= 0.49 {
+        "Operating curve (50 to 100\u{00A0}% scale).".to_string()
+    } else {
+        "Operating curve.".to_string()
+    };
+    let cap_rest = match &fit.policy {
+        Some(_) => format!(
+            "The circled blue point selects the highest coverage whose {conf_str} lower bound stays above the dashed promise line.",
+        ),
+        None => format!(
+            "The {conf_str} lower bound stays below the dashed promise line across all tested thresholds.",
+        ),
+    };
+    let left_fig = figure(&svg, &cap_lead, &cap_rest);
+
+    // Side-by-side companion chart (460x216 with matching top=14, bottom=170):
+    // share answered alone across the tested risk limits, with chosen limit marked when certified.
+    let cov_pts: Vec<(f64, f64)> = fit
+        .points
+        .iter()
+        .filter(|p| p.threshold.is_finite() && p.coverage.is_finite())
+        .map(|p| (p.threshold, p.coverage))
+        .collect();
+    let cov_svg = line_chart(&LineChart {
+        x_title: "Risk limit".to_string(),
+        y_title: String::new(),
+        x_unit: ChartUnit::Number,
+        y_unit: ChartUnit::Percent,
+        x_bounds: Some((0.0, 1.0)),
+        y_bounds: Some((0.0, 1.0)),
+        series: vec![LineSeries {
+            name: String::new(),
+            points: cov_pts,
+            highlight: true,
+            dashed: false,
+            show_dots: true,
+        }],
+        v_marker: chosen_threshold.map(|tau| (tau, String::new())),
+        width: 460.0,
+        height: 216.0,
+        top_pad: Some(14.0),
+        aria_label: format!(
+            "Share of items answered alone across {} tested risk limits from 0.0 to 1.0.",
+            fit.points.len()
+        ),
+        ..LineChart::default()
+    });
+    if let Some(right_svg) = cov_svg {
+        let right_rest = if fit.policy.is_some() {
+            "Tightening the risk limit defers uncertain items to System 2; the vertical dashed line marks the chosen limit."
+        } else {
+            "Tightening the risk limit defers uncertain items to System 2 across the tested risk limits."
+        };
+        let right_fig = figure(
+            &right_svg,
+            "Share answered alone by risk limit.",
+            right_rest,
+        );
+        format!("{legend}<div class=\"charts-2\">\n{left_fig}{right_fig}</div>\n")
+    } else {
+        format!("{legend}<div class=\"curve-fig\">\n{left_fig}</div>\n")
+    }
+}
+
+fn select_key_operating_points<'a>(fit: &'a DeferFit) -> Vec<(&'static str, &'a DeferPoint, bool)> {
+    fn try_push<'a>(
+        selected: &mut Vec<(&'static str, &'a DeferPoint, bool)>,
+        seen_counts: &mut Vec<(usize, usize)>,
+        label: &'static str,
+        pt: &'a DeferPoint,
+        is_chosen: bool,
+    ) {
+        let counts = (pt.kept, pt.kept_correct);
+        if !is_chosen && seen_counts.contains(&counts) {
+            return;
+        }
+        seen_counts.push(counts);
+        selected.push((label, pt, is_chosen));
+    }
+
+    let non_empty: Vec<&'a DeferPoint> = fit.points.iter().filter(|p| p.kept > 0).collect();
+    if non_empty.is_empty() {
+        return Vec::new();
+    }
+    let mut selected: Vec<(&'static str, &'a DeferPoint, bool)> = Vec::new();
+    let mut seen_counts: Vec<(usize, usize)> = Vec::new();
+
+    if let Some(policy) = &fit.policy
+        && let Some(chosen_pt) = non_empty
+            .iter()
+            .copied()
+            .find(|p| (p.threshold - policy.threshold).abs() < 1e-12)
+    {
+        try_push(
+            &mut selected,
+            &mut seen_counts,
+            "Chosen policy",
+            chosen_pt,
+            true,
+        );
+    }
+
+    // Loosest threshold with zero errors among kept items.
+    if let Some(zero_err) = non_empty
+        .iter()
+        .rev()
+        .copied()
+        .find(|p| p.kept_correct == p.kept)
+    {
+        try_push(
+            &mut selected,
+            &mut seen_counts,
+            "Widest zero-error point",
+            zero_err,
+            false,
+        );
+    }
+
+    // Highest certified lower bound.
+    if let Some(best_lb) = non_empty.iter().copied().max_by(|a, b| {
+        a.accuracy_lower_bound
+            .total_cmp(&b.accuracy_lower_bound)
+            .then_with(|| a.coverage.total_cmp(&b.coverage))
+    }) {
+        try_push(
+            &mut selected,
+            &mut seen_counts,
+            "Highest lower bound",
+            best_lb,
+            false,
+        );
+    }
+
+    // Strictest non-empty tested threshold.
+    if let Some(&strictest) = non_empty.first() {
+        try_push(
+            &mut selected,
+            &mut seen_counts,
+            "Strictest tested",
+            strictest,
+            false,
+        );
+    }
+
+    // Loosest non-empty tested threshold if still room.
+    if selected.len() < 3
+        && let Some(&loosest) = non_empty.last()
+    {
+        try_push(
+            &mut selected,
+            &mut seen_counts,
+            "Loosest tested",
+            loosest,
+            false,
+        );
+    }
+
+    selected.truncate(4);
+    selected
+}
+
+fn build_key_points_section(fit: &DeferFit, ctx: &DeferHtmlContext, conf_str: &str) -> String {
+    let key_points = select_key_operating_points(fit);
+    let mut out = String::new();
+    if key_points.is_empty() {
+        out.push_str(
+            "<p class=\"note\">No tested threshold kept any labelled calibration item.</p>\n",
+        );
+    } else {
+        let bound_head = format!("{conf_str} bound");
+        out.push_str(
+            "<div class=\"track-axis-mobile\" aria-hidden=\"true\">\
+             <span>0\u{00A0}%</span><span>25</span><span>50</span><span>75</span><span>100\u{00A0}%</span></div>\n",
+        );
+        let _ = writeln!(
+            out,
+            "<div class=\"scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Operating points table\">\n\
+             <table class=\"stack-table\">\n<thead>\n<tr>\
+             <th scope=\"col\">Operating point</th>\
+             <th scope=\"col\" class=\"track-col track-col-compact\">\
+             <div class=\"scale-head\" aria-hidden=\"true\"><span>0\u{00A0}%</span><span class=\"mid-tick\">25</span><span>50</span><span class=\"mid-tick\">75</span><span>100\u{00A0}%</span></div>\
+             </th>\
+             <th scope=\"col\" class=\"num\">Risk limit</th>\
+             <th scope=\"col\" class=\"num\">Kept</th>\
+             <th scope=\"col\" class=\"num\">Accuracy</th>\
+             <th scope=\"col\" class=\"num\">{}</th>\
+             <th scope=\"col\" class=\"num\">S2 / 1k</th>\
+             <th scope=\"col\">Status</th>\
+             </tr>\n</thead>\n<tbody>",
+            escape(&bound_head)
+        );
+        for (label, pt, is_chosen) in key_points {
+            let tr_cls = if is_chosen {
+                " class=\"chosen-row\""
+            } else {
+                ""
+            };
+            let aria = format!(
+                "{label}: {} kept ({} of {}), {} accuracy, {} lower bound.",
+                fmt_pct(pt.coverage),
+                fmt_count(pt.kept as u64),
+                fmt_count(fit.labelled_items as u64),
+                fmt_pct_opt(pt.kept_accuracy),
+                fmt_pct(pt.accuracy_lower_bound)
+            );
+            let svg = track_svg(
+                TrackBaseStyle::None,
+                Some(pt.coverage),
+                Some([0.0, pt.coverage]),
+                None,
+                is_chosen,
+                &aria,
+            );
+            let kept_str = format!(
+                "{} ({}/{})",
+                fmt_pct(pt.coverage),
+                fmt_count(pt.kept as u64),
+                fmt_count(fit.labelled_items as u64)
+            );
+            let (status_cls, status_txt) = if pt.certified {
+                ("status-col good", "✓ Certified")
+            } else {
+                ("status-col bad", "✗ Below target")
+            };
+            let _ = writeln!(
+                out,
+                "<tr{tr_cls}>\
+                 <th scope=\"row\">{}</th>\
+                 <td class=\"track-col track-col-compact\">{svg}</td>\
+                 <td class=\"num\" data-label=\"Risk limit\">{}</td>\
+                 <td class=\"num\" data-label=\"Kept\">{}</td>\
+                 <td class=\"num\" data-label=\"Accuracy\">{}</td>\
+                 <td class=\"num\" data-label=\"{}\">{}</td>\
+                 <td class=\"num\" data-label=\"S2 / 1k\">{}</td>\
+                 <td class=\"{status_cls}\" data-label=\"Status\">{status_txt}</td>\
+                 </tr>",
+                escape(label),
+                escape(&fmt_score(pt.threshold)),
+                escape(&kept_str),
+                escape(&fmt_pct_opt(pt.kept_accuracy)),
+                escape(&bound_head),
+                escape(&fmt_pct(pt.accuracy_lower_bound)),
+                escape(&fmt_cost_usd(pt.deferral_cost_per_1000)),
+            );
+        }
+        out.push_str("</tbody>\n</table>\n</div>\n");
+    }
+
+    let risk_def = metric_glossary("Risk limit").unwrap_or_default();
+    let s2_def = metric_glossary("S2 / 1k")
+        .unwrap_or_default()
+        .trim_end_matches('.');
+    let _ = writeln!(
+        out,
+        "<p class=\"note\">Risk limit: {} S2 / 1k: {} ({} per deferred call to System 2, the fallback model or human reviewer; System 1 is this fast local model).</p>",
+        escape(risk_def),
+        escape(s2_def),
+        escape(&fmt_cost_usd(ctx.system2_cost))
+    );
+    out
+}
+
+fn build_deferred_examples_section(
+    fit: &DeferFit,
+    ctx: &DeferHtmlContext,
+) -> (String, Option<(String, String)>) {
+    if !ctx.include_examples {
+        if fit
+            .policy
+            .as_ref()
+            .is_some_and(|p| is_exact_full_coverage(fit, p))
+        {
+            return (
+                "<p><span class=\"good\">✓ No items deferred at the chosen threshold.</span> \
+                 Row text is omitted by default; pass <code>--html-examples</code> when deferring items to inspect them here.</p>\n"
+                    .to_string(),
+                None,
+            );
+        }
+        return (
+            examples_omitted_note("deferred items", ctx.rerun_cmd.as_deref()),
+            None,
+        );
+    }
+
+    if ctx.deferred_examples.is_empty() {
+        return (
+            format!(
+                "<p><span class=\"good\">✓ No items deferred at the chosen threshold.</span> \
+                 All {} labelled items are kept by System 1.</p>\n",
+                fmt_count(fit.labelled_items as u64)
+            ),
+            None,
+        );
+    }
+
+    let mut sorted = ctx.deferred_examples.clone();
+    sort_deferred_examples(&mut sorted);
+    let total = sorted.len();
+    sorted.truncate(MAX_DEFERRED_EXAMPLES);
+    let shown_total = sorted.len();
+    let omitted = total.saturating_sub(shown_total);
+
+    let rows: Vec<ExampleRow> = sorted
+        .into_iter()
+        .map(|ex| {
+            let badge = ex
+                .abstained
+                .then(|| ("abstained".to_string(), Some(Tone::Warn)));
+            let mut meta = Vec::new();
+            if ex.abstained {
+                meta.push((
+                    "decision: ".to_string(),
+                    Some("abstained (System 2)".to_string()),
+                ));
+            } else {
+                meta.push(("risk: ".to_string(), Some(fmt_score(ex.risk))));
+            }
+            meta.push((
+                "System 1: ".to_string(),
+                Some(if ex.correct { "right" } else { "wrong" }.to_string()),
+            ));
+            if !ex.reason.is_empty() {
+                meta.push(("least certain: ".to_string(), Some(ex.reason)));
+            }
+            ExampleRow {
+                id: None,
+                question: format!("item {}", ex.item_id),
+                badge,
+                data_kind: None,
+                text: {
+                    let mut iter = ex.text.chars();
+                    let head: String = iter.by_ref().take(MAX_EXAMPLE_CHARS).collect();
+                    if iter.next().is_some() {
+                        let trimmed = head.trim_end().trim_end_matches(['.', '…']);
+                        format!("{trimmed}…")
+                    } else {
+                        head
+                    }
+                },
+                meta_segments: meta,
+            }
+        })
+        .collect();
+
+    let visible_n = rows.len().min(VISIBLE_DEFERRED_EXAMPLES);
+    let folded_n = rows.len().saturating_sub(visible_n);
+    let mut visible_html =
+        examples_included_note(&ctx.val_data, shown_total, total, "deferred items");
+    visible_html.push_str(&example_list(&rows[..visible_n]));
+
+    let folded = if folded_n > 0 {
+        let summary = if omitted > 0 {
+            format!(
+                "Remaining {} deferred items ({} omitted)",
+                fmt_count(folded_n as u64),
+                fmt_count(omitted as u64)
+            )
+        } else {
+            let def_word = if folded_n == 1 {
+                "deferred item"
+            } else {
+                "deferred items"
+            };
+            format!("Remaining {} {def_word}", fmt_count(folded_n as u64))
+        };
+        let mut body = example_list(&rows[visible_n..]);
+        if omitted > 0 {
+            let _ = writeln!(
+                body,
+                "<p class=\"note\">Showing {} highest-risk deferred items out of {} ({} omitted).</p>",
+                fmt_count(shown_total as u64),
+                fmt_count(total as u64),
+                fmt_count(omitted as u64)
+            );
+        }
+        Some((summary, body))
+    } else {
+        None
+    };
+
+    (visible_html, folded)
+}
+
+fn build_all_thresholds_details(fit: &DeferFit, conf_str: &str) -> String {
+    if fit.points.is_empty() {
+        return String::new();
+    }
+    let has_groups = fit.labelled_groups.is_some();
+    let chosen = fit.policy.as_ref().map(|p| p.threshold);
+    let mut cols = vec![
+        TableCol::num("Risk limit"),
+        TableCol::num("Kept"),
+        TableCol::num("Right"),
+    ];
+    if has_groups {
+        cols.push(TableCol::num("Groups"));
+    }
+    cols.extend([
+        TableCol::num("Coverage"),
+        TableCol::num("Accuracy"),
+        TableCol::num(format!("{conf_str} bound")),
+        TableCol::num("S2 / 1k"),
+        TableCol::text("Status"),
+    ]);
+
+    let rows: Vec<TableRow> = fit
+        .points
+        .iter()
+        .map(|p| {
+            let mut cells = vec![
+                fmt_score(p.threshold),
+                fmt_count(p.kept as u64),
+                fmt_count(p.kept_correct as u64),
+            ];
+            if has_groups {
+                cells.push(
+                    p.kept_groups
+                        .map_or_else(|| html::DASH.to_string(), |g| fmt_count(g as u64)),
+                );
+            }
+            let status_cell = if p.certified {
+                "✓ Certified"
+            } else {
+                html::DASH
+            };
+            cells.extend([
+                fmt_pct(p.coverage),
+                fmt_pct_opt(p.kept_accuracy),
+                fmt_pct(p.accuracy_lower_bound),
+                fmt_cost_usd(p.deferral_cost_per_1000),
+                status_cell.to_string(),
+            ]);
+            let mut row = TableRow::new(cells);
+            if chosen.is_some_and(|tau| (p.threshold - tau).abs() < 1e-12) {
+                row = row.summary();
+            }
+            row
+        })
+        .collect();
+    data_table("All deferral threshold points", &cols, &rows, false)
+}
+
+fn build_defer_settings_details(
+    fit: &DeferFit,
+    ctx: &DeferHtmlContext,
+    conf_str: &str,
+    target_str: &str,
+    unit: &str,
+) -> String {
+    let mut rows = vec![("Checkpoint".to_string(), ctx.checkpoint.clone(), true)];
+    if !ctx.questions.is_empty() {
+        let label = if ctx.questions.len() == 1 {
+            "Question"
+        } else {
+            "Questions"
+        };
+        rows.push((label.to_string(), ctx.questions.join(", "), true));
+    }
+    let cal_desc = match (fit.labelled_groups, &ctx.val_data_sha256) {
+        (Some(g), Some(sha)) => format!(
+            "{} ({} items, {} groups, SHA-256 {sha})",
+            ctx.val_data,
+            fmt_count(fit.labelled_items as u64),
+            fmt_count(g as u64)
+        ),
+        (Some(g), None) => format!(
+            "{} ({} items, {} groups)",
+            ctx.val_data,
+            fmt_count(fit.labelled_items as u64),
+            fmt_count(g as u64)
+        ),
+        (None, Some(sha)) => format!(
+            "{} ({} items, SHA-256 {sha})",
+            ctx.val_data,
+            fmt_count(fit.labelled_items as u64)
+        ),
+        (None, None) => format!(
+            "{} ({} items)",
+            ctx.val_data,
+            fmt_count(fit.labelled_items as u64)
+        ),
+    };
+    rows.push(("Calibration data".to_string(), cal_desc, false));
+    rows.push((
+        "Certification floor".to_string(),
+        format!(
+            "{} {unit}s minimum for {target_str} target at {conf_str} confidence (Bonferroni alpha {} across {} thresholds)",
+            fmt_count(fit.min_items_needed as u64),
+            format_alpha(fit.alpha),
+            fit.points.len()
+        ),
+        false,
+    ));
+    rows.push((
+        "System 2 rate".to_string(),
+        format!("{} per deferred call", fmt_cost_usd(ctx.system2_cost)),
+        false,
+    ));
+    if fit.abstain_rate > 0.0 {
+        rows.push(("Abstain rate".to_string(), fmt_pct(fit.abstain_rate), false));
+    }
+    kv_table(&rows)
 }
 
 #[cfg(test)]
