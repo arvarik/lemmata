@@ -1124,12 +1124,12 @@ fn run(args: &[&str]) -> (bool, Value, String) {
 }
 
 #[test]
-fn test_and_report_save_the_answers_and_fail_on_a_gate() {
+fn eval_and_timed_eval_save_the_answers_and_fail_on_a_gate() {
     let dir = temp_dir("commands");
     let file = |name: &str| dir.join(name).display().to_string();
     let (tested, reported) = (file("runs/test.jsonl"), file("report.jsonl"));
 
-    let (ok, test, errors) = lemmata("test", &["--json", "--predictions-out", &tested]);
+    let (ok, test, errors) = lemmata("eval", &["--json", "--predictions-out", &tested]);
     assert!(ok, "{errors}");
     // The file gives the numbers that the command printed.
     let predictions = read_predictions(Path::new(&tested)).unwrap();
@@ -1138,22 +1138,22 @@ fn test_and_report_save_the_answers_and_fail_on_a_gate() {
     assert_eq!(rebuilt, test);
     assert!(test["macro_f1"].is_f64() && test.get("gates").is_none());
 
-    // `report` judges the same answers by the same rules. Every answer escalates from 0.
+    // Timed `eval` judges the same answers by the same rules. Every answer escalates from 0.
     let args = ["--format", "json", "--iterations", "1"];
     let more = ["--escalate-threshold", "0", "--predictions-out", &reported];
-    let (ok, report, errors) = lemmata("report", &[&args[..], &more].concat());
+    let (ok, report, errors) = lemmata("eval", &[&args[..], &more].concat());
     assert!(ok, "{errors}");
     assert_eq!(report["uncertainty"]["act_escalate_rate"], 1.0);
     assert!(test["act_escalate_rate"].as_f64() < Some(1.0));
     for metric in ["accuracy", "nll", "ece", "aurc", "macro_f1"] {
-        assert_eq!(report["evaluation"][metric], test[metric], "{metric}");
+        assert_eq!(report[metric], test[metric], "{metric}");
     }
     let saved = read_predictions(Path::new(&reported)).unwrap();
     predictions.ensure_comparable(&saved).unwrap();
 
     // Every gate that fails is named, in the error and in the JSON.
     let gates = ["--json", "--min-macro-f1", "0.99", "--max-nll", "0.01"];
-    let (ok, failed, errors) = lemmata("test", &gates);
+    let (ok, failed, errors) = lemmata("eval", &gates);
     assert!(!ok);
     assert_eq!(failed["gates"]["rows"].as_array().unwrap().len(), 2);
     for metric in ["macro_f1 is 0.", "nll is 0."] {
@@ -1178,11 +1178,11 @@ fn a_gate_fails_on_data_that_it_cannot_judge() {
     // No item: no gate passes, and an older predictions file is not taken for this run's.
     let (empty, answers) = (file("empty.jsonl", ""), file("answers.jsonl", ""));
     for args in [
-        ["test", "--min-accuracy", "0"],
-        ["test", "--baseline", &baseline],
-        ["report", "--predictions-out", &answers],
+        &["eval", "--min-accuracy", "0"][..],
+        &["eval", "--baseline", &baseline],
+        &["eval", "--iterations", "1", "--predictions-out", &answers],
     ] {
-        let (ok, _, errors) = on(&empty, &args);
+        let (ok, _, errors) = on(&empty, args);
         assert!(!ok && errors.contains("no items"), "{args:?}: {errors}");
     }
 
@@ -1191,11 +1191,11 @@ fn a_gate_fails_on_data_that_it_cannot_judge() {
     let (first, others) = benchmark.split_once('\n').unwrap();
     let others = others.replace("\"department\":\"", "\"department\":\"no ");
     let broken = file("broken.jsonl", &format!("{first}\n{others}"));
-    let (ok, report, errors) = on(&broken, &["test", "--json"]);
+    let (ok, report, errors) = on(&broken, &["eval", "--json"]);
     assert!(ok, "{errors}");
     let count = format!("{} gold labels", report["invalid_label_count"]);
     for gate in [["--min-accuracy", "0"], ["--baseline", &baseline]] {
-        let (ok, json, errors) = on(&broken, &[&["test", "--json"], &gate[..]].concat());
+        let (ok, json, errors) = on(&broken, &[&["eval", "--json"], &gate[..]].concat());
         assert!(!ok, "{gate:?}");
         for text in [count.as_str(), "item 'en_02', question 'department'"] {
             assert!(errors.contains(text), "{text}: {errors}");
@@ -1222,8 +1222,16 @@ fn an_output_does_not_replace_an_input() {
     let read = || [&data, &schema, &baseline].map(|p| std::fs::read_to_string(p).unwrap());
     let before = read();
 
-    let report = ["report", "--file", &data, "--schema", &schema];
-    let test = ["test", "--file", &data, "--schema", &schema];
+    let report = [
+        "eval",
+        "--iterations",
+        "1",
+        "--file",
+        &data,
+        "--schema",
+        &schema,
+    ];
+    let test = ["eval", "--file", &data, "--schema", &schema];
     let test = [&test[..], &["--baseline", &baseline]].concat();
     let paired = ["compare", "--paired", "-k", "multilingual", "-f", &data];
     let folder = ["eval", "--data-dir", dir.to_str().unwrap()];
@@ -1234,11 +1242,11 @@ fn an_output_does_not_replace_an_input() {
         (&test, "--predictions-out", &baseline),
         (&test, "--html-out", &schema),
         (&test, "--save-baseline", &path("./train.jsonl")),
-        (&report, "--output", &link),
-        (&report, "--predictions-out", &data),
-        (&paired, "--output", &link),
-        (&folder, "--output", &data),
-        (&folder, "--save-baseline", &data),
+        (&report[..], "--output", &link),
+        (&report[..], "--predictions-out", &data),
+        (&paired[..], "--output", &link),
+        (&folder[..], "--output", &data),
+        (&folder[..], "--save-baseline", &data),
         // The file of another output, which does not exist yet.
         (&twice, "--save-baseline", &path("./new.json")),
         (&twice, "--predictions-out", &new),
@@ -1346,7 +1354,7 @@ fn a_run_that_fails_its_gates_does_not_become_the_baseline() {
     let args = ["--json", "--baseline", &name, "--save-baseline", &name];
     let best = r#"{"accuracy": 1.0, "ece": 0.01}"#;
     std::fs::write(&path, best).unwrap();
-    let (ok, _, errors) = lemmata("test", &args);
+    let (ok, _, errors) = lemmata("eval", &args);
     assert!(
         !ok && errors.contains("accuracy went from 1.0000"),
         "{errors}"
@@ -1355,13 +1363,13 @@ fn a_run_that_fails_its_gates_does_not_become_the_baseline() {
 
     // A run that passes does. The ECE of an old baseline is another metric, and is not compared.
     std::fs::write(&path, r#"{"accuracy": 0.5, "ece": 0.01}"#).unwrap();
-    let (ok, report, errors) = lemmata("test", &args);
+    let (ok, report, errors) = lemmata("eval", &args);
     assert!(ok && errors.contains("Save the baseline again"), "{errors}");
     let diff = &report["baseline_diff"];
     let gain = report["accuracy"].as_f64().unwrap() - 0.5;
     assert!((diff["accuracy_delta"].as_f64().unwrap() - gain).abs() < 1e-4);
     assert!(diff["current_ece"].is_f64() && diff["baseline_ece"].is_null());
-    let (ok, report, errors) = lemmata("test", &args);
+    let (ok, report, errors) = lemmata("eval", &args);
     assert!(
         ok && !errors.contains("Save the baseline again"),
         "{errors}"

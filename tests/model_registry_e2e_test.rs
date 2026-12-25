@@ -15,7 +15,10 @@ fn write_minimal_safetensors(path: &Path, header_json: &str) {
 
 #[test]
 fn test_scan_all_seven_local_models_and_verify_paradigms() {
-    if !Path::new("models/laya/config.json").exists() {
+    let models_root = std::env::var_os("LEMMATA_MODELS_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new("models").to_path_buf());
+    if !models_root.join("laya/config.json").exists() {
         eprintln!("Skipping local models scan on CI runner without downloaded weights");
         return;
     }
@@ -26,7 +29,7 @@ fn test_scan_all_seven_local_models_and_verify_paradigms() {
     print_models_inventory(&specs);
 
     // 1. Laya English (JointSinglePass)
-    let laya_en = inspect_model_directory(Path::new("models/laya")).unwrap();
+    let laya_en = inspect_model_directory(&models_root.join("laya")).unwrap();
     assert_eq!(laya_en.model_id, "convaiinnovations/laya");
     assert_eq!(laya_en.detected_paradigm, HeadParadigm::JointSinglePass);
     assert_eq!(laya_en.max_position_embeddings, 8192);
@@ -35,7 +38,7 @@ fn test_scan_all_seven_local_models_and_verify_paradigms() {
     assert!(laya_en.is_valid);
 
     // 2. Laya Multilingual / mmBERT-base (JointSinglePass)
-    let laya_multi = inspect_model_directory(Path::new("models/laya/multilingual")).unwrap();
+    let laya_multi = inspect_model_directory(&models_root.join("laya/multilingual")).unwrap();
     assert_eq!(laya_multi.model_id, "convaiinnovations/laya-multilingual");
     assert_eq!(laya_multi.detected_paradigm, HeadParadigm::JointSinglePass);
     assert_eq!(laya_multi.max_position_embeddings, 8192);
@@ -45,7 +48,7 @@ fn test_scan_all_seven_local_models_and_verify_paradigms() {
     assert!(laya_multi.is_valid);
 
     // 3. Laya Typed-Decisions (JointSinglePass)
-    let laya_typed = inspect_model_directory(Path::new("models/laya/typed-decisions")).unwrap();
+    let laya_typed = inspect_model_directory(&models_root.join("laya/typed-decisions")).unwrap();
     assert_eq!(
         laya_typed.model_id,
         "convaiinnovations/laya-typed-decisions"
@@ -64,7 +67,7 @@ fn test_scan_all_seven_local_models_and_verify_paradigms() {
     );
 
     // 4. ModernBERT-large-zeroshot-v2.0 (PairwiseNliCrossEncoder)
-    let modernbert = inspect_model_directory(Path::new("models/modernbert-zeroshot")).unwrap();
+    let modernbert = inspect_model_directory(&models_root.join("modernbert-zeroshot")).unwrap();
     assert_eq!(
         modernbert.model_id,
         "MoritzLaurer/ModernBERT-large-zeroshot-v2.0"
@@ -80,7 +83,7 @@ fn test_scan_all_seven_local_models_and_verify_paradigms() {
     assert!(modernbert.is_valid);
 
     // 5. DeBERTa-v3-large-zeroshot-v2.0 (PairwiseNliCrossEncoder)
-    let deberta = inspect_model_directory(Path::new("models/deberta-v3")).unwrap();
+    let deberta = inspect_model_directory(&models_root.join("deberta-v3")).unwrap();
     assert_eq!(
         deberta.model_id,
         "MoritzLaurer/deberta-v3-large-zeroshot-v2.0"
@@ -96,7 +99,7 @@ fn test_scan_all_seven_local_models_and_verify_paradigms() {
     assert!(deberta.is_valid);
 
     // 6. EuroBERT-210m (GenerativeMlmVerbalizer)
-    let eurobert = inspect_model_directory(Path::new("models/eurobert")).unwrap();
+    let eurobert = inspect_model_directory(&models_root.join("eurobert")).unwrap();
     assert_eq!(eurobert.model_id, "EuroBERT/EuroBERT-210m");
     assert_eq!(eurobert.model_type, "eurobert");
     assert_eq!(
@@ -109,7 +112,7 @@ fn test_scan_all_seven_local_models_and_verify_paradigms() {
     assert!(eurobert.is_valid);
 
     // 7. NeoBERT (GenerativeMlmVerbalizer)
-    let neobert = inspect_model_directory(Path::new("models/neobert")).unwrap();
+    let neobert = inspect_model_directory(&models_root.join("neobert")).unwrap();
     assert_eq!(neobert.model_id, "chandar-lab/NeoBERT");
     assert_eq!(neobert.model_type, "neobert");
     assert_eq!(

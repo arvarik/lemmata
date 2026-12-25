@@ -148,6 +148,7 @@ fn a_v0_1_file_with_a_qats_profile_loads_and_says_that_the_profile_is_ignored() 
         let args = "--backend mock classify --text refund --labels billing,technical --format json -c deberta-v3";
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_lemmata"))
             .current_dir(&dir)
+            .env_remove("LEMMATA_MODELS_DIR")
             .args(args.split(' ').chain(config.split_whitespace()))
             .output()
             .unwrap();

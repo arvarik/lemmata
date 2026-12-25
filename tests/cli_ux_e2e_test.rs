@@ -72,11 +72,11 @@ fn test_cli_flag_aliases() {
 fn test_cli_json_stdout_free_of_banner_pollution() {
     let bin = env!("CARGO_BIN_EXE_lemmata");
 
-    // 1. `lemmata test --json` must emit pure JSON on stdout (banners go to stderr)
+    // 1. `lemmata eval --json` must emit pure JSON on stdout (banners go to stderr)
     let out_test = Command::new(bin)
         .env("LEMMATA_BACKEND", "mock")
         .args([
-            "test",
+            "eval",
             "-f",
             "data/customer_support.jsonl",
             "-s",
@@ -84,10 +84,10 @@ fn test_cli_json_stdout_free_of_banner_pollution() {
             "--json",
         ])
         .output()
-        .expect("Failed to execute lemmata test --json");
+        .expect("Failed to execute lemmata eval --json");
     assert!(out_test.status.success());
     let parsed_test: serde_json::Value = serde_json::from_slice(&out_test.stdout)
-        .expect("lemmata test --json stdout must be valid JSON without leading banners");
+        .expect("lemmata eval --json stdout must be valid JSON without leading banners");
     assert!(parsed_test.get("accuracy").is_some());
 
     // 2. `lemmata ensemble --json` must emit a pure JSON array on stdout
@@ -168,11 +168,11 @@ fn test_arena_sweep_baseline_and_cost_calibration_e2e() {
     assert_eq!(parsed_fit["points"].as_array().map(Vec::len), Some(20));
     assert!(parsed_fit["policy"].is_null());
 
-    // #3 CI Regression Gate & Baseline Diff (`lemmata test --save-baseline` + `--baseline`)
+    // #3 CI Regression Gate & Baseline Diff (`lemmata eval --save-baseline` + `--baseline`)
     let out_save = Command::new(bin)
         .env("LEMMATA_BACKEND", "mock")
         .args([
-            "test",
+            "eval",
             "-f",
             "data/customer_support.jsonl",
             "-s",
@@ -182,14 +182,14 @@ fn test_arena_sweep_baseline_and_cost_calibration_e2e() {
             "--json",
         ])
         .output()
-        .expect("Failed to execute lemmata test --save-baseline");
+        .expect("Failed to execute lemmata eval --save-baseline");
     assert!(out_save.status.success());
     assert!(baseline_path.exists());
 
     let out_diff = Command::new(bin)
         .env("LEMMATA_BACKEND", "mock")
         .args([
-            "test",
+            "eval",
             "-f",
             "data/customer_support.jsonl",
             "-s",
@@ -201,7 +201,7 @@ fn test_arena_sweep_baseline_and_cost_calibration_e2e() {
             "--json",
         ])
         .output()
-        .expect("Failed to execute lemmata test --baseline");
+        .expect("Failed to execute lemmata eval --baseline");
     assert!(out_diff.status.success());
     let parsed_diff: serde_json::Value =
         serde_json::from_slice(&out_diff.stdout).expect("Baseline diff output must be valid JSON");
@@ -234,11 +234,11 @@ fn test_arena_sweep_baseline_and_cost_calibration_e2e() {
     assert!(parsed_cal["calibrated_expected_cost"].as_f64().is_some());
     assert_eq!(parsed_cal["cost_weights"]["billing"].as_f64(), Some(2.5));
 
-    // Verify exported calibrated config applies cost_weights seamlessly during `lemmata test --config`
+    // Verify exported calibrated config applies cost_weights seamlessly during `lemmata eval --config`
     let out_test_cfg = Command::new(bin)
         .env("LEMMATA_BACKEND", "mock")
         .args([
-            "test",
+            "eval",
             "-f",
             "data/customer_support.jsonl",
             "-s",
@@ -248,7 +248,7 @@ fn test_arena_sweep_baseline_and_cost_calibration_e2e() {
             "--json",
         ])
         .output()
-        .expect("Failed to execute lemmata test --config");
+        .expect("Failed to execute lemmata eval --config");
     assert!(out_test_cfg.status.success());
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -303,21 +303,29 @@ fn test_command_aliases_model_flags_and_positional_ergonomics() {
         _ => panic!("Expected Commands::Eval"),
     }
 
-    let cli_pull = Cli::try_parse_from(["lemmata", "pull", "--all", "--verify-only"])
-        .expect("`lemmata pull --all --verify-only` must parse");
+    let cli_pull = Cli::try_parse_from(["lemmata", "models", "pull", "--all", "--dry-run"])
+        .expect("`lemmata models pull --all --dry-run` must parse");
     match cli_pull.command {
-        Commands::Download(args) => {
-            assert!(args.all);
-            assert!(args.verify_only);
-        }
-        _ => panic!("Expected Commands::Download"),
+        Commands::Models(args) => match args.command {
+            Some(lemmata::cli::ModelsCommand::Download(dl)) => {
+                assert!(dl.all);
+                assert!(dl.dry_run);
+            }
+            _ => panic!("Expected ModelsCommand::Download"),
+        },
+        _ => panic!("Expected Commands::Models"),
     }
 
-    let cli_info = Cli::try_parse_from(["lemmata", "info", "--model", "neobert"])
-        .expect("`lemmata info --model` must parse");
-    match cli_info.command {
-        Commands::Info(args) => assert_eq!(args.checkpoint, "neobert"),
-        _ => panic!("Expected Commands::Info"),
+    let cli_inspect = Cli::try_parse_from(["lemmata", "models", "inspect", "neobert"])
+        .expect("`lemmata models inspect neobert` must parse");
+    match cli_inspect.command {
+        Commands::Models(args) => match args.command {
+            Some(lemmata::cli::ModelsCommand::Inspect(ins)) => {
+                assert_eq!(ins.model.as_deref(), Some("neobert"));
+            }
+            _ => panic!("Expected ModelsCommand::Inspect"),
+        },
+        _ => panic!("Expected Commands::Models"),
     }
 
     // `models` was a second name of `info`. Now it is a group of commands.
@@ -434,30 +442,24 @@ fn test_positional_classify_auto_explain_and_download_all_e2e() {
     assert_ne!(parsed_exp["contrast_choice"].as_str(), Some("technical"));
     assert!(!parsed_exp["attributions"].as_array().unwrap().is_empty());
 
-    // 3. `lemmata download --all --verify-only` checks every local System 1 checkpoint
-    let all_present = lemmata::model::Checkpoint::downloadable_checkpoints()
-        .iter()
-        .all(|c| c.local_dir().join("model.safetensors").exists());
-
-    let out_dl = Command::new(bin)
+    // 3. `lemmata models list --json` lists every built-in System 1 checkpoint
+    let out_models = Command::new(bin)
         .env("LEMMATA_BACKEND", "mock")
-        .args(["download", "--all", "--verify-only"])
+        .args(["models", "list", "--json"])
         .output()
-        .expect("Failed to execute lemmata download --all --verify-only");
-    let combined_out = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out_dl.stdout),
-        String::from_utf8_lossy(&out_dl.stderr)
+        .expect("Failed to execute lemmata models list --json");
+    assert!(
+        out_models.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_models.stderr)
     );
-    assert!(combined_out.contains("convaiinnovations/laya"));
-    assert!(combined_out.contains("MoritzLaurer/ModernBERT-large-zeroshot-v2.0"));
-    assert!(combined_out.contains("MoritzLaurer/deberta-v3-large-zeroshot-v2.0"));
-    assert!(combined_out.contains("EuroBERT/EuroBERT-210m"));
-    assert!(combined_out.contains("chandar-lab/NeoBERT"));
-    assert!(combined_out.contains("cross-encoder/nli-MiniLM2-L6-H768"));
-    if all_present {
-        assert!(out_dl.status.success());
-    }
+    let models_out = String::from_utf8_lossy(&out_models.stdout);
+    assert!(models_out.contains("convaiinnovations/laya"));
+    assert!(models_out.contains("MoritzLaurer/ModernBERT-large-zeroshot-v2.0"));
+    assert!(models_out.contains("MoritzLaurer/deberta-v3-large-zeroshot-v2.0"));
+    assert!(models_out.contains("EuroBERT/EuroBERT-210m"));
+    assert!(models_out.contains("chandar-lab/NeoBERT"));
+    assert!(models_out.contains("cross-encoder/nli-MiniLM2-L6-H768"));
 }
 
 /// A label can hold a colon, and `explain` takes the first part of one as its name, as `eval` does.
@@ -682,9 +684,9 @@ fn ensemble_file_scores_wherever_one_model_does() {
     let decisions: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
     let model = decisions[0][1]["model"].as_str().unwrap().to_string();
     assert!(model.starts_with("mock:ensemble:"), "{model}");
-    with_data(&["test", "--ensemble", e, "--json"]);
+    with_data(&["eval", "--ensemble", e, "--json"]);
     let (stdout, _) = with_data(&[
-        "report",
+        "eval",
         "--ensemble",
         e,
         "-i",
@@ -695,7 +697,7 @@ fn ensemble_file_scores_wherever_one_model_does() {
         "json",
     ]);
     let report: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
-    assert_eq!(report["checkpoint"].as_str(), model.strip_prefix("mock:"));
+    assert_eq!(report["model"].as_str(), Some(model.as_str()));
 
     // A deferral policy fitted on the ensemble names it, as does its ledger record, and
     // `defer run --ensemble` accepts it.
@@ -718,9 +720,9 @@ fn ensemble_file_scores_wherever_one_model_does() {
     let (_, stderr) = with_data(&["defer", "run", "--ensemble", e, "--policy", p]);
     assert!(!stderr.contains("was fitted for"), "{stderr}");
 
-    // An ensemble candidate's members are served as they were trained, not by experiment's flags.
+    // An ensemble candidate's members are served as they were trained, not by compare --paired flags.
     let flagged = run(&[
-        &["experiment", "--candidate", e, "--multi-label"][..],
+        &["compare", "--paired", "--candidate", e, "--multi-label"][..],
         &data[..],
     ]
     .concat());
@@ -794,7 +796,8 @@ fn an_ensemble_scored_on_the_file_its_weights_were_fit_on_is_leakage() {
         );
     };
     refused(&[
-        "experiment",
+        "compare",
+        "--paired",
         "--candidate",
         e,
         "--split-dir",
@@ -802,9 +805,9 @@ fn an_ensemble_scored_on_the_file_its_weights_were_fit_on_is_leakage() {
         "-s",
         schema,
     ]);
-    refused(&["test", "--ensemble", e, "-f", t, "-s", schema]);
+    refused(&["eval", "--ensemble", e, "-f", t, "-s", schema]);
     refused(&[
-        "report",
+        "eval",
         "--ensemble",
         e,
         "-f",
@@ -818,7 +821,8 @@ fn an_ensemble_scored_on_the_file_its_weights_were_fit_on_is_leakage() {
     ]);
     // --allow-leakage runs it, marked as leaked.
     let out = run(&[
-        "experiment",
+        "compare",
+        "--paired",
         "--candidate",
         e,
         "--split-dir",
@@ -838,7 +842,7 @@ fn an_ensemble_scored_on_the_file_its_weights_were_fit_on_is_leakage() {
     assert_eq!(report["provenance"]["leakage_detected"], true);
     // Scoring it on another file is no leak.
     let other = run(&[
-        "test",
+        "eval",
         "--ensemble",
         e,
         "-f",
@@ -867,7 +871,7 @@ fn a_candidate_named_by_its_config_file_is_that_model() {
     let out = Command::new(bin)
         .env("LEMMATA_BACKEND", "mock")
         .env("LEMMATA_CACHE_DIR", dir.join("cache"))
-        .args(["experiment", "--base", "english", "--candidate"])
+        .args(["compare", "--paired", "--base", "english", "--candidate"])
         .arg(custom.join("config.json"))
         .args([
             "-f",

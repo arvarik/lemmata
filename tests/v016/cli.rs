@@ -103,7 +103,7 @@ fn a_config_entry_that_is_not_a_number_is_refused() {
     let score = |body: &str| {
         fs::write(&config, body).unwrap();
         let config = config.to_str().unwrap();
-        run(&["test", "-f", DATA, "-s", SCHEMA, "--config", config])
+        run(&["eval", "-f", DATA, "-s", SCHEMA, "--config", config])
     };
     for (body, entry) in [
         (r#"{"temperature": "1.8"}"#, "`temperature`"),
@@ -124,7 +124,7 @@ fn a_config_entry_that_is_not_a_number_is_refused() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// A NaN limit passes every check, so `test --min-accuracy nan` was a gate that never failed.
+/// A NaN limit passes every check, so `eval --min-accuracy nan` was a gate that never failed.
 #[test]
 fn no_float_flag_takes_nan_or_inf() {
     use clap::{CommandFactory, Parser, error::ErrorKind};
@@ -151,7 +151,7 @@ fn no_float_flag_takes_nan_or_inf() {
         }
     }
     assert!(checked > 50, "only {checked} float flags found");
-    let e = fails(&["test", "-f", DATA, "-s", SCHEMA, "--min-accuracy", "nan"]);
+    let e = fails(&["eval", "-f", DATA, "-s", SCHEMA, "--min-accuracy", "nan"]);
     assert!(e.contains("--min-accuracy"), "{e}");
 }
 
@@ -307,9 +307,19 @@ fn the_base_is_the_adapters_own_unless_c_names_one() {
 fn an_empty_schema_fails_without_a_panic() {
     let dir = tmp("empty_schema");
     let schema = dir.join("schema.json");
+    let out = dir.join("conformal.json");
     fs::write(&schema, "{}").unwrap();
     let schema = schema.to_str().unwrap();
-    let e = fails(&["conformal", "-f", DATA, "-s", schema]);
+    let e = fails(&[
+        "conformal",
+        "fit",
+        "-f",
+        DATA,
+        "-s",
+        schema,
+        "-o",
+        out.to_str().unwrap(),
+    ]);
     assert!(e.contains("no questions"), "{e}");
     let _ = fs::remove_dir_all(&dir);
 }
@@ -487,17 +497,32 @@ fn every_command_reads_a_preprocessed_split_as_it_is() {
     let file = |name: &str| format!("{splits}/{name}.jsonl");
     let (train, cal, test) = (file("train"), file("cal"), file("test"));
     let (run_dir, plan) = (path("run"), path("climb.json"));
-    let experiment = ["experiment", "--base", "english", "--split-dir", &splits];
+    let paired = [
+        "compare",
+        "--paired",
+        "--base",
+        "english",
+        "--split-dir",
+        &splits,
+    ];
     let climb = ["climb", "init", "--candidate", "eurobert"];
     let climb = [&climb[..], &["--split-dir", &splits, "--force", "--out"]].concat();
     let prepare = ["finetune", "prepare", "--split-dir", &splits, "--out"];
     let commands = [
         vec!["dataset", "verify", "--split-dir", &splits],
-        vec!["test", "-f", &test],
-        vec!["test", "--adapter", adapter, "-f", &test],
-        vec!["report", "--adapter", adapter, "-f", &test],
+        vec!["eval", "-f", &test],
+        vec!["eval", "--adapter", adapter, "-f", &test],
+        vec![
+            "eval",
+            "--iterations",
+            "1",
+            "--adapter",
+            adapter,
+            "-f",
+            &test,
+        ],
         vec!["calibrate", "-v", &cal],
-        [&experiment[..], &["--candidate", adapter]].concat(),
+        [&paired[..], &["--candidate", adapter]].concat(),
         [&climb[..], &[&plan]].concat(),
         [&prepare[..], &[&run_dir]].concat(),
     ];
@@ -556,10 +581,10 @@ fn an_evaluation_with_allow_leakage_still_refuses_a_damaged_adapter() {
         let flags = [adapter.to_str().unwrap(), "-f", DATA, "-s", SCHEMA];
         run(&[command, &flags, &["--allow-leakage"]].concat())
     };
-    let test = ["test", "--adapter"];
-    let report = ["report", "--adapter"];
-    let experiment = ["experiment", "--base", "english", "--candidate"];
-    for command in [&test[..], &report, &experiment] {
+    let eval = ["eval", "--adapter"];
+    let eval_timed = ["eval", "--iterations", "1", "--adapter"];
+    let paired = ["compare", "--paired", "--base", "english", "--candidate"];
+    for command in [&eval[..], &eval_timed, &paired] {
         let (code, _, e) = evaluate("leaky", &|_| {}, command);
         assert_eq!(code, Some(0), "{command:?}: {e}");
         let tamper = |m: &mut Value| m["artifacts"]["adapter_safetensors_sha256"] = json!("00");

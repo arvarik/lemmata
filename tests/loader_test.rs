@@ -529,9 +529,10 @@ fn a_label_that_nobody_can_read_leaves_the_metrics_and_its_row_stays() {
         );
         serde_json::from_slice(&out.stdout).unwrap()
     };
-    let test = judged(&["test"]);
+    let test = judged(&["eval"]);
     let experiment = judged(&[
-        "experiment",
+        "compare",
+        "--paired",
         "--base",
         "english",
         "--candidate",

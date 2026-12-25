@@ -8,7 +8,6 @@ use std::io::Write;
 
 use lemmata::cli::{Cli, Commands, CompareCommand, CompletionsArgs};
 use lemmata::datasource::trajectory::unhashed_script;
-use lemmata::model::Checkpoint;
 
 use commands::{
     attest::handle_attest,
@@ -27,7 +26,7 @@ use commands::{
     finetune::handle_finetune,
     gpu::handle_gpu,
     guide::handle_guide,
-    models::{handle_download, handle_info, handle_inspect, handle_models},
+    models::handle_models,
     ood::handle_ood,
     probe::{handle_probe_fit, handle_probe_refresh},
     provider::handle_provider,
@@ -147,47 +146,12 @@ fn main() -> Result<()> {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Commands::Download(args) => {
-            let new = match args.verify_only {
-                true => "'lemmata models inspect <model>'",
-                false => "'lemmata models download <model>'",
-            };
-            commands::deprecated("download", new);
-            handle_download(args)
-        }
         Commands::Serve(args) => handle_serve(args),
         Commands::Classify(args) => handle_classify(args),
         Commands::Compare(CompareCommand::Arena(args)) => handle_compare(args),
         Commands::Compare(CompareCommand::Paired(args)) => handle_experiment(args),
-        Commands::Eval(args) => handle_eval(args, false),
-        Commands::Test(args) => {
-            commands::deprecated("test", "'lemmata eval'");
-            handle_eval(args, false)
-        }
-        Commands::Report(args) => {
-            commands::deprecated("report", "'lemmata eval --iterations 3 --warmup 2'");
-            handle_eval(args, true)
-        }
+        Commands::Eval(args) => handle_eval(args),
         Commands::Bench(args) => handle_bench(args),
-        Commands::Info(args) => {
-            let name = &args.checkpoint;
-            let is_built_in =
-                name.eq_ignore_ascii_case("all") || name.parse::<Checkpoint>().is_ok();
-            // `models info` asks the Hub, and `info` never did.
-            let new = if args.inspect_dir.is_some() || args.local_dir.is_some() {
-                "'lemmata models inspect DIR'"
-            } else if is_built_in {
-                "'lemmata models list'"
-            } else {
-                "'lemmata models inspect <model>'"
-            };
-            commands::deprecated("info", new);
-            handle_info(args)
-        }
-        Commands::Inspect(args) => {
-            commands::deprecated("inspect", "'lemmata models inspect <model>'");
-            handle_inspect(args)
-        }
         Commands::Models(args) => handle_models(args),
         Commands::Explain(args) => handle_explain(args),
         Commands::Conformal(args) => handle_conformal(args),
@@ -207,10 +171,6 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Finetune(args) => handle_finetune(args, cli.max_len),
         Commands::Gpu(args) => handle_gpu(args),
         Commands::Provider(args) => handle_provider(args),
-        Commands::Experiment(args) => {
-            commands::deprecated("experiment", "'lemmata compare --paired'");
-            handle_experiment(args)
-        }
         Commands::Teacher(args) => handle_teacher(args, cli.max_len),
         Commands::Climb(args) => handle_climb(args),
         Commands::Guide(args) => handle_guide(args),

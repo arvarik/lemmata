@@ -121,13 +121,26 @@ fn a_checkpoint_comes_from_the_first_home_that_has_it() {
     let cache = host.path("home/.cache/lemmata/models");
     let (local, shared) = (PathBuf::from("models"), host.path("shared"));
     // Where lemmata looks for these checkpoints, and whether they are installed.
-    let find = |env: &[(&str, &Path)], want: &[(&str, PathBuf, bool)]| {
-        let info = host.json(env, &["info", "--json"]);
-        for (repo, dir, installed) in want {
-            let ckpts = info["checkpoints"].as_array().unwrap();
-            let ckpt = ckpts.iter().find(|c| c["repo_id"] == *repo).unwrap();
-            assert_eq!(ckpt["local_dir"], dir.to_str().unwrap(), "{env:?}");
-            assert_eq!(ckpt["installed"], *installed, "{env:?} {ckpt}");
+    let find = |env: &[(&str, &Path)], want: &[(&str, &str, PathBuf, bool)]| {
+        let list = host.json(env, &["models", "list", "--json"]);
+        let models = list["models"].as_array().unwrap();
+        for (name, repo, dir, installed) in want {
+            let model = models.iter().find(|m| m["repo_id"] == *repo).unwrap();
+            assert_eq!(model["installed"], *installed, "{env:?} {model}");
+            if *installed {
+                assert_eq!(model["path"], dir.to_str().unwrap(), "{env:?} {model}");
+            } else {
+                let out = host.run(env, &["models", "inspect", name, "--json"]);
+                if let Ok(ins) = serde_json::from_slice::<Value>(&out.stdout) {
+                    assert_eq!(ins["path"], dir.to_str().unwrap(), "{env:?} {ins}");
+                } else {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    assert!(
+                        err.contains(&format!("{name} is not in {}.", dir.display())),
+                        "{env:?} {name}: {err}"
+                    );
+                }
+            }
         }
     };
     let (en, en_repo) = ("laya", "convaiinnovations/laya");
@@ -138,8 +151,8 @@ fn a_checkpoint_comes_from_the_first_home_that_has_it() {
     find(
         &[],
         &[
-            (en_repo, cache.join(en), false),
-            (multi_repo, cache.join(multi), false),
+            ("english", en_repo, cache.join(en), false),
+            ("multilingual", multi_repo, cache.join(multi), false),
         ],
     );
     laya(&cache.join(en), "x");
@@ -152,16 +165,16 @@ fn a_checkpoint_comes_from_the_first_home_that_has_it() {
     find(
         &[],
         &[
-            (en_repo, cache.join(en), true),
-            (multi_repo, local.join(multi), true),
-            (euro_repo, local.join(euro), false),
+            ("english", en_repo, cache.join(en), true),
+            ("multilingual", multi_repo, local.join(multi), true),
+            ("eurobert", euro_repo, local.join(euro), false),
         ],
     );
     // A complete copy goes first.
     for file in ["config.json", "model.safetensors"] {
         write(&cache.join(euro).join(file), "{}");
     }
-    find(&[], &[(euro_repo, cache.join(euro), false)]);
+    find(&[], &[("eurobert", euro_repo, cache.join(euro), true)]);
 
     // A directory that the user names is the only home.
     laya(&shared.join(en), "x");
@@ -169,8 +182,8 @@ fn a_checkpoint_comes_from_the_first_home_that_has_it() {
     find(
         &named,
         &[
-            (en_repo, shared.join(en), true),
-            (multi_repo, shared.join(multi), false),
+            ("english", en_repo, shared.join(en), true),
+            ("multilingual", multi_repo, shared.join(multi), false),
         ],
     );
     let xdg = host.path("xdg");
@@ -178,22 +191,46 @@ fn a_checkpoint_comes_from_the_first_home_that_has_it() {
     find(
         &[("XDG_CACHE_HOME", &xdg)],
         &[
-            (en_repo, moved, false),
-            (multi_repo, local.join(multi), true),
+            ("english", en_repo, moved, false),
+            ("multilingual", multi_repo, local.join(multi), true),
         ],
     );
 
     // `--models-dir` goes before the variable.
     let flag = host.path("flag");
-    let args = ["info", "--json", "--models-dir", flag.to_str().unwrap()];
-    let info = host.json(&named, &args);
-    let first = &info["checkpoints"][0];
-    assert_eq!(first["local_dir"], flag.join(en).to_str().unwrap());
+    let args = [
+        "models",
+        "list",
+        "--json",
+        "--models-dir",
+        flag.to_str().unwrap(),
+    ];
+    let list = host.json(&named, &args);
+    assert_eq!(list["model_directories"], json!([flag.to_str().unwrap()]));
+    let inspect_err = host
+        .lemmata(
+            &named,
+            &[
+                "models",
+                "inspect",
+                "english",
+                "--models-dir",
+                flag.to_str().unwrap(),
+            ],
+        )
+        .unwrap_err();
+    assert!(
+        inspect_err.contains(&format!("english is not in {}.", flag.join(en).display())),
+        "{inspect_err}"
+    );
 
     // A path is not looked up.
     let path = local.join(multi);
-    let info = host.json(&named, &["info", "--json", "-c", path.to_str().unwrap()]);
-    assert_eq!(info["local_path"], path.to_str().unwrap());
+    let info = host.json(
+        &named,
+        &["models", "inspect", "--json", path.to_str().unwrap()],
+    );
+    assert_eq!(info["path"], path.to_str().unwrap());
 
     // The inventory has each model once, where lemmata reads it.
     laya(&cache.join("hf/acme--enc"), "x");
@@ -201,14 +238,15 @@ fn a_checkpoint_comes_from_the_first_home_that_has_it() {
     for home in [&cache, &work] {
         std::fs::remove_dir_all(home.join(euro)).unwrap();
     }
-    let inventory = host.json(&[], &["info", "--inventory", "--json"]);
-    let listed: Vec<(&str, &Path)> = inventory
+    let inventory = host.json(&[], &["models", "list", "--json"]);
+    let listed: Vec<(&str, &Path)> = inventory["models"]
         .as_array()
         .unwrap()
         .iter()
+        .filter(|m| m["installed"] == true)
         .map(|m| {
-            let dir = Path::new(m["local_path"].as_str().unwrap());
-            (m["model_id"].as_str().unwrap(), dir)
+            let dir = Path::new(m["path"].as_str().unwrap());
+            (m["repo_id"].as_str().unwrap(), dir)
         })
         .collect();
     let want = [
@@ -673,14 +711,12 @@ fn a_download_goes_to_the_directory_that_was_typed_also_when_it_is_models_laya()
     let path = PathBuf::from(format!("{}:{path}", host.path("bin").display()));
     let typed = ["-t", "models/laya"];
 
-    let verify = ["download", "--verify-only", "-c", "multilingual"];
-    let error = host.lemmata(&[], &[&verify[..], &typed].concat());
-    let error = error.unwrap_err();
-    assert!(error.contains("file(s) in models/laya\n"), "{error}");
-    let by_cli = ["models", "download", "multilingual", "--via-hf-cli"];
-    let args = [&by_cli[..], &["--dry-run"], &typed].concat();
-    let out = host.lemmata(&[("PATH", &path)], &args).unwrap();
-    assert!(out.contains("--local-dir models/laya "), "{out}");
+    for model in ["multilingual", "english"] {
+        let by_cli = ["models", "download", model, "--via-hf-cli"];
+        let args = [&by_cli[..], &["--dry-run"], &typed].concat();
+        let out = host.lemmata(&[("PATH", &path)], &args).unwrap();
+        assert!(out.contains("--local-dir models/laya "), "{model}: {out}");
+    }
 }
 
 // It was downloaded in full, and then no `-c` could use it.
@@ -714,8 +750,14 @@ fn lone_weights_do_not_hide_a_complete_checkpoint() {
     let host = Host::new("lone");
     let complete = host.path("home/.cache/lemmata/models/laya");
     let dir = || {
-        let info = host.json(&[], &["info", "-c", "english", "--json"]);
-        info["checkpoints"][0]["local_dir"].clone()
+        let list = host.json(&[], &["models", "list", "--json"]);
+        let english = list["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["model"] == "english")
+            .unwrap();
+        english["path"].clone()
     };
     write(&host.path("work/models/laya/model.safetensors"), "x");
     assert_eq!(dir(), "models/laya", "no other copy exists");

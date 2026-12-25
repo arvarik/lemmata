@@ -912,14 +912,15 @@ exit "$FAKE_UV_EXIT"
         ad_res[0][1]["model"]
     );
 
-    // 8. `lemmata experiment` (alias `ab`) with clean held-out `test.jsonl` + `cal.jsonl` + slice analysis
+    // 8. `lemmata compare --paired` with clean held-out `test.jsonl` + `cal.jsonl` + slice analysis
     let exp_md = tmp.join("experiment_report.md");
     let cand_spec = format!("{}+{}", base_dir.display(), artifacts_dir.display());
     let exp_out = run_lemmata(
         &[
             "--backend",
             "native",
-            "ab",
+            "compare",
+            "--paired",
             "--base",
             base_dir.to_str().unwrap(),
             "--candidate",
@@ -942,7 +943,7 @@ exit "$FAKE_UV_EXIT"
     );
     assert!(
         exp_out.status.success(),
-        "lemmata experiment failed: {}",
+        "lemmata compare --paired failed: {}",
         String::from_utf8_lossy(&exp_out.stderr)
     );
     let exp_json: Value = serde_json::from_slice(&exp_out.stdout).unwrap();
@@ -954,12 +955,13 @@ exit "$FAKE_UV_EXIT"
     let md_text = std::fs::read_to_string(&exp_md).unwrap();
     assert!(md_text.contains("Lemmata Paired Experiment"));
 
-    // 9a. Leakage rejection when accidentally passing `train.jsonl` to `experiment`
+    // 9a. Leakage rejection when accidentally passing `train.jsonl` to `compare --paired`
     let leak_train_out = run_lemmata(
         &[
             "--backend",
             "native",
-            "experiment",
+            "compare",
+            "--paired",
             "--base",
             base_dir.to_str().unwrap(),
             "--candidate",
@@ -1004,7 +1006,8 @@ exit "$FAKE_UV_EXIT"
         &[
             "--backend",
             "native",
-            "experiment",
+            "compare",
+            "--paired",
             "--base",
             base_dir.to_str().unwrap(),
             "--candidate",
@@ -1030,7 +1033,7 @@ exit "$FAKE_UV_EXIT"
         &[
             "--backend",
             "native",
-            "test",
+            "eval",
             "-c",
             base_dir.to_str().unwrap(),
             "--adapter",
@@ -1044,7 +1047,7 @@ exit "$FAKE_UV_EXIT"
     );
     assert!(
         !leak_row_test.status.success(),
-        "lemmata test --adapter must also block contaminated test file!"
+        "lemmata eval --adapter must also block contaminated test file!"
     );
 
     // Explicit `--allow-leakage` override permits diagnostic run and flags `leakage_overridden`
@@ -1052,7 +1055,8 @@ exit "$FAKE_UV_EXIT"
         &[
             "--backend",
             "native",
-            "experiment",
+            "compare",
+            "--paired",
             "--base",
             base_dir.to_str().unwrap(),
             "--candidate",
@@ -1142,15 +1146,15 @@ exit "$FAKE_UV_EXIT"
     let ft_dir = artifacts_dir.display().to_string();
     for (cmd, names) in [
         (
-            ["experiment", "--candidate"],
+            &["compare", "--paired", "--candidate"][..],
             [ft_id.as_str(), "LEAKED_ROW_99"],
         ),
         (
-            ["test", "--ensemble"],
+            &["eval", "--ensemble"][..],
             [ft_dir.as_str(), "LEAKAGE DETECTED"],
         ),
     ] {
-        let out = native(&[&cmd[..], &[ens_file, "--file", contaminated, "-s", schema]].concat());
+        let out = native(&[cmd, &[ens_file, "--file", contaminated, "-s", schema]].concat());
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "{cmd:?} must refuse the leaked row");
         assert!(
@@ -1159,7 +1163,8 @@ exit "$FAKE_UV_EXIT"
         );
     }
     let out = native(&[
-        "experiment",
+        "compare",
+        "--paired",
         "--base",
         base_dir.to_str().unwrap(),
         "--candidate",

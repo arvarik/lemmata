@@ -860,7 +860,7 @@ fn the_download_command_needs_no_hf_cli_and_reports_new_weights() {
             .env_clear()
             .env("HOME", &home)
             .env("HF_ENDPOINT", &server.url)
-            .args(["download", "-c", "hf:org/model"])
+            .args(["models", "download", "hf:org/model"])
             .args(args)
             .current_dir(&home)
             .output()
@@ -872,7 +872,13 @@ fn the_download_command_needs_no_hf_cli_and_reports_new_weights() {
 
     let (ok, out, err) = run(&["--dry-run"]);
     assert!(ok, "{err}");
-    assert!(out.contains(COMMIT) && out.contains(WEIGHTS), "{out}");
+    assert!(out.contains(&COMMIT[..8]) && out.contains(WEIGHTS), "{out}");
+    let (ok, out_json, err) = run(&["--dry-run", "--json"]);
+    assert!(ok, "{err}");
+    assert!(
+        out_json.contains(COMMIT) && out_json.contains(WEIGHTS),
+        "{out_json}"
+    );
     assert!(!dir.exists());
 
     let (ok, out, err) = run(&[]);

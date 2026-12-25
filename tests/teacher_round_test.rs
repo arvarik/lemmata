@@ -1,4 +1,4 @@
-//! `lemmata teacher refresh` and `lemmata teacher round`, run through the binary on the real
+//! `lemmata probe refresh` and `lemmata teacher round`, run through the binary on the real
 //! `english` weights with a mock teacher command. They skip without the weights or `python3`;
 //! the Tier 2 test also needs `LEMMATA_TRAIN_SMOKE=1` (it runs `uv run train.py`).
 
@@ -220,7 +220,7 @@ fn test_texts() -> Vec<String> {
 }
 
 #[test]
-fn teacher_refresh_is_probe_refresh() {
+fn probe_refresh_writes_bundle_and_ledger_record() {
     if !ready() {
         return;
     }
@@ -232,50 +232,57 @@ fn teacher_refresh_is_probe_refresh() {
                                  "teacher_confidence": {"topic": 0.9}});
     }
     write_jsonl(&dir.join("teacher.jsonl"), &teacher);
-    for (command, out) in [("probe", "a"), ("teacher", "b")] {
-        ok(&lemmata(
-            &dir,
-            &[
-                command,
-                "refresh",
-                "--split-dir",
-                "splits",
-                "--schema",
-                "schema.json",
-                "-c",
-                "english",
-                "--teacher-data",
-                "teacher.jsonl",
-                "--target-accuracy",
-                "0.5",
-                "--out",
-                out,
-            ],
-        ));
-    }
-    let names = |d: &str| -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(dir.join(d))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        names
-    };
-    assert_eq!(names("a"), names("b"));
-    assert!(names("a").contains(&"probe_bundle.json".to_string()));
-    for name in names("a") {
-        let (mut a, mut b) = (
-            read_json(&dir.join("a").join(&name)),
-            read_json(&dir.join("b").join(&name)),
-        );
-        for v in [&mut a, &mut b] {
-            v.as_object_mut().unwrap().remove("seconds");
-        }
-        assert_eq!(a, b, "{name}");
-    }
+    ok(&lemmata(
+        &dir,
+        &[
+            "probe",
+            "refresh",
+            "--split-dir",
+            "splits",
+            "--schema",
+            "schema.json",
+            "-c",
+            "english",
+            "--teacher-data",
+            "teacher.jsonl",
+            "--target-accuracy",
+            "0.5",
+            "--out",
+            "a",
+        ],
+    ));
+    let mut names: Vec<String> = std::fs::read_dir(dir.join("a"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert!(names.contains(&"probe_bundle.json".to_string()));
+    // The removed v0.1 alias exits 2 and points to `lemmata probe refresh`.
+    let removed = lemmata(
+        &dir,
+        &[
+            "teacher",
+            "refresh",
+            "--split-dir",
+            "splits",
+            "--schema",
+            "schema.json",
+            "-c",
+            "english",
+            "--teacher-data",
+            "teacher.jsonl",
+            "--out",
+            "b",
+        ],
+    );
+    assert_eq!(removed.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&removed.stderr)
+            .contains("removed in v0.3: use 'lemmata probe refresh'")
+    );
     // Each refresh is one teacher_refresh record.
     let ledger = read_jsonl(&dir.join("runs/ledger.jsonl"));
-    assert_eq!(ledger.len(), 2);
+    assert_eq!(ledger.len(), 1);
     for rec in &ledger {
         assert_eq!(rec["kind"], "teacher_refresh");
         assert_eq!(rec["model_spec"], "english");

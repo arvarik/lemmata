@@ -936,8 +936,8 @@ fn inspect_shows_what_a_model_is_and_which_commands_take_it() {
         assert_eq!(model[key], Value::Null, "{key}");
     }
     assert_eq!(works(&model), [false; 4]);
-    for args in [["models", "inspect"], ["inspect", "-c"], ["info", "-c"]] {
-        user.lemmata(&[&args[..], &["models/hf/org--chat"]].concat());
+    for args in [&["models", "inspect"][..], &["models", "inspect", "-c"][..]] {
+        user.lemmata(&[args, &["models/hf/org--chat"]].concat());
     }
     // It knows this one, but it reads weights from one file only.
     let shards = user.path("models/hf/org--shards");

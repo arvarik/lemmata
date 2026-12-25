@@ -1,6 +1,6 @@
 [package]
 name = "lemmata"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.94"
 authors = ["Lemmata Developers"]
@@ -22,7 +22,6 @@ flate2 = "1.1.11"
 zstd = { version = "0.14.6", default-features = false }
 rayon = "1.12.0"
 anyhow = "1.0.105"
-comfy-table = "8.0.1"
 candle-core = "0.11.1"
 candle-nn = "0.11.1"
 candle-transformers = "0.11.1"

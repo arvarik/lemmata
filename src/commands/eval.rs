@@ -1,4 +1,4 @@
-//! `lemmata eval`, and its names in 0.1: `lemmata test` and `lemmata report`.
+//! `lemmata eval`.
 
 use anyhow::{Result, bail};
 
@@ -18,8 +18,7 @@ use super::{
     write_json_file, write_output,
 };
 
-/// `as_report` prints what `lemmata report` did in 0.1. v0.3 removes it with that command.
-pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
+pub fn handle_eval(args: EvalArgs) -> Result<()> {
     // All of this fails before the model runs.
     let inputs = [
         ("--file", args.file.as_deref()),
@@ -97,16 +96,14 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
     };
     let quiet = format != ReportFormat::Table;
     let timed = args.iterations.is_some() || args.warmup.is_some();
-    if !as_report {
-        log_status(
-            quiet,
-            format!(
-                "Evaluating {} items against ground truth with {}...",
-                items.len(),
-                model_name(&cfg)
-            ),
-        );
-    }
+    log_status(
+        quiet,
+        format!(
+            "Evaluating {} items against ground truth with {}...",
+            items.len(),
+            model_name(&cfg)
+        ),
+    );
     let options = EvalOptions {
         slice_by,
         ..EvalOptions::default()
@@ -167,7 +164,7 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
         max_regression: args.max_regression,
     };
     let verdict = check_gates(report, &gates);
-    let text = |format| render(format, report, speed.as_ref(), &gates, &verdict, as_report);
+    let text = |format| render(format, report, speed.as_ref(), &gates, &verdict);
 
     let source_label = args
         .file
@@ -224,7 +221,7 @@ pub fn handle_eval(args: EvalArgs, as_report: bool) -> Result<()> {
         let path = path.display();
         log_status(quiet, format!("Saved baseline metrics to: {path}"));
     }
-    if format == ReportFormat::Table && !as_report {
+    if format == ReportFormat::Table {
         let cmds = eval_terminal_next_cmds(&args);
         if !cmds.is_empty() {
             term::print_next(&cmds);
@@ -240,14 +237,8 @@ fn render(
     speed: Option<&SystemStatsReport>,
     gates: &Gates,
     verdict: &GateReport,
-    as_report: bool,
 ) -> Result<String> {
     Ok(match (format, speed) {
-        (ReportFormat::Json, Some(speed)) if as_report => StatsEngine::format_json(speed)? + "\n",
-        (ReportFormat::Csv, Some(speed)) if as_report => StatsEngine::format_csv(speed)?,
-        (ReportFormat::Compact, Some(speed)) if as_report => {
-            StatsEngine::format_compact(speed) + "\n"
-        }
         (ReportFormat::Table, _) => {
             let mut text = speed.map_or_else(
                 || report.to_table_stdout(),

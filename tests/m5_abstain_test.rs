@@ -226,7 +226,7 @@ fn the_commands_report_abstentions_apart_from_deferrals() {
         assert_eq!(abstained, 10, "{review}");
     }
 
-    let report = lemmata_json(&dir, "test -s schema.json -f rows.jsonl --json");
+    let report = lemmata_json(&dir, "eval -s schema.json -f rows.jsonl --json");
     assert_eq!(report["abstain_rate"], 0.25, "{report}");
     assert_eq!(report["decided_accuracy"], 1.0);
     assert_eq!(report["overall_selective_risk"], 0.0);

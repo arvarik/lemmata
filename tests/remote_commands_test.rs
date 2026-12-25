@@ -453,14 +453,15 @@ fn files_name_the_model_on_the_server() {
         "--export-config",
     );
 
-    let (out, _) = w.ok(&format!("conformal -c @|m --alpha 0.1 --json {LABELLED}"));
-    let report: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(report["total_evaluated"], 60, "{out}");
-
     w.ok(&format!(
-        "conformal fit -c @|m --output sets.json {LABELLED}"
+        "conformal fit -c @|m --alpha 0.1 --output sets.json {LABELLED}"
     ));
     named(&w.json("sets.json")["model"]);
+    let (out, _) = w.ok(&format!(
+        "conformal eval -c @|m --profile sets.json --allow-leakage --json {LABELLED}"
+    ));
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["questions"]["team"]["labelled_items"], 60, "{out}");
     let predict = "conformal predict -c @|m --profile sets.json --file items.jsonl";
     w.ok(predict);
 

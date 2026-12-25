@@ -6,31 +6,24 @@ use std::path::Path;
 
 use lemmata::cli::{
     ConformalArgs, ConformalCommands, ConformalEvalArgs, ConformalFitArgs, ConformalModelArgs,
-    ConformalOneFileArgs, ConformalPredictArgs,
+    ConformalPredictArgs,
 };
-use lemmata::engine::{ConformalEngine, ConformalProfile, LayaClassifier, read_dataset_items};
+use lemmata::engine::{ConformalProfile, LayaClassifier, read_dataset_items};
 use lemmata::model::ModelSpec;
 use lemmata::ui::term::{self, Cell, Column, Report, Table, Verdict};
 use lemmata::ui::{clean, warn};
 use lemmata::{load_questions_from_file, resolve_data_source};
 
 use super::{
-    deprecated, ensure_parent_dir, guard_fit, guard_leakage, keep_inputs, load_questions_or_inline,
-    resolve_model_spec, scoring_model, use_probe, write_json_file, write_output,
+    ensure_parent_dir, guard_fit, guard_leakage, keep_inputs, scoring_model, use_probe,
+    write_json_file, write_output,
 };
 
 pub fn handle_conformal(args: ConformalArgs) -> Result<()> {
     match args.action {
-        Some(ConformalCommands::Fit(args)) => handle_fit(args),
-        Some(ConformalCommands::Eval(args)) => handle_eval(args),
-        Some(ConformalCommands::Predict(args)) => handle_predict(args),
-        None => {
-            deprecated(
-                "conformal --file",
-                "'lemmata conformal fit' and 'lemmata conformal eval'",
-            );
-            handle_one_file(args.one_file)
-        }
+        ConformalCommands::Fit(args) => handle_fit(args),
+        ConformalCommands::Eval(args) => handle_eval(args),
+        ConformalCommands::Predict(args) => handle_predict(args),
     }
 }
 
@@ -55,6 +48,9 @@ fn handle_fit(args: ConformalFitArgs) -> Result<()> {
     let (specs, classifier) = model(&args.model)?;
     let shown = args.file.display();
     let questions = load_questions_from_file(&args.schema)?;
+    if questions.is_empty() {
+        bail!("The --schema file has no questions");
+    }
     let items = read_dataset_items(&args.file, &questions)?;
     guard_fit(
         &specs,
@@ -303,34 +299,4 @@ fn conformal_model_flags(args: &ConformalModelArgs) -> String {
         parts.push(term::shell_path(probe));
     }
     parts.join(" ")
-}
-
-fn handle_one_file(args: ConformalOneFileArgs) -> Result<()> {
-    let spec = resolve_model_spec(&args.checkpoint, args.adapter.as_deref())?;
-    let questions = load_questions_or_inline(args.schema.as_deref(), "Classify department")?;
-    let items = resolve_data_source(&args.data_dir, args.file.as_deref(), false, None)?
-        .read_items_for(&questions)?;
-
-    let (qid, question) = if let Some(target_qid) = &args.qid {
-        questions
-            .get_key_value(target_qid)
-            .ok_or_else(|| anyhow::anyhow!("Question '{}' not found in schema", target_qid))?
-    } else {
-        questions
-            .iter()
-            .find(|(_, q)| q.qtype == lemmata::model::QuestionType::Choice)
-            .or_else(|| questions.iter().next())
-            .ok_or_else(|| anyhow::anyhow!("The --schema file has no questions"))?
-    };
-
-    let classifier = LayaClassifier::with_model_spec(&spec);
-    let (report, prediction_items) =
-        ConformalEngine::evaluate(&classifier, &items, qid, question, args.alpha)?;
-
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        ConformalEngine::print_report(&report, &prediction_items);
-    }
-    Ok(())
 }

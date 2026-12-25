@@ -1132,7 +1132,7 @@ fn test_shell_completions_generation() {
     for shell in ["zsh", "fish", "powershell", "elvish"] {
         assert!(script(shell).contains("taxonomy"), "{shell}");
     }
-    // The old names work until v0.3, and nothing offers them.
+    // Removed v0.1 command names are never offered in shell completions.
     let bash = script("bash");
     for (command, name, offered) in [
         ("lemmata", "eval", true),
