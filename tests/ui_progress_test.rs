@@ -335,7 +335,7 @@ fn a_job_shows_as_a_bar_and_leaves_one_line() {
         budget_usd: Some(10.0),
     });
     dash.tick(start + secs(754));
-    let bar = "[ft_laya_r16] ████████░░ 45/60 (75%) ETA 00:00 | loss 0.341 | val F1 0.874 ★ | 18.4k tok/s | VRAM 11.4/24G (GPU 94%)";
+    let bar = "[ft_laya_r16] ████████░░ 45/60 (75%) ETA 00:00 | loss 0.341 | val F1 0.874 * | 18.4k tok/s | VRAM 11.4/24G (GPU 94%)";
     let header =
         "climb routing | 1 running on 1 GPU, 1 queued | 12:34 | $1.42 / $10.00 budget, $2.14/hr";
     assert_eq!(term.lines(), [header, bar]);
@@ -611,6 +611,8 @@ fn a_log_gets_few_lines_and_no_escape_codes() {
 fn child_with_a_dashboard() {
     let mode = match std::env::var("LEMMATA_TEST_PROGRESS").as_deref() {
         Ok("auto") => ProgressMode::Auto,
+        Ok("plain") => ProgressMode::Plain,
+        Ok("jsonl") => ProgressMode::Jsonl,
         Ok("none") => ProgressMode::None,
         _ => return,
     };
@@ -621,8 +623,25 @@ fn child_with_a_dashboard() {
 }
 
 #[test]
-fn a_pipe_gets_json_lines_on_stderr_and_nothing_on_stdout() {
-    for (mode, expected) in [("auto", 5), ("none", 0)] {
+fn a_pipe_gets_plain_by_default_and_json_lines_when_requested_and_nothing_on_stdout() {
+    for mode in ["auto", "plain"] {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "child_with_a_dashboard", "--nocapture"])
+            .env("LEMMATA_TEST_PROGRESS", mode)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{stdout}");
+        assert!(!stdout.contains("step 1/100"), "{stdout}");
+        assert!(stderr.contains("step 1/100"), "{mode}: {stderr}");
+        assert!(stderr.contains("✓ [a] done"), "{mode}: {stderr}");
+        assert!(
+            !stderr.contains('\x1b') && !stderr.contains('\r'),
+            "{stderr:?}"
+        );
+    }
+    for (mode, expected) in [("jsonl", 5), ("none", 0)] {
         let out = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "child_with_a_dashboard", "--nocapture"])
             .env("LEMMATA_TEST_PROGRESS", mode)

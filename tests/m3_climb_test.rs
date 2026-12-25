@@ -1071,7 +1071,7 @@ fn a_stock_model_that_breaks_a_bound_is_not_the_champion() {
     let bound = json!({"confirm_fraction": 0.5, "constraints": ["p95_ms<=45"]});
     plan(&dir, bound, stages);
     let out = ok(&run(&dir, &["climb", "run", "--resume"]));
-    assert!(closing(&out).starts_with("🏆 tuned_"), "{out}");
+    assert!(closing(&out).starts_with("✓ tuned_"), "{out}");
     let listed = out.lines().find(|l| l.contains("it ranked with 100.0%"));
     assert!(listed.unwrap().contains("breaks p95_ms<=45"), "{out}");
     assert_eq!(ledger(&dir).len(), 4);

@@ -49,6 +49,8 @@ use crate::model::{Checkpoint, ChunkStrategy, ModelSpec, Question, QuestionType}
 use crate::provider::{
     BUDGET_LEDGER_FILE, BudgetLedger, DispatchOpts, LAUNCHED_FILE, job_that_may_run,
 };
+use crate::ui::progress::ProgressMode;
+use crate::ui::term::{self, ColorMode};
 
 mod bench;
 mod remote;
@@ -358,9 +360,15 @@ impl ClimbPlan {
         if !unknown.is_empty() {
             // A misspelt `constraints` would else be a climb without its bounds.
             eprintln!(
-                "⚠️  climb does not know these fields of {} and ignores them: {}. Check their spelling",
-                path.display(),
-                unknown.join(", ")
+                "{}",
+                term::warn(
+                    &format!(
+                        "climb does not know these fields of {} and ignores them: {}. Check their spelling",
+                        path.display(),
+                        unknown.join(", ")
+                    ),
+                    ColorMode::for_stderr()
+                )
             );
         }
         // What a run writes stays in this directory: the ledger, and each fine-tune beside it in
@@ -1099,12 +1107,15 @@ pub fn init(o: &InitOptions) -> Result<String> {
             "--data-variant names `{name}` twice"
         );
     }
-    let mut summary = format!(
-        "📝 Wrote {}: {} zero-shot baselines and {} fine-tunes, sized for a p95 of {p95} tokens, batch {batch} on {}",
-        o.out.display(),
-        baselines.len(),
-        finetunes.len(),
-        gpu.as_ref().map_or("the CPU", |g| g.name.as_str())
+    let mut summary = term::pass(
+        &format!(
+            "Wrote {}: {} zero-shot baselines and {} fine-tunes, sized for a p95 of {p95} tokens, batch {batch} on {}",
+            o.out.display(),
+            baselines.len(),
+            finetunes.len(),
+            gpu.as_ref().map_or("the CPU", |g| g.name.as_str())
+        ),
+        ColorMode::for_stdout(),
     );
     if !probes.is_empty() {
         summary += &format!(
@@ -1293,10 +1304,21 @@ pub enum ClimbOutcome {
     Interrupted { checkpoints: PathBuf },
 }
 
+/// Run options plus the progress display mode forwarded through climb stages.
+pub(super) struct RunCtx<'a> {
+    pub opts: &'a RunOptions,
+    pub progress: ProgressMode,
+}
+
 /// `climb run`: each stage's candidates in order, skipping those the ledger has. A step that
 /// fails is reported and the climb goes on; the run then fails, listing them, and `--resume`
 /// tries them again.
 pub fn run(opts: &RunOptions) -> Result<ClimbOutcome> {
+    run_with_progress(opts, ProgressMode::Auto)
+}
+
+/// [`run`] with an explicit `--progress` mode forwarded to local and remote training dashboards.
+pub fn run_with_progress(opts: &RunOptions, progress: ProgressMode) -> Result<ClimbOutcome> {
     let mut b = Bench::load(&opts.plan)?;
     if opts.learning_curve && b.plan.stages.iter().all(|s| s.learning_curve.is_empty()) {
         let last_trainable = b.plan.stages.iter().rposition(|s| {
@@ -1344,8 +1366,14 @@ pub fn run(opts: &RunOptions) -> Result<ClimbOutcome> {
     }
     for ids in same.into_values().filter(|ids| ids.len() > 1) {
         eprintln!(
-            "⚠️  {} are one model with the same settings. Each is trained and scored on its own, and counts as a trial",
-            Vec::from_iter(ids).join(" and ")
+            "{}",
+            term::warn(
+                &format!(
+                    "{} are one model with the same settings. Each is trained and scored on its own, and counts as a trial",
+                    Vec::from_iter(ids).join(" and ")
+                ),
+                ColorMode::for_stderr()
+            )
         );
     }
     if b.label_sets
@@ -1354,7 +1382,7 @@ pub fn run(opts: &RunOptions) -> Result<ClimbOutcome> {
             .any(|c| c.eval.as_deref().is_some_and(is_stock))
     {
         println!(
-            "ℹ️  Each stock model is asked for sets, because at least half of the gold labels of val are sets, or the plan uses micro_f1. Pass --multi-label where you serve one"
+            "  Each stock model is asked for sets, because at least half of the gold labels of val are sets, or the plan uses micro_f1. Pass --multi-label where you serve one"
         );
     }
     if listed
@@ -1379,7 +1407,8 @@ pub fn run(opts: &RunOptions) -> Result<ClimbOutcome> {
     // After the checks: a climb that is refused leaves no file.
     let _lock = lock(&b.plan)?;
     let mut failed = Vec::new();
-    let outcome = run_stages(&b, opts, &mut failed)?;
+    let ctx = RunCtx { opts, progress };
+    let outcome = run_stages(&b, &ctx, &mut failed)?;
     if matches!(outcome, ClimbOutcome::Done) {
         println!("{}", b.closing()?);
     }
@@ -1465,7 +1494,8 @@ struct Due {
     learning_curve_pct: Option<f64>,
 }
 
-fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<ClimbOutcome> {
+fn run_stages(b: &Bench, ctx: &RunCtx<'_>, failed: &mut Vec<String>) -> Result<ClimbOutcome> {
+    let opts = ctx.opts;
     let plan = &b.plan;
     // A result depends on the candidate, the splits, the schema, smoke-test training, and what
     // the model reads.
@@ -1535,7 +1565,7 @@ fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<
                 // Each one's own line said how it ranked. This says whether the order means much.
                 let verdict = b.verdict(&parents[0], p, &b.val, parents.len())?;
                 println!(
-                    "⬆️  {} goes on with {} ({verdict})",
+                    "  {} advances with {} ({verdict})",
                     p.run_id, parents[0].run_id
                 );
             }
@@ -1572,7 +1602,7 @@ fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<
                 run.run_id = ledger::content_id(&run.cand.id, &(&old.run_id, now));
                 if known(&run.run_id).is_none() {
                     println!(
-                        "ℹ️  {} changed since {} scored it, so {} is scored again, as a new trial",
+                        "  {} changed since {} scored it, so {} is scored again, as a new trial",
                         old.model_spec, old.run_id, run.cand.id
                     );
                 }
@@ -1589,13 +1619,19 @@ fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<
             let (run_id, cand) = (&run.run_id, &run.cand);
             let mut records = ledger::read(&plan.ledger)?;
             if let Some(known) = records.iter().find(|r| r.run_id == *run_id) {
-                println!("⏭  {}: already in the ledger", cand.id);
+                println!("  - {}: already in the ledger", cand.id);
                 if plan.objective.of(known).is_none() {
                     // An older lemmata scored it, or the plan had another `slice_by`.
                     eprintln!(
-                        "⚠️  {run_id} has no {}, so it is not ranked. To score it again, delete its line from {} and pass --resume. A model that is trained is not trained again",
-                        plan.objective,
-                        plan.ledger.display()
+                        "{}",
+                        term::warn(
+                            &format!(
+                                "{run_id} has no {}, so it is not ranked. To score it again, delete its line from {} and pass --resume. A model that is trained is not trained again",
+                                plan.objective,
+                                plan.ledger.display()
+                            ),
+                            ColorMode::for_stderr()
+                        )
                     );
                 }
                 continue;
@@ -1620,7 +1656,7 @@ fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<
                         budget_scope: budget_scope(plan),
                         ..remote.dispatch.clone()
                     };
-                    rented = Some(remote.train(b, opts, stage, &runs, &limits, failed)?);
+                    rented = Some(remote.train(b, ctx, stage, &runs, &limits, failed)?);
                     records = ledger::read(&plan.ledger)?;
                 }
                 model = rented.as_mut().and_then(|r| r.models.remove(run_id));
@@ -1634,7 +1670,7 @@ fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<
             println!("\n==> {}: {}", stage.name, cand.id);
             if model.is_none() && !opts.resume && checkpoint(plan, run_id).exists() {
                 println!(
-                    "ℹ️  Its training was interrupted before. Without --resume it starts again from the first step."
+                    "  Its training was interrupted before. Without --resume it starts again from the first step."
                 );
             }
             // The part of them that earlier attempts on this host were billed for. A climb that was
@@ -1659,7 +1695,7 @@ fn run_stages(b: &Bench, opts: &RunOptions, failed: &mut Vec<String>) -> Result<
                     (None, None)
                 }
             };
-            let mut rec = match run_candidate(b, opts, run, &stage.name, trained) {
+            let mut rec = match run_candidate(b, ctx, run, &stage.name, trained) {
                 Ok(ControlFlow::Continue(mut rec)) => {
                     let usd = paid.as_ref().map(|p| p.usd);
                     add_interrupted_attempts(&mut rec, held, usd, &records, &plan.rates);
@@ -2102,11 +2138,8 @@ fn estimate_secs(map: &Map<String, Value>, records: &[LedgerRecord], smoke_test:
 }
 
 /// `finetune run` for a fine-tune candidate. It writes to the directory of its run id.
-fn training_args(
-    b: &Bench,
-    opts: &RunOptions,
-    run: &Due,
-) -> Result<(FinetuneRunArgs, Option<u32>)> {
+fn training_args(b: &Bench, ctx: &RunCtx<'_>, run: &Due) -> Result<(FinetuneRunArgs, Option<u32>)> {
+    let opts = ctx.opts;
     let map = run.cand.finetune.as_ref();
     let map = map.context("checked by ClimbPlan::load")?;
     let out = run_dir(&b.plan, &run.run_id);
@@ -2120,6 +2153,7 @@ fn training_args(
     args.resume = opts.resume;
     args.cpu |= opts.cpu;
     args.smoke_test |= opts.smoke_test;
+    args.progress = ctx.progress;
     Ok((args, max_len))
 }
 
@@ -2335,11 +2369,12 @@ fn run_probe_candidate(
 /// through `finetune run`'s code. `Break` carries the checkpoints of training that was interrupted.
 fn run_candidate(
     b: &Bench,
-    opts: &RunOptions,
+    ctx: &RunCtx<'_>,
     run: &Due,
     stage: &str,
     trained: Option<Result<RunOutcome>>,
 ) -> Result<ControlFlow<PathBuf, LedgerRecord>> {
+    let opts = ctx.opts;
     let (cand, run_id) = (&run.cand, run.run_id.as_str());
     let questions = b.questions_for(cand);
     let mut rec = if let Some(spec) = &cand.eval {
@@ -2347,7 +2382,7 @@ fn run_candidate(
     } else if let Some(probe) = &cand.probe {
         run_probe_candidate(b, run, probe, questions)?
     } else {
-        let (args, max_len) = training_args(b, opts, run)?;
+        let (args, max_len) = training_args(b, ctx, run)?;
         let train_path = b.plan.train_file_for(cand.data_variant.as_deref())?;
         let train_sha = file_sha256_hex(&train_path)?;
         let source_train_rows = read_dataset_items(&train_path, questions)?.len();
@@ -2581,7 +2616,7 @@ fn add_interrupted_attempts(
 fn failed_step(failed: &mut Vec<String>, name: &str, e: &anyhow::Error) {
     // It can quote a file of another machine.
     let what = crate::ui::clean(&format!("{name}: {e:#}"));
-    eprintln!("❌ {what}");
+    eprintln!("{}", term::fail(&what, ColorMode::for_stderr()));
     failed.push(what);
 }
 
@@ -2612,7 +2647,7 @@ fn ensemble_top_k(
         }
     }
     if top.len() < 2 {
-        println!("ℹ️  Fewer than 2 models scored on val: no ensemble to pool");
+        println!("  Fewer than 2 models scored on val: no ensemble to pool");
         return Ok(None);
     }
     let serves_sets = |r: &LedgerRecord| {
@@ -2621,7 +2656,7 @@ fn ensemble_top_k(
     };
     if b.label_sets && !top.iter().any(serves_sets) {
         println!(
-            "ℹ️  The gold labels are sets, and an ensemble file cannot ask these models for sets: no ensemble to pool"
+            "  The gold labels are sets, and an ensemble file cannot ask these models for sets: no ensemble to pool"
         );
         return Ok(None);
     }
@@ -2630,7 +2665,7 @@ fn ensemble_top_k(
     let id = format!("ensemble_top{}", top.len());
     let run_id = ledger::content_id(&id, &(&ids, sha));
     if records.iter().any(|r| r.run_id == run_id) {
-        println!("⏭  {id}: already in the ledger");
+        println!("  - {id}: already in the ledger");
         return Ok(None);
     }
     if let Some(h) = opts.max_hours
@@ -2690,7 +2725,7 @@ fn defer_on_champion(
     let champ = match b.champion() {
         Ok(champ) => champ,
         Err(e) => {
-            println!("ℹ️  No champion to fit a deferral policy for. {e:#}");
+            println!("  No champion to fit a deferral policy for. {e:#}");
             return Ok(None);
         }
     };
@@ -2699,7 +2734,7 @@ fn defer_on_champion(
     let id = format!("defer{:.0}", target * 100.0);
     let run_id = ledger::content_id(&id, &(&champ.run_id, target, &b.plan.rates, sha));
     if records.iter().any(|r| r.run_id == run_id) {
-        println!("⏭  {id}: already in the ledger");
+        println!("  - {id}: already in the ledger");
         return Ok(None);
     }
     if let Some(h) = opts.max_hours
@@ -2728,11 +2763,17 @@ fn defer_on_champion(
                 .as_ref()
                 .context("from_defer sets the cascade")?;
             println!(
-                "✅ {id} on {}: {:.0}% target, {:.1}% kept by System 1, ${:.4} per 1k correct",
-                champ.run_id,
-                target * 100.0,
-                c.coverage_s1 * 100.0,
-                c.cost_per_1k_correct_usd
+                "{}",
+                term::pass(
+                    &format!(
+                        "{id} on {}: {:.0}% target, {:.1}% kept by System 1, ${:.4} per 1k correct",
+                        champ.run_id,
+                        target * 100.0,
+                        c.coverage_s1 * 100.0,
+                        c.cost_per_1k_correct_usd
+                    ),
+                    ColorMode::for_stdout()
+                )
             );
         }
         None => println!(
@@ -2790,7 +2831,7 @@ pub fn champion_slices(plan: &Path, by: &SliceBy) -> Result<ChampionSlices> {
 /// `climb board --slice-by`, printed under the board.
 pub fn slice_champion(plan: &Path, by: &SliceBy) -> Result<()> {
     let s = champion_slices(plan, by)?;
-    println!("\n🔎 The champion {} on {}, by slice", s.run_id, s.split);
+    println!("\nChampion {} on {}, by slice", s.run_id, s.split);
     print_slice_report(&s.slices);
     Ok(())
 }

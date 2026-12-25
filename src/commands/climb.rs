@@ -343,10 +343,17 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
                 data_variants: parsed_variants,
                 learning_curve,
             };
+            let color = ColorMode::for_stdout();
             println!("{}", climb::init(&opts)?);
             println!(
-                "Edit it, then: lemmata climb run --plan {} --budget-usd 10",
-                opts.out.display()
+                "\n{}",
+                term::render_next(
+                    &[format!(
+                        "lemmata climb run --plan {} --budget-usd 10",
+                        opts.out.display()
+                    )],
+                    color
+                )
             );
         }
         C::Run {
@@ -359,6 +366,7 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
             gpu_hourly_usd,
             allow_leakage,
             learning_curve,
+            progress,
             on,
             max_parallel,
             pack,
@@ -387,6 +395,17 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
                     })
                 }
             };
+            let loaded_paths = std::fs::read_to_string(&plan)
+                .ok()
+                .and_then(|t| serde_json::from_str::<climb::ClimbPlan>(&t).ok());
+            let ledger_path = loaded_paths
+                .as_ref()
+                .map(|p| p.ledger.display().to_string())
+                .unwrap_or_else(|| lemmata::engine::ledger::LEDGER_FILE.to_string());
+            let test_path = loaded_paths
+                .as_ref()
+                .map(|p| p.split_dir.join("test.jsonl").display().to_string())
+                .unwrap_or_else(|| "splits/test.jsonl".to_string());
             let opts = climb::RunOptions {
                 plan,
                 budget_usd,
@@ -399,12 +418,31 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
                 learning_curve,
                 remote,
             };
-            match climb::run(&opts)? {
-                climb::ClimbOutcome::Done => println!(
-                    "\n✅ Every stage ran. Next: lemmata climb board --pareto, then lemmata climb finalize --test <split-dir>/test.jsonl"
-                ),
+            let color = ColorMode::for_stdout();
+            match climb::run_with_progress(&opts, progress)? {
+                climb::ClimbOutcome::Done => {
+                    println!(
+                        "\n{}\n\n{}",
+                        term::pass("Every stage ran.", color),
+                        term::render_next(
+                            &[
+                                format!(
+                                    "lemmata climb board --ledger {ledger_path} --pareto --html-out runs/climb_board.html"
+                                ),
+                                format!("lemmata climb finalize --test {test_path}"),
+                            ],
+                            color
+                        )
+                    );
+                }
                 climb::ClimbOutcome::Stopped(why) => {
-                    println!("\n⏹  {why} Raise the cap and run again with --resume to go on.")
+                    println!(
+                        "\n{}",
+                        term::warn(
+                            &format!("{why} Raise the cap and run again with --resume to go on."),
+                            color
+                        )
+                    );
                 }
                 climb::ClimbOutcome::Interrupted { checkpoints } => {
                     exit_interrupted(&checkpoints, false)
@@ -444,7 +482,13 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
             let files = l::val_files(&records);
             if files > 1 {
                 eprintln!(
-                    "⚠️  These runs were scored on {files} different val files (`split_sha256` in the ledger), so compare only runs of the same one"
+                    "{}",
+                    term::warn(
+                        &format!(
+                            "These runs were scored on {files} different val files (`split_sha256` in the ledger), so compare only runs of the same one"
+                        ),
+                        ColorMode::for_stderr()
+                    )
                 );
             }
             let slice_by = slice_by
@@ -512,8 +556,15 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
                     print!("{}", PairedExperimentRunner::format_table(&d.diff))
                 }
             }
+            let color = ColorMode::for_stdout();
             if format != ExperimentFormat::Json && !d.newly_fixed.is_empty() {
-                println!("\n✅ Newly right with {run_b} (wrong with {run_a}):");
+                println!(
+                    "\n{}",
+                    term::pass(
+                        &format!("Newly right with {run_b} (wrong with {run_a}):"),
+                        color
+                    )
+                );
                 for c in &d.newly_fixed {
                     let line = format!(
                         "{} {}: {} (was {}) {}",
@@ -523,7 +574,10 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
                 }
             }
             if format != ExperimentFormat::Json && !d.confident_errors.is_empty() {
-                println!("\n❌ The surest mistakes of {run_b}:");
+                println!(
+                    "\n{}",
+                    term::fail(&format!("The surest mistakes of {run_b}:"), color)
+                );
                 for e in &d.confident_errors {
                     let line = format!(
                         "{} {}: {} at {:.0}%, but it is {}",
@@ -578,10 +632,16 @@ pub fn handle_climb(args: lemmata::cli::ClimbArgs) -> Result<()> {
                 );
             }
             eprintln!(
-                "📒 Recorded {} for {} on {}: the test split is spent for this run",
-                rec.run_id,
-                rec.parent_run_id.as_deref().unwrap_or_default(),
-                test.display()
+                "{}",
+                term::pass(
+                    &format!(
+                        "Recorded {} for {} on {}: the test split is spent for this run",
+                        rec.run_id,
+                        rec.parent_run_id.as_deref().unwrap_or_default(),
+                        test.display()
+                    ),
+                    ColorMode::for_stderr()
+                )
             );
         }
     }

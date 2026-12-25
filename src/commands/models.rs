@@ -1,7 +1,6 @@
 //! `lemmata models`, and the older `lemmata download`, `lemmata info`, and `lemmata inspect`.
 
 use anyhow::{Context, Result, anyhow, bail};
-use comfy_table::{Cell, Color, Table};
 use indicatif::HumanBytes;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -25,16 +24,25 @@ use lemmata::model::{
     scan_registered_models, worker,
 };
 use lemmata::ui::clean;
+use lemmata::ui::term::{self, Cell, ColorMode, Column, Table, Tone, Verdict};
 
 use super::{log_status, parse_checkpoint};
 
 pub fn handle_download(args: DownloadArgs) -> Result<()> {
+    let color = ColorMode::for_stdout();
+    let err_color = ColorMode::for_stderr();
     let download_all = args.all || args.checkpoint.eq_ignore_ascii_case("all");
     if !download_all && let Some(hf) = HfRepo::parse(&args.checkpoint)? {
         let dir = args.target_dir.unwrap_or_else(|| hf.local_dir());
         if args.verify_only {
-            hf.verify_download(&dir)?;
-            println!("✅ {hf} in {} has what lemmata reads", dir.display());
+            hf.verify_download_strict(&dir)?;
+            println!(
+                "{}",
+                term::pass(
+                    &format!("{hf} in {} has what lemmata reads", dir.display()),
+                    color
+                )
+            );
             return Ok(());
         }
         return fetch(&hf, &dir, args.dry_run);
@@ -59,19 +67,31 @@ pub fn handle_download(args: DownloadArgs) -> Result<()> {
             let target = resolve_target_dir(checkpoint);
             let report = verifier.verify_checkpoint(checkpoint, target.as_deref())?;
             println!(
-                "🔍 Verifying checkpoint {} in {}",
+                "Verifying checkpoint {} in {}",
                 checkpoint.repo_id(),
                 report.path.display()
             );
             if report.is_valid {
-                println!("✅ All required checkpoint files are valid and present!");
+                println!(
+                    "{}",
+                    term::pass(
+                        "All required checkpoint files are valid and present.",
+                        color
+                    )
+                );
                 for (f, sz) in report.found {
-                    println!("   - {}: {:.2} MB", f, sz as f64 / 1_048_576.0);
+                    println!("  - {}: {}", f, term::fmt_bytes(sz));
                 }
             } else {
-                eprintln!("❌ Missing required files in {}:", report.path.display());
+                eprintln!(
+                    "{}",
+                    term::fail(
+                        &format!("Missing required files in {}:", report.path.display()),
+                        err_color
+                    )
+                );
                 for m in &report.missing {
-                    eprintln!("   - {}", m);
+                    eprintln!("  - {}", m);
                 }
                 failed.push((checkpoint.repo_id(), report.missing.len(), report.path));
             }
@@ -102,7 +122,7 @@ pub fn handle_download(args: DownloadArgs) -> Result<()> {
 fn fetch(repo: &HfRepo, dir: &std::path::Path, dry_run: bool) -> Result<()> {
     let plan = download(repo, "main", "", false, dir, dry_run)?;
     if !dry_run {
-        println!("✅ {}", repo.ready(dir)?);
+        println!("{}", term::pass(&repo.ready(dir)?, ColorMode::for_stdout()));
         return Ok(());
     }
     println!(
@@ -112,7 +132,7 @@ fn fetch(repo: &HfRepo, dir: &std::path::Path, dry_run: bool) -> Result<()> {
         dir.display()
     );
     for file in &plan.files {
-        println!("   • {} ({})", file.name, HumanBytes(file.size));
+        println!("  - {} ({})", file.name, HumanBytes(file.size));
     }
     Ok(())
 }
@@ -214,19 +234,24 @@ pub fn handle_info(args: InfoArgs) -> Result<()> {
         return Ok(());
     }
 
+    let color = ColorMode::for_stdout();
     println!(
-        "\n🧠 System 1 Decision Model Registry\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+        "{}",
+        term::pass(
+            &format!(
+                "System 1 Decision Model Registry (device: {})",
+                lemmata::model::native::device_label()
+            ),
+            color
+        )
     );
-    println!("Device: {}", lemmata::model::native::device_label());
 
-    let mut table = Table::new();
-    table.set_header(vec![
-        Cell::new("Checkpoint").fg(Color::Cyan),
-        Cell::new("Backbone").fg(Color::Blue),
-        Cell::new("Params").fg(Color::Green),
-        Cell::new("Context").fg(Color::Yellow),
-        Cell::new("Local").fg(Color::Magenta),
-        Cell::new("Key Strengths / Domain").fg(Color::White),
+    let mut table = Table::new([
+        Column::left("Checkpoint").truncate_middle(),
+        Column::left("Backbone").truncate_middle(),
+        Column::right("Params"),
+        Column::right("Ctx"),
+        Column::left("State"),
     ]);
 
     for ckpt in checkpoints {
@@ -234,22 +259,23 @@ pub fn handle_info(args: InfoArgs) -> Result<()> {
             .verify_checkpoint(ckpt, local_dir)
             .map(|r| r.is_valid)
             .unwrap_or(false);
-        table.add_row(vec![
-            Cell::new(ckpt.repo_id()),
-            Cell::new(ckpt.backbone()),
-            Cell::new(ckpt.param_count()),
-            Cell::new(format!("{} tok", ckpt.context_window())),
-            Cell::new(if installed {
-                "✅ Ready"
-            } else {
-                "☁️ Remote"
-            }),
-            Cell::new(checkpoint_domain_summary(ckpt)),
+        let state = if installed {
+            Cell::status(Verdict::Pass, "local")
+        } else {
+            Cell::dim("-")
+        };
+        table.row([
+            Cell::text(ckpt.repo_id()),
+            Cell::text(ckpt.backbone()),
+            Cell::text(ckpt.param_count()),
+            Cell::text(format!("{}", ckpt.context_window())),
+            state,
         ]);
     }
 
     println!(
-        "{table}\n\nLocal Cache Inspection ({}):",
+        "\n{}\n\nLocal cache ({}):",
+        table.render(color),
         local_verification
             .as_ref()
             .map(|r| r.path.display().to_string())
@@ -257,22 +283,28 @@ pub fn handle_info(args: InfoArgs) -> Result<()> {
     );
     if let Some(rep) = local_verification {
         if rep.is_valid {
-            println!("   Status: Local checkpoint ready and verified ✅");
+            println!(
+                "  {}",
+                term::pass("Local checkpoint ready and verified.", color)
+            );
             for (f, sz) in rep.found {
-                println!("     • {}: {:.2} MB", f, sz as f64 / 1_048_576.0);
+                println!("  - {}: {}", f, term::fmt_bytes(sz));
             }
         } else {
-            println!("   Status: Incomplete or missing files:");
+            println!("  {}", term::warn("Incomplete or missing files:", color));
             for m in rep.missing {
-                println!("     • missing: {}", m);
+                println!("  - missing: {}", m);
             }
         }
     } else {
         println!(
-            "   Status: Directory does not exist yet. Run `lemmata models download <model>` to fetch weights."
+            "  {}",
+            term::warn(
+                "Directory does not exist yet. Run `lemmata models download <model>` to fetch weights.",
+                color
+            )
         );
     }
-    println!();
     Ok(())
 }
 
@@ -285,10 +317,7 @@ pub fn handle_inspect(args: InspectArgs) -> Result<()> {
     };
     log_status(
         args.json,
-        format!(
-            "🔍 Inspecting Safetensors weights: {}",
-            target_path.display()
-        ),
+        format!("Inspecting Safetensors weights: {}", target_path.display()),
     );
     let rep = inspect_safetensors(&target_path)?;
 
@@ -305,63 +334,45 @@ pub fn handle_inspect(args: InspectArgs) -> Result<()> {
         return Ok(());
     }
 
-    let mut table = Table::new();
-    table.set_header(vec![
-        Cell::new("Inspection Property").fg(Color::Cyan),
-        Cell::new("Observed Value").fg(Color::Green),
-        Cell::new("Verification Details").fg(Color::DarkGrey),
+    let color = ColorMode::for_stdout();
+    let mut table = Table::new([
+        Column::left("Property"),
+        Column::left("Value").truncate_middle(),
     ]);
-    table.add_row(vec![
-        Cell::new("Detected Architecture"),
-        Cell::new(&rep.architecture),
-        Cell::new("Inferred from Safetensors weight hierarchy"),
-    ]);
-    table.add_row(vec![
-        Cell::new("Total Tensors"),
-        Cell::new(format!("{}", rep.total_tensors)),
-        Cell::new("Number of distinct weight arrays"),
-    ]);
-    table.add_row(vec![
-        Cell::new("Total Parameters"),
-        Cell::new(format!(
-            "{:.2}M ({} elements)",
+    table.row(["Architecture", rep.architecture.as_str()]);
+    table.row(["Tensors", &term::fmt_count(rep.total_tensors as u64)]);
+    table.row([
+        "Parameters",
+        &format!(
+            "{:.2}M ({})",
             rep.total_parameters as f64 / 1_000_000.0,
-            rep.total_parameters
-        )),
-        Cell::new("Exact parameter count across all tensors"),
+            term::fmt_count(rep.total_parameters)
+        ),
     ]);
-    table.add_row(vec![
-        Cell::new("File Size"),
-        Cell::new(format!(
-            "{:.2} MB",
-            rep.file_size_bytes as f64 / 1_048_576.0
-        )),
-        Cell::new(format!("Header JSON size: {} bytes", rep.header_size_bytes)),
+    table.row([
+        "File size",
+        &format!(
+            "{} (header {} B)",
+            term::fmt_bytes(rep.file_size_bytes),
+            term::fmt_count(rep.header_size_bytes)
+        ),
     ]);
-    table.add_row(vec![
-        Cell::new("Dtype Distribution"),
-        Cell::new(format!("{:?}", rep.dtypes)),
-        Cell::new("Precision format (F16 / BF16 / F32)"),
-    ]);
-    table.add_row(vec![
-        Cell::new("Classification / MLM Head"),
-        Cell::new(if rep.has_classifier_head {
-            "VERIFIED (✅)"
+    table.row(["Dtypes", &format!("{:?}", rep.dtypes)]);
+    table.row([
+        Cell::text("Task head"),
+        if rep.has_classifier_head {
+            Cell::status(Verdict::Pass, "verified")
         } else {
-            "BACKBONE ONLY (⚠️)"
-        }),
-        Cell::new(format!(
-            "Laya native: {}, Act head: {}, Mask Scorer: {}",
-            rep.is_laya_compatible, rep.has_act_head, rep.has_decision_scorer
-        )),
+            Cell::status(Verdict::Warn, "backbone only")
+        },
     ]);
 
-    println!("\n{table}\n\nSample Tensor Shapes:");
+    println!("\n{}\n\nSample tensor shapes:", table.render(color));
     for (name, shape) in rep.tensor_shapes.iter().take(8) {
-        println!("  • {:<45} {:?}", name, shape);
+        println!("  - {:<45} {:?}", name, shape);
     }
     println!(
-        "  ... and {} more tensors.\n",
+        "  ... and {} more tensors.",
         rep.total_tensors.saturating_sub(8)
     );
     Ok(())
@@ -491,10 +502,32 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
     Ok(())
 }
 
-fn table(columns: &[&str]) -> Table {
-    let mut table = Table::new();
-    table.set_header(columns.iter().map(|c| Cell::new(c).fg(Color::Cyan)));
-    table
+fn fmt_context_compact(ctx: Option<u64>) -> String {
+    match ctx {
+        None => term::DASH.to_string(),
+        Some(n) if n >= 16_384 => format!("{}k", n / 1024),
+        Some(n) => n.to_string(),
+    }
+}
+
+fn compact_license(license: Option<&str>) -> &str {
+    match license {
+        None | Some("") => term::DASH,
+        Some("openmdw-1.1") => "openmdw",
+        Some(other) => other,
+    }
+}
+
+fn compact_state_cell(installed: bool, runs_in: Option<&str>) -> Cell {
+    if installed {
+        return Cell::status(Verdict::Pass, "local");
+    }
+    match runs_in {
+        Some(TUNED) => Cell::dim("ft only"),
+        Some(WORKER) => Cell::dim("py code"),
+        Some(SERVER) => Cell::dim("remote"),
+        _ => Cell::dim(term::DASH),
+    }
 }
 
 /// The Hub repo of a checkpoint name, `hf:<org>/<repo>`, or `<org>/<repo>`, and its directory in a
@@ -586,38 +619,73 @@ fn list_models(json: bool) -> Result<()> {
 
     let homes = home::model_homes();
     if json {
-        return print_json(&json!({"model_directories": homes, "models": models}));
+        return print_json(&json!({
+            "device": lemmata::model::native::device_label(),
+            "model_directories": homes,
+            "models": models,
+        }));
     }
-    let mut out = table(&[
-        "Model",
-        "Params",
-        "Weights",
-        "Context",
-        "License",
-        "Runs in",
-        "Installed",
+    let color = ColorMode::for_stdout();
+    let installed_count = models
+        .iter()
+        .filter(|m| m["installed"].as_bool() == Some(true))
+        .count();
+    let primary_home = homes
+        .first()
+        .map(|h| h.display().to_string())
+        .unwrap_or_else(|| "models".to_string());
+    let headline = format!(
+        "{} models available ({installed_count} installed in {primary_home}).",
+        models.len()
+    );
+    let headline = if term::display_width(&headline) + 2 > term::MAX_WIDTH {
+        format!(
+            "{} models available ({installed_count} installed).",
+            models.len()
+        )
+    } else {
+        headline
+    };
+
+    let mut out = Table::new([
+        Column::left("Model").truncate_middle(),
+        Column::right("Params"),
+        Column::right("Size"),
+        Column::right("Ctx"),
+        Column::left("License"),
+        Column::left("State"),
     ]);
     for m in &models {
-        let text = |key: &str| match &m[key] {
-            Value::Null => "-".to_string(),
-            Value::String(text) => text.clone(),
-            number => number.to_string(),
-        };
-        let commit = m["revision"].as_str().map(|r| format!(" @{}", &r[..8]));
-        out.add_row([
-            text("model"),
-            text("parameters"),
-            HumanBytes(m["weights_bytes"].as_u64().unwrap_or(0)).to_string(),
-            text("context_window"),
-            text("license"),
-            text("runs_in"),
-            text("path") + &commit.unwrap_or_default(),
+        let model_name = m["model"].as_str().unwrap_or(term::DASH);
+        let params = m["parameters"].as_str().unwrap_or(term::DASH);
+        let size = m["weights_bytes"]
+            .as_u64()
+            .map(term::fmt_bytes)
+            .unwrap_or_else(|| term::DASH.to_string());
+        let ctx = fmt_context_compact(m["context_window"].as_u64());
+        let license = compact_license(m["license"].as_str());
+        let is_installed = m["installed"].as_bool() == Some(true);
+        let state = compact_state_cell(is_installed, m["runs_in"].as_str());
+        out.row([
+            Cell::text(model_name),
+            Cell::text(params),
+            Cell::text(size),
+            Cell::text(ctx),
+            Cell::text(license),
+            state,
         ]);
     }
-    let homes: Vec<String> = homes.iter().map(|h| h.display().to_string()).collect();
+    let next = term::render_next(
+        &[
+            "lemmata models download english",
+            "lemmata models search toxicity",
+        ],
+        color,
+    );
     println!(
-        "{out}\nModel directories: {}\nGet one with `lemmata models download <model>`, and find more with `lemmata models search <words>`.",
-        homes.join(", ")
+        "{}\n\n{}\n\n{next}",
+        term::pass(&headline, color),
+        out.render(color)
     );
     Ok(())
 }
@@ -650,20 +718,43 @@ fn search_models(args: &ModelsSearchArgs, json: bool) -> Result<()> {
     if json {
         return print_json(&hits);
     }
+    let color = ColorMode::for_stdout();
     if hits.is_empty() {
-        println!("No model on the Hub matches '{}'.", args.query);
+        println!(
+            "{}",
+            term::warn(
+                &format!("No model on the Hub matches '{}'.", args.query),
+                color
+            )
+        );
         return Ok(());
     }
-    let mut out = table(&["Model", "Task", "Downloads", "Likes"]);
+    let mut out = Table::new([
+        Column::left("Model").truncate_middle(),
+        Column::left("Task"),
+        Column::right("Downloads"),
+        Column::right("Likes"),
+    ]);
     for hit in &hits {
-        out.add_row([
+        out.row([
             format!("hf:{}", hit.repo_id),
-            hit.pipeline_tag.clone().unwrap_or_else(|| "-".into()),
-            hit.downloads.to_string(),
-            hit.likes.to_string(),
+            hit.pipeline_tag
+                .clone()
+                .unwrap_or_else(|| term::DASH.into()),
+            term::fmt_count(hit.downloads),
+            term::fmt_count(hit.likes),
         ]);
     }
-    println!("{out}\n`lemmata models info <model>` says whether lemmata runs one.");
+    let next_info = format!("lemmata models info hf:{}", hits[0].repo_id);
+    println!(
+        "{}\n\n{}\n\n{}",
+        term::pass(
+            &format!("{} models matching '{}'.", hits.len(), args.query),
+            color
+        ),
+        out.render(color),
+        term::render_next(&[next_info], color)
+    );
     Ok(())
 }
 
@@ -711,14 +802,20 @@ fn download_models(args: &ModelsDownloadArgs, json: bool) -> Result<()> {
                     println!("  {:>12}  {}", HumanBytes(file.size).to_string(), file.name);
                 }
             } else if args.raw {
-                println!("✅ {what} of {repo}, in {}", dir.display());
+                println!(
+                    "{}",
+                    term::pass(
+                        &format!("{what} of {repo}, in {}", dir.display()),
+                        ColorMode::for_stdout()
+                    )
+                );
             } else {
                 // `ready` wants a config.json, and a folder in Laya's layout has none. The plan
                 // has checked that lemmata runs it.
                 let how = repo.ready(&dir).unwrap_or_else(|_| {
                     format!("It is in {0}. Use it with `-c {0}`.", dir.display())
                 });
-                println!("✅ {what}\n   {how}");
+                println!("{}\n  {how}", term::pass(&what, ColorMode::for_stdout()));
             }
         }
         done.push(json!({"model": model, "repo_id": plan.repo.repo_id(), "subfolder": plan.subfolder,
@@ -847,11 +944,17 @@ fn import_model(args: &ModelsImportArgs, json: bool) -> Result<()> {
         return print_json(&json!({"model": model, "path": dir, "source": record}));
     }
     println!(
-        "✅ {model} is ready in {} (commit {}, {} files, {})",
-        dir.display(),
-        &record.revision[..8],
-        record.files.len(),
-        HumanBytes(plan.total_bytes())
+        "{}",
+        term::pass(
+            &format!(
+                "{model} is ready in {} (commit {}, {} files, {})",
+                dir.display(),
+                &record.revision[..8],
+                record.files.len(),
+                HumanBytes(plan.total_bytes())
+            ),
+            ColorMode::for_stdout()
+        )
     );
     Ok(())
 }
@@ -982,7 +1085,18 @@ fn inspect_model(model: &str, json: bool) -> Result<()> {
     if named == Ok(Checkpoint::AutoRoute) {
         bail!("`route` picks between two models: inspect `english` or `multilingual`");
     }
-    let spec = ModelSpec::locate(model, None);
+    // `models inspect` is read-only: verify `hf:` downloads strictly so it never offers an
+    // interactive download prompt in a terminal.
+    let spec = match &is_hf {
+        Some(hf) => {
+            let dir = hf.local_dir();
+            match hf.verify_download_strict(&dir) {
+                Ok(()) => ModelSpec::locate(model, None),
+                Err(e) => Err(e),
+            }
+        }
+        None => ModelSpec::locate(model, None),
+    };
     // A model that lemmata cannot run is still a folder to look at.
     let (base, adapter) = match (&spec, &is_hf) {
         (Ok(spec), _) => (spec.base_weights_dir(), spec.adapter_dir.clone()),
@@ -1124,12 +1238,19 @@ fn inspect_model(model: &str, json: bool) -> Result<()> {
     }
     print_fields(&fields);
     if result.is_err() {
-        eprintln!("❌ Missing required files in {}:", base.display());
+        eprintln!(
+            "{}",
+            term::fail(
+                &format!("Missing required files in {}:", base.display()),
+                ColorMode::for_stderr()
+            )
+        );
         for name in &missing {
             eprintln!("   - {}", clean(name));
         }
         return result;
     }
+    let color = ColorMode::for_stdout();
     println!("Commands:");
     for (commands, works, note) in supports {
         let note = if note.is_empty() {
@@ -1137,7 +1258,12 @@ fn inspect_model(model: &str, json: bool) -> Result<()> {
         } else {
             format!("\n     {}", clean(&note))
         };
-        println!("  {} {commands}{note}", if works { "✅" } else { "❌" });
+        let mark = if works {
+            term::paint(term::PASS, Tone::Pass, color)
+        } else {
+            term::paint(term::FAIL, Tone::Fail, color)
+        };
+        println!("  {mark} {commands}{note}");
     }
     Ok(())
 }
@@ -1416,13 +1542,24 @@ fn push_model(args: &ModelsPushArgs, json: bool) -> Result<()> {
     for name in not_sent {
         println!("      not sent  {name}");
     }
+    let color = ColorMode::for_stdout();
     if schema.is_none() {
         println!(
-            "⚠️  The model answers only the questions that it was trained on, and others do not have them. Pass the schema file of the run with --schema."
+            "{}",
+            term::warn(
+                "The model answers only the questions that it was trained on, and others do not have them. Pass the schema file of the run with --schema.",
+                color
+            )
         );
     }
     match pushed {
-        Some(p) => println!("✅ {repo} is at commit {} ({access})", p.commit),
+        Some(p) => println!(
+            "{}",
+            term::pass(
+                &format!("{repo} is at commit {} ({access})", p.commit),
+                color
+            )
+        ),
         None => println!("Nothing was sent. Run it again with --yes to publish."),
     }
     Ok(())

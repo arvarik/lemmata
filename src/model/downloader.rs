@@ -1,5 +1,6 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use indicatif::HumanBytes;
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
@@ -10,6 +11,268 @@ use super::home;
 use super::hub::{Hub, Plan, SourceRecord};
 use super::safetensors::pickle_advice;
 use crate::finetune::external::{BaseFacts, Trainer, choose_trainer};
+use crate::ui::term::{self, ColorMode};
+
+/// Canonical CLI name used by `lemmata models download <name>` for each built-in checkpoint.
+pub fn checkpoint_cli_name(ckpt: Checkpoint) -> &'static str {
+    match ckpt {
+        Checkpoint::English => "english",
+        Checkpoint::Multilingual => "multilingual",
+        Checkpoint::TypedDecisions => "typed-decisions",
+        Checkpoint::AutoRoute => "route",
+        Checkpoint::ModernBertZeroShot => "modernbert-zeroshot",
+        Checkpoint::DebertaV3ZeroShot => "deberta-v3",
+        Checkpoint::ModernBertNli => "modernbert-nli",
+        Checkpoint::EuroBert => "eurobert",
+        Checkpoint::NeoBert => "neobert",
+        Checkpoint::MiniLmNli => "minilm-nli",
+        Checkpoint::Remote => "remote",
+    }
+}
+
+/// Approximate weight download size in bytes for each built-in checkpoint.
+pub fn checkpoint_approx_bytes(ckpt: Checkpoint) -> Option<u64> {
+    match ckpt {
+        Checkpoint::English => Some(842_609_210),
+        Checkpoint::Multilingual => Some(643_835_514),
+        Checkpoint::TypedDecisions => Some(842_609_220),
+        Checkpoint::ModernBertZeroShot => Some(791_684_972),
+        Checkpoint::DebertaV3ZeroShot => Some(870_176_356),
+        Checkpoint::ModernBertNli => Some(1_583_355_740),
+        Checkpoint::EuroBert => Some(1_241_078_936),
+        Checkpoint::NeoBert => Some(980_567_608),
+        Checkpoint::MiniLmNli => Some(328_499_560),
+        Checkpoint::AutoRoute | Checkpoint::Remote => None,
+    }
+}
+
+/// Pure decision rule for whether missing local model weights may prompt for an interactive
+/// download on stderr.
+pub const fn can_prompt_download(
+    stdin_is_tty: bool,
+    stderr_is_tty: bool,
+    non_interactive_env: bool,
+    json_or_quiet_argv: bool,
+) -> bool {
+    stdin_is_tty && stderr_is_tty && !non_interactive_env && !json_or_quiet_argv
+}
+
+/// Parses a `[y/N]` interactive confirmation reply (defaults to `false` on empty/other input).
+pub fn parse_download_confirmation(input: &str) -> bool {
+    matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// Prompts the user on `writer` to download a missing model and reads one line from `reader`.
+pub fn prompt_for_download(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    name: &str,
+    size_hint: Option<&str>,
+) -> bool {
+    let safe_name = term::sanitize(name);
+    let size_part = size_hint
+        .map(term::sanitize)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" (~{s})"))
+        .unwrap_or_default();
+    if write!(
+        writer,
+        "Model '{safe_name}'{size_part} is not downloaded yet. Download now? [y/N] "
+    )
+    .is_err()
+        || writer.flush().is_err()
+    {
+        return false;
+    }
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(0) | Err(_) => false,
+        Ok(_) => parse_download_confirmation(&line),
+    }
+}
+
+fn truthy_env(var: &str) -> bool {
+    std::env::var(var).ok().is_some_and(|v| {
+        let trimmed = v.trim();
+        !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("0")
+            && !trimmed.eq_ignore_ascii_case("false")
+    })
+}
+
+/// Returns `true` when CLI arguments ask for machine-readable, quiet, or mock-backend output
+/// where writing an interactive download prompt to stderr would corrupt the stream or be wrong.
+pub fn argv_disables_prompt_for(args: &[&str]) -> bool {
+    #[derive(Clone, Copy)]
+    enum NextArg {
+        None,
+        Format,
+        Progress,
+        Backend,
+    }
+    let mut pending = NextArg::None;
+    for &arg in args {
+        match pending {
+            NextArg::Format => {
+                if arg.eq_ignore_ascii_case("json") || arg.eq_ignore_ascii_case("jsonl") {
+                    return true;
+                }
+                pending = NextArg::None;
+                continue;
+            }
+            NextArg::Progress => {
+                if arg.eq_ignore_ascii_case("jsonl") {
+                    return true;
+                }
+                pending = NextArg::None;
+                continue;
+            }
+            NextArg::Backend => {
+                if arg.eq_ignore_ascii_case("mock") {
+                    return true;
+                }
+                pending = NextArg::None;
+                continue;
+            }
+            NextArg::None => {}
+        }
+        if matches!(arg, "--json" | "--quiet" | "-q") {
+            return true;
+        }
+        if arg == "--format" {
+            pending = NextArg::Format;
+        } else if arg == "--progress" {
+            pending = NextArg::Progress;
+        } else if arg == "--backend" {
+            pending = NextArg::Backend;
+        } else if let Some((flag, value)) = arg.split_once('=') {
+            if flag == "--format"
+                && (value.eq_ignore_ascii_case("json") || value.eq_ignore_ascii_case("jsonl"))
+            {
+                return true;
+            }
+            if flag == "--progress" && value.eq_ignore_ascii_case("jsonl") {
+                return true;
+            }
+            if flag == "--backend" && value.eq_ignore_ascii_case("mock") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Pure check combining terminal state, environment, CLI flags, and active backend.
+pub fn interactive_download_allowed_for(
+    stdin_is_tty: bool,
+    stderr_is_tty: bool,
+    non_interactive_env: bool,
+    args: &[&str],
+    backend: super::native::Backend,
+) -> bool {
+    if backend == super::native::Backend::Mock {
+        return false;
+    }
+    can_prompt_download(
+        stdin_is_tty,
+        stderr_is_tty,
+        non_interactive_env,
+        argv_disables_prompt_for(args),
+    )
+}
+
+fn is_interactive_download_allowed() -> bool {
+    let non_interactive = truthy_env("CI")
+        || truthy_env("LEMMATA_NON_INTERACTIVE")
+        || std::env::var_os("TERM").is_some_and(|t| t == "dumb");
+    let raw_args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
+    interactive_download_allowed_for(
+        io::stdin().is_terminal(),
+        io::stderr().is_terminal(),
+        non_interactive,
+        &arg_refs,
+        super::native::backend(),
+    )
+}
+
+/// Formats a clean U3 actionable error when model weights are missing locally.
+///
+/// Keeps paths, backticked commands, and extra hints unwrapped so long `$HOME` paths never
+/// split a copy-pasteable command or diagnostic sentence across lines.
+pub fn missing_model_error(
+    name: &str,
+    missing_path: &Path,
+    allow_mock_hint: bool,
+    extra_hint: &str,
+) -> anyhow::Error {
+    let mode = if ColorMode::for_stderr().enabled_for_stderr() {
+        ColorMode::Always
+    } else {
+        ColorMode::Never
+    };
+    let cross = term::paint(term::FAIL, term::Tone::Fail, mode);
+    let next_label = term::paint("Next:", term::Tone::Dim, mode);
+    let safe_name = term::sanitize(name);
+    let safe_dir = term::sanitize(
+        &missing_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(missing_path)
+            .display()
+            .to_string(),
+    );
+    let file_part = missing_path
+        .file_name()
+        .map(|f| format!(" ({} was not found)", term::sanitize(&f.to_string_lossy())))
+        .unwrap_or_default();
+    let mut out = format!(
+        "{cross} Model \"{safe_name}\" is not installed locally.\n  Why: {safe_name} is not in {safe_dir}{file_part}.\n  Run `lemmata models download {safe_name}` first."
+    );
+    if allow_mock_hint {
+        out.push_str("\n  Or pass `--backend mock` to simulate it.");
+    }
+    let trimmed_extra = term::sanitize(extra_hint.trim());
+    if !trimmed_extra.is_empty() {
+        out.push_str("\n  ");
+        out.push_str(&trimmed_extra);
+    }
+    out.push_str(&format!(
+        "\n\n  {next_label}\n    lemmata models download {safe_name}"
+    ));
+    anyhow!("{out}")
+}
+
+/// Ensures local weights for built-in checkpoint `ckpt` exist in `dir`.
+///
+/// In an interactive terminal (stdin & stderr TTY, not `--json`/`--quiet`/`CI`), offers to
+/// download the checkpoint now. Otherwise (or if declined), returns an actionable error naming the
+/// exact `lemmata models download <name>` command.
+pub fn ensure_checkpoint_weights(ckpt: Checkpoint, dir: &Path) -> Result<()> {
+    let weights = dir.join("model.safetensors");
+    if weights.exists() {
+        return Ok(());
+    }
+    let name = checkpoint_cli_name(ckpt);
+    let size_hint = checkpoint_approx_bytes(ckpt).map(term::fmt_bytes);
+    if is_interactive_download_allowed() {
+        let stdin = io::stdin();
+        let mut reader = stdin.lock();
+        let mut stderr = io::stderr();
+        if prompt_for_download(&mut reader, &mut stderr, name, size_hint.as_deref()) {
+            for (repo, target) in ckpt.downloads(Some(dir)) {
+                download(&repo, "main", "", false, &target, false)?;
+            }
+            if weights.exists() {
+                return Ok(());
+            }
+        }
+    }
+    Err(missing_model_error(name, &weights, true, ""))
+}
 
 /// A Hugging Face model repo named on the command line as `hf:<org>/<repo>`. A model home keeps
 /// its download in `hf/<org>--<repo>`.
@@ -67,17 +330,35 @@ impl HfRepo {
 
     /// Check that `dir` holds what lemmata's native loaders read from this repo: config.json (in
     /// Laya's layout rl_agent_config.json and encoder/config.json), tokenizer.json, and one
-    /// model.safetensors.
+    /// model.safetensors. When the directory has not been downloaded yet and stderr/stdin are
+    /// interactive terminals, offers to download it now.
     pub fn verify_download(&self, dir: &Path) -> Result<()> {
         let is_laya = ["rl_agent_config.json", "encoder/config.json"]
             .iter()
             .all(|name| dir.join(name).exists());
+        if !dir.join("config.json").exists() && !is_laya && is_interactive_download_allowed() {
+            let stdin = io::stdin();
+            let mut reader = stdin.lock();
+            let mut stderr = io::stderr();
+            if prompt_for_download(&mut reader, &mut stderr, &self.to_string(), None) {
+                download(self, "main", "", false, dir, false)?;
+            }
+        }
+        self.verify_download_strict(dir)
+    }
+
+    /// Strict non-interactive check that `dir` holds the files required by lemmata's loaders.
+    pub fn verify_download_strict(&self, dir: &Path) -> Result<()> {
+        let is_laya = ["rl_agent_config.json", "encoder/config.json"]
+            .iter()
+            .all(|name| dir.join(name).exists());
         if !dir.join("config.json").exists() && !is_laya {
-            bail!(
-                "{self} is not in {} (no config.json). Run `lemmata models download {self}`.{}",
-                dir.display(),
-                home::passed_over_hint(&self.local_subdir())
-            );
+            return Err(missing_model_error(
+                &self.to_string(),
+                &dir.join("config.json"),
+                false,
+                &home::passed_over_hint(&self.local_subdir()),
+            ));
         }
         if super::worker::serves(dir) {
             // Its authors' code reads the other files, and the worker checks them by their record.
@@ -129,7 +410,7 @@ impl HfRepo {
             });
         }
         if super::worker::serves(dir) {
-            self.verify_download(dir)?;
+            self.verify_download_strict(dir)?;
             let name = match dir == self.local_dir() {
                 true => self.to_string(),
                 false => at.to_string(),
@@ -147,7 +428,7 @@ impl HfRepo {
                 trainer.name()
             ));
         }
-        self.verify_download(dir)?;
+        self.verify_download_strict(dir)?;
         let family = super::adapter::detect_checkpoint_family(dir)?;
         // A directory outside the model home has no other name than its path.
         let built_in = Checkpoint::downloadable_checkpoints()
@@ -216,7 +497,7 @@ pub fn download(
         return Ok(plan);
     }
     eprintln!(
-        "📥 {repo} at commit {:.12}: {} files, {}, into {}",
+        "Downloading {repo} at commit {:.12}: {} files, {}, into {}",
         plan.commit,
         plan.files.len(),
         HumanBytes(plan.total_bytes()),
@@ -261,8 +542,14 @@ fn weights_written(dir: &Path) -> Vec<SystemTime> {
 fn warn_of_new_weights(dir: &Path, before: &[SystemTime]) {
     if !before.is_empty() && weights_written(dir) != before {
         eprintln!(
-            "⚠️  {} has new weights. Temperatures, probes, OOD profiles, defer policies, and ensembles that were fitted on the old ones do not fit them. Fit them again (for temperatures: `lemmata calibrate --persist-to-model`).",
-            dir.display()
+            "{}",
+            term::warn(
+                &format!(
+                    "{} has new weights. Temperatures, probes, OOD profiles, defer policies, and ensembles that were fitted on the old ones do not fit them. Fit them again (for temperatures: `lemmata calibrate --persist-to-model`).",
+                    dir.display()
+                ),
+                ColorMode::for_stderr()
+            )
         );
     }
 }
@@ -458,7 +745,7 @@ impl Downloader {
     ) -> Result<()> {
         if checkpoint == Checkpoint::AutoRoute {
             println!(
-                "⚡ `route` dispatches across English + Multilingual Laya checkpoints; downloading both..."
+                "`route` dispatches across English + Multilingual Laya checkpoints; downloading both..."
             );
             let [en_dir, multi_dir] = route_dirs(target_dir);
             self.download(Checkpoint::English, Some(&en_dir), dry_run)?;
@@ -469,15 +756,15 @@ impl Downloader {
         let repo_id = checkpoint.repo_id();
         let target_str = effective_dir.display().to_string();
 
-        println!("⚡ System 1 Checkpoint: {}", repo_id);
-        println!("   Backbone:        {}", checkpoint.backbone());
-        println!("   Parameters:      {}", checkpoint.param_count());
-        println!("   Context Window:  {} tokens", checkpoint.context_window());
-        println!("   Destination:     {}", target_str);
+        println!("System 1 Checkpoint: {}", repo_id);
+        println!("  Backbone:       {}", checkpoint.backbone());
+        println!("  Parameters:     {}", checkpoint.param_count());
+        println!("  Context Window: {} tokens", checkpoint.context_window());
+        println!("  Destination:    {}", target_str);
 
         let token = Hub::from_env().is_ok_and(|hub| hub.has_token());
         println!(
-            "   HF Auth:         {}",
+            "  HF Auth:        {}",
             match token {
                 true => "Token found",
                 false => "No token found (public download)",
@@ -485,9 +772,9 @@ impl Downloader {
         );
 
         if dry_run {
-            println!("\n[DRY RUN] Would execute command:");
+            println!("\n[dry-run] Would execute command:");
             println!(
-                "   {} download {} --local-dir {} --exclude \"onnx/*\" --exclude \"*.bin\"",
+                "  {} download {} --local-dir {} --exclude \"onnx/*\" --exclude \"*.bin\"",
                 self.cli, repo_id, target_str
             );
             return Ok(());
@@ -495,7 +782,7 @@ impl Downloader {
 
         let before = weights_written(&effective_dir);
         prepare_cli_target(&effective_dir)?;
-        println!("\n📥 Downloading model files via {}...", self.cli);
+        println!("\nDownloading model files via {}...", self.cli);
         let mut cmd = self.cli.command();
         cmd.args([
             "download",
@@ -532,8 +819,14 @@ impl Downloader {
             );
         }
         println!(
-            "✅ Download and verification complete: {}",
-            report.path.display()
+            "{}",
+            term::pass(
+                &format!(
+                    "Download and verification complete: {}",
+                    report.path.display()
+                ),
+                ColorMode::for_stdout()
+            )
         );
         warn_of_new_weights(&effective_dir, &before);
         Ok(())
@@ -557,12 +850,12 @@ impl Downloader {
             dir.display()
         );
         if dry_run {
-            println!("[DRY RUN] Would execute command:\n   {shown}");
+            println!("[dry-run] Would execute command:\n  {shown}");
             return Ok(());
         }
         let before = weights_written(dir);
         prepare_cli_target(dir)?;
-        println!("📥 Downloading {hf} into {}...\n   {shown}", dir.display());
+        println!("Downloading {hf} into {}...\n  {shown}", dir.display());
         let status = cmd
             .status()
             .with_context(|| format!("Failed to execute {} download", self.cli))?;
@@ -574,7 +867,7 @@ impl Downloader {
                 self.cli.login()
             );
         }
-        println!("✅ {}", hf.ready(dir)?);
+        println!("{}", term::pass(&hf.ready(dir)?, ColorMode::for_stdout()));
         warn_of_new_weights(dir, &before);
         Ok(())
     }

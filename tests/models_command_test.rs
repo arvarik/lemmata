@@ -781,6 +781,7 @@ fn import_copies_a_model_from_the_hugging_face_cache_and_pins_its_commit() {
     assert!(copied.iter().all(|name| !home.join(name).is_symlink()));
 
     let list = user.json(&["list"]);
+    assert!(list["device"].as_str().is_some_and(|s| !s.is_empty()));
     let models = list["models"].as_array().unwrap();
     let model = models
         .iter()
@@ -944,6 +945,7 @@ fn inspect_shows_what_a_model_is_and_which_commands_take_it() {
     std::fs::rename(shards.join(WEIGHTS), shards.join("a.safetensors")).unwrap();
     assert_eq!(user.run(&["inspect", "hf:org/shards"]).0, Some(1));
     let list = user.json(&["list"]);
+    assert!(list["device"].as_str().is_some_and(|s| !s.is_empty()));
     let models = list["models"].as_array().unwrap();
     for name in ["hf:org/chat", "hf:org/shards"] {
         let model = models.iter().find(|m| m["model"] == name).unwrap();
@@ -1119,7 +1121,7 @@ fn inspect_fails_when_a_file_is_missing() {
     for model in ["modernbert-nli", "hf:org/model", "dir", "ft"] {
         let (code, json, text) = inspect(model);
         assert_eq!((code, &json["missing_files"]), (Some(0), &json!([])));
-        assert!(text.contains("✅ classify"), "{text}");
+        assert!(text.contains("✓ classify"), "{text}");
     }
 
     for name in ["tokenizer.json", WEIGHTS, "config.json"] {
@@ -1137,14 +1139,14 @@ fn inspect_fails_when_a_file_is_missing() {
                 assert_eq!(group["works"], false, "{model} without {name}: {group}");
             }
             assert!(text.contains(&format!("   - {name}\n")), "{text}");
-            assert!(!text.contains("✅"), "{text}");
+            assert!(!text.contains("✓"), "{text}");
             // The adapter is whole. Only the commands that read its base do not work.
             if model == "modernbert-nli" {
                 let (code, json, text) = inspect("ft");
                 assert_eq!((code, &json["missing_files"]), (Some(0), &json!([name])));
-                assert!(text.contains("❌ classify"), "{text}");
-                assert!(text.contains("❌ finetune merge"), "{text}");
-                assert!(text.contains("✅ models push"), "{text}");
+                assert!(text.contains("✗ classify"), "{text}");
+                assert!(text.contains("✗ finetune merge"), "{text}");
+                assert!(text.contains("✓ models push"), "{text}");
             }
             std::fs::rename(&aside, dir.join(name)).unwrap();
         }
@@ -1162,6 +1164,7 @@ fn list_shows_the_recommended_models_without_the_network() {
     let hub = Server::start(|_| status(500));
     let user = User::new("list", &hub);
     let list = user.json(&["list"]);
+    assert!(list["device"].as_str().is_some_and(|s| !s.is_empty()));
     let models = list["models"].as_array().unwrap();
     assert_eq!(models.len(), 14);
     for model in models {
@@ -1468,7 +1471,7 @@ fn download_leaves_the_weights_of_a_base_for_another_trainer() {
     // It is whole for the one command that takes it.
     let text = user.models(&["inspect", "hf:org/model"]).unwrap();
     assert!(
-        text.contains("✅ finetune run\n     Axolotl trains it on a GPU host"),
+        text.contains("✓ finetune run\n     Axolotl trains it on a GPU host"),
         "{text}"
     );
 }

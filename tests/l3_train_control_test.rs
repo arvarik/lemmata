@@ -347,9 +347,8 @@ fn batch_size_auto_max_steps_and_epoch_reason_reach_manifest_and_output() {
 fn preview_prints_rows_tokens_steps_hours_cost_and_warns_when_limits_too_short() {
     let dir = make_split_workspace("preview", 60, 20, 10, 10, "exit 1\n");
 
-    // Local `finetune run` with `--progress jsonl` (and non-TTY `auto`) keeps EVERY stderr line
-    // valid JSON and emits a structured `{"event":"preview", ...}` record before launching uv.
-    for extra in [&[][..], &["--progress", "jsonl"][..]] {
+    // Non-TTY `auto` (and explicit `--progress plain`) prints a readable plain preview on stderr.
+    for extra in [&[][..], &["--progress", "plain"][..]] {
         let mut args = vec![
             "finetune",
             "run",
@@ -361,9 +360,38 @@ fn preview_prints_rows_tokens_steps_hours_cost_and_warns_when_limits_too_short()
             "--schema",
             "schema.json",
             "--out",
-            "run_prev",
+            "run_prev_plain",
         ];
         args.extend_from_slice(extra);
+        let (_ok, _stdout, stderr) = run_lemmata(&dir, &args);
+        assert!(
+            stderr.contains("Training preview") && stderr.contains("60"),
+            "expected readable plain training preview on stderr ({extra:?}):\n{stderr}"
+        );
+        assert!(
+            !stderr.lines().any(|l| l.trim_start().starts_with('{')),
+            "plain/non-TTY auto must not emit JSONL preview:\n{stderr}"
+        );
+    }
+
+    // Explicit `--progress jsonl` keeps EVERY stderr line valid JSON and emits a structured
+    // `{"event":"preview", ...}` record before launching uv.
+    {
+        let args = vec![
+            "finetune",
+            "run",
+            "-c",
+            "eurobert",
+            "--cpu",
+            "--progress",
+            "jsonl",
+            "--split-dir",
+            "splits",
+            "--schema",
+            "schema.json",
+            "--out",
+            "run_prev",
+        ];
         let (_ok, _stdout, stderr) = run_lemmata(&dir, &args);
         let json_lines: Vec<serde_json::Value> = stderr
             .lines()
