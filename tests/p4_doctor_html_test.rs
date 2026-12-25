@@ -32,7 +32,7 @@ const TAGS: &str = "html head meta title style body header main footer h1 h2 h3 
     strong code pre bdi a section figure figcaption details summary ol ul li table thead tbody \
     tr th td wbr fieldset legend label input svg path polyline line circle rect text title";
 const ATTRIBUTES: &str = "lang charset http-equiv content name class id dir tabindex role \
-    aria-label aria-labelledby aria-hidden scope data-label data-kind href style type value \
+    aria-label aria-labelledby aria-hidden scope colspan data-label data-kind href style type value \
     checked viewBox width height rx d points x1 y1 x2 y2 cx cy r x y font-size text-anchor";
 
 struct TempDir(PathBuf);
@@ -363,7 +363,7 @@ fn cli_flags_keep_inputs_atomic_write_and_json_stdout_clean() {
     assert_eq!(fs::read_to_string(&data_path).unwrap(), orig_data);
     assert_eq!(fs::read_to_string(&schema_path).unwrap(), orig_schema);
 
-    // Also refuse `--html-out` == `--out`.
+    // Also refuse `--html-out` == `--out` and `--html-out` == non-existent `--embedding-cache`.
     let clash = Command::new(bin)
         .args([
             "dataset",
@@ -384,6 +384,27 @@ fn cli_flags_keep_inputs_atomic_write_and_json_stdout_clean() {
     assert!(
         !clash.status.success() && clash_err.contains("would replace"),
         "expected keep_inputs clash refusal: {clash_err}"
+    );
+    let cache_clash_path = dir.0.join("out/nonexistent_cache.safetensors");
+    let cache_clash = Command::new(bin)
+        .args([
+            "dataset",
+            "doctor",
+            "--file",
+            data_path.to_str().unwrap(),
+            "--schema",
+            schema_path.to_str().unwrap(),
+            "--embedding-cache",
+            cache_clash_path.to_str().unwrap(),
+            "--html-out",
+            cache_clash_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let cache_err = String::from_utf8_lossy(&cache_clash.stderr);
+    assert!(
+        !cache_clash.status.success() && cache_err.contains("would replace"),
+        "expected keep_inputs refusal for non-existent --embedding-cache == --html-out: {cache_err}"
     );
 
     // 3. `--fix --out ... --html-out ... --json` (WITHOUT `--html-examples`):
@@ -517,8 +538,11 @@ fn html_matches_json_parity_and_strict_xml_security() {
 
     // Every key number from JSON appears in HTML with exact parity.
     assert!(html.contains("Ready to train."));
-    assert!(html.contains(&format!("{} rows in", report.input.rows)));
-    assert!(html.contains(&format!("{} out", report.output.as_ref().unwrap().rows)));
+    assert!(html.contains(&format!("across {} rows", report.input.rows)));
+    assert!(html.contains(&format!(
+        "leaving {} clean rows",
+        report.output.as_ref().unwrap().rows
+    )));
     assert!(html.contains(&report.input.sha256));
     assert!(html.contains(&report.output.as_ref().unwrap().sha256));
     let tl = report.text_lengths.as_ref().unwrap();
@@ -585,6 +609,10 @@ fn hostile_text_and_rtl_arabic_stay_escaped_and_bidi_safe() {
                 "missing dir=auto on user text"
             );
             assert!(
+                html.contains("<bdi dir=\"ltr\">\\u{301}</bdi>"),
+                "Unicode escape token must be isolated in <bdi dir=ltr>"
+            );
+            assert!(
                 html.contains("<th scope=\"col\">Before</th><th scope=\"col\">After</th>")
                     && html.contains("<td data-label=\"Before\"><bdi dir=\"auto\">")
                     && html.contains("<td data-label=\"After\"><bdi dir=\"auto\">"),
@@ -625,14 +653,37 @@ fn high_cardinality_77_labels_one_row_and_blocking_failure_edge_cases() {
     let html_77 = render(&report_77, &DoctorHtmlOptions::default());
     let els = check_html(&html_77);
     assert!(html_77.contains("77 labels"));
-    // Visible main track table should NOT render all 77 rows (capped at top 5 + rarest 5 = 10).
+    // Visible main track table should NOT render all 77 rows (capped at top 3 + rarest 3 = 6)
+    // and includes a quiet divider naming the 71 omitted labels.
     let main_track_svgs = els
         .iter()
         .filter(|e| e.tag == "svg" && e.get("class") == "track" && e.get("role") == "img")
         .count();
     assert_eq!(
-        main_track_svgs, 10,
-        "expected top 5 + rarest 5 tracks for 77 labels, got {main_track_svgs}"
+        main_track_svgs, 6,
+        "expected top 3 + rarest 3 tracks for 77 labels, got {main_track_svgs}"
+    );
+    assert!(
+        html_77.contains("… 71 more labels in All numbers"),
+        "expected omitted-label divider row in high-cardinality table"
+    );
+    // All findings collapses >5 repeated class-level findings cleanly into 1 row with Detail column
+    // (here 72 `TRAIN_CLASS_UNDER_2` rows collapse to 1, while 4 `TRAIN_CLASS_LOW_SUPPORT` stay itemized).
+    assert!(html_77.contains(">Detail<"));
+    assert_eq!(
+        html_77
+            .matches("TRAIN_<wbr/>CLASS_<wbr/>UNDER_<wbr/>2")
+            .count(),
+        1,
+        "72 TRAIN_CLASS_UNDER_2 rows should collapse to 1 grouped row in All findings"
+    );
+    assert!(html_77.contains("72 classes"));
+    assert_eq!(
+        html_77
+            .matches("TRAIN_<wbr/>CLASS_<wbr/>LOW_<wbr/>SUPPORT")
+            .count(),
+        5,
+        "5 TRAIN_CLASS_LOW_SUPPORT rows (<= 5) should stay itemized with class detail"
     );
     // Every single one of the 77 labels appears in folded All numbers.
     for lbl in &labels_77 {
@@ -1016,6 +1067,185 @@ fn manifest_splits_compare_to_drift_and_trajectories_render_with_json_parity() {
     check_html(&html_traj);
     assert!(html_traj.contains("Agent trajectories"));
     assert!(html_traj.contains("Cut turns"));
+}
+
+#[test]
+fn non_finite_values_and_non_class_findings_render_cleanly() {
+    use lemmata::engine::dataset::CheckSeverity;
+    use lemmata::engine::doctor::{
+        DoctorFinding, DoctorReport, DriftMeasure, DriftReport, FileRecord, LabelErrorReport,
+        QuestionLabelErrors, REPORT_KIND, TextRoom, TrajectoryAudit, TruncationAudit,
+    };
+    use lemmata::model::ChunkStrategy;
+
+    let report = DoctorReport {
+        kind: REPORT_KIND.into(),
+        input: FileRecord {
+            path: "nan_test.jsonl".into(),
+            sha256: "d".repeat(64),
+            rows: 10,
+        },
+        output: None,
+        review_files: Vec::new(),
+        findings: vec![
+            DoctorFinding {
+                code: "TARGET_KEY_IN_STATE".into(),
+                severity: CheckSeverity::Fail,
+                rows: 4,
+                message: "State contains target key 'dept_leak' from ground_truth".into(),
+                fixable: true,
+                fixed: false,
+                remedy: Some("Pass --drop-leaky-cols".into()),
+                sample_ids: vec!["r1".into()],
+            },
+            DoctorFinding {
+                code: "TARGET_KEY_IN_STATE".into(),
+                severity: CheckSeverity::Fail,
+                rows: 3,
+                message: "State contains target key 'urgency_leak' from ground_truth".into(),
+                fixable: true,
+                fixed: false,
+                remedy: Some("Pass --drop-leaky-cols".into()),
+                sample_ids: vec!["r2".into()],
+            },
+            DoctorFinding {
+                code: "ORPHAN_GROUND_TRUTH_KEY".into(),
+                severity: CheckSeverity::Warn,
+                rows: 2,
+                message: "Extra ground_truth key 'legacy_tag' not in schema".into(),
+                fixable: false,
+                fixed: false,
+                remedy: Some("Remove or add to schema".into()),
+                sample_ids: vec!["r3".into()],
+            },
+            DoctorFinding {
+                code: "ORPHAN_GROUND_TRUTH_KEY".into(),
+                severity: CheckSeverity::Warn,
+                rows: 1,
+                message: "Extra ground_truth key 'internal_note' not in schema".into(),
+                fixable: false,
+                fixed: false,
+                remedy: Some("Remove or add to schema".into()),
+                sample_ids: vec!["r4".into()],
+            },
+        ],
+        label_mappings: Vec::new(),
+        repairs: Vec::new(),
+        truncation: Some(TruncationAudit {
+            model: "convaiinnovations/laya-multilingual".into(),
+            max_len: 1024,
+            chunk_strategy: ChunkStrategy::TruncatePrefix,
+            text_tokens_p50: 40,
+            text_tokens_p95: 80,
+            text_tokens_max: 120,
+            questions: BTreeMap::from([(
+                "department".into(),
+                TextRoom {
+                    tokens: 950,
+                    truncated_rows: 0,
+                    truncated_share: f64::NAN,
+                },
+            )]),
+            label_collisions: 0,
+        }),
+        trajectories: Some(TrajectoryAudit {
+            rows: 10,
+            turns: 20,
+            turns_p50: 2,
+            turns_p95: 4,
+            turns_max: 5,
+            tool_output_share: f64::INFINITY,
+            error_rate: f64::NAN,
+            empty_turns: 0,
+            cut_turns: 0,
+            results_without_call: 0,
+            calls_without_result: 0,
+        }),
+        label_errors: Some(LabelErrorReport {
+            model: "convaiinnovations/laya-multilingual".into(),
+            fingerprint: "deadbeef".into(),
+            folds: 5,
+            embedding_cache: String::new(),
+            total_rows: None,
+            sampled_rows: None,
+            sample_seed: None,
+            sample_note: None,
+            questions: vec![QuestionLabelErrors {
+                question: "department".into(),
+                rows: 10,
+                clusters: 10,
+                accuracy: f64::NEG_INFINITY,
+                error_rate: f64::NAN,
+                thresholds: BTreeMap::new(),
+                joint: BTreeMap::new(),
+                suspects: 0,
+                notes: Vec::new(),
+            }],
+            suspects: Vec::new(),
+        }),
+        drift: Some(DriftReport {
+            other: FileRecord {
+                path: "other.jsonl".into(),
+                sha256: "e".repeat(64),
+                rows: 10,
+            },
+            reference_rows: 10,
+            new_columns: Vec::new(),
+            missing_columns: Vec::new(),
+            measures: vec![
+                DriftMeasure {
+                    name: "columns.new".into(),
+                    value: f64::INFINITY,
+                    p_value: Some(f64::NAN),
+                    shifted: false,
+                    meaning: "New columns count".into(),
+                },
+                DriftMeasure {
+                    name: "columns.missing".into(),
+                    value: f64::NAN,
+                    p_value: Some(f64::NEG_INFINITY),
+                    shifted: false,
+                    meaning: "Missing columns count".into(),
+                },
+                DriftMeasure {
+                    name: "labels.department.total_variation".into(),
+                    value: f64::NEG_INFINITY,
+                    p_value: Some(f64::INFINITY),
+                    shifted: false,
+                    meaning: "TV distance".into(),
+                },
+            ],
+            notes: Vec::new(),
+        }),
+        notes: Vec::new(),
+        total_repairs: None,
+        label_counts: BTreeMap::new(),
+        split_labels: None,
+        text_lengths: None,
+    };
+
+    let html = render(
+        &report,
+        &DoctorHtmlOptions {
+            dedup_sim: Some(f64::NAN),
+            ..DoctorHtmlOptions::default()
+        },
+    );
+    check_html(&html);
+    assert!(!html.contains("NaN"), "raw NaN leaked into HTML");
+    assert!(!html.contains("inf"), "raw inf leaked into HTML");
+    assert!(
+        !html.contains("18,446,744,073,709"),
+        "u64::MAX cast from +Inf leaked"
+    );
+    // NEG_INFINITY accuracy must NOT trigger low-agreement prose (`– on department`).
+    assert!(!html.contains("– on department"));
+    // Non-class findings must NOT collapse as `"2 classes"` and must preserve every key name.
+    assert!(!html.contains("2 classes"));
+    assert!(html.contains("dept_<wbr/>leak"));
+    assert!(html.contains("urgency_<wbr/>leak"));
+    assert!(html.contains("legacy_<wbr/>tag"));
+    assert!(html.contains("internal_<wbr/>note"));
 }
 
 #[test]

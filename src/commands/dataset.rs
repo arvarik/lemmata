@@ -200,11 +200,11 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
                     ("--file", Some(d.file.as_path())),
                     ("--schema", Some(d.schema.as_path())),
                     ("--compare-to", d.compare_to.as_deref()),
-                    ("--embedding-cache", d.embedding_cache.as_deref()),
                 ];
                 let outputs = [
                     ("--html-out", d.html_out.as_deref()),
                     ("--out", d.out.as_deref()),
+                    ("--embedding-cache", d.embedding_cache.as_deref()),
                     ("doctor_report.json", report_json.as_deref()),
                     ("conflicts.jsonl", conflicts_jsonl.as_deref()),
                     ("suspected_mislabels.jsonl", suspects_jsonl.as_deref()),

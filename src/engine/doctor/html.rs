@@ -17,7 +17,7 @@ use crate::engine::dataset::{CheckSeverity, normalize_state_for_leakage};
 use crate::model::QuestionType;
 use crate::ui::html::{
     DASH, ExampleRow, HistogramBin, LegendKind, Page, TableCol, TableRow, Tone, TrackBaseStyle,
-    TrackCell, TrackLegendItem, TrackRow, TrackScale, data_table, escape, example_list,
+    TrackCell, TrackLegendItem, TrackRow, TrackScale, bdi_ltr, data_table, escape, example_list,
     examples_omitted_note, figure, fmt_count, fmt_p_value, fmt_pct, fmt_pts_delta, fmt_score,
     histogram_chart, ident, kv_table, metric_glossary, track_legend, track_svg, track_table,
 };
@@ -25,15 +25,23 @@ use crate::ui::html::{
 /// Maximum suspicious-label rows embedded when `--html-examples` is enabled.
 const MAX_SUSPECT_EXAMPLES: usize = 500;
 /// Number of top suspicious-label rows shown visibly before folding the rest into `<details>`.
-const VISIBLE_SUSPECT_EXAMPLES: usize = 6;
+const VISIBLE_SUSPECT_EXAMPLES: usize = 3;
+/// Maximum character count for visible lead suspicious-label rows to keep the page compact.
+const MAX_VISIBLE_SUSPECT_CHARS: usize = 240;
 /// Maximum character count per embedded user text row so 500 examples stay well under 2 MB.
 const MAX_EXAMPLE_TEXT_CHARS: usize = 420;
+/// Maximum concrete before/after repair examples shown in the visible lead section.
+const MAX_VISIBLE_REPAIR_EXAMPLES: usize = 2;
 /// Maximum repair log entries embedded inside folded `All numbers` when `--html-examples` is on.
 const MAX_FOLDED_REPAIRS: usize = 100;
-/// Questions with more than this many labels show top 5 + rarest 5 visibly and fold all N labels.
+/// Questions with more than this many labels show top 3 + rarest 3 visibly and fold all N labels.
 const HIGH_CARDINALITY_LABELS: usize = 10;
+/// Number of most-common and rarest labels shown for high-cardinality questions.
+const HIGH_CARDINALITY_EDGE_COUNT: usize = 3;
 /// Maximum findings rows in the visible lead table before folding extras into `All numbers`.
 const MAX_VISIBLE_FINDINGS: usize = 12;
+/// Group per-class repeat findings in folded `All findings` when count exceeds this threshold.
+const FOLDED_CLASS_GROUP_THRESHOLD: usize = 5;
 
 /// Rendering context for [`render`].
 #[derive(Debug, Clone, Default)]
@@ -68,17 +76,12 @@ pub fn render(report: &DoctorReport, opts: &DoctorHtmlOptions) -> String {
         (None, Some(s)) => format!("{input_name} · {s}"),
         (None, None) => input_name.to_string(),
     };
-    let mut kicker_right = match &report.output {
-        Some(out) => format!(
-            "dataset doctor · {} rows in, {} out",
-            fmt_count(report.input.rows as u64),
-            fmt_count(out.rows as u64)
-        ),
-        None => format!(
-            "dataset doctor · {} rows",
-            fmt_count(report.input.rows as u64)
-        ),
-    };
+    let mut kicker_right = String::from("dataset doctor");
+    if let Some(trunc) = &report.truncation {
+        let _ = write!(kicker_right, " · {}", short_model_name(&trunc.model));
+    } else if let Some(le) = &report.label_errors {
+        let _ = write!(kicker_right, " · {}", short_model_name(&le.model));
+    }
     if let Some(drift) = &report.drift {
         let _ = write!(kicker_right, " · vs {}", basename(&drift.other.path));
     }
@@ -92,6 +95,7 @@ pub fn render(report: &DoctorReport, opts: &DoctorHtmlOptions) -> String {
         kicker_right,
         headline,
     )
+    .compact(true)
     .verdict(tone, verdict_word);
     if !lead_note.is_empty() {
         page = page.lead_note(lead_note);
@@ -178,19 +182,56 @@ fn checkpoint_cli_arg(model: &str) -> &str {
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    let mut chars = s.chars();
-    for _ in 0..max_chars {
-        match chars.next() {
-            Some(c) => out.push(c),
-            None => return out,
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        return s.to_string();
+    }
+    let min_keep = max_chars / 2;
+    let mut end = max_chars;
+    // Prefer breaking at whitespace within the final 15 characters so ASCII/Unicode words
+    // never clip mid-token (e.g. `HTTP` -> `HTT…`).
+    let search_lo = max_chars.saturating_sub(15).max(min_keep);
+    for i in (search_lo..max_chars).rev() {
+        if chars[i].is_whitespace() {
+            end = i;
+            break;
         }
     }
-    if chars.next().is_some() {
-        while out.ends_with(' ') {
-            out.pop();
+    while end > 0 && chars[end - 1].is_whitespace() {
+        end -= 1;
+    }
+    let mut out: String = chars[..end].iter().collect();
+    out.push('…');
+    out
+}
+
+/// Formats code/diff strings for HTML, wrapping `\u{...}` Unicode escape tokens in
+/// `<bdi dir="ltr">` so RTL Arabic text never flips `\` across `{...}`, and routing every
+/// other chunk through [`crate::ui::html::ident`] (which uses the single `escape` fn).
+fn format_bidi_code(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut rest = s;
+    while let Some(pos) = rest.find("\\u{") {
+        let before = &rest[..pos];
+        if !before.is_empty() {
+            out.push_str(&ident(before));
         }
-        out.push('…');
+        let after = &rest[pos + 3..];
+        if let Some(close) = after.find('}')
+            && close > 0
+            && close <= 6
+            && after[..close].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let token = &rest[pos..pos + 3 + close + 1];
+            out.push_str(&bdi_ltr(token));
+            rest = &after[close + 1..];
+        } else {
+            out.push_str(&ident("\\u{"));
+            rest = after;
+        }
+    }
+    if !rest.is_empty() {
+        out.push_str(&ident(rest));
     }
     out
 }
@@ -373,18 +414,18 @@ fn has_user_text_content(report: &DoctorReport) -> bool {
 fn build_lead_note(report: &DoctorReport, opts: &DoctorHtmlOptions) -> String {
     let mut parts = Vec::new();
     if !report.review_files.is_empty() {
-        let names: Vec<String> = report
+        let names: Vec<&str> = report
             .review_files
             .iter()
-            .map(|f| format!("{} ({})", basename(&f.path), plural(f.rows, "row", "rows")))
+            .map(|f| basename(&f.path))
             .collect();
         parts.push(format!("Review files written: {}.", names.join(", ")));
     }
     if opts.include_examples && has_user_text_content(report) {
-        parts.push(format!(
-            "Row text examples below are included from {} (--html-examples); omit --html-examples to share without user data.",
-            basename(&report.input.path)
-        ));
+        parts.push(
+            "Row text examples are included via --html-examples; omit that flag to share without user data."
+                .to_string(),
+        );
     }
     parts.join(" ")
 }
@@ -407,6 +448,16 @@ fn is_label_only_repair(r: &Repair) -> bool {
             | "conflict_answered"
             | "label_error_accepted"
             | "label_error_dropped"
+    )
+}
+
+fn is_class_level_finding(code: &str) -> bool {
+    matches!(
+        code,
+        "TRAIN_CLASS_LOW_SUPPORT"
+            | "TRAIN_CLASS_UNDER_2"
+            | "DEAD_SCHEMA_OPTION"
+            | "UNSEEN_EVAL_CLASS"
     )
 }
 
@@ -434,7 +485,14 @@ fn finding_title(f: &DoctorFinding) -> String {
         "SCORE_ONE_INDEXED" => "One-indexed scores",
         "SCORE_OUT_OF_RANGE" => "Out-of-range scores",
         "SCORE_BASE_UNCLEAR" => "Unclear score starting level",
-        "TARGET_KEY_IN_STATE" => "Leaky label column in text",
+        "TARGET_KEY_IN_STATE" => {
+            if let Some(key) = extract_quoted_set_key(&f.message)
+                .or_else(|| extract_single_quoted_token(&f.message))
+            {
+                return format!("Leaky label column ({key})");
+            }
+            "Leaky label column in text"
+        }
         "LABEL_LIKE_KEY_IN_STATE" => {
             if let Some(key) = extract_quoted_set_key(&f.message) {
                 return format!("Extra input key ({key})");
@@ -445,7 +503,12 @@ fn finding_title(f: &DoctorFinding) -> String {
         "CONFLICTING_DUPLICATE_LABELS" => "Conflicting duplicate labels",
         "EXACT_DUPLICATES" => "Exact duplicates",
         "NEAR_DUPLICATE_CONFLICT" => "Near-duplicate label conflict",
-        "ORPHAN_GROUND_TRUTH_KEY" => "Extra label key",
+        "ORPHAN_GROUND_TRUTH_KEY" => {
+            if let Some(key) = extract_single_quoted_token(&f.message) {
+                return format!("Extra label key ({key})");
+            }
+            "Extra label key"
+        }
         "OOV_CHOICE_LABEL" => "Unknown choice labels",
         "MALFORMED_TARGET_VALUE" => "Malformed target labels",
         "SUSPECTED_MISLABEL" => "Suspected label errors",
@@ -462,6 +525,8 @@ fn finding_title(f: &DoctorFinding) -> String {
         "UNSEEN_EVAL_CLASS" => "Eval class missing from train",
         "CAL_CONFORMAL_TRIVIAL_FLOOR" => "Calibration split below conformal floor",
         "CAL_DEFER_UNCERTIFIABLE" => "Calibration split below defer floor",
+        "HEAD_BUDGET_TOURNAMENT_FALLBACK" => "Many options scored in rounds",
+        "OPTION_EXCEEDS_48_TOKENS" => "Long option descriptions",
         other => return humanize_code(other),
     };
     if let Some(q) = extract_finding_question(&f.message) {
@@ -502,6 +567,14 @@ fn extract_finding_question(msg: &str) -> Option<&str> {
     Some(&rest[..end])
 }
 
+fn extract_single_quoted_token(msg: &str) -> Option<&str> {
+    let start = msg.find('\'')?;
+    let rest = &msg[start + 1..];
+    let end = rest.find('\'')?;
+    let tok = &rest[..end];
+    (!tok.is_empty()).then_some(tok)
+}
+
 fn extract_quoted_set_key(msg: &str) -> Option<&str> {
     let start = msg.find("{\"")?;
     let rest = &msg[start + 2..];
@@ -511,6 +584,52 @@ fn extract_quoted_set_key(msg: &str) -> Option<&str> {
 
 fn strip_markdown_ticks(s: &str) -> String {
     s.replace('`', "")
+}
+
+/// Rewrites `HEAD_BUDGET_TOURNAMENT_FALLBACK` verifier prose into plain English with formatted
+/// token counts and units.
+fn format_head_budget_action(msg: &str) -> String {
+    if let Some(paren_start) = msg.find('(')
+        && let Some(paren_rel_end) = msg[paren_start + 1..].find(')')
+    {
+        let inner = &msg[paren_start + 1..paren_start + 1 + paren_rel_end];
+        let nums: Vec<u64> = inner
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<u64>().ok())
+            .collect();
+        if nums.len() >= 3 {
+            return format!(
+                "Options use {} tokens + {} header tokens (above the {}-token single-pass limit), \
+                 so scoring runs in rounds — shorten option labels with lemmata schema optimize, \
+                 or use a pairwise checkpoint for > 20 options",
+                fmt_count(nums[0]),
+                fmt_count(nums[1]),
+                fmt_count(nums[2]),
+            );
+        }
+    }
+    "Options exceed the single-pass token limit and will be scored in rounds — shorten option \
+     labels with lemmata schema optimize, or use a pairwise checkpoint for > 20 options"
+        .to_string()
+}
+
+fn plain_class_remedy(code: &str, raw_remedy: Option<&str>) -> String {
+    match code {
+        "TRAIN_CLASS_LOW_SUPPORT" => {
+            "Collect more examples for rare classes, or fine-tune a small adapter".to_string()
+        }
+        "TRAIN_CLASS_UNDER_2" => {
+            "Add at least 2 examples per class before training, or remove unused options"
+                .to_string()
+        }
+        "DEAD_SCHEMA_OPTION" => {
+            "Add labeled examples for unused options, or remove them from the schema".to_string()
+        }
+        _ => raw_remedy
+            .map(strip_markdown_ticks)
+            .unwrap_or_else(|| "Review affected classes in All label counts".to_string()),
+    }
 }
 
 fn finding_action(f: &DoctorFinding, report: &DoctorReport) -> String {
@@ -561,6 +680,28 @@ fn finding_action(f: &DoctorFinding, report: &DoctorReport) -> String {
         if let Some(copy) = fixed_copy {
             return copy.to_string();
         }
+    }
+    if f.code == "HEAD_BUDGET_TOURNAMENT_FALLBACK" {
+        return format_head_budget_action(&f.message);
+    }
+    if f.code == "TRAIN_CLASS_LOW_SUPPORT" {
+        return format!(
+            "{} — {}",
+            strip_markdown_ticks(&f.message),
+            plain_class_remedy(&f.code, f.remedy.as_deref())
+        );
+    }
+    if f.code == "NEAR_DUPLICATE_CONFLICT" {
+        let wrote_conflicts = report.output.is_some()
+            || report
+                .review_files
+                .iter()
+                .any(|rf| basename(&rf.path) == "conflicts.jsonl");
+        return if wrote_conflicts {
+            "Almost the same text has different labels. Rows stay in clean output and are listed in conflicts.jsonl as kept".to_string()
+        } else {
+            "Almost the same text has different labels. Rows stay; pass --fix or --report-dir to list them in conflicts.jsonl".to_string()
+        };
     }
     if f.code == "LABEL_LIKE_KEY_IN_STATE"
         && let Some(remedy) = &f.remedy
@@ -630,21 +771,25 @@ fn build_findings_section(report: &DoctorReport, opts: &DoctorHtmlOptions) -> St
         };
         let cols = [
             TableCol::text("Finding"),
-            TableCol::num("Rows"),
+            TableCol::num("Affected"),
             TableCol::text(action_head),
             TableCol::text("Status"),
         ];
-        // Collapse repeated findings sharing `(code, title, fixed, severity)` (e.g. 77 per-class
-        // low-support warnings) into one concise grouped row while keeping every row in All numbers.
+        // Collapse repeated per-class findings sharing `(code, question, fixed, severity)`
+        // (e.g. 77 `TRAIN_CLASS_LOW_SUPPORT` warnings) into one concise row while preserving
+        // every non-class finding (e.g. distinct leaky/orphan column names) individually.
         let mut grouped: Vec<(&DoctorFinding, usize, usize)> = Vec::new();
         for f in &report.findings {
             let title = finding_title(f);
-            if let Some(slot) = grouped.iter_mut().find(|(rep, _, _)| {
-                rep.code == f.code
-                    && rep.fixed == f.fixed
-                    && rep.severity == f.severity
-                    && finding_title(rep) == title
-            }) {
+            let groupable = is_class_level_finding(&f.code);
+            if groupable
+                && let Some(slot) = grouped.iter_mut().find(|(rep, _, _)| {
+                    rep.code == f.code
+                        && rep.fixed == f.fixed
+                        && rep.severity == f.severity
+                        && finding_title(rep) == title
+                })
+            {
                 slot.1 += 1;
                 slot.2 += f.rows;
             } else {
@@ -656,22 +801,24 @@ fn build_findings_section(report: &DoctorReport, opts: &DoctorHtmlOptions) -> St
             .iter()
             .take(shown)
             .map(|&(f, count, total_rows)| {
-                let row_cnt = if total_rows > 0 {
+                let affected = if total_rows > 0 {
                     fmt_count(total_rows as u64)
-                } else if count > 1 {
+                } else if count > 1 && is_class_level_finding(&f.code) {
                     format!("{} classes", fmt_count(count as u64))
                 } else {
                     DASH.to_string()
                 };
-                let action = if count > 1 {
-                    let tail = f
-                        .remedy
-                        .as_deref()
-                        .map(|r| format!(" — {}", strip_markdown_ticks(r)))
-                        .unwrap_or_default();
+                let action = if count > 1 && is_class_level_finding(&f.code) {
+                    let prefix = match f.code.as_str() {
+                        "TRAIN_CLASS_LOW_SUPPORT" => "Fewer than 10 rows per class",
+                        "TRAIN_CLASS_UNDER_2" => "Fewer than 2 rows per class",
+                        "DEAD_SCHEMA_OPTION" => "Options have 0 labeled rows",
+                        "UNSEEN_EVAL_CLASS" => "Eval classes absent from train",
+                        _ => "Multiple classes flagged",
+                    };
                     format!(
-                        "{} classes flagged (all listed in All numbers){tail}",
-                        fmt_count(count as u64)
+                        "{prefix} (counts in All label counts) — {}",
+                        plain_class_remedy(&f.code, f.remedy.as_deref())
                     )
                 } else {
                     finding_action(f, report)
@@ -679,7 +826,7 @@ fn build_findings_section(report: &DoctorReport, opts: &DoctorHtmlOptions) -> St
                 let (status_txt, status_cls) = finding_status(f);
                 TableRow::new(vec![
                     finding_title(f),
-                    row_cnt,
+                    affected,
                     action,
                     status_txt.to_string(),
                 ])
@@ -814,62 +961,34 @@ fn conflict_pair_details(sample: &Repair, all_repairs: &[Repair]) -> (String, St
         })
         .collect();
     let label_note = if !disputed_notes.is_empty() {
-        format!(" ({})", disputed_notes.join("; "))
+        format!(
+            "<span class=\"diff-field\">Disputed: {}</span>",
+            disputed_notes.join("; ")
+        )
     } else {
         String::new()
     };
     let before_html = match preview {
-        Some(p) => format!("\"<bdi dir=\"auto\">{}</bdi>\"{label_note}", escape(&p)),
+        Some(p) => format!("<bdi dir=\"auto\">{}</bdi>{label_note}", escape(&p)),
         None => format!("Duplicate conflicting rows{label_note}"),
     };
     (id_label, before_html)
 }
 
-fn synthetic_before_after(rule: &str) -> (&'static str, &'static str) {
-    match rule {
-        "unicode_nfc" => (
-            "Decomposed accents (NFD, e.g. e + \\u{301})",
-            "Composed standard Unicode (NFC, e.g. é)",
-        ),
-        "mojibake" => (
-            "UTF-8 bytes misread as Windows-1252 (e.g. cafÃ©)",
-            "Decoded UTF-8 text (e.g. café)",
-        ),
-        "invisible_characters" => (
-            "Zero-width or control characters in text (e.g. \\u{200b})",
-            "Invisible characters removed",
-        ),
-        "invalid_utf8" => (
-            "Non-UTF-8 byte sequence (e.g. 0xE9)",
-            "Decoded as Windows-1252 / UTF-8",
-        ),
-        "nan" => ("Bare NaN or Infinity token in JSON", "JSON null"),
-        "duplicate_id" => ("Repeated record ID", "Suffixed record ID (#1, #2, ...)"),
-        "empty_state" => ("Row with blank or whitespace-only text", "Row dropped"),
-        "unreadable_row" => ("Malformed or unparseable row", "Row omitted"),
-        "leaky_column" => ("Label-named column inside state", "Moved to metadata"),
-        "conflict_moved" => (
-            "Identical text with conflicting labels",
-            "Moved conflicting rows to conflicts.jsonl",
-        ),
-        "conflict_dropped" => (
-            "Identical text with conflicting labels",
-            "Conflicting rows dropped",
-        ),
-        "label_error_dropped" => ("Row with dropped suspect label", "Row dropped"),
-        _ => ("Original row value", "Normalized value"),
-    }
+fn is_non_diff_drop_rule(rule: &str) -> bool {
+    matches!(rule, "empty_state" | "unreadable_row")
 }
 
 fn build_before_after_examples(report: &DoctorReport, opts: &DoctorHtmlOptions) -> String {
-    // Pick one representative repair per distinct rule in canonical RULES order.
-    let mut rule_counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for r in &report.repairs {
-        *rule_counts.entry(r.rule.as_str()).or_default() += 1;
-    }
+    // Pick one representative repair per distinct rule in canonical RULES order ONCE so privacy
+    // disclosure and rendering always agree on the exact same representative samples.
+    let mut seen_rules: BTreeSet<&str> = BTreeSet::new();
     let mut ordered_rules: Vec<&str> = Vec::new();
+    for r in &report.repairs {
+        seen_rules.insert(r.rule.as_str());
+    }
     for (rule, _, _, _, _) in RULES {
-        if rule_counts.contains_key(rule) && !ordered_rules.contains(&rule) {
+        if seen_rules.contains(rule) && !ordered_rules.contains(&rule) {
             ordered_rules.push(rule);
         }
     }
@@ -882,43 +1001,61 @@ fn build_before_after_examples(report: &DoctorReport, opts: &DoctorHtmlOptions) 
         return String::new();
     }
 
-    let mut out = String::from("<h3>Before and after examples</h3>\n");
-    let has_text_repair = ordered_rules.iter().take(10).any(|rule| {
-        report
-            .repairs
-            .iter()
-            .find(|r| r.rule == *rule)
-            .is_some_and(|r| !is_label_only_repair(r))
-    });
-    let has_suspects = report
-        .label_errors
-        .as_ref()
-        .is_some_and(|le| !le.suspects.is_empty());
-    if !opts.include_examples && has_text_repair && !has_suspects {
-        out.push_str(&examples_omitted_note("concrete row text diffs", None));
-    }
-    out.push_str("<ul class=\"diff-list\">\n");
     let dropped_ids: BTreeSet<&str> = report
         .repairs
         .iter()
         .filter(|r| r.field == "row" && !r.id.is_empty())
         .map(|r| r.id.as_str())
         .collect();
-    for rule in ordered_rules.into_iter().take(10) {
-        let sample = report
-            .repairs
-            .iter()
-            .find(|r| r.rule == rule && (r.field == "row" || !dropped_ids.contains(r.id.as_str())))
-            .or_else(|| report.repairs.iter().find(|r| r.rule == rule));
-        let Some(sample) = sample else {
-            continue;
-        };
-        let count = rule_counts.get(rule).copied().unwrap_or(1);
-        let title = rule_display_name(rule);
-        let label_only = is_label_only_repair(sample);
+    let selected: Vec<(&str, &Repair)> = ordered_rules
+        .into_iter()
+        .filter_map(|rule| {
+            let sample = report
+                .repairs
+                .iter()
+                .find(|r| {
+                    r.rule == rule && (r.field == "row" || !dropped_ids.contains(r.id.as_str()))
+                })
+                .or_else(|| report.repairs.iter().find(|r| r.rule == rule))?;
+            Some((rule, sample))
+        })
+        .collect();
+    if selected.is_empty() {
+        return String::new();
+    }
 
-        let (sub_field, before_html, after_html) = if opts.include_examples {
-            match rule {
+    let has_text_repair = selected.iter().any(|(_, r)| !is_label_only_repair(r));
+    let findings_show_all_label_maps = !report.label_mappings.is_empty()
+        && report.label_mappings.len() <= 4
+        && report
+            .findings
+            .iter()
+            .any(|f| matches!(f.code.as_str(), "LABEL_TYPO" | "LABEL_SPELLING"));
+
+    let mut rendered_items: Vec<String> = Vec::new();
+    if opts.include_examples {
+        let has_non_label_diff = selected.iter().any(|&(rule, sample)| {
+            !is_non_diff_drop_rule(rule)
+                && !matches!(rule, "label_typo" | "label_spelling")
+                && !(rule == "label_error_dropped"
+                    && sample.field == "row"
+                    && extract_row_preview(&sample.before).is_none())
+        });
+        for (rule, sample) in selected {
+            if rendered_items.len() >= MAX_VISIBLE_REPAIR_EXAMPLES {
+                break;
+            }
+            if is_non_diff_drop_rule(rule) {
+                continue;
+            }
+            if matches!(rule, "label_typo" | "label_spelling")
+                && findings_show_all_label_maps
+                && has_non_label_diff
+            {
+                continue;
+            }
+            let title = rule_display_name(rule);
+            let (sub_field, before_html, after_html) = match rule {
                 "conflict_moved" => {
                     let (ids, before_h) = conflict_pair_details(sample, &report.repairs);
                     (
@@ -931,27 +1068,16 @@ fn build_before_after_examples(report: &DoctorReport, opts: &DoctorHtmlOptions) 
                     let (ids, before_h) = conflict_pair_details(sample, &report.repairs);
                     (ids, before_h, "Dropped conflicting rows".to_string())
                 }
-                "empty_state" => (
-                    sample.id.clone(),
-                    "Whitespace-only or blank text".to_string(),
-                    "Dropped row".to_string(),
-                ),
-                "unreadable_row" => (
-                    format!("row {}", sample.row),
-                    format!(
-                        "<code dir=\"auto\">{}</code>",
-                        escape(&truncate_chars(&format_json_scalar(&sample.before), 120))
-                    ),
-                    "Omitted row".to_string(),
-                ),
-                "label_error_dropped" if sample.field == "row" => (
-                    sample.id.clone(),
-                    match extract_row_preview(&sample.before) {
-                        Some(p) => format!("\"<bdi dir=\"auto\">{}</bdi>\"", escape(&p)),
-                        None => "Row with dropped suspect label".to_string(),
-                    },
-                    "Dropped row".to_string(),
-                ),
+                "label_error_dropped" if sample.field == "row" => {
+                    let Some(p) = extract_row_preview(&sample.before) else {
+                        continue;
+                    };
+                    (
+                        sample.id.clone(),
+                        format!("<bdi dir=\"auto\">{}</bdi>", escape(&p)),
+                        "Dropped row".to_string(),
+                    )
+                }
                 _ => {
                     let field_clean = sample
                         .field
@@ -962,51 +1088,86 @@ fn build_before_after_examples(report: &DoctorReport, opts: &DoctorHtmlOptions) 
                     } else {
                         format!("{} · {field_clean}", sample.id)
                     };
-                    let before_txt = truncate_chars(&format_json_scalar(&sample.before), 140);
+                    let before_txt = truncate_chars(&format_json_scalar(&sample.before), 120);
                     let after_txt = if rule == "leaky_column" {
                         format!("Moved to metadata (from {field_clean})")
                     } else {
-                        truncate_chars(&format_json_scalar(&sample.after), 140)
+                        truncate_chars(&format_json_scalar(&sample.after), 120)
                     };
                     (
                         sub,
-                        format!("<code dir=\"auto\">{}</code>", ident(&before_txt)),
-                        format!("<code dir=\"auto\">{}</code>", ident(&after_txt)),
+                        format!(
+                            "<code dir=\"auto\">{}</code>",
+                            format_bidi_code(&before_txt)
+                        ),
+                        format!("<code dir=\"auto\">{}</code>", format_bidi_code(&after_txt)),
                     )
                 }
+            };
+            // Strict color discipline: `.diff-after` is ink-colored bold, NEVER `.good`/green.
+            rendered_items.push(format!(
+                "<li class=\"diff-item\">\
+                 <div class=\"diff-rule\">{}<span class=\"diff-field\">{}</span></div>\
+                 <div class=\"diff-pair\">\
+                 <div class=\"diff-line\"><span class=\"diff-tag\">before</span><span class=\"diff-before\">{before_html}</span></div>\
+                 <div class=\"diff-line\"><span class=\"diff-tag\">after</span><span class=\"diff-after\">{after_html}</span></div>\
+                 </div></li>",
+                escape(title),
+                ident(&sub_field)
+            ));
+        }
+    } else {
+        // Privacy default OFF: never emit synthetic text-repair boilerplate or restate mappings
+        // already printed verbatim in Findings; show only non-redundant concrete label/score diffs.
+        for (rule, sample) in selected {
+            if rendered_items.len() >= MAX_VISIBLE_REPAIR_EXAMPLES {
+                break;
             }
-        } else if label_only {
+            if !is_label_only_repair(sample) {
+                continue;
+            }
+            if matches!(rule, "label_typo" | "label_spelling") && findings_show_all_label_maps {
+                continue;
+            }
+            let title = rule_display_name(rule);
             let field_clean = sample
                 .field
                 .strip_prefix("ground_truth.")
                 .unwrap_or(&sample.field);
-            let sub = format!("{field_clean} · {}", plural(count, "repair", "repairs"));
             let before_txt = truncate_chars(&format_json_scalar(&sample.before), 80);
             let after_txt = truncate_chars(&format_json_scalar(&sample.after), 80);
-            (
-                sub,
-                format!("<code>{}</code>", ident(&before_txt)),
-                format!("<code>{}</code>", ident(&after_txt)),
-            )
-        } else {
-            let (b_syn, a_syn) = synthetic_before_after(rule);
-            (plural(count, "row", "rows"), escape(b_syn), escape(a_syn))
-        };
-
-        // Strict color discipline: `.diff-after` is ink-colored bold, NEVER `.good`/green.
-        let _ = writeln!(
-            out,
-            "<li class=\"diff-item\">\
-             <div class=\"diff-rule\">{}<span class=\"diff-field\">{}</span></div>\
-             <div class=\"diff-pair\">\
-             <div class=\"diff-line\"><span class=\"diff-tag\">before</span><span class=\"diff-before\">{before_html}</span></div>\
-             <div class=\"diff-line\"><span class=\"diff-tag\">after</span><span class=\"diff-after\">{after_html}</span></div>\
-             </div></li>",
-            escape(title),
-            ident(&sub_field)
-        );
+            rendered_items.push(format!(
+                "<li class=\"diff-item\">\
+                 <div class=\"diff-rule\">{}<span class=\"diff-field\">{}</span></div>\
+                 <div class=\"diff-pair\">\
+                 <div class=\"diff-line\"><span class=\"diff-tag\">before</span><span class=\"diff-before\"><code>{}</code></span></div>\
+                 <div class=\"diff-line\"><span class=\"diff-tag\">after</span><span class=\"diff-after\"><code>{}</code></span></div>\
+                 </div></li>",
+                escape(title),
+                ident(field_clean),
+                format_bidi_code(&before_txt),
+                format_bidi_code(&after_txt)
+            ));
+        }
     }
-    out.push_str("</ul>\n");
+
+    let mut out = String::new();
+    if !rendered_items.is_empty() {
+        out.push_str("<h3>Before and after examples</h3>\n");
+    }
+    if !opts.include_examples && has_text_repair {
+        out.push_str(&examples_omitted_note(
+            "concrete before/after row text diffs",
+            None,
+        ));
+    }
+    if !rendered_items.is_empty() {
+        out.push_str("<ul class=\"diff-list\">\n");
+        for item in rendered_items {
+            let _ = writeln!(out, "{item}");
+        }
+        out.push_str("</ul>\n");
+    }
     out
 }
 
@@ -1054,8 +1215,10 @@ fn imbalance_note(
             .map(|(q, n)| format!("{q} ({} labels)", fmt_count(*n as u64)))
             .collect();
         parts.push(format!(
-            "High-cardinality {}: showing the 5 most common and 5 rarest below; all labels are in All numbers.",
-            desc.join(", ")
+            "High-cardinality {}: showing the {} most common and {} rarest below; all labels are in All numbers.",
+            desc.join(", "),
+            HIGH_CARDINALITY_EDGE_COUNT,
+            HIGH_CARDINALITY_EDGE_COUNT
         ));
     }
     parts.join(" ")
@@ -1072,19 +1235,34 @@ fn sort_labels(entries: &mut [(&str, usize)]) {
     }
 }
 
-/// Selects all labels when `<= 10`, otherwise the top 5 most common + 5 rarest (deduplicated).
-fn select_visible_labels<'a>(entries: &[(&'a str, usize)]) -> Vec<(&'a str, usize)> {
+struct VisibleLabels<'a> {
+    top: Vec<(&'a str, usize)>,
+    omitted: usize,
+    tail: Vec<(&'a str, usize)>,
+}
+
+/// Splits high-cardinality labels (`> 10`) into `(top, omitted_count, rarest)` so tables can
+/// insert a quiet `… N more labels in All numbers` divider between head and tail.
+fn partition_visible_labels<'a>(entries: &[(&'a str, usize)]) -> VisibleLabels<'a> {
     if entries.len() <= HIGH_CARDINALITY_LABELS {
-        return entries.to_vec();
+        return VisibleLabels {
+            top: entries.to_vec(),
+            omitted: 0,
+            tail: Vec::new(),
+        };
     }
-    let mut out: Vec<(&str, usize)> = entries.iter().take(5).copied().collect();
-    let tail_start = entries.len().saturating_sub(5);
-    for &item in &entries[tail_start..] {
-        if !out.iter().any(|(l, _)| *l == item.0) {
-            out.push(item);
-        }
-    }
-    out
+    let edge = HIGH_CARDINALITY_EDGE_COUNT;
+    let top: Vec<(&str, usize)> = entries.iter().take(edge).copied().collect();
+    let tail_start = entries.len().saturating_sub(edge).max(edge);
+    let tail: Vec<(&str, usize)> = entries[tail_start..].to_vec();
+    let omitted = tail_start.saturating_sub(edge);
+    VisibleLabels { top, omitted, tail }
+}
+
+fn select_visible_labels<'a>(entries: &[(&'a str, usize)]) -> Vec<(&'a str, usize)> {
+    let mut part = partition_visible_labels(entries);
+    part.top.extend(part.tail);
+    part.top
 }
 
 fn build_labels_section(report: &DoctorReport, opts: &DoctorHtmlOptions) -> (&'static str, String) {
@@ -1109,7 +1287,7 @@ fn build_labels_section(report: &DoctorReport, opts: &DoctorHtmlOptions) -> (&'s
     }
 
     let mut high_card: Vec<(&str, usize)> = Vec::new();
-    let mut rows = Vec::new();
+    let mut body_rows = String::new();
     for (qid, map) in &report.label_counts {
         let total: usize = map.values().sum();
         if total == 0 {
@@ -1120,29 +1298,43 @@ fn build_labels_section(report: &DoctorReport, opts: &DoctorHtmlOptions) -> (&'s
         if sorted.len() > HIGH_CARDINALITY_LABELS {
             high_card.push((qid.as_str(), sorted.len()));
         }
-        for (lbl, cnt) in select_visible_labels(&sorted) {
+        let VisibleLabels { top, omitted, tail } = partition_visible_labels(&sorted);
+        let push_row = |dst: &mut String, lbl: &str, cnt: usize| {
             let share = cnt as f64 / total as f64;
             let disp = format_label_display(qid, lbl, opts);
             let share_str = fmt_pct(share);
             let rows_str = plural(cnt, "row", "rows");
-            rows.push(TrackRow {
-                label: disp.clone(),
-                value: Some(share),
-                interval: None,
-                base: None,
-                is_summary: false,
-                selected: true,
-                value_text: share_str.clone(),
-                extra_cells: vec![TrackCell::num(rows_str, "support-cell")],
-                aria_label: format!(
-                    "{disp}: {} of {} rows, {share_str}.",
-                    fmt_count(cnt as u64),
-                    fmt_count(total as u64)
-                ),
-            });
+            let aria = format!(
+                "{disp}: {} of {} rows, {share_str}.",
+                fmt_count(cnt as u64),
+                fmt_count(total as u64)
+            );
+            let _ = writeln!(
+                dst,
+                "<tr><th scope=\"row\">{}</th><td class=\"track-col\">{}</td>\
+                 <td class=\"num\" data-label=\"Share\">{}</td>\
+                 <td class=\"num\" data-label=\"Rows\">{}</td></tr>",
+                ident(&disp),
+                track_svg(TrackBaseStyle::None, Some(share), None, None, true, &aria),
+                escape(&share_str),
+                escape(&rows_str),
+            );
+        };
+        for (lbl, cnt) in top {
+            push_row(&mut body_rows, lbl, cnt);
+        }
+        if omitted > 0 {
+            let _ = writeln!(
+                body_rows,
+                "<tr><td colspan=\"4\" class=\"action-col\">… {} more labels in All numbers</td></tr>",
+                fmt_count(omitted as u64)
+            );
+        }
+        for (lbl, cnt) in tail {
+            push_row(&mut body_rows, lbl, cnt);
         }
     }
-    if rows.is_empty() {
+    if body_rows.is_empty() {
         return ("Label distribution", String::new());
     }
     let mut out = String::new();
@@ -1150,14 +1342,24 @@ fn build_labels_section(report: &DoctorReport, opts: &DoctorHtmlOptions) -> (&'s
     if !note.is_empty() {
         let _ = writeln!(out, "<p class=\"note\">{}</p>", escape(&note));
     }
-    out.push_str(&track_table(
-        "Question · label",
-        TrackScale::Percent,
-        TrackBaseStyle::None,
-        Some("Share"),
-        &[("Rows", true)],
-        &rows,
-    ));
+    out.push_str(
+        "<div class=\"track-axis-mobile\" aria-hidden=\"true\">\
+         <span>0 %</span><span>25</span><span>50</span><span>75</span><span>100 %</span></div>\n",
+    );
+    out.push_str(
+        "<div class=\"scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Label distribution\">\n\
+         <table class=\"stack-table\">\n<thead>\n<tr>\
+         <th scope=\"col\">Question · label</th>\
+         <th scope=\"col\" class=\"track-col\">\
+         <div class=\"scale-head\" aria-hidden=\"true\">\
+         <span>0 %</span><span class=\"mid-tick\">25</span><span>50</span><span class=\"mid-tick\">75</span><span>100 %</span>\
+         </div></th>\
+         <th scope=\"col\" class=\"num\">Share</th>\
+         <th scope=\"col\" class=\"num\">Rows</th>\
+         </tr>\n</thead>\n<tbody>\n",
+    );
+    out.push_str(&body_rows);
+    out.push_str("</tbody>\n</table>\n</div>\n");
     ("Label distribution", out)
 }
 
@@ -1299,6 +1501,7 @@ fn build_manifest_splits_table(splits: &SplitLabelSummary, opts: &DoctorHtmlOpti
     }
     out.push_str("<th scope=\"col\" class=\"num\">Total</th></tr>\n</thead>\n<tbody>\n");
 
+    let total_cols = 3 + splits.split_names.len();
     for (qid, map) in &splits.per_question {
         let q_total: usize = map.values().map(|v| v.iter().sum::<usize>()).sum();
         if q_total == 0 {
@@ -1309,7 +1512,8 @@ fn build_manifest_splits_table(splits: &SplitLabelSummary, opts: &DoctorHtmlOpti
             .map(|(l, v)| (l.as_str(), v.iter().sum()))
             .collect();
         sort_labels(&mut sorted);
-        for (lbl, row_total) in select_visible_labels(&sorted) {
+        let VisibleLabels { top, omitted, tail } = partition_visible_labels(&sorted);
+        let push_split_row = |dst: &mut String, lbl: &str, row_total: usize| {
             let counts = &map[lbl];
             let share = row_total as f64 / q_total as f64;
             let disp = format_label_display(qid, lbl, opts);
@@ -1320,24 +1524,37 @@ fn build_manifest_splits_table(splits: &SplitLabelSummary, opts: &DoctorHtmlOpti
                 fmt_pct(share)
             );
             let _ = write!(
-                out,
+                dst,
                 "<tr><th scope=\"row\">{}</th><td class=\"track-col\">{}</td>",
                 ident(&disp),
                 track_svg(TrackBaseStyle::None, Some(share), None, None, true, &aria)
             );
             for (sp, &c) in splits.split_names.iter().zip(counts) {
                 let _ = write!(
-                    out,
+                    dst,
                     "<td class=\"num\" data-label=\"{}\">{}</td>",
                     escape(sp),
                     fmt_count(c as u64)
                 );
             }
             let _ = writeln!(
-                out,
+                dst,
                 "<td class=\"num\" data-label=\"Total\">{}</td></tr>",
                 fmt_count(row_total as u64)
             );
+        };
+        for (lbl, row_total) in top {
+            push_split_row(&mut out, lbl, row_total);
+        }
+        if omitted > 0 {
+            let _ = writeln!(
+                out,
+                "<tr><td colspan=\"{total_cols}\" class=\"action-col\">… {} more labels in All numbers</td></tr>",
+                fmt_count(omitted as u64)
+            );
+        }
+        for (lbl, row_total) in tail {
+            push_split_row(&mut out, lbl, row_total);
         }
     }
     out.push_str("</tbody>\n</table>\n</div>\n");
@@ -1362,56 +1579,6 @@ fn build_lengths_section(report: &DoctorReport, tl: &TextLengthSummary) -> (&'st
     };
 
     let mut out = String::new();
-    let lead = if let Some(trunc) = &report.truncation {
-        let model = short_model_name(&trunc.model);
-        let worst = trunc.questions.iter().min_by_key(|(_, room)| room.tokens);
-        let max_cut = trunc
-            .questions
-            .values()
-            .map(|r| r.truncated_rows)
-            .max()
-            .unwrap_or(0);
-        let col_tail = if trunc.label_collisions > 0 {
-            format!(
-                " {} label collision group(s) after truncation.",
-                fmt_count(trunc.label_collisions as u64)
-            )
-        } else {
-            String::new()
-        };
-        match worst {
-            Some((qid, room)) if max_cut == 0 => format!(
-                "Every row fits inside {model}'s {}-token window (0 truncated; tightest prompt '{qid}' leaves {} tokens).",
-                fmt_count(trunc.max_len as u64),
-                fmt_count(room.tokens as u64)
-            ),
-            Some((qid, room)) => format!(
-                "{} of {} rows ({}) exceed '{qid}'s {}-token room inside {model}'s {}-token window ({}).{col_tail}",
-                fmt_count(max_cut as u64),
-                fmt_count(tl.rows as u64),
-                fmt_pct(max_cut as f64 / tl.rows.max(1) as f64),
-                fmt_count(room.tokens as u64),
-                fmt_count(trunc.max_len as u64),
-                trunc.chunk_strategy
-            ),
-            None => format!(
-                "Measured against {model}'s {}-token window.",
-                fmt_count(trunc.max_len as u64)
-            ),
-        }
-    } else if let Some(limit) = tl.model_limit {
-        format!(
-            "Estimated token lengths against a {}-token context window (model tokenizer weights were not installed locally).",
-            fmt_count(limit as u64)
-        )
-    } else {
-        format!(
-            "Estimated token lengths across {}. Pass --checkpoint to check exact tokenizer counts against a model limit.",
-            plural(tl.rows, "row", "rows")
-        )
-    };
-    let _ = writeln!(out, "<p class=\"note\">{}</p>", escape(&lead));
-
     let bins: Vec<HistogramBin> = tl
         .bins
         .iter()
@@ -1443,7 +1610,7 @@ fn build_lengths_section(report: &DoctorReport, tl: &TextLengthSummary) -> (&'st
                 fmt_count(tl.max as u64)
             ),
             format!(
-                "median {}, p95 {}",
+                "median {}, 95 % ≤ {}",
                 fmt_count(tl.p50 as u64),
                 fmt_count(tl.p95 as u64)
             ),
@@ -1455,7 +1622,7 @@ fn build_lengths_section(report: &DoctorReport, tl: &TextLengthSummary) -> (&'st
         None => String::new(),
     };
     let aria = format!(
-        "Text lengths across {} rows range from {} to {} {unit_word} (median {}, p95 {}){limit_desc}.",
+        "Text lengths across {} rows range from {} to {} {unit_word} (median {}, 95 % at or under {}){limit_desc}.",
         fmt_count(tl.rows as u64),
         fmt_count(tl.min as u64),
         fmt_count(tl.max as u64),
@@ -1464,14 +1631,27 @@ fn build_lengths_section(report: &DoctorReport, tl: &TextLengthSummary) -> (&'st
     );
     let svg = histogram_chart(&bins, domain_max, limit_x, axis_unit, summary_arg, &aria);
 
-    // Avoid duplicating stats between chart inline summary and figcaption!
+    // Keep the summary directly inside `<figcaption>` (no separate `<p class="note">` above
+    // `<figure>`) so the heading stays attached to the chart across print page breaks and stats
+    // are never duplicated between chart and caption.
     let (cap_lead, cap_rest) = if let Some(trunc) = &report.truncation {
         let model = short_model_name(&trunc.model);
-        let worst_q = trunc
+        let worst = trunc.questions.iter().min_by_key(|(_, room)| room.tokens);
+        let max_cut = trunc
             .questions
-            .iter()
-            .min_by_key(|(_, r)| r.tokens)
-            .map(|(q, _)| q.as_str());
+            .values()
+            .map(|r| r.truncated_rows)
+            .max()
+            .unwrap_or(0);
+        let col_tail = if trunc.label_collisions > 0 {
+            format!(
+                " {} label collision group(s) after truncation.",
+                fmt_count(trunc.label_collisions as u64)
+            )
+        } else {
+            String::new()
+        };
+        let worst_q = worst.map(|(q, _)| q.as_str());
         let other_rooms: Vec<String> = trunc
             .questions
             .iter()
@@ -1479,31 +1659,54 @@ fn build_lengths_section(report: &DoctorReport, tl: &TextLengthSummary) -> (&'st
             .take(4)
             .map(|(q, r)| format!("{} tokens for {q}", fmt_count(r.tokens as u64)))
             .collect();
-        let room_note = if other_rooms.is_empty() {
-            String::new()
-        } else {
-            format!("Prompt overhead leaves {}.", other_rooms.join(" and "))
+        let fit_summary = match worst {
+            Some((qid, room)) if max_cut == 0 => {
+                let mut s = format!(
+                    "Every row fits inside {model}'s {}-token window (0 truncated; tightest prompt '{qid}' leaves {} tokens).",
+                    fmt_count(trunc.max_len as u64),
+                    fmt_count(room.tokens as u64)
+                );
+                if !other_rooms.is_empty() {
+                    let _ = write!(s, " Other prompts leave {}.", other_rooms.join(" and "));
+                }
+                s
+            }
+            Some((qid, room)) => format!(
+                "{} of {} rows ({}) exceed '{qid}'s {}-token room inside {model}'s {}-token window ({}).{col_tail}",
+                fmt_count(max_cut as u64),
+                fmt_count(tl.rows as u64),
+                fmt_pct(max_cut as f64 / tl.rows.max(1) as f64).replace(' ', "\u{00A0}"),
+                fmt_count(room.tokens as u64),
+                fmt_count(trunc.max_len as u64),
+                trunc.chunk_strategy
+            ),
+            None => format!(
+                "Tokenized with {model} ({}-token window).",
+                fmt_count(trunc.max_len as u64)
+            ),
         };
         if inline_fits {
-            (format!("Tokenized with {model}."), room_note)
+            (format!("Tokenized with {model}."), fit_summary)
         } else {
-            let tail = if room_note.is_empty() {
-                format!("Tokenized with {model}.")
-            } else {
-                format!("Tokenized with {model}. {room_note}")
-            };
-            (format!("{lead_stat} ({sub_stat})."), tail)
+            (format!("{lead_stat} ({sub_stat})."), fit_summary)
         }
-    } else if inline_fits {
-        (
-            "Heuristic token estimate".to_string(),
-            "(~4 characters per token).".to_string(),
-        )
+    } else if let Some(limit) = tl.model_limit {
+        let rest = format!(
+            "Estimated against a {}-token context window (model tokenizer weights not installed locally).",
+            fmt_count(limit as u64)
+        );
+        if inline_fits {
+            ("Heuristic token estimate.".to_string(), rest)
+        } else {
+            (format!("{lead_stat} ({sub_stat})."), rest)
+        }
     } else {
-        (
-            format!("{lead_stat} ({sub_stat})."),
-            "Heuristic token estimate (~4 characters per token).".to_string(),
-        )
+        let rest = "Heuristic token estimate (~4 characters per token). Pass --checkpoint for exact tokenizer counts against a model limit.".to_string();
+        if inline_fits {
+            ("Heuristic token estimate.".to_string(), rest)
+        } else {
+            (format!("{lead_stat} ({sub_stat})."), rest)
+        }
     };
 
     let fig = figure(&svg, &cap_lead, &cap_rest);
@@ -1514,7 +1717,7 @@ fn build_lengths_section(report: &DoctorReport, tl: &TextLengthSummary) -> (&'st
 /// Formats a suspicious-label item's text cleanly: extracts natural prose from structured JSON
 /// state objects (`{"text": "...", ...}`) and inserts soft break opportunities (`\u{200B}`) inside
 /// ultra-long unbroken tokens so 390 px mobile viewports never overflow horizontally.
-fn format_suspect_text(raw: &str) -> String {
+fn format_suspect_text(raw: &str, max_chars: usize) -> String {
     let trimmed = raw.trim();
     let readable = if trimmed.starts_with('{')
         && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
@@ -1543,7 +1746,7 @@ fn format_suspect_text(raw: &str) -> String {
     } else {
         raw.to_string()
     };
-    let capped = truncate_chars(&readable, MAX_EXAMPLE_TEXT_CHARS);
+    let capped = truncate_chars(&readable, max_chars);
     soft_break_long_tokens(&capped)
 }
 
@@ -1583,19 +1786,8 @@ fn build_suspects_section(
             .filter(|q| q.suspects > 0)
             .map(|q| format!("{} {}", fmt_count(q.suspects as u64), q.question))
             .collect();
-        if per_q.is_empty() {
-            note_parts.push(format!(
-                "Flagged {} across {} folds.",
-                plural(total, "row", "rows"),
-                le.folds
-            ));
-        } else {
-            note_parts.push(format!(
-                "Flagged {} across {} ({}).",
-                plural(total, "row", "rows"),
-                plural(per_q.len(), "question", "questions"),
-                per_q.join(", ")
-            ));
+        if !per_q.is_empty() {
+            note_parts.push(format!("By question: {}.", per_q.join(", ")));
         }
     }
     if let (Some(sampled), Some(total_rows)) = (le.sampled_rows, le.total_rows) {
@@ -1612,7 +1804,7 @@ fn build_suspects_section(
     let low_agree: Vec<String> = le
         .questions
         .iter()
-        .filter(|q| q.rows > 0 && q.accuracy < 0.8)
+        .filter(|q| q.rows > 0 && q.accuracy.is_finite() && q.accuracy < 0.8)
         .map(|q| {
             format!(
                 "{} on {}",
@@ -1623,7 +1815,7 @@ fn build_suspects_section(
         .collect();
     if !low_agree.is_empty() {
         note_parts.push(format!(
-            "Out-of-fold probe agreement is {}; review the lowest quality scores first.",
+            "A cross-validated check model agreed with {} of given labels; review the lowest quality scores first.",
             low_agree.join(" and ")
         ));
     }
@@ -1641,7 +1833,7 @@ fn build_suspects_section(
     if total == 0 {
         let _ = writeln!(
             out,
-            "<p><span class=\"good\">✓ No suspicious labels flagged.</span> Out-of-fold probes on {} agreed with the dataset labels across {} folds.</p>",
+            "<p><span class=\"good\">✓ No suspicious labels flagged.</span> Cross-validated check models on {} agreed with the dataset labels across {} folds.</p>",
             ident(short_model_name(&le.model)),
             le.folds
         );
@@ -1649,10 +1841,7 @@ fn build_suspects_section(
     }
 
     if !opts.include_examples {
-        out.push_str(&examples_omitted_note(
-            &format!("the {} suspicious label rows", fmt_count(total as u64)),
-            None,
-        ));
+        out.push_str(&examples_omitted_note("the suspicious label rows", None));
         return (out, None);
     }
 
@@ -1670,7 +1859,8 @@ fn build_suspects_section(
         .suspects
         .iter()
         .take(shown)
-        .map(|s| {
+        .enumerate()
+        .map(|(idx, s)| {
             let mut meta = vec![
                 ("given: ".to_string(), Some(s.given_label.clone())),
                 (
@@ -1689,12 +1879,17 @@ fn build_suspects_section(
             if let Some(dec) = &s.decision {
                 meta.push(("decision: ".to_string(), Some(dec.clone())));
             }
+            let max_chars = if idx < VISIBLE_SUSPECT_EXAMPLES {
+                MAX_VISIBLE_SUSPECT_CHARS
+            } else {
+                MAX_EXAMPLE_TEXT_CHARS
+            };
             ExampleRow {
                 id: None,
                 question: s.question.clone(),
                 badge: Some((s.id.clone(), None)),
                 data_kind: None,
-                text: format_suspect_text(&s.text),
+                text: format_suspect_text(&s.text, max_chars),
                 meta_segments: meta,
             }
         })
@@ -1703,12 +1898,6 @@ fn build_suspects_section(
     out.push_str(&example_list(&rows[..visible]));
     let more = if rows.len() > visible {
         let rest = rows.len() - visible;
-        let _ = writeln!(
-            out,
-            "<p class=\"note\">Showing the {} most suspicious rows above; {} more are folded below.</p>",
-            fmt_count(visible as u64),
-            fmt_count(rest as u64)
-        );
         Some((
             format!("More suspicious labels ({} more)", fmt_count(rest as u64)),
             example_list(&rows[visible..]),
@@ -1826,7 +2015,9 @@ fn build_drift_section(report: &DoctorReport, drift: &super::DriftReport) -> Str
         .measures
         .iter()
         .map(|m| {
-            let val_str = if m.name.starts_with("columns.") {
+            let val_str = if !m.value.is_finite() {
+                DASH.to_string()
+            } else if m.name.starts_with("columns.") {
                 fmt_count(m.value.max(0.0).round() as u64)
             } else {
                 fmt_score(m.value)
@@ -1849,54 +2040,110 @@ fn build_drift_section(report: &DoctorReport, drift: &super::DriftReport) -> Str
 fn build_all_numbers_details(report: &DoctorReport, opts: &DoctorHtmlOptions) -> String {
     let mut out = String::new();
 
-    // 1. Complete findings table (with machine codes)
+    // 1. Complete findings table (with machine codes, details, and grouped large class repeats)
     if !report.findings.is_empty() {
         out.push_str("<h3>All findings</h3>\n");
         let cols = if opts.include_examples {
             vec![
                 TableCol::text("Code"),
                 TableCol::text("Severity"),
-                TableCol::num("Rows"),
+                TableCol::num("Affected"),
                 TableCol::text("Status"),
+                TableCol::text("Detail"),
                 TableCol::text("Sample IDs"),
             ]
         } else {
             vec![
                 TableCol::text("Code"),
                 TableCol::text("Severity"),
-                TableCol::num("Rows"),
+                TableCol::num("Affected"),
                 TableCol::text("Status"),
+                TableCol::text("Detail"),
             ]
         };
-        let rows: Vec<TableRow> = report
-            .findings
-            .iter()
-            .map(|f| {
-                let sev = match f.severity {
-                    CheckSeverity::Fail => "FAIL",
-                    CheckSeverity::Warn => "WARN",
-                    CheckSeverity::Pass => "PASS",
-                };
-                let (st_txt, st_cls) = finding_status(f);
-                let cnt = if f.rows > 0 {
-                    fmt_count(f.rows as u64)
-                } else {
-                    DASH.to_string()
-                };
-                let mut cells = vec![f.code.clone(), sev.to_string(), cnt, st_txt.to_string()];
-                let mut classes = vec!["", "", "", st_cls];
-                if opts.include_examples {
-                    let ids = if f.sample_ids.is_empty() {
-                        DASH.to_string()
-                    } else {
-                        f.sample_ids.join(", ")
-                    };
-                    cells.push(ids);
-                    classes.push("");
+        // Count per-class repeats per `(code, question, fixed, severity)` so large class-level
+        // sweeps (e.g. 77 `TRAIN_CLASS_LOW_SUPPORT` warnings) collapse to one informative row
+        // pointing to `All label counts` below, while all non-class findings stay individual.
+        type ClassGroupKey<'a> = (&'a str, Option<&'a str>, bool, CheckSeverity);
+        let mut class_group_counts: BTreeMap<ClassGroupKey<'_>, usize> = BTreeMap::new();
+        for f in &report.findings {
+            if is_class_level_finding(&f.code) {
+                let key = (
+                    f.code.as_str(),
+                    extract_finding_question(&f.message),
+                    f.fixed,
+                    f.severity,
+                );
+                *class_group_counts.entry(key).or_default() += 1;
+            }
+        }
+        let mut emitted_groups: BTreeSet<ClassGroupKey<'_>> = BTreeSet::new();
+        let mut rows: Vec<TableRow> = Vec::new();
+        for f in &report.findings {
+            let sev = match f.severity {
+                CheckSeverity::Fail => "FAIL",
+                CheckSeverity::Warn => "WARN",
+                CheckSeverity::Pass => "PASS",
+            };
+            let (st_txt, st_cls) = finding_status(f);
+            if is_class_level_finding(&f.code) {
+                let key = (
+                    f.code.as_str(),
+                    extract_finding_question(&f.message),
+                    f.fixed,
+                    f.severity,
+                );
+                let gcount = class_group_counts.get(&key).copied().unwrap_or(1);
+                if gcount > FOLDED_CLASS_GROUP_THRESHOLD {
+                    if !emitted_groups.insert(key) {
+                        continue;
+                    }
+                    let q_tail = key.1.map(|q| format!(" in {q}")).unwrap_or_default();
+                    let detail = format!(
+                        "{} classes{q_tail} (counts listed in All label counts below)",
+                        fmt_count(gcount as u64)
+                    );
+                    let mut cells = vec![
+                        f.code.clone(),
+                        sev.to_string(),
+                        format!("{} classes", fmt_count(gcount as u64)),
+                        st_txt.to_string(),
+                        detail,
+                    ];
+                    let mut classes = vec!["", "", "", st_cls, "action-col"];
+                    if opts.include_examples {
+                        cells.push(DASH.to_string());
+                        classes.push("");
+                    }
+                    rows.push(TableRow::new(cells).with_cell_classes(classes));
+                    continue;
                 }
-                TableRow::new(cells).with_cell_classes(classes)
-            })
-            .collect();
+            }
+            let cnt = if f.rows > 0 {
+                fmt_count(f.rows as u64)
+            } else {
+                DASH.to_string()
+            };
+            let detail = strip_markdown_ticks(&f.message);
+            let mut cells = vec![
+                f.code.clone(),
+                sev.to_string(),
+                cnt,
+                st_txt.to_string(),
+                detail,
+            ];
+            let mut classes = vec!["", "", "", st_cls, "action-col"];
+            if opts.include_examples {
+                let ids = if f.sample_ids.is_empty() {
+                    DASH.to_string()
+                } else {
+                    f.sample_ids.join(", ")
+                };
+                cells.push(ids);
+                classes.push("");
+            }
+            rows.push(TableRow::new(cells).with_cell_classes(classes));
+        }
         out.push_str(&data_table("All doctor findings", &cols, &rows, true));
     }
 
@@ -2062,13 +2309,22 @@ fn build_all_numbers_details(report: &DoctorReport, opts: &DoctorHtmlOptions) ->
                     ident(id_str),
                     ident(&r.rule),
                     ident(&r.field),
-                    ident(&before),
-                    ident(&after),
+                    format_bidi_code(&before),
+                    format_bidi_code(&after),
                 );
             }
             out.push_str("</tbody>\n</table>\n</div>\n");
         } else {
             out.push_str("<h3>Repairs by rule</h3>\n");
+            let total = report.total_repairs();
+            if total > report.repairs.len() {
+                let _ = writeln!(
+                    out,
+                    "<p class=\"note\">Counts below cover the first {} logged repairs of {} total repairs.</p>",
+                    fmt_count(report.repairs.len() as u64),
+                    fmt_count(total as u64)
+                );
+            }
             let mut by_rule: BTreeMap<&str, usize> = BTreeMap::new();
             for r in &report.repairs {
                 *by_rule.entry(r.rule.as_str()).or_default() += 1;
@@ -2179,7 +2435,11 @@ fn build_fingerprints_details(report: &DoctorReport, opts: &DoctorHtmlOptions) -
         param_parts.push(format!("seed {seed}"));
     }
     if let Some(sim) = opts.dedup_sim {
-        param_parts.push(format!("dedup_sim {sim:.2}"));
+        if sim.is_finite() {
+            param_parts.push(format!("dedup_sim {sim:.2}"));
+        } else {
+            param_parts.push(format!("dedup_sim {DASH}"));
+        }
     }
     if !param_parts.is_empty() {
         kv.push(("Parameters".into(), param_parts.join(", "), true));
@@ -2387,11 +2647,135 @@ mod tests {
     fn suspect_text_extracts_json_prose_and_soft_breaks_long_tokens() {
         let structured = r#"{"text":"Duplicate invoice charge on account 42.","target_audience":"clinic","channel":"web"}"#;
         assert_eq!(
-            format_suspect_text(structured),
+            format_suspect_text(structured, MAX_EXAMPLE_TEXT_CHARS),
             "Duplicate invoice charge on account 42."
         );
         let unbroken = "a".repeat(60);
-        let broken = format_suspect_text(&unbroken);
+        let broken = format_suspect_text(&unbroken, MAX_EXAMPLE_TEXT_CHARS);
         assert!(broken.contains('\u{200B}'), "expected soft break: {broken}");
+        // Word-boundary truncation avoids clipping `HTTP` into `HTT…`.
+        let rtl_http = "تطبيق الهاتف يتوقف عن العمل عند محاولة تحويل دولي مع خطأ HTTP 502 المتكرر.";
+        let cut = truncate_chars(rtl_http, 60);
+        assert!(!cut.ends_with("HTT…"), "clipped mid-word: {cut}");
+        // `\u{655}` inside Arabic is isolated in `<bdi dir="ltr">`.
+        let bidi = format_bidi_code("ا\\u{655}لى فريق الفوترة");
+        assert!(
+            bidi.contains("<bdi dir=\"ltr\">\\u{655}</bdi>"),
+            "missing bdi_ltr: {bidi}"
+        );
+    }
+
+    #[test]
+    fn streaming_capped_repairs_and_privacy_with_suspects_disclose_clearly() {
+        let report = DoctorReport {
+            kind: REPORT_KIND.into(),
+            input: FileRecord {
+                path: "big.jsonl".into(),
+                sha256: "b".repeat(64),
+                rows: 100_000,
+            },
+            output: Some(FileRecord {
+                path: "clean.jsonl".into(),
+                sha256: "c".repeat(64),
+                rows: 100_000,
+            }),
+            review_files: Vec::new(),
+            findings: vec![DoctorFinding {
+                code: "UNICODE_NOT_NFC".into(),
+                severity: CheckSeverity::Warn,
+                rows: 75_000,
+                message: "decomposed accents".into(),
+                fixable: true,
+                fixed: true,
+                remedy: Some("compose them (NFC)".into()),
+                sample_ids: vec!["r1".into()],
+            }],
+            label_mappings: Vec::new(),
+            repairs: vec![
+                Repair {
+                    row: 1,
+                    id: "r1".into(),
+                    rule: "unicode_nfc".into(),
+                    field: "state.text".into(),
+                    before: json!("de\\u{301}ja\\u{300}"),
+                    after: json!("déjà"),
+                    reason: Some("compose accents".into()),
+                },
+                Repair {
+                    row: 2,
+                    id: "r2".into(),
+                    rule: "score_offset".into(),
+                    field: "ground_truth.urgency".into(),
+                    before: json!(1),
+                    after: json!(0),
+                    reason: Some("shift 1-indexed scores".into()),
+                },
+            ],
+            truncation: None,
+            trajectories: None,
+            label_errors: Some(LabelErrorReport {
+                model: "convaiinnovations/laya-multilingual".into(),
+                fingerprint: "abcd".into(),
+                folds: 5,
+                embedding_cache: String::new(),
+                total_rows: None,
+                sampled_rows: None,
+                sample_seed: None,
+                sample_note: None,
+                questions: vec![QuestionLabelErrors {
+                    question: "urgency".into(),
+                    rows: 100_000,
+                    clusters: 99_000,
+                    accuracy: 0.91,
+                    error_rate: 0.03,
+                    thresholds: BTreeMap::new(),
+                    joint: BTreeMap::new(),
+                    suspects: 1,
+                    notes: Vec::new(),
+                }],
+                suspects: vec![SuspectedLabel {
+                    id: "r1".into(),
+                    question: "urgency".into(),
+                    text: "Private user ticket text".into(),
+                    given_label: "0".into(),
+                    suggested_label: "1".into(),
+                    self_confidence: 0.1,
+                    suggested_prob: 0.9,
+                    normalized_margin: -0.8,
+                    entropy: 0.2,
+                    label_quality_score: 0.1,
+                    decision: None,
+                    suggested_value: json!(1),
+                }],
+            }),
+            drift: None,
+            notes: Vec::new(),
+            total_repairs: Some(75_000),
+            label_counts: BTreeMap::new(),
+            split_labels: None,
+            text_lengths: None,
+        };
+
+        // Privacy OFF: discloses BOTH capped Repairs by rule AND omitted row text diffs even with suspects.
+        let html_off = render(&report, &DoctorHtmlOptions::default());
+        assert!(html_off.contains("75,000 repairs"));
+        assert!(html_off.contains("first 2 logged repairs of 75,000 total repairs"));
+        assert!(html_off.contains("concrete before/after row text diffs"));
+        assert!(html_off.contains("the suspicious label rows"));
+        assert!(!html_off.contains("Private user ticket text"));
+        assert!(!html_off.contains("déjà"));
+        // Non-redundant score_offset label-only diff still renders without capped count.
+        assert!(html_off.contains("Score offset (-1)"));
+
+        // Privacy ON: discloses capped Repair log as well.
+        let html_on = render(
+            &report,
+            &DoctorHtmlOptions {
+                include_examples: true,
+                ..DoctorHtmlOptions::default()
+            },
+        );
+        assert!(html_on.contains("Showing first 2 of 75,000 repairs"));
+        assert!(html_on.contains("<bdi dir=\"ltr\">\\u{301}</bdi>"));
     }
 }

@@ -3220,10 +3220,10 @@ fn load_manifest_split_labels(
         {
             let groups = cal["groups"].as_u64();
             match groups {
-                Some(g) => {
-                    note_parts.push(format!("Calibration split has {items} items ({g} groups)."))
-                }
-                None => note_parts.push(format!("Calibration split has {items} items.")),
+                Some(g) => note_parts.push(format!(
+                    "Calibration split has {items} rows across {g} distinct groups (related rows stay together in one split)."
+                )),
+                None => note_parts.push(format!("Calibration split has {items} rows.")),
             }
         }
         if let Some(ref sp_name) = matched_split {
