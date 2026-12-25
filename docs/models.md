@@ -119,9 +119,9 @@ Measured with `lemmata --device cpu bench -c english --iterations 5 --warmup 2` 
 | `eurobert` | 112 / 118 ms | 2.6 GB | 31 / 32 ms | 2.6 GB |
 | `neobert` | 186 / 189 ms | 1.9 GB | 44 / 45 ms | 1.9 GB |
 
-### Zero-Shot Accuracy on Public Datasets (95% Wilson intervals)
+### Zero-Shot Accuracy on Public Datasets (95% intervals)
 
-Measured with `lemmata eval` on 1,000 seeded random test items from AG News and Banking77, the full SST-2 validation split (872), and 900 tweets from `cardiffnlp/tweet_sentiment_multilingual` (300 each in German, Spanish, and Arabic):
+Measured with `lemmata eval` (95% cluster-bootstrap intervals in tables, Wilson 95% intervals also recorded in `--json`) on 1,000 seeded random test items from AG News and Banking77, the full SST-2 validation split (872), and 900 tweets from `cardiffnlp/tweet_sentiment_multilingual` (300 each in German, Spanish, and Arabic):
 
 | Checkpoint | AG News (1,000) | SST-2 (872) | Banking77 (1,000) | Multilingual sentiment (900) |
 |---|---|---|---|---|
@@ -176,7 +176,7 @@ lemmata classify -c hf:vllm-sr/d3-edge --trust-remote-code --file data/customer_
 
 `lemmata serve` exposes a local or fine-tuned model (including `--adapter`, `--probe`, `--ensemble`, or `--config`) over HTTP with zero async runtime:
 
-- `POST /v1/systemone`: System One classification endpoint (`{"state": ..., "questions": ...}`). If `--schema` is passed, `questions` is optional in requests.
+- `POST /v1/systemone`: System One classification endpoint (`{"state": ..., "questions": ...}`, where `state` is either a plain string or a JSON object; if `--schema` is passed, `questions` is optional). Returns `{"model": "...", "latency_ms": ..., "answers": {<qid>: {"type": "...", "choice": "...", "probabilities": {...}}}, "usage": {...}}`.
 - `GET /healthz`: liveness and loaded-model status check.
 - `GET /`: offline interactive try-it web UI showing per-label probability bars, latency, and a copyable `curl` command.
 

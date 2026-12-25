@@ -43,7 +43,7 @@ lemmata schema infer --data tickets.csv --output schema.json
 lemmata dataset import --file tickets.csv --schema schema.json --output imported.jsonl
 ```
 
-`dataset import` also reads TSV, JSONL, `.jsonl.zst`, `.jsonl.gz`, Parquet, and Hugging Face Hub datasets (`--hf`), streaming row by row.
+Review `schema.json` before importing if your raw CSV may contain label typos so `dataset doctor --fix` can repair them instead of treating typos as valid labels. `dataset import` also reads TSV, JSONL, `.jsonl.zst`, `.jsonl.gz`, Parquet, and Hugging Face Hub datasets (`--hf`), streaming row by row.
 
 ### 2. Clean, audit, and split without leakage
 
@@ -53,11 +53,11 @@ lemmata dataset split --file clean.jsonl --schema schema.json --out-dir splits
 lemmata dataset verify --split-dir splits --schema schema.json
 ```
 
-`dataset doctor` fixes broken Unicode, label typos, and duplicate label conflicts (never modifying the input file) and can flag likely label errors with `--find-label-errors`. `dataset split` keeps exact and near-duplicate groups inside one split and writes a cryptographic `dataset_manifest.json` checked by every downstream step.
+`dataset doctor` fixes broken Unicode, label typos, and duplicate label conflicts (never modifying the input file) and can flag likely label errors with `--find-label-errors`. `dataset split` keeps exact and near-duplicate groups inside one split (pass `--no-cal` for small datasets under 190 rows) and writes a cryptographic `dataset_manifest.json` checked by every downstream step.
 
 ### 3. Fine-tune (local GPU or rented AWS GPU)
 
-Before any run starts, `lemmata` previews effective rows, tokens, steps, estimated hours, and cloud cost, and chooses an empirically tested default epoch count for your dataset size (`--epochs` always overrides it).
+Before any run starts, `lemmata` previews effective rows, tokens, steps, estimated hours, and cloud cost, and chooses an empirically tested default epoch count for your dataset size (`--epochs` always overrides it). Local fine-tuning invokes `uv` to run PyTorch automatically. Use `-c` (`--checkpoint`) to pick a base model (`multilingual` for 100+ languages, `english` for English, or `minilm-nli` at 82M parameters for fast CPU runs).
 
 **Local GPU (or CPU with `--cpu`):**
 
@@ -78,12 +78,12 @@ Long runs support `--detach` and `lemmata provider aws attach <job-id>`, stream 
 ### 4. Verify, evaluate, and compare against the base model
 
 ```bash
-lemmata finetune verify --artifact runs/ft/artifacts --split-dir splits
+lemmata finetune verify --artifact runs/ft/artifacts --split-dir splits --schema schema.json
 lemmata eval -c multilingual --adapter runs/ft/artifacts --file splits/test.jsonl --schema schema.json --html-out eval.html
 lemmata compare --paired --base multilingual --candidate runs/ft/artifacts --split-dir splits --schema schema.json --html-out compare.html
 ```
 
-`finetune verify` runs a 5-layer check (tamper, base model, schema, weights, and `< 1 ms` binary-filter zero-leakage verification). `compare --paired` calibrates both models on `cal.jsonl` before scoring `test.jsonl`, reports paired bootstrap confidence intervals and permutation p-values, and issues a `PROMOTE` or `HOLD` verdict.
+`finetune verify` runs a 5-layer check (tamper, base model, schema, weights, and `< 1 ms` binary-filter zero-leakage verification). `compare --paired` calibrates both models on `cal.jsonl` before scoring `test.jsonl`, reports paired bootstrap confidence intervals and permutation p-values, and issues a `PROMOTE`, `INCONCLUSIVE`, or `REGRESSED` verdict.
 
 ### 5. Certify deferral to System 2 (optional)
 
@@ -100,12 +100,18 @@ lemmata defer run -c multilingual --adapter runs/ft/artifacts --file splits/test
 lemmata serve -c multilingual --adapter runs/ft/artifacts --schema schema.json --port 8080
 ```
 
-Open `http://127.0.0.1:8080/` in a browser to test inputs interactively, check `GET /healthz`, or score via `POST /v1/systemone`:
+Open `http://127.0.0.1:8080/` in a browser to test inputs interactively, check `GET /healthz`, or score via `POST /v1/systemone` (`state` accepts either a plain string or a JSON object):
 
 ```bash
 curl -s http://127.0.0.1:8080/v1/systemone \
   -H 'Content-Type: application/json' \
   -d '{"state":{"text":"My card was charged twice"}}'
+```
+
+Response:
+
+```json
+{"model":"convaiinnovations/laya-multilingual+ft:...","latency_ms":28.3,"answers":{"department":{"type":"choice","choice":"billing","probabilities":{"billing":0.97,"technical":0.02,"sales":0.01}}}}
 ```
 
 `lemmata serve` binds to `127.0.0.1` by default, checks `Host` and `Origin`, logs no request text, and requires an API key from an environment variable on any non-loopback address.
@@ -157,7 +163,7 @@ Every major inspection and reporting command writes a single self-contained offl
 | **Models & cloud** | `models`, `gpu`, `provider`, `cache`, `attest` |
 | **Learn & shell** | `guide`, `completions` |
 
-Pass `--json` for machine-readable output on `stdout` (progress and warnings always stay on `stderr`), `--progress auto|plain|tui|jsonl|none` to control progress formatting (non-TTY defaults to readable `plain` lines), or `NO_COLOR=1` for plain text.
+Most subcommands accept `--json` for machine-readable output on `stdout` (progress and warnings stay on `stderr`), `finetune` and `climb` accept `--progress auto|plain|tui|jsonl|none` (non-TTY defaults to readable `plain` lines), and `NO_COLOR=1` outputs plain text.
 
 ---
 
