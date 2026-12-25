@@ -139,6 +139,7 @@ pub struct EuroBert {
     norm: RmsNorm,
     head_dim: usize,
     rope_theta: f64,
+    rope_cache: std::sync::Mutex<Option<(usize, Tensor, Tensor)>>,
     device: Device,
 }
 
@@ -173,36 +174,57 @@ impl EuroBert {
             norm: candle_nn::rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("norm"))?,
             head_dim,
             rope_theta: cfg.rope_theta,
+            rope_cache: std::sync::Mutex::new(None),
             device,
         })
     }
 
     /// `EuroBertRotaryEmbedding` for positions `0..seq`: (seq, head_dim / 2) cos and sin tables,
-    /// computed in f32 like the reference.
-    fn rope_tables(&self, seq: usize) -> candle_core::Result<(Tensor, Tensor)> {
+    /// computed in f32 like the reference and cached up to the longest sequence seen so far.
+    fn rope_tables(&self, seq: usize, dtype: DType) -> candle_core::Result<(Tensor, Tensor)> {
+        if let Ok(guard) = self.rope_cache.lock()
+            && let Some((cap, cos, sin)) = guard.as_ref()
+            && *cap >= seq
+            && cos.dtype() == dtype
+        {
+            return Ok((cos.narrow(0, 0, seq)?, sin.narrow(0, 0, seq)?));
+        }
+        let cap = seq.max(512);
         let half = self.head_dim / 2;
         let inv_freq: Vec<f32> = (0..half)
             .map(|i| 1.0 / (self.rope_theta as f32).powf((2 * i) as f32 / self.head_dim as f32))
             .collect();
-        let angles: Vec<f32> = (0..seq)
+        let angles: Vec<f32> = (0..cap)
             .flat_map(|p| inv_freq.iter().map(move |f| p as f32 * f))
             .collect();
-        let angles = Tensor::from_vec(angles, (seq, half), &self.device)?;
-        Ok((angles.cos()?, angles.sin()?))
+        let angles = Tensor::from_vec(angles, (cap, half), &self.device)?;
+        let cos = angles.cos()?.to_dtype(dtype)?;
+        let sin = angles.sin()?.to_dtype(dtype)?;
+        let out = (cos.narrow(0, 0, seq)?, sin.narrow(0, 0, seq)?);
+        if let Ok(mut guard) = self.rope_cache.lock() {
+            *guard = Some((cap, cos, sin));
+        }
+        Ok(out)
     }
 
     /// Final normalized hidden states, (batch, seq, hidden), for `ids` (batch, seq). `mask`
     /// (batch, seq, F32) is 1 for real tokens and 0 for padding, which no token attends to.
     pub fn forward(&self, ids: &Tensor, mask: Option<&Tensor>) -> Result<Tensor> {
+        let _f32 = super::native::cuda_f32_guard();
+        self.forward_unpinned(ids, mask)
+    }
+
+    pub(super) fn forward_unpinned(&self, ids: &Tensor, mask: Option<&Tensor>) -> Result<Tensor> {
         let (b, t) = ids.dims2()?;
         if t == 0 {
             bail!("EuroBERT needs at least one token");
         }
-        let (cos, sin) = self.rope_tables(t)?;
-        let key_bias = mask
-            .map(|m| m.affine(1e9, -1e9)?.reshape((b, 1, 1, t)))
-            .transpose()?;
         let mut h = self.embed_tokens.forward(ids)?;
+        let dtype = h.dtype();
+        let (cos, sin) = self.rope_tables(t, dtype)?;
+        let key_bias = mask
+            .map(|m| m.to_dtype(dtype)?.affine(1e9, -1e9)?.reshape((b, 1, 1, t)))
+            .transpose()?;
         for layer in &self.layers {
             h = layer.forward(&h, &cos, &sin, key_bias.as_ref())?;
         }
@@ -254,7 +276,6 @@ impl EuroBertMlm {
 
     /// Masked-LM logits for one unpadded sequence of token ids, at `positions` only.
     /// Returns one vocab-sized row per position, in the order given.
-    // ponytail: one sequence per forward pass on CPU. Batch with a padding mask if throughput matters.
     pub fn mlm_logits_at(&self, ids: &[u32], positions: &[usize]) -> Result<Vec<Vec<f32>>> {
         if ids.is_empty() {
             bail!("EuroBERT needs at least one token");
@@ -269,16 +290,78 @@ impl EuroBertMlm {
             positions.iter().map(|&p| p as u32).collect::<Vec<_>>(),
             &self.model.device,
         )?;
+        let _f32 = super::native::cuda_f32_guard();
+        let input = Tensor::new(ids, &self.model.device)?.unsqueeze(0)?;
         // The vocabulary is 128256 tokens, so the head reads only the requested rows.
         let logits = self
-            .hidden(ids)?
+            .model
+            .forward_unpinned(&input, None)?
+            .squeeze(0)?
             .index_select(&idx, 0)?
-            .apply(&self.lm_head)?;
+            .apply(&self.lm_head)?
+            .to_dtype(DType::F32)?;
         Ok(logits.to_vec2::<f32>()?)
+    }
+
+    /// Masked-LM logits for a padded batch of sequences, gathering only `positions[i]` per sequence.
+    pub fn mlm_logits_at_batch(
+        &self,
+        seqs: &[Vec<u32>],
+        positions: &[Vec<usize>],
+    ) -> Result<Vec<Vec<Vec<f32>>>> {
+        if seqs.len() != positions.len() {
+            bail!(
+                "expected one position list per sequence ({} vs {})",
+                seqs.len(),
+                positions.len()
+            );
+        }
+        if seqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _f32 = super::native::cuda_f32_guard();
+        let vocab = self.model.embed_tokens.embeddings().dim(0)?;
+        let (input, mask) = super::native::padded(seqs, vocab, &self.model.device)?;
+        let (b, t) = input.dims2()?;
+        let has_padding = seqs.iter().any(|s| s.len() < t);
+        let h = self
+            .model
+            .forward_unpinned(&input, has_padding.then_some(&mask))?;
+        let d = h.dim(2)?;
+        let mut rows = Vec::new();
+        for (i, (seq, pos)) in seqs.iter().zip(positions).enumerate() {
+            for &p in pos {
+                if p >= seq.len() {
+                    bail!("position {p} is outside the {}-token sequence", seq.len());
+                }
+                rows.push((i * t + p) as u32);
+            }
+        }
+        if rows.is_empty() {
+            return Ok(vec![Vec::new(); b]);
+        }
+        let idx = Tensor::new(rows, &self.model.device)?;
+        let logits = h
+            .reshape((b * t, d))?
+            .index_select(&idx, 0)?
+            .apply(&self.lm_head)?
+            .to_dtype(DType::F32)?
+            .to_vec2::<f32>()?;
+        let mut out = Vec::with_capacity(b);
+        let mut at = 0;
+        for pos in positions {
+            out.push(logits[at..at + pos.len()].to_vec());
+            at += pos.len();
+        }
+        Ok(out)
     }
 
     /// Mean of the final normalized hidden states over all tokens, for linear probes.
     pub fn mean_hidden(&self, ids: &[u32]) -> Result<Vec<f32>> {
-        Ok(self.hidden(ids)?.mean(0)?.to_vec1::<f32>()?)
+        Ok(self
+            .hidden(ids)?
+            .mean(0)?
+            .to_dtype(DType::F32)?
+            .to_vec1::<f32>()?)
     }
 }

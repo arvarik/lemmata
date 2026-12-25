@@ -11,10 +11,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use comfy_table::{Cell, Color, ContentArrangement, Table};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::datasource::DataItem;
@@ -30,7 +32,7 @@ use crate::engine::conformal::{
     conformal_quantile, mass_before, prediction_set, ranked_options, too_few_groups,
 };
 use crate::engine::dataset::{
-    DatasetManifest, DeterministicRng, TrainedInputsFilter, compute_item_set_digest,
+    DatasetManifest, SplitMix64, TrainedInputsFilter, compute_item_set_digest,
     compute_state_merkle_sha256, file_sha256_hex, short_digest,
 };
 use crate::engine::eval::{InvalidLabel, Judged, JudgedAnswer, Predictions, QuestionJudge, number};
@@ -1489,7 +1491,7 @@ impl PairedExperimentRunner {
             };
             let cal = match cal_items {
                 Some(items) => {
-                    let results = p.classifier.classify_batch(items, asked)?;
+                    let results = p.classifier.classify_batch_exact(items, asked)?;
                     crate::model::native::release_models();
                     Some(answers(items, &results)?)
                 }
@@ -2046,20 +2048,19 @@ fn run_paired_inference_and_timing(
     let mut base_final = Vec::new();
     let mut cand_final = Vec::new();
 
+    let needs_exact_logits = config.calibration_mode != CalibrationMode::Raw;
     // ABBA interleaved passes so CPU thermal/cache state treats both models symmetrically
     for round in 0..iters {
         let base_first = round % 2 == 0;
         let run_one = |cls: &LayaClassifier, questions| -> Result<SinglePassTiming> {
-            let mut lats = Vec::with_capacity(test_items.len());
-            let mut out = Vec::with_capacity(test_items.len());
             let t_batch = Instant::now();
-            for item in test_items {
-                let t0 = Instant::now();
-                let dec = cls.classify(&item.state, questions)?;
-                lats.push(t0.elapsed().as_secs_f64() * 1000.0);
-                out.push((item.id.clone(), dec));
-            }
+            let out = if needs_exact_logits {
+                cls.classify_batch_exact(test_items, questions)?
+            } else {
+                cls.classify_batch(test_items, questions)?
+            };
             let elapsed = t_batch.elapsed().as_secs_f64();
+            let lats: Vec<f64> = out.iter().map(|(_, dec)| dec.latency_ms).collect();
             Ok((out, lats, elapsed))
         };
 
@@ -2479,6 +2480,124 @@ impl<'a> Pair<'a> {
     }
 }
 
+/// Jumpable `Xoshiro256**` bit-identical to [`crate::engine::dataset::DeterministicRng`].
+/// Because the state transition is linear over GF(2), any exact `k`-step jump is a `256x256`
+/// bit-matrix product, letting permutation replicates run in parallel with exact sequential parity.
+#[derive(Clone, Copy)]
+struct Xoshiro256 {
+    s: [u64; 4],
+}
+
+type Gf2Mat = [[u64; 4]; 256];
+
+impl Xoshiro256 {
+    fn new(seed: u64) -> Self {
+        let mut sm = SplitMix64::new(seed);
+        Self {
+            s: [sm.next_u64(), sm.next_u64(), sm.next_u64(), sm.next_u64()],
+        }
+    }
+
+    #[inline]
+    fn step_state(mut s: [u64; 4]) -> [u64; 4] {
+        let t = s[1] << 17;
+        s[2] ^= s[0];
+        s[3] ^= s[1];
+        s[1] ^= s[2];
+        s[0] ^= s[3];
+        s[2] ^= t;
+        s[3] = s[3].rotate_left(45);
+        s
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let result = self.s[1].wrapping_mul(5).rotate_left(7).wrapping_mul(9);
+        self.s = Self::step_state(self.s);
+        result
+    }
+
+    #[inline]
+    fn gen_range(&mut self, upper: usize) -> usize {
+        debug_assert!(upper > 0);
+        let bound = upper as u64;
+        if bound.is_power_of_two() {
+            return (self.next_u64() & (bound - 1)) as usize;
+        }
+        let threshold = bound.wrapping_neg() % bound;
+        loop {
+            let r = self.next_u64();
+            let prod = (r as u128) * (bound as u128);
+            if (prod as u64) >= threshold {
+                return (prod >> 64) as usize;
+            }
+        }
+    }
+
+    fn step_matrix() -> &'static Gf2Mat {
+        static STEP: OnceLock<Gf2Mat> = OnceLock::new();
+        STEP.get_or_init(|| {
+            let mut m = [[0u64; 4]; 256];
+            for (bit, col) in m.iter_mut().enumerate() {
+                let mut e = [0u64; 4];
+                e[bit / 64] = 1u64 << (bit % 64);
+                *col = Self::step_state(e);
+            }
+            m
+        })
+    }
+
+    #[inline]
+    fn apply_mat(m: &Gf2Mat, s: [u64; 4]) -> [u64; 4] {
+        let mut out = [0u64; 4];
+        for (w, &word) in s.iter().enumerate() {
+            let mut bits = word;
+            let base = w * 64;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                let col = m[base + tz];
+                out[0] ^= col[0];
+                out[1] ^= col[1];
+                out[2] ^= col[2];
+                out[3] ^= col[3];
+                bits &= bits - 1;
+            }
+        }
+        out
+    }
+
+    fn mul_mat(a: &Gf2Mat, b: &Gf2Mat) -> Gf2Mat {
+        let mut out = [[0u64; 4]; 256];
+        for (dst, &col) in out.iter_mut().zip(b.iter()) {
+            *dst = Self::apply_mat(a, col);
+        }
+        out
+    }
+
+    fn pow_step_matrix(mut steps: u64) -> Gf2Mat {
+        let mut acc = [[0u64; 4]; 256];
+        for (bit, col) in acc.iter_mut().enumerate() {
+            col[bit / 64] = 1u64 << (bit % 64);
+        }
+        let mut base = *Self::step_matrix();
+        while steps > 0 {
+            if steps & 1 == 1 {
+                acc = Self::mul_mat(&base, &acc);
+            }
+            steps >>= 1;
+            if steps > 0 {
+                base = Self::mul_mat(&base, &base);
+            }
+        }
+        acc
+    }
+
+    #[inline]
+    fn jump_by(&mut self, mat: &Gf2Mat) {
+        self.s = Self::apply_mat(mat, self.s);
+    }
+}
+
 /// Intervals and p-values of paired metrics. The bootstrap draws whole units, and the permutation
 /// test swaps the two models' answers to whole units. The metrics are those of
 /// [`Metrics`](crate::engine::eval::Metrics).
@@ -2490,20 +2609,43 @@ struct Resampler<'a> {
     /// The unit of each row: its leakage group, else the item alone.
     unit_of: Vec<usize>,
     units: usize,
+    /// Precomputed `M^units` jump matrix for exact parallel sign-flip permutations.
+    perm_jump: Gf2Mat,
 }
 
-impl Resampler<'_> {
+impl<'a> Resampler<'a> {
+    fn new(config: &'a PairedExperimentConfig, unit_of: Vec<usize>, units: usize) -> Self {
+        let perm_jump = Xoshiro256::pow_step_matrix(units as u64);
+        Self {
+            config,
+            unit_of,
+            units,
+            perm_jump,
+        }
+    }
+
+    /// Starting RNG state for each of `n` consecutive `units`-step sign-flip permutations.
+    fn perm_starts(&self, seed: u64, n: usize) -> Vec<Xoshiro256> {
+        let mut rng = Xoshiro256::new(seed);
+        let mut starts = Vec::with_capacity(n);
+        for _ in 0..n {
+            starts.push(rng);
+            rng.jump_by(&self.perm_jump);
+        }
+        starts
+    }
+
     /// `carriers` are the units of the answers that `metric` covers.
     fn compare(
         &self,
         salt: u64,
         higher_is_better: bool,
         carriers: impl Iterator<Item = usize>,
-        metric: impl Fn(&[u32], &[bool]) -> Option<[f64; 2]>,
+        metric: impl Fn(&[u32], &[bool]) -> Option<[f64; 2]> + Sync,
     ) -> Option<MetricDeltaCi> {
         let config = self.config;
         let once = vec![1; self.units];
-        let mut swapped = vec![false; self.units];
+        let swapped = vec![false; self.units];
         let [base, candidate] = metric(&once, &swapped)?;
         let delta = candidate - base;
         let (ci_low, ci_high, ci_method) =
@@ -2512,13 +2654,35 @@ impl Resampler<'_> {
         let p_perm = if config.permutations == 0 || delta.abs() < 1e-12 {
             1.0
         } else {
-            let mut rng = DeterministicRng::new(config.seed ^ salt ^ 0x5045_524D_5445_5354);
-            let mut extreme = 0usize;
-            for _ in 0..config.permutations {
-                swapped.fill_with(|| rng.next_u64() & 1 == 1);
-                let as_large = |[b, c]: [f64; 2]| (c - b).abs() >= delta.abs() - 1e-12;
-                extreme += usize::from(metric(&once, &swapped).is_some_and(as_large));
-            }
+            let perm_seed = config.seed ^ salt ^ 0x5045_524D_5445_5354;
+            let abs_delta = delta.abs() - 1e-12;
+            let extreme: usize = if config.permutations.saturating_mul(self.units) < 200_000 {
+                let mut rng = Xoshiro256::new(perm_seed);
+                let mut swapped = vec![false; self.units];
+                let mut count = 0usize;
+                for _ in 0..config.permutations {
+                    swapped.fill_with(|| rng.next_u64() & 1 == 1);
+                    let as_large = |[b, c]: [f64; 2]| (c - b).abs() >= abs_delta;
+                    count += usize::from(metric(&once, &swapped).is_some_and(as_large));
+                }
+                count
+            } else {
+                let starts = self.perm_starts(perm_seed, config.permutations);
+                let units = self.units;
+                starts
+                    .into_par_iter()
+                    .map_init(
+                        || vec![false; units],
+                        |swapped, mut rng| {
+                            for s in swapped.iter_mut() {
+                                *s = (rng.next_u64() & 1) == 1;
+                            }
+                            let as_large = |[b, c]: [f64; 2]| (c - b).abs() >= abs_delta;
+                            usize::from(metric(&once, swapped).is_some_and(as_large))
+                        },
+                    )
+                    .sum()
+            };
             (1.0 + extreme as f64) / (config.permutations as f64 + 1.0)
         };
 
@@ -2541,29 +2705,75 @@ impl Resampler<'_> {
         seed: u64,
         samples: usize,
         bca: bool,
-        metric: impl Fn(&[u32], &[bool]) -> Option<[f64; 2]>,
+        metric: impl Fn(&[u32], &[bool]) -> Option<[f64; 2]> + Sync,
     ) -> Option<(f64, f64, &'static str)> {
         let units = self.units;
         let unswapped = vec![false; units];
         let delta = |times: &[u32]| metric(times, &unswapped).map(|[b, c]| c - b);
-        let mut times = vec![1; units];
-        let observed = delta(&times)?;
-        let mut jackknife = Vec::new();
-        if bca && samples > 0 && (4..=MAX_JACKKNIFE_UNITS).contains(&units) {
-            for unit in 0..units {
-                times[unit] = 0;
-                jackknife.extend(delta(&times));
-                times[unit] = 1;
-            }
-        }
-        let mut rng = DeterministicRng::new(seed);
+        let once = vec![1; units];
+        let observed = delta(&once)?;
+        let jackknife: Vec<f64> =
+            if bca && samples > 0 && (4..=MAX_JACKKNIFE_UNITS).contains(&units) {
+                if units < 64 {
+                    let mut times = vec![1; units];
+                    let mut out = Vec::with_capacity(units);
+                    for unit in 0..units {
+                        times[unit] = 0;
+                        out.extend(delta(&times));
+                        times[unit] = 1;
+                    }
+                    out
+                } else {
+                    (0..units)
+                        .into_par_iter()
+                        .map_init(
+                            || vec![1u32; units],
+                            |times, unit| {
+                                times[unit] = 0;
+                                let v = delta(times);
+                                times[unit] = 1;
+                                v
+                            },
+                        )
+                        .flatten()
+                        .collect()
+                }
+            } else {
+                Vec::new()
+            };
+        let mut rng = Xoshiro256::new(seed);
         let mut resampled = Vec::with_capacity(samples);
-        for _ in 0..samples {
-            times.fill(0);
-            for _ in 0..units {
-                times[rng.gen_range(units)] += 1;
+        if samples.saturating_mul(units) < 200_000 {
+            let mut times = vec![0u32; units];
+            for _ in 0..samples {
+                times.fill(0);
+                for _ in 0..units {
+                    times[rng.gen_range(units)] += 1;
+                }
+                resampled.extend(delta(&times));
             }
-            resampled.extend(delta(&times));
+        } else {
+            // Generate deterministic resample weight vectors in bounded chunks and evaluate in
+            // parallel with rayon so straggler metrics use all cores while keeping exact RNG order.
+            const CHUNK: usize = 32;
+            let mut batch: Vec<Vec<u32>> =
+                (0..CHUNK.min(samples)).map(|_| vec![0u32; units]).collect();
+            let mut done = 0;
+            while done < samples {
+                let take = (samples - done).min(batch.len());
+                for times in &mut batch[..take] {
+                    times.fill(0);
+                    for _ in 0..units {
+                        times[rng.gen_range(units)] += 1;
+                    }
+                }
+                let part: Vec<f64> = batch[..take]
+                    .par_iter()
+                    .filter_map(|times| delta(times))
+                    .collect();
+                resampled.extend(part);
+                done += take;
+            }
         }
         resampled.sort_by(f64::total_cmp);
         Some(compute_bootstrap_ci(
@@ -2588,16 +2798,92 @@ impl Resampler<'_> {
             sum[0] += base;
             sum[1] += cand;
         }
-        let carriers = (0..self.units).filter(|&unit| sums[unit].0 > 0);
-        self.compare(salt, higher_is_better, carriers, |times, swapped| {
-            let (mut n, mut total) = (0, [0.0; 2]);
-            for (((count, sum), &times), &swapped) in sums.iter().zip(times).zip(swapped) {
-                n += times * count;
-                for (side, sum) in sum.iter().enumerate() {
-                    total[side ^ usize::from(swapped)] += f64::from(times) * sum;
+        let unit_count = sums.iter().filter(|(n, _)| *n > 0).count();
+        if unit_count == 0 {
+            return None;
+        }
+        let total_n: u64 = sums.iter().map(|(n, _)| u64::from(*n)).sum();
+        let total_base: f64 = sums.iter().map(|(_, s)| s[0]).sum();
+        let total_cand: f64 = sums.iter().map(|(_, s)| s[1]).sum();
+        let base = total_base / total_n as f64;
+        let candidate = total_cand / total_n as f64;
+        let delta = candidate - base;
+
+        let diffs: Vec<f64> = sums.iter().map(|(_, [b, c])| c - b).collect();
+        let counts: Vec<u32> = sums.iter().map(|(n, _)| *n).collect();
+        let const_count = counts
+            .first()
+            .copied()
+            .filter(|&c0| c0 > 0 && counts.iter().all(|&c| c == c0));
+        let config = self.config;
+        let (ci_low, ci_high, ci_method) = self.interval(
+            config.seed ^ salt,
+            config.bootstrap_samples,
+            true,
+            |times, _swapped| {
+                let mut diff_sum = 0.0f64;
+                if let Some(c0) = const_count {
+                    let mut t_sum = 0u64;
+                    for (&d, &t) in diffs.iter().zip(times) {
+                        t_sum += u64::from(t);
+                        diff_sum += f64::from(t) * d;
+                    }
+                    (t_sum > 0).then_some([0.0, diff_sum / ((t_sum as f64) * f64::from(c0))])
+                } else {
+                    let mut n = 0u64;
+                    for ((&c, &d), &t) in counts.iter().zip(&diffs).zip(times) {
+                        n += u64::from(t) * u64::from(c);
+                        diff_sum += f64::from(t) * d;
+                    }
+                    (n > 0).then_some([0.0, diff_sum / n as f64])
                 }
-            }
-            (n > 0).then(|| total.map(|sum| sum / f64::from(n)))
+            },
+        )?;
+
+        let p_perm = if config.permutations == 0 || delta.abs() < 1e-12 {
+            1.0
+        } else {
+            let perm_seed = config.seed ^ salt ^ 0x5045_524D_5445_5354;
+            let abs_threshold = (delta.abs() - 1e-12) * total_n as f64;
+            let extreme: usize = if config.permutations.saturating_mul(self.units) < 200_000 {
+                let mut rng = Xoshiro256::new(perm_seed);
+                let mut count = 0usize;
+                for _ in 0..config.permutations {
+                    let mut diff_sum = 0.0f64;
+                    for &d in &diffs {
+                        let flip = (rng.next_u64() & 1) == 1;
+                        diff_sum += if flip { -d } else { d };
+                    }
+                    count += usize::from(diff_sum.abs() >= abs_threshold);
+                }
+                count
+            } else {
+                let starts = self.perm_starts(perm_seed, config.permutations);
+                starts
+                    .into_par_iter()
+                    .map(|mut rng| {
+                        let mut diff_sum = 0.0f64;
+                        for &d in &diffs {
+                            let flip = (rng.next_u64() & 1) == 1;
+                            diff_sum += if flip { -d } else { d };
+                        }
+                        usize::from(diff_sum.abs() >= abs_threshold)
+                    })
+                    .sum()
+            };
+            (1.0 + extreme as f64) / (config.permutations as f64 + 1.0)
+        };
+
+        Some(MetricDeltaCi {
+            base: round4(base),
+            candidate: round4(candidate),
+            delta: round4(delta),
+            ci_low: round4(ci_low),
+            ci_high: round4(ci_high),
+            ci_method: ci_method.to_string(),
+            p_perm: round6(p_perm),
+            higher_is_better,
+            units: unit_count,
         })
     }
 
@@ -2618,33 +2904,45 @@ impl Resampler<'_> {
     fn ece(&self, salt: u64, pairs: &[&Pair]) -> Option<MetricDeltaCi> {
         let bin_and_gap = |a: &JudgedAnswer| {
             let p = a.judged.confidence;
-            let bin = (1..BINS).filter(|b| p >= *b as f64 / BINS as f64).count();
+            let bin = (1..BINS).filter(|b| p >= *b as f64 / BINS as f64).count() as u8;
             (bin, p - f64::from(a.judged.correct))
         };
-        let answers: Vec<(usize, [(usize, f64); 2])> = with_calibration(pairs)
-            .map(|p| (self.unit_of[p.base.row], p.sides().map(bin_and_gap)))
+        let answers: Vec<(u32, u8, u8, f64, f64)> = with_calibration(pairs)
+            .map(|p| {
+                let [(b0, g0), (b1, g1)] = p.sides().map(bin_and_gap);
+                (self.unit_of[p.base.row] as u32, b0, b1, g0, g1)
+            })
             .collect();
-        let carriers = answers.iter().map(|(unit, _)| *unit);
+        let carriers = answers.iter().map(|&(unit, ..)| unit as usize);
         self.compare(salt, false, carriers, |times, swapped| {
-            let (mut n, mut gaps) = (0, [[0.0; BINS]; 2]);
-            for (unit, sides) in &answers {
-                n += times[*unit];
-                for (side, (bin, gap)) in sides.iter().enumerate() {
-                    gaps[side ^ usize::from(swapped[*unit])][*bin] += f64::from(times[*unit]) * gap;
+            let (mut n, mut gaps) = (0u64, [[0.0; BINS]; 2]);
+            for &(unit, b0, b1, g0, g1) in &answers {
+                let u = unit as usize;
+                let t = times[u];
+                if t == 0 {
+                    continue;
                 }
+                n += u64::from(t);
+                let tf = f64::from(t);
+                let s = usize::from(swapped[u]);
+                gaps[s][b0 as usize] += tf * g0;
+                gaps[1 ^ s][b1 as usize] += tf * g1;
             }
-            let ece = |gaps: [f64; BINS]| gaps.map(f64::abs).iter().sum::<f64>() / f64::from(n);
+            let ece = |gaps: [f64; BINS]| gaps.map(f64::abs).iter().sum::<f64>() / n as f64;
             (n > 0).then(|| gaps.map(ece))
         })
     }
 
     fn ace(&self, salt: u64, pairs: &[&Pair]) -> Option<MetricDeltaCi> {
-        let ranked = self.ranked(with_calibration(pairs), |j| j.confidence);
-        let carriers = ranked.iter().map(|a| a.unit);
+        let ranked = self.ranked_runs(with_calibration(pairs), |j| j.confidence, false);
+        let carriers = ranked.carriers();
         self.compare(salt, false, carriers, |times, swapped| {
-            // Both models answer the same questions, so either gives the number of answers.
-            let base = ranked.iter().filter(|a| a.side == 0);
-            let n: usize = base.map(|a| times[a.unit] as usize).sum();
+            let n: usize = ranked
+                .per_unit_count
+                .iter()
+                .zip(times)
+                .map(|(&c, &t)| c as usize * t as usize)
+                .sum();
             if n == 0 {
                 return None;
             }
@@ -2656,12 +2954,17 @@ impl Resampler<'_> {
             };
             // Per model: the bin that fills up, its free places, its gap, and the sum of the others.
             let mut sides = [(0, size(0), 0.0f64, 0.0f64); 2];
-            for (p, counts) in runs(&ranked, times, swapped).rev() {
+            for &(p, start, end) in ranked.runs.iter().rev() {
+                let counts = ranked.run_counts(start, end, times, swapped);
                 for ((bin, free, gap, sum), [count, right]) in sides.iter_mut().zip(counts) {
                     let mut left = count as usize;
+                    if left == 0 {
+                        continue;
+                    }
+                    let err_gap = p - f64::from(right) / f64::from(count);
                     while left > 0 && *free > 0 {
                         let taken = left.min(*free);
-                        *gap += taken as f64 * (p - f64::from(right) / f64::from(count));
+                        *gap += taken as f64 * err_gap;
                         *free -= taken;
                         left -= taken;
                         if *free == 0 {
@@ -2677,21 +2980,39 @@ impl Resampler<'_> {
     }
 
     /// The area under the risk-coverage curve, or with `excess`, its distance from the area of a
-    /// perfect ranking of the same answers.
-    fn aurc(&self, salt: u64, pairs: &[&Pair], excess: bool) -> Option<MetricDeltaCi> {
-        let ranked = self.ranked(pairs.iter().copied(), |j| j.top_probability);
-        let carriers = ranked.iter().map(|a| a.unit);
+    /// perfect ranking of the same answers, using pre-grouped runs and `O(1)` harmonic sums.
+    fn aurc_from_runs(
+        &self,
+        salt: u64,
+        ranked: &RankedRuns,
+        excess: bool,
+    ) -> Option<MetricDeltaCi> {
+        let carriers = ranked.carriers();
         self.compare(salt, false, carriers, |times, swapped| {
             // Per model: the answers so far, the wrong ones, and the sum of the risks.
             let mut sides = [(0u32, 0.0f64, 0.0f64); 2];
-            for (_, counts) in runs(&ranked, times, swapped) {
+            for &(_, start, end) in &ranked.runs {
+                let counts = ranked.run_counts(start, end, times, swapped);
                 for ((n, wrong, risks), [count, right]) in sides.iter_mut().zip(counts) {
-                    // Answers with the same probability have no order, so they share their risk.
-                    let share = f64::from(count - right) / f64::from(count.max(1));
-                    for _ in 0..count {
+                    if count == 0 {
+                        continue;
+                    }
+                    if count == 1 {
                         *n += 1;
-                        *wrong += share;
+                        *wrong += f64::from(1 - right);
                         *risks += *wrong / f64::from(*n);
+                    } else {
+                        // Answers with the same probability share their risk:
+                        // sum_{j=1..=c} (w0 + j * s) / (n0 + j)
+                        //   = c * s + (w0 - n0 * s) * (H_{n0 + c} - H_{n0}).
+                        let n0 = *n as usize;
+                        let n1 = n0 + count as usize;
+                        let c_f = f64::from(count);
+                        let share = f64::from(count - right) / c_f;
+                        let h_diff = harmonic_diff(&ranked.harmonic, n0, n1);
+                        *risks += c_f * share + (*wrong - (n0 as f64) * share) * h_diff;
+                        *wrong += c_f * share;
+                        *n = n1 as u32;
                     }
                 }
             }
@@ -2700,34 +3021,77 @@ impl Resampler<'_> {
                     return risks / f64::from(n);
                 }
                 let right = n - wrong.round() as u32;
-                let perfect: f64 = (right + 1..=n)
-                    .map(|k| f64::from(k - right) / f64::from(k))
-                    .sum();
+                let perfect = f64::from(n - right)
+                    - f64::from(right)
+                        * harmonic_diff(&ranked.harmonic, right as usize, n as usize);
                 ((risks - perfect) / f64::from(n)).max(0.0)
             };
             (sides[0].0 > 0).then(|| sides.map(area))
         })
     }
 
-    /// Both models' answers in one list, the highest probability first, so that no resample sorts.
-    fn ranked<'p, 'a: 'p>(
+    /// Both models' answers in one compact pre-grouped list, highest probability first, so no
+    /// resample sorts or compares floats.
+    fn ranked_runs<'p>(
         &self,
         pairs: impl Iterator<Item = &'p Pair<'a>>,
         by: fn(&Judged) -> f64,
-    ) -> Vec<RankedAnswer> {
-        let mut ranked = Vec::new();
+        with_harmonic: bool,
+    ) -> RankedRuns
+    where
+        'a: 'p,
+    {
+        assert!(
+            self.units < (1 << 30),
+            "paired evaluation supports fewer than 2^30 units"
+        );
+        let mut raw: Vec<(f64, u32)> = Vec::new();
+        let mut per_unit_count = vec![0u32; self.units];
+        let mut n_per_side = 0usize;
         for pair in pairs {
+            let unit = self.unit_of[pair.base.row];
+            per_unit_count[unit] += 1;
+            n_per_side += 1;
             for (side, a) in pair.sides().into_iter().enumerate() {
-                ranked.push(RankedAnswer {
-                    probability: by(&a.judged),
-                    unit: self.unit_of[a.row],
-                    side,
-                    correct: a.judged.correct,
-                });
+                let packed =
+                    (unit as u32) | ((side as u32) << 30) | (u32::from(a.judged.correct) << 31);
+                raw.push((by(&a.judged), packed));
             }
         }
-        ranked.sort_by(|a, b| b.probability.total_cmp(&a.probability));
-        ranked
+        raw.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut entries = Vec::with_capacity(raw.len());
+        let mut runs = Vec::new();
+        let mut i = 0;
+        while i < raw.len() {
+            let prob = raw[i].0;
+            let start = i as u32;
+            entries.push(raw[i].1);
+            i += 1;
+            while i < raw.len() && raw[i].0 == prob {
+                entries.push(raw[i].1);
+                i += 1;
+            }
+            runs.push((prob, start, i as u32));
+        }
+        let harmonic = if with_harmonic {
+            let cap = n_per_side.saturating_add(1024);
+            let mut h = Vec::with_capacity(cap + 1);
+            h.push(0.0);
+            let mut acc = 0.0f64;
+            for k in 1..=cap {
+                acc += 1.0 / k as f64;
+                h.push(acc);
+            }
+            h
+        } else {
+            Vec::new()
+        };
+        RankedRuns {
+            entries,
+            runs,
+            per_unit_count,
+            harmonic,
+        }
     }
 
     /// F1 averaged over the labels that occur, or weighted by how often they do, and then over the
@@ -2736,7 +3100,7 @@ impl Resampler<'_> {
     fn label_f1(
         &self,
         salt: u64,
-        counts: &[LabelCounts],
+        counts: &GroupedLabelCounts,
         questions: &[Range<usize>],
         weighted: bool,
     ) -> Option<MetricDeltaCi> {
@@ -2744,15 +3108,34 @@ impl Resampler<'_> {
         // Each question weighs the same in the mean, so the mean is as uncertain as the question
         // with the fewest units.
         let units = |labels: &Range<usize>| -> HashSet<usize> {
-            let own = counts.iter().filter(|c| labels.contains(&c.label));
-            own.map(|c| c.unit).collect()
+            let mut set = HashSet::new();
+            for l in labels.clone() {
+                if let Some(entries) = counts.by_label.get(l) {
+                    set.extend(entries.iter().map(|&(u, _)| u as usize));
+                }
+            }
+            set
         };
         let units = questions.iter().map(units).filter(|u| !u.is_empty());
         let carriers = units.min_by_key(HashSet::len)?.into_iter();
         self.compare(salt, true, carriers, |times, swapped| {
-            let mut total = vec![[[0; 3]; 2]; end];
-            for c in counts {
-                c.add_to(&mut total[c.label], times, swapped);
+            let mut total = vec![[[0u32; 3]; 2]; end];
+            for (label, entries) in counts.by_label.iter().enumerate().take(end) {
+                let dst = &mut total[label];
+                for &(unit, sides) in entries {
+                    let u = unit as usize;
+                    let t = times[u];
+                    if t == 0 {
+                        continue;
+                    }
+                    let swap = usize::from(swapped[u]);
+                    for (side, c) in sides.iter().enumerate() {
+                        let d = &mut dst[side ^ swap];
+                        d[0] += t * c[0];
+                        d[1] += t * c[1];
+                        d[2] += t * c[2];
+                    }
+                }
             }
             let (mut n, mut sum) = (0, [0.0; 2]);
             for labels in questions {
@@ -2778,41 +3161,66 @@ impl Resampler<'_> {
     }
 
     /// F1 over all the label decisions in `counts`.
-    fn micro_f1(&self, salt: u64, counts: &[LabelCounts]) -> Option<MetricDeltaCi> {
-        let carriers = counts.iter().map(|c| c.unit);
+    fn micro_f1(&self, salt: u64, counts: &GroupedLabelCounts) -> Option<MetricDeltaCi> {
+        let carriers = counts
+            .by_label
+            .iter()
+            .flat_map(|entries| entries.iter().map(|&(u, _)| u as usize));
         self.compare(salt, true, carriers, |times, swapped| {
-            let mut total = [[0; 3]; 2];
-            for c in counts {
-                c.add_to(&mut total, times, swapped);
+            let mut total = [[0u32; 3]; 2];
+            for entries in &counts.by_label {
+                for &(unit, sides) in entries {
+                    let u = unit as usize;
+                    let t = times[u];
+                    if t == 0 {
+                        continue;
+                    }
+                    let swap = usize::from(swapped[u]);
+                    for (side, c) in sides.iter().enumerate() {
+                        let d = &mut total[side ^ swap];
+                        d[0] += t * c[0];
+                        d[1] += t * c[1];
+                        d[2] += t * c[2];
+                    }
+                }
             }
             Some([f1(total[0])?, f1(total[1])?])
         })
     }
 
-    /// How often each label occurs in each unit of `pairs`. `labels` numbers the labels of all the
-    /// questions one after the other.
-    fn label_counts<'p, 'a: 'p>(
+    /// How often each label occurs in each unit of `pairs`, grouped by global label index.
+    fn label_counts<'p>(
         &self,
         pairs: impl Iterator<Item = &'p Pair<'a>>,
         labels: &BTreeMap<&str, Range<usize>>,
-    ) -> Vec<LabelCounts> {
-        let mut counts: BTreeMap<(usize, usize), [[u32; 3]; 2]> = BTreeMap::new();
+        total_labels: usize,
+    ) -> GroupedLabelCounts
+    where
+        'a: 'p,
+    {
+        let mut maps: Vec<HashMap<u32, [[u32; 3]; 2]>> =
+            (0..total_labels).map(|_| HashMap::new()).collect();
         for pair in pairs {
             let first = labels[pair.base.question_id].start;
+            let unit = self.unit_of[pair.base.row] as u32;
             for (side, a) in pair.sides().into_iter().enumerate() {
                 let (gold, predicted) = (&a.judged.gold, &a.judged.predicted);
-                let mut add = |label: &usize, what: usize| {
-                    let key = (self.unit_of[a.row], first + label);
-                    counts.entry(key).or_default()[side][what] += 1;
-                };
-                gold.iter().for_each(|label| add(label, 0));
-                predicted.iter().for_each(|label| add(label, 1));
-                let matching = gold.iter().filter(|label| predicted.contains(label));
-                matching.for_each(|label| add(label, 2));
+                for &label in gold {
+                    maps[first + label].entry(unit).or_default()[side][0] += 1;
+                }
+                for &label in predicted {
+                    maps[first + label].entry(unit).or_default()[side][1] += 1;
+                }
+                for &label in gold.iter().filter(|label| predicted.contains(label)) {
+                    maps[first + label].entry(unit).or_default()[side][2] += 1;
+                }
             }
         }
-        let of = |((unit, label), sides)| LabelCounts { unit, label, sides };
-        counts.into_iter().map(of).collect()
+        let by_label = maps
+            .into_iter()
+            .map(|m| m.into_iter().collect::<Vec<_>>())
+            .collect();
+        GroupedLabelCounts { by_label }
     }
 }
 
@@ -2822,49 +3230,51 @@ fn with_calibration<'p, 'a: 'p>(pairs: &'p [&'p Pair<'a>]) -> impl Iterator<Item
     pairs.iter().copied().filter(covered)
 }
 
-struct RankedAnswer {
-    probability: f64,
-    unit: usize,
-    /// 0 for the base, 1 for the candidate.
-    side: usize,
-    correct: bool,
-}
-
-/// Each probability in `ranked`, and per model how many answers have it and how many of them are
-/// right.
-fn runs<'r>(
-    ranked: &'r [RankedAnswer],
-    times: &'r [u32],
-    swapped: &'r [bool],
-) -> impl DoubleEndedIterator<Item = (f64, [[u32; 2]; 2])> {
-    let same = |a: &RankedAnswer, b: &RankedAnswer| a.probability == b.probability;
-    ranked.chunk_by(same).map(move |run| {
-        let mut counts = [[0; 2]; 2];
-        for a in run {
-            let [count, right] = &mut counts[a.side ^ usize::from(swapped[a.unit])];
-            *count += times[a.unit];
-            *right += times[a.unit] * u32::from(a.correct);
-        }
-        (run[0].probability, counts)
-    })
-}
-
-/// How often one label occurs in one unit: per model its gold, predicted, and matching labels.
-struct LabelCounts {
-    unit: usize,
-    label: usize,
-    sides: [[u32; 3]; 2],
-}
-
-impl LabelCounts {
-    fn add_to(&self, total: &mut [[u32; 3]; 2], times: &[u32], swapped: &[bool]) {
-        for (side, counts) in self.sides.iter().enumerate() {
-            let total = &mut total[side ^ usize::from(swapped[self.unit])];
-            for (sum, n) in total.iter_mut().zip(counts) {
-                *sum += times[self.unit] * n;
-            }
-        }
+#[inline]
+fn harmonic_diff(table: &[f64], lo: usize, hi: usize) -> f64 {
+    if hi < table.len() {
+        table[hi] - table[lo]
+    } else {
+        (lo + 1..=hi).map(|k| 1.0 / k as f64).sum()
     }
+}
+
+struct RankedRuns {
+    /// Bit 31 = correct, bit 30 = side (`0` base, `1` cand), bits `0..30` = unit index.
+    entries: Vec<u32>,
+    /// Equal-probability runs `(probability, start, end)` in descending probability order.
+    runs: Vec<(f64, u32, u32)>,
+    /// Answers per unit on one side, so ACE computes `n` in `O(units)` instead of scanning `2N`.
+    per_unit_count: Vec<u32>,
+    /// Precomputed `H_k = sum_{i=1..=k} 1/i` for `O(1)` tied-run and excess-AURC sums.
+    harmonic: Vec<f64>,
+}
+
+impl RankedRuns {
+    fn carriers(&self) -> impl Iterator<Item = usize> + '_ {
+        self.per_unit_count
+            .iter()
+            .enumerate()
+            .filter_map(|(u, &c)| (c > 0).then_some(u))
+    }
+
+    #[inline]
+    fn run_counts(&self, start: u32, end: u32, times: &[u32], swapped: &[bool]) -> [[u32; 2]; 2] {
+        let mut counts = [[0u32; 2]; 2];
+        for &entry in &self.entries[start as usize..end as usize] {
+            let unit = (entry & 0x3FFF_FFFF) as usize;
+            let t = times[unit];
+            let side = ((entry >> 30) & 1) as usize ^ usize::from(swapped[unit]);
+            counts[side][0] += t;
+            counts[side][1] += t & 0u32.wrapping_sub(entry >> 31);
+        }
+        counts
+    }
+}
+
+/// Per-label `(unit, [[gold, predicted, matching]; 2])` counts.
+struct GroupedLabelCounts {
+    by_label: Vec<Vec<(u32, [[u32; 3]; 2])>>,
 }
 
 /// `None` without a gold or a predicted label.
@@ -2937,26 +3347,22 @@ fn evaluate_paired_decisions(
             *unit_ids.entry(&row.cluster).or_insert(next)
         })
         .collect();
-    let resampler = Resampler {
-        config,
-        unit_of,
-        units: unit_ids.len(),
-    };
+    let resampler = Resampler::new(config, unit_of, unit_ids.len());
 
-    let mut end = 0;
+    let mut total_labels = 0;
     let labels: BTreeMap<&str, Range<usize>> = judges
         .iter()
         .map(|(qid, judge)| {
-            let start = end;
-            end += judge.labels().len();
-            (*qid, start..end)
+            let start = total_labels;
+            total_labels += judge.labels().len();
+            (*qid, start..total_labels)
         })
         .collect();
     let label_counts = |pairs: &[&Pair]| {
         let sets = pairs.iter().copied().filter(|p| p.is_set());
         (
-            resampler.label_counts(pairs.iter().copied(), &labels),
-            resampler.label_counts(sets, &labels),
+            resampler.label_counts(pairs.iter().copied(), &labels, total_labels),
+            resampler.label_counts(sets, &labels, total_labels),
         )
     };
     let every_question: Vec<Range<usize>> = labels.values().cloned().collect();
@@ -2967,49 +3373,208 @@ fn evaluate_paired_decisions(
     let score_error = |a: &JudgedAnswer| a.judged.score_error;
     let covers_all = "this metric covers every pair, and there is one";
 
-    let mut questions: BTreeMap<String, QuestionPairedReport> = BTreeMap::new();
-    for (q_idx, (qid, judge)) in judges.iter().enumerate() {
-        let pairs: Vec<&Pair> = pairs
-            .iter()
-            .filter(|p| p.base.question_id == *qid)
-            .collect();
-        if pairs.is_empty() {
-            continue;
-        }
-        let salt = 0x1000 + (q_idx as u64) * 0x100;
-        let (counts, set_counts) = label_counts(&pairs);
-        let own = std::slice::from_ref(&labels[qid]);
-        let one_label = judge.qtype() == QuestionType::Choice && !pairs.iter().any(|p| p.is_set());
-        let report = QuestionPairedReport {
-            question_id: qid.to_string(),
-            question_type: match judge.qtype() {
-                QuestionType::Choice => "choice",
-                QuestionType::Score => "score",
-                QuestionType::Noul => "noul",
-            }
-            .to_string(),
-            evaluated_samples: pairs.len(),
-            accuracy: resampler
-                .mean_of(salt + 1, true, &pairs, correct)
-                .expect(covers_all),
-            nll: resampler.mean_of(salt + 2, false, &pairs, nll),
-            brier: resampler.mean_of(salt + 3, false, &pairs, brier),
-            ece: resampler.ece(salt + 4, &pairs),
-            macro_f1: resampler.label_f1(salt + 7, &counts, own, false),
-            weighted_f1: resampler.label_f1(salt + 8, &counts, own, true),
-            multi_label_f1: resampler.micro_f1(salt + 9, &set_counts),
-            score_mae: resampler.mean_of(salt + 5, false, &pairs, score_error),
-            score_rps: resampler.mean_of(salt + 6, false, &pairs, ranked_probability_score),
-            p_perm_nll_holm: None,
-            mcnemar: mcnemar(&pairs),
-            labels: match one_label {
-                true => label_deltas(&resampler, judge, &own[0], &counts, &pairs, salt + 20),
-                false => Vec::new(),
-            },
-            top_transitions: flip_transitions(judge, &pairs, 8),
-        };
-        questions.insert(qid.to_string(), report);
-    }
+    // Compute per-question reports and overall metrics in parallel across cores.
+    let judge_list: Vec<(&str, &QuestionJudge)> =
+        judges.iter().map(|(&qid, judge)| (qid, judge)).collect();
+    let (question_entries, overall_metrics) = rayon::join(
+        || {
+            judge_list
+                .par_iter()
+                .enumerate()
+                .filter_map(|(q_idx, &(qid, judge))| {
+                    let q_pairs: Vec<&Pair> =
+                        pairs.iter().filter(|p| p.base.question_id == qid).collect();
+                    if q_pairs.is_empty() {
+                        return None;
+                    }
+                    let salt = 0x1000 + (q_idx as u64) * 0x100;
+                    let (counts, set_counts) = label_counts(&q_pairs);
+                    let own = std::slice::from_ref(&labels[qid]);
+                    let one_label = judge.qtype() == QuestionType::Choice
+                        && !q_pairs.iter().any(|p| p.is_set());
+                    let (
+                        (q_acc, q_nll, q_brier, q_ece),
+                        (q_mf1, q_wf1, q_mlf1, q_mae, q_rps, q_labels),
+                    ) = rayon::join(
+                        || {
+                            let (a, b) = rayon::join(
+                                || {
+                                    rayon::join(
+                                        || {
+                                            resampler
+                                                .mean_of(salt + 1, true, &q_pairs, correct)
+                                                .expect(covers_all)
+                                        },
+                                        || resampler.mean_of(salt + 2, false, &q_pairs, nll),
+                                    )
+                                },
+                                || {
+                                    rayon::join(
+                                        || resampler.mean_of(salt + 3, false, &q_pairs, brier),
+                                        || resampler.ece(salt + 4, &q_pairs),
+                                    )
+                                },
+                            );
+                            (a.0, a.1, b.0, b.1)
+                        },
+                        || {
+                            let (f1s, rest) = rayon::join(
+                                || {
+                                    let (m, w) = rayon::join(
+                                        || resampler.label_f1(salt + 7, &counts, own, false),
+                                        || resampler.label_f1(salt + 8, &counts, own, true),
+                                    );
+                                    let ml = resampler.micro_f1(salt + 9, &set_counts);
+                                    (m, w, ml)
+                                },
+                                || {
+                                    let (sc, lbls) = rayon::join(
+                                        || {
+                                            rayon::join(
+                                                || {
+                                                    resampler.mean_of(
+                                                        salt + 5,
+                                                        false,
+                                                        &q_pairs,
+                                                        score_error,
+                                                    )
+                                                },
+                                                || {
+                                                    resampler.mean_of(
+                                                        salt + 6,
+                                                        false,
+                                                        &q_pairs,
+                                                        ranked_probability_score,
+                                                    )
+                                                },
+                                            )
+                                        },
+                                        || match one_label {
+                                            true => label_deltas(
+                                                &resampler,
+                                                judge,
+                                                &own[0],
+                                                &counts,
+                                                &q_pairs,
+                                                salt + 20,
+                                            ),
+                                            false => Vec::new(),
+                                        },
+                                    );
+                                    (sc.0, sc.1, lbls)
+                                },
+                            );
+                            (f1s.0, f1s.1, f1s.2, rest.0, rest.1, rest.2)
+                        },
+                    );
+                    let report = QuestionPairedReport {
+                        question_id: qid.to_string(),
+                        question_type: match judge.qtype() {
+                            QuestionType::Choice => "choice",
+                            QuestionType::Score => "score",
+                            QuestionType::Noul => "noul",
+                        }
+                        .to_string(),
+                        evaluated_samples: q_pairs.len(),
+                        accuracy: q_acc,
+                        nll: q_nll,
+                        brier: q_brier,
+                        ece: q_ece,
+                        macro_f1: q_mf1,
+                        weighted_f1: q_wf1,
+                        multi_label_f1: q_mlf1,
+                        score_mae: q_mae,
+                        score_rps: q_rps,
+                        p_perm_nll_holm: None,
+                        mcnemar: mcnemar(&q_pairs),
+                        labels: q_labels,
+                        top_transitions: flip_transitions(judge, &q_pairs, 8),
+                    };
+                    Some((qid.to_string(), report))
+                })
+                .collect::<Vec<_>>()
+        },
+        || {
+            let (counts, set_counts) = label_counts(&all);
+            let aurc_runs = resampler.ranked_runs(all.iter().copied(), |j| j.top_probability, true);
+            let (basic, ranked_and_f1) = rayon::join(
+                || {
+                    let (a, b) = rayon::join(
+                        || {
+                            rayon::join(
+                                || {
+                                    resampler
+                                        .mean_of(0x0101, true, &all, correct)
+                                        .expect(covers_all)
+                                },
+                                || resampler.mean_of(0x0102, false, &all, nll),
+                            )
+                        },
+                        || {
+                            rayon::join(
+                                || resampler.mean_of(0x0103, false, &all, brier),
+                                || {
+                                    rayon::join(
+                                        || resampler.mean_of(0x0104, false, &all, score_error),
+                                        || {
+                                            resampler.mean_of(
+                                                0x0105,
+                                                false,
+                                                &all,
+                                                ranked_probability_score,
+                                            )
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    );
+                    (a.0, a.1, b.0, b.1.0, b.1.1)
+                },
+                || {
+                    let (cal_and_aurc, f1s) = rayon::join(
+                        || {
+                            let (ec, au) = rayon::join(
+                                || {
+                                    rayon::join(
+                                        || resampler.ece(0x0201, &all),
+                                        || resampler.ace(0x0202, &all),
+                                    )
+                                },
+                                || {
+                                    rayon::join(
+                                        || {
+                                            resampler
+                                                .aurc_from_runs(0x0203, &aurc_runs, false)
+                                                .expect(covers_all)
+                                        },
+                                        || {
+                                            resampler
+                                                .aurc_from_runs(0x0204, &aurc_runs, true)
+                                                .expect(covers_all)
+                                        },
+                                    )
+                                },
+                            );
+                            (ec.0, ec.1, au.0, au.1)
+                        },
+                        || {
+                            let (m, w) = rayon::join(
+                                || resampler.label_f1(0x0301, &counts, &every_question, false),
+                                || resampler.label_f1(0x0302, &counts, &every_question, true),
+                            );
+                            let ml = resampler.micro_f1(0x0303, &set_counts);
+                            (m, w, ml)
+                        },
+                    );
+                    (cal_and_aurc, f1s)
+                },
+            );
+            (basic, ranked_and_f1)
+        },
+    );
+    let mut questions: BTreeMap<String, QuestionPairedReport> =
+        question_entries.into_iter().collect();
     // Holm-Bonferroni step-down multiplicity correction across questions
     let p_mid: Vec<f64> = questions.values().map(|q| q.mcnemar.p_mid).collect();
     for (question, p) in questions.values_mut().zip(holm_bonferroni(&p_mid)) {
@@ -3049,10 +3614,10 @@ fn evaluate_paired_decisions(
         fits.map(|fits| fits[side].bucket_temperatures.clone())
             .unwrap_or_default()
     };
-    let accuracy = resampler
-        .mean_of(0x0101, true, &all, correct)
-        .expect(covers_all);
-    let (counts, set_counts) = label_counts(&all);
+    let (
+        (accuracy, nll_m, brier_m, score_mae, score_rps),
+        ((ece, ace, aurc, e_aurc), (macro_f1, weighted_f1, multi_label_f1)),
+    ) = overall_metrics;
     Ok(PairedComparisonSummary {
         regime: regime.to_string(),
         total_items: base.rows.len(),
@@ -3060,17 +3625,17 @@ fn evaluate_paired_decisions(
         evaluated_units: accuracy.units,
         total_decisions: pairs.len(),
         accuracy,
-        nll: resampler.mean_of(0x0102, false, &all, nll),
-        brier: resampler.mean_of(0x0103, false, &all, brier),
-        ece: resampler.ece(0x0201, &all),
-        ace: resampler.ace(0x0202, &all),
-        aurc: resampler.aurc(0x0203, &all, false).expect(covers_all),
-        e_aurc: resampler.aurc(0x0204, &all, true).expect(covers_all),
-        macro_f1: resampler.label_f1(0x0301, &counts, &every_question, false),
-        weighted_f1: resampler.label_f1(0x0302, &counts, &every_question, true),
-        multi_label_f1: resampler.micro_f1(0x0303, &set_counts),
-        score_mae: resampler.mean_of(0x0104, false, &all, score_error),
-        score_rps: resampler.mean_of(0x0105, false, &all, ranked_probability_score),
+        nll: nll_m,
+        brier: brier_m,
+        ece,
+        ace,
+        aurc,
+        e_aurc,
+        macro_f1,
+        weighted_f1,
+        multi_label_f1,
+        score_mae,
+        score_rps,
         overall_mcnemar: mcnemar(&all),
         item_exact_match_mcnemar: compute_mcnemar_over_records(right_items.into_values()),
         selective_risk: deferral
@@ -3248,61 +3813,80 @@ fn label_deltas(
     resampler: &Resampler,
     judge: &QuestionJudge,
     labels: &Range<usize>,
-    counts: &[LabelCounts],
+    counts: &GroupedLabelCounts,
     pairs: &[&Pair],
     salt: u64,
 ) -> Vec<LabelDeltaRow> {
     let config = resampler.config;
-    let (once, unswapped) = (vec![1; resampler.units], vec![false; resampler.units]);
-    let mut rows = Vec::new();
-    for (i, label) in judge.labels().iter().enumerate() {
-        let own: Vec<&LabelCounts> = counts
-            .iter()
-            .filter(|c| c.label == labels.start + i)
-            .collect();
-        let totals = |times: &[u32], swapped: &[bool]| {
-            let mut total = [[0; 3]; 2];
-            for c in &own {
-                c.add_to(&mut total, times, swapped);
+    let once = vec![1u32; resampler.units];
+    let unswapped = vec![false; resampler.units];
+    let mut fixed_by_label = vec![0usize; judge.labels().len()];
+    let mut broken_by_label = vec![0usize; judge.labels().len()];
+    for p in pairs {
+        if let [gold] = p.base.judged.gold.as_slice()
+            && *gold < fixed_by_label.len()
+        {
+            match (p.base.judged.correct, p.cand.judged.correct) {
+                (false, true) => fixed_by_label[*gold] += 1,
+                (true, false) => broken_by_label[*gold] += 1,
+                _ => {}
             }
-            total
-        };
-        // A model that never gives a label that occurs has an F1 of 0 for it.
-        let f1s = |times: &[u32], swapped: &[bool]| match totals(times, swapped).map(f1) {
-            [None, None] => None,
-            sides => Some(sides.map(|f1| f1.unwrap_or(0.0))),
-        };
-        let Some([base, cand]) = f1s(&once, &unswapped) else {
-            continue;
-        };
-        let interval = resampler.interval(
-            config.seed ^ salt ^ (i as u64),
-            config.bootstrap_samples.min(1000),
-            false,
-            f1s,
-        );
-        let (ci_low, ci_high, _) = interval.unwrap_or((cand - base, cand - base, "point"));
-        let flips = |to_right: bool| {
-            let is_flip = |p: &&&Pair| {
-                p.base.judged.gold == [i]
-                    && p.base.judged.correct != to_right
-                    && p.cand.judged.correct == to_right
-            };
-            pairs.iter().filter(is_flip).count()
-        };
-        rows.push(LabelDeltaRow {
-            label: label.clone(),
-            support: totals(&once, &unswapped)[0][0] as usize,
-            base_f1: round4(base),
-            candidate_f1: round4(cand),
-            delta_f1: round4(cand - base),
-            ci_low: round4(ci_low),
-            ci_high: round4(ci_high),
-            fixed_count: flips(true),
-            broken_count: flips(false),
-        });
+        }
     }
-    rows
+    judge
+        .labels()
+        .par_iter()
+        .enumerate()
+        .filter_map(|(i, label)| {
+            let own = counts
+                .by_label
+                .get(labels.start + i)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let totals = |times: &[u32], swapped: &[bool]| {
+                let mut total = [[0u32; 3]; 2];
+                for &(unit, sides) in own {
+                    let u = unit as usize;
+                    let t = times[u];
+                    if t == 0 {
+                        continue;
+                    }
+                    let swap = usize::from(swapped[u]);
+                    for (side, c) in sides.iter().enumerate() {
+                        let d = &mut total[side ^ swap];
+                        d[0] += t * c[0];
+                        d[1] += t * c[1];
+                        d[2] += t * c[2];
+                    }
+                }
+                total
+            };
+            // A model that never gives a label that occurs has an F1 of 0 for it.
+            let f1s = |times: &[u32], swapped: &[bool]| match totals(times, swapped).map(f1) {
+                [None, None] => None,
+                sides => Some(sides.map(|f1| f1.unwrap_or(0.0))),
+            };
+            let [base, cand] = f1s(&once, &unswapped)?;
+            let interval = resampler.interval(
+                config.seed ^ salt ^ (i as u64),
+                config.bootstrap_samples.min(1000),
+                false,
+                f1s,
+            );
+            let (ci_low, ci_high, _) = interval.unwrap_or((cand - base, cand - base, "point"));
+            Some(LabelDeltaRow {
+                label: label.clone(),
+                support: totals(&once, &unswapped)[0][0] as usize,
+                base_f1: round4(base),
+                candidate_f1: round4(cand),
+                delta_f1: round4(cand - base),
+                ci_low: round4(ci_low),
+                ci_high: round4(ci_high),
+                fixed_count: fixed_by_label[i],
+                broken_count: broken_by_label[i],
+            })
+        })
+        .collect()
 }
 
 fn flip_transitions(judge: &QuestionJudge, pairs: &[&Pair], top_k: usize) -> Vec<FlipTransition> {
@@ -3541,4 +4125,120 @@ fn determine_verdict(
         ));
     }
     (ExperimentVerdict::Inconclusive, reasons)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xoshiro256_gf2_jump_matches_sequential_stream() {
+        for &step in &[1u64, 7, 64, 137, 1000, 10_003] {
+            let jump = Xoshiro256::pow_step_matrix(step);
+            let mut seq = Xoshiro256::new(0xDEAD_BEEF_CAFE_1234 ^ step);
+            let mut jumped = seq;
+            for _ in 0..5 {
+                jumped.jump_by(&jump);
+                for _ in 0..step {
+                    let _ = seq.next_u64();
+                }
+                assert_eq!(
+                    jumped.next_u64(),
+                    seq.next_u64(),
+                    "GF(2) jump by {step} must match sequential xoshiro256** output bit-for-bit"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn harmonic_diff_matches_direct_sum() {
+        let mut h = vec![0.0f64];
+        let mut acc = 0.0;
+        for k in 1..=200 {
+            acc += 1.0 / k as f64;
+            h.push(acc);
+        }
+        for &(lo, hi) in &[(0, 1), (0, 50), (17, 93), (150, 250)] {
+            let exact: f64 = (lo + 1..=hi).map(|k| 1.0 / k as f64).sum();
+            assert!((harmonic_diff(&h, lo, hi) - exact).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn ranked_runs_handles_nan_probabilities_without_hanging() {
+        let cfg = PairedExperimentConfig {
+            bootstrap_samples: 8,
+            permutations: 8,
+            ..Default::default()
+        };
+        let resampler = Resampler::new(&cfg, vec![0, 1, 2, 3], 4);
+        let dummy = DecisionAnswer::default();
+        let make_ans = |row: usize, conf: f64, correct: bool| JudgedAnswer {
+            row,
+            question_id: "q",
+            answer: &dummy,
+            judged: Judged {
+                predicted: vec![0],
+                gold: vec![0],
+                multi_label: false,
+                correct,
+                confidence: conf,
+                top_probability: conf,
+                p_gold: Some(conf),
+                nll: Some(0.0),
+                brier: Some(0.0),
+                soft_accuracy: if correct { 1.0 } else { 0.0 },
+                score_error: None,
+            },
+        };
+        let pairs = [
+            Pair {
+                base: make_ans(0, f64::NAN, true),
+                cand: make_ans(0, f64::NAN, false),
+            },
+            Pair {
+                base: make_ans(1, 0.8, true),
+                cand: make_ans(1, 0.9, true),
+            },
+            Pair {
+                base: make_ans(2, -0.0, false),
+                cand: make_ans(2, 0.0, true),
+            },
+            Pair {
+                base: make_ans(3, 0.0, true),
+                cand: make_ans(3, -0.0, false),
+            },
+        ];
+        let ranked = resampler.ranked_runs(pairs.iter(), |j| j.top_probability, true);
+        assert_eq!(ranked.entries.len(), 8);
+        // Each NaN forms its own 1-element run (2 NaNs -> 2 runs); -0.0 and 0.0 merge into 1 run.
+        let nan_runs = ranked.runs.iter().filter(|(p, _, _)| p.is_nan()).count();
+        assert_eq!(nan_runs, 2);
+        let zero_runs: Vec<_> = ranked.runs.iter().filter(|&&(p, _, _)| p == 0.0).collect();
+        assert_eq!(zero_runs.len(), 1);
+        assert_eq!(zero_runs[0].2 - zero_runs[0].1, 4);
+    }
+
+    #[test]
+    fn resampler_mean_const_count_jackknife_matches_general_path() {
+        // 4 equal-sized units where jackknife leaves one unit out (t_sum = 3, not 4).
+        let cfg = PairedExperimentConfig {
+            bootstrap_samples: 32,
+            permutations: 16,
+            seed: 42,
+            ..Default::default()
+        };
+        let resampler = Resampler::new(&cfg, vec![0, 1, 2, 3], 4);
+        // Tiny diffs near the BCa den_sq = 1e-18 threshold where (3/4)^2 error used to distort den_sq.
+        let vals = [
+            (0usize, [0.5, 0.5 + 1.0e-9]),
+            (1, [0.5, 0.5 + 1.5e-9]),
+            (2, [0.5, 0.5 + 2.0e-9]),
+            (3, [0.5, 0.5 + 2.5e-9]),
+        ];
+        let ci = resampler.mean(0x1234, true, vals.into_iter()).unwrap();
+        assert!(ci.ci_low.is_finite() && ci.ci_high.is_finite());
+        assert_eq!(ci.units, 4);
+    }
 }

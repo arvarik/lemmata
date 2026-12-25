@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, bail};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::datasource::{DataItem, EvidenceUnit};
@@ -11,6 +13,119 @@ use crate::model::{
     Checkpoint, DecisionAnswer, DecisionModel, DecisionResult, Question, QuestionType,
     estimate_tokens,
 };
+
+/// Live stderr progress bar with items/sec throughput and ETA for multi-item scoring loops
+/// (`eval`, `compare`, `classify`, `calibrate`, `climb`).
+///
+/// Automatically hides on single-item runs, non-TTY stderr, `LEMMATA_NO_PROGRESS`, `--json`,
+/// `--quiet` / `-q`, and `--progress none`, so stdout and machine-readable formats stay clean.
+pub struct ScoringProgress {
+    bar: Option<ProgressBar>,
+}
+
+impl ScoringProgress {
+    /// Returns whether a progress bar should be drawn on stderr for `total` items.
+    pub fn should_show_stderr(total: usize) -> bool {
+        if total <= 1 {
+            return false;
+        }
+        if Self::disabled_by_env_or_args() {
+            return false;
+        }
+        !ProgressDrawTarget::stderr().is_hidden()
+    }
+
+    fn disabled_by_env_or_args() -> bool {
+        if let Ok(val) = std::env::var("LEMMATA_NO_PROGRESS") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false") {
+                return true;
+            }
+        }
+        let mut args = std::env::args_os().skip(1);
+        while let Some(arg) = args.next() {
+            let s = arg.to_string_lossy();
+            if matches!(s.as_ref(), "--json" | "--quiet" | "-q") {
+                return true;
+            }
+            if let Some(val) = s.strip_prefix("--progress=")
+                && (val.eq_ignore_ascii_case("none") || val.eq_ignore_ascii_case("jsonl"))
+            {
+                return true;
+            }
+            if s == "--progress"
+                && args.next().is_some_and(|v| {
+                    let v = v.to_string_lossy();
+                    v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("jsonl")
+                })
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Create a stderr progress bar when interactive and enabled, else a zero-cost hidden tracker.
+    pub fn stderr(total: usize, label: &str) -> Self {
+        if !Self::should_show_stderr(total) {
+            return Self { bar: None };
+        }
+        Self::with_draw_target(total, label, ProgressDrawTarget::stderr_with_hz(10))
+    }
+
+    /// Create a progress bar bound to a specific [`ProgressDrawTarget`] (useful for deterministic
+    /// rendering tests with an in-memory `indicatif::TermLike`).
+    pub fn with_draw_target(total: usize, label: &str, target: ProgressDrawTarget) -> Self {
+        if total <= 1 || target.is_hidden() {
+            return Self { bar: None };
+        }
+        let bar = ProgressBar::with_draw_target(Some(total as u64), target);
+        let style = ProgressStyle::with_template(
+            "{msg} [{bar:24.cyan/dim}] {pos}/{len} ({per_sec}, ETA {eta})",
+        )
+        .unwrap_or_else(|_| ProgressStyle::default_bar())
+        .progress_chars("█░ ");
+        bar.set_style(style);
+        bar.set_message(label.to_string());
+        Self { bar: Some(bar) }
+    }
+
+    /// True when the bar is actively drawing to a target.
+    pub fn is_visible(&self) -> bool {
+        self.bar.is_some()
+    }
+
+    /// Advance completed items by `delta`.
+    pub fn inc(&self, delta: u64) {
+        if let Some(bar) = &self.bar
+            && delta > 0
+        {
+            bar.inc(delta);
+        }
+    }
+
+    /// Set exact completed position (clamped to `len`).
+    pub fn set_position(&self, pos: u64) {
+        if let Some(bar) = &self.bar {
+            bar.set_position(pos);
+        }
+    }
+
+    /// Clear the bar cleanly when scoring ends.
+    pub fn finish(mut self) {
+        if let Some(bar) = self.bar.take() {
+            bar.finish_and_clear();
+        }
+    }
+}
+
+impl Drop for ScoringProgress {
+    fn drop(&mut self) {
+        if let Some(bar) = self.bar.take() {
+            bar.finish_and_clear();
+        }
+    }
+}
 
 static WARNED_HEAD_BUDGET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
@@ -299,11 +414,11 @@ struct Plan {
     active_ckpt: Checkpoint,
     dir: std::path::PathBuf,
     native: bool,
-    /// Each question's options.
-    options: Vec<Vec<String>>,
+    /// Each question's options (shared across all items of a batch).
+    options: Arc<Vec<Vec<String>>>,
     /// Questions the native model scores in one batch: the unprobed ones, and the probed ones
     /// whose probe reads their zero-shot logits.
-    batch_index: Vec<usize>,
+    batch_index: Arc<Vec<usize>>,
 }
 
 /// The classifier runner for Laya System 1 decision models.
@@ -573,17 +688,128 @@ impl LayaClassifier {
             active_ckpt,
             dir,
             native,
-            options: questions.values().map(Question::render_options).collect(),
-            batch_index,
+            options: Arc::new(questions.values().map(Question::render_options).collect()),
+            batch_index: Arc::new(batch_index),
         })
     }
 
-    /// Raw scores for the batched questions of every plan: one `score_batch` call per checkpoint,
-    /// so a GPU scores all the plans' questions together.
+    /// Lightweight per-item plan reusing batch-level `options`, `batch_index`, and an already-loaded
+    /// checkpoint set so 100k-row batches avoid per-item option rendering and model-cache locking.
+    fn plan_shared(
+        &self,
+        state: &serde_json::Value,
+        questions: &BTreeMap<String, Question>,
+        options: &Arc<Vec<Vec<String>>>,
+        batch_index: &Arc<Vec<usize>>,
+        loaded_ckpts: &mut HashSet<Checkpoint>,
+    ) -> Result<Plan> {
+        let state_text = crate::datasource::DataItem::state_to_text(state);
+        let blank = |v: &serde_json::Value| match v {
+            serde_json::Value::String(s) => s.trim().is_empty(),
+            serde_json::Value::Null => true,
+            _ => false,
+        };
+        let empty = match state {
+            serde_json::Value::Object(map) => map.values().all(blank),
+            other => blank(other),
+        };
+        if empty {
+            static WARNED_EMPTY: std::sync::Once = std::sync::Once::new();
+            WARNED_EMPTY.call_once(|| {
+                eprintln!(
+                    "⚠️  An input text is empty. Its decisions reflect the model's prior, not the input."
+                )
+            });
+        }
+        let (active_ckpt, _) = self.resolve_checkpoint_for_questions(&state_text, questions);
+        let dir = self.weights_dir(active_ckpt);
+        let adir = self.adapter_dir(active_ckpt);
+        let native = crate::model::native::uses_native(active_ckpt, &dir);
+        if native && self.config.remote.is_none() && loaded_ckpts.insert(active_ckpt) {
+            crate::model::native::shared_with_adapter(active_ckpt, &dir, adir)?;
+        }
+        Ok(Plan {
+            state_text: state_text.into_owned(),
+            active_ckpt,
+            dir,
+            native,
+            options: options.clone(),
+            batch_index: batch_index.clone(),
+        })
+    }
+
+    fn progress_label(&self) -> String {
+        let raw = self.model_label(self.config.checkpoint);
+        let short = raw.rsplit('/').next().unwrap_or(raw);
+        format!("Scoring {short}")
+    }
+
+    /// Raw scores for the batched questions of every plan: one `score_batch_bounded` call per
+    /// checkpoint, so a GPU scores all the plans' questions together.
     fn score_plans(
         &self,
         plans: &[Plan],
         questions: &BTreeMap<String, Question>,
+    ) -> Result<Vec<Vec<Option<crate::model::native::Scored>>>> {
+        self.score_plans_bounded(plans, questions, usize::MAX, true, None)
+    }
+
+    fn effective_temperature(
+        &self,
+        q: &Question,
+        k: usize,
+        active_ckpt: Checkpoint,
+        probe: Option<&crate::engine::probe::Probe>,
+    ) -> f64 {
+        if let Some(p) = probe {
+            return p.temperature;
+        }
+        let temp_key = self.get_temperature_bucket(q.qtype, k);
+        let qtype_idx = match q.qtype {
+            QuestionType::Choice => 0,
+            QuestionType::Score => 1,
+            QuestionType::Noul => 2,
+        };
+        let has_explicit_temp = (self.config.temperature - 1.0).abs() > 1e-6;
+        let fallback_temp = if has_explicit_temp || self.config.is_custom_or_adapted() {
+            self.config.temperature
+        } else {
+            active_ckpt.default_temperatures()[qtype_idx]
+        };
+        if self.config.checkpoint == Checkpoint::AutoRoute
+            && active_ckpt == Checkpoint::Multilingual
+            && !has_explicit_temp
+        {
+            active_ckpt.default_temperatures()[qtype_idx]
+        } else if let Some(&bucket_temp) = self.config.temperature_by_options.get(&temp_key) {
+            let is_default_bucket = self
+                .config
+                .checkpoint
+                .default_temperature_by_options()
+                .get(&temp_key)
+                .is_some_and(|&def_t| (bucket_temp - def_t).abs() <= 1e-6);
+            if has_explicit_temp && is_default_bucket {
+                self.config.temperature
+            } else {
+                // Fitted bucket temperatures outside this range (e.g. upstream choice:11+ = 0.10) make
+                // the model far more confident than it is. The upstream loader clamps the same way.
+                bucket_temp.clamp(
+                    crate::engine::calibrate::MIN_TEMPERATURE,
+                    crate::engine::calibrate::MAX_TEMPERATURE,
+                )
+            }
+        } else {
+            fallback_temp
+        }
+    }
+
+    fn score_plans_bounded(
+        &self,
+        plans: &[Plan],
+        questions: &BTreeMap<String, Question>,
+        max_batch: usize,
+        allow_two_stage_tf32: bool,
+        on_req_progress: Option<&(dyn Fn(usize) + Sync)>,
     ) -> Result<Vec<Vec<Option<crate::model::native::Scored>>>> {
         let all: Vec<&Question> = questions.values().collect();
         let ids: Vec<&str> = questions.keys().map(String::as_str).collect();
@@ -597,15 +823,26 @@ impl LayaClassifier {
                 ckpts.push(p.active_ckpt);
             }
         }
+        let allow_two_stage =
+            allow_two_stage_tf32 && plans.len() > 1 && self.config.cost_weights.is_empty();
         for ckpt in ckpts {
             let mut slots = Vec::new();
             let mut reqs = Vec::new();
+            let mut temps = Vec::new();
             for (pi, p) in plans.iter().enumerate() {
                 if !p.native || p.active_ckpt != ckpt {
                     continue;
                 }
-                for &i in &p.batch_index {
+                for &i in p.batch_index.iter() {
                     slots.push((pi, i));
+                    let k = p.options[i].len().max(2);
+                    // Probed questions consume raw rounded logits, so always keep them strict F32.
+                    let temp = if allow_two_stage && self.probe_for(ids[i]).is_none() {
+                        self.effective_temperature(all[i], k, ckpt, None)
+                    } else {
+                        0.0
+                    };
+                    temps.push(temp);
                     reqs.push(crate::model::native::ScoreRequest {
                         state: &p.state_text,
                         question: all[i],
@@ -622,7 +859,17 @@ impl LayaClassifier {
                 &self.weights_dir(ckpt),
                 self.adapter_dir(ckpt),
             )?;
-            for ((pi, i), scored) in slots.into_iter().zip(model.score_batch(&reqs)?) {
+            let temp_opt = allow_two_stage.then_some(temps.as_slice());
+            for ((pi, i), scored) in
+                slots
+                    .into_iter()
+                    .zip(model.score_batch_bounded_with_progress(
+                        &reqs,
+                        max_batch,
+                        temp_opt,
+                        on_req_progress,
+                    )?)
+            {
                 out[pi][i] = Some(scored);
             }
         }
@@ -703,50 +950,8 @@ impl LayaClassifier {
                     .collect()
             });
 
-            // Temperature scaling per Laya RLCD calibration
-            let temp_key = self.get_temperature_bucket(q.qtype, k);
-            let qtype_idx = match q.qtype {
-                QuestionType::Choice => 0,
-                QuestionType::Score => 1,
-                QuestionType::Noul => 2,
-            };
-            let has_explicit_temp = (self.config.temperature - 1.0).abs() > 1e-6;
-            let fallback_temp = if has_explicit_temp || self.config.is_custom_or_adapted() {
-                self.config.temperature
-            } else {
-                active_ckpt.default_temperatures()[qtype_idx]
-            };
-            let mut temp = if self.config.checkpoint == Checkpoint::AutoRoute
-                && active_ckpt == Checkpoint::Multilingual
-                && !has_explicit_temp
-            {
-                active_ckpt.default_temperatures()[qtype_idx]
-            } else if let Some(&bucket_temp) = self.config.temperature_by_options.get(&temp_key) {
-                let is_default_bucket = self
-                    .config
-                    .checkpoint
-                    .default_temperature_by_options()
-                    .get(&temp_key)
-                    .is_some_and(|&def_t| (bucket_temp - def_t).abs() <= 1e-6);
-                if has_explicit_temp && is_default_bucket {
-                    self.config.temperature
-                } else {
-                    // Fitted bucket temperatures outside this range (e.g. upstream choice:11+ = 0.10) make
-                    // the model far more confident than it is. The upstream loader clamps the same way.
-                    bucket_temp.clamp(
-                        crate::engine::calibrate::MIN_TEMPERATURE,
-                        crate::engine::calibrate::MAX_TEMPERATURE,
-                    )
-                }
-            } else {
-                fallback_temp
-            };
-
-            // A probe is trained by its own loss and has its own temperature (1 unless `probe
-            // refresh` fitted one on cal).
-            if let Some(p) = probe {
-                temp = p.temperature;
-            }
+            // Temperature scaling per Laya RLCD calibration (probes carry their own temperature).
+            let temp = self.effective_temperature(q, k, active_ckpt, probe);
             let scaled_logits: Vec<f64> = raw_logits.iter().map(|&z| z / temp.max(0.01)).collect();
 
             // Softmax
@@ -998,12 +1203,33 @@ impl LayaClassifier {
         self.classify_each(items, questions)?.into_iter().collect()
     }
 
+    /// Like [`Self::classify_batch`], pinning GPU scoring to strict IEEE-754 F32 so stored raw
+    /// logits can be safely post-hoc recalibrated at arbitrary temperatures.
+    pub(crate) fn classify_batch_exact(
+        &self,
+        items: &[DataItem],
+        questions: &BTreeMap<String, Question>,
+    ) -> Result<Vec<(String, DecisionResult)>> {
+        self.classify_each_with_precision(items, questions, false)?
+            .into_iter()
+            .collect()
+    }
+
     /// [`Self::classify_batch`] with one result per item, so one without an answer does not take
     /// the others' answers away. An ensemble answers every item, or none.
     pub fn classify_each(
         &self,
         items: &[DataItem],
         questions: &BTreeMap<String, Question>,
+    ) -> Result<Vec<Result<(String, DecisionResult)>>> {
+        self.classify_each_with_precision(items, questions, true)
+    }
+
+    fn classify_each_with_precision(
+        &self,
+        items: &[DataItem],
+        questions: &BTreeMap<String, Question>,
+        allow_two_stage_tf32: bool,
     ) -> Result<Vec<Result<(String, DecisionResult)>>> {
         if let Some(ensemble) = &self.config.ensemble {
             let results = ensemble.classify_batch(items, questions)?;
@@ -1018,19 +1244,29 @@ impl LayaClassifier {
         let Some(remote) = &self.config.remote else {
             let size = crate::model::native::batch_size();
             if crate::model::native::runs_on_gpu() && size > 1 {
-                return self.classify_in_batches(items, questions, size);
+                return self.classify_in_batches_with_precision(
+                    items,
+                    questions,
+                    size,
+                    allow_two_stage_tf32,
+                );
             }
             // This loads the model. One that does not load stops here, and not once per item.
             if let Some(first) = items.first() {
                 self.plan(&first.state, questions)?;
             }
-            return Ok(crate::model::native::map_items(items, |item| {
+            let progress = ScoringProgress::stderr(items.len(), &self.progress_label());
+            let out = crate::model::native::map_items(items, |item| {
                 let units = &item.evidence_units;
-                named(
+                let res = named(
                     item,
                     self.classify_with_units(&item.state, units, questions),
-                )
-            }));
+                );
+                progress.inc(1);
+                res
+            });
+            progress.finish();
+            return Ok(out);
         };
         if self.config.multi_label && questions.values().any(|q| q.qtype == QuestionType::Choice) {
             bail!(
@@ -1082,22 +1318,87 @@ impl LayaClassifier {
             .collect())
     }
 
-    /// Classify `size` items at a time, scoring each group's questions in one batched call per
-    /// checkpoint. Each item's `latency_ms` is its share of its group's time.
+    /// Classify `items` on a GPU in length-sorted mega-batches whose forward passes each hold at
+    /// most `size` items' sequences per checkpoint. Each item's `latency_ms` is its share of its
+    /// mega-batch's time.
     pub fn classify_in_batches(
         &self,
         items: &[DataItem],
         questions: &BTreeMap<String, Question>,
         size: usize,
     ) -> Result<Vec<Result<(String, DecisionResult)>>> {
+        self.classify_in_batches_with_precision(items, questions, size, true)
+    }
+
+    fn classify_in_batches_with_precision(
+        &self,
+        items: &[DataItem],
+        questions: &BTreeMap<String, Question>,
+        size: usize,
+        allow_two_stage_tf32: bool,
+    ) -> Result<Vec<Result<(String, DecisionResult)>>> {
+        if questions.is_empty() {
+            bail!("No questions provided for classification");
+        }
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let size = size.max(1);
+        // Sort across a wider mega-batch so sequences in each pass have nearly identical lengths
+        // (eliminating padding waste and skipping padded attention masks), while bounding each
+        // pass to `size` items' sequences.
+        let mega = (size.saturating_mul(256)).clamp(size, 8192);
+        let q_count = questions.len().max(1);
+        let max_pass_seqs = size.saturating_mul(q_count);
+        let shared_options = Arc::new(
+            questions
+                .values()
+                .map(Question::render_options)
+                .collect::<Vec<_>>(),
+        );
+        let shared_batch_index = Arc::new(
+            questions
+                .keys()
+                .enumerate()
+                .filter(|(_, qid)| self.probe_for(qid).is_none_or(|p| p.uses_zero_shot()))
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>(),
+        );
+        let reqs_per_item = shared_batch_index.len().max(1);
+        let mut loaded_ckpts = HashSet::new();
+        let progress = ScoringProgress::stderr(items.len(), &self.progress_label());
         let mut out = Vec::with_capacity(items.len());
-        for chunk in items.chunks(size.max(1)) {
+        let mut completed_items = 0usize;
+        for chunk in items.chunks(mega) {
             let plans = chunk
                 .iter()
-                .map(|item| self.plan(&item.state, questions))
+                .map(|item| {
+                    self.plan_shared(
+                        &item.state,
+                        questions,
+                        &shared_options,
+                        &shared_batch_index,
+                        &mut loaded_ckpts,
+                    )
+                })
                 .collect::<Result<Vec<_>>>()?;
             let t0 = Instant::now();
-            let scores = self.score_plans(&plans, questions)?;
+            let req_counter = AtomicUsize::new(0);
+            let on_req = |delta_reqs: usize| {
+                let total_reqs = req_counter.fetch_add(delta_reqs, Ordering::Relaxed) + delta_reqs;
+                let chunk_items = (total_reqs / reqs_per_item).min(chunk.len());
+                progress.set_position((completed_items + chunk_items) as u64);
+            };
+            let progress_cb: Option<&(dyn Fn(usize) + Sync)> = progress
+                .is_visible()
+                .then_some(&on_req as &(dyn Fn(usize) + Sync));
+            let scores = self.score_plans_bounded(
+                &plans,
+                questions,
+                max_pass_seqs,
+                allow_two_stage_tf32,
+                progress_cb,
+            )?;
             // Each item's latency is its share of the batch, so latencies still add up to the run.
             let share = t0.elapsed() / chunk.len() as u32;
             for ((item, plan), batched) in chunk.iter().zip(&plans).zip(scores) {
@@ -1108,7 +1409,10 @@ impl LayaClassifier {
                 let result = self.finish(plan, units, questions, batched, start);
                 out.push(named(item, result));
             }
+            completed_items += chunk.len();
+            progress.set_position(completed_items as u64);
         }
+        progress.finish();
         Ok(out)
     }
 
@@ -1273,15 +1577,27 @@ impl LayaClassifier {
         questions: &BTreeMap<String, Question>,
     ) -> Result<Vec<Vec<Vec<f64>>>> {
         let Some(remote) = &self.config.remote else {
+            let size = crate::model::native::batch_size();
+            if crate::model::native::runs_on_gpu() && size > 1 && !items.is_empty() {
+                return self.compute_logits_batched(items, questions, size);
+            }
+            let progress = ScoringProgress::stderr(items.len(), &self.progress_label());
+            let rendered: BTreeMap<&str, Vec<String>> = questions
+                .iter()
+                .map(|(qid, q)| (qid.as_str(), q.render_options()))
+                .collect();
             let score = |(item, qids): &(&DataItem, Vec<&str>)| -> Result<Vec<Vec<f64>>> {
                 let text = item.state_text();
                 let one = |qid: &&str| {
                     let q = &questions[*qid];
-                    self.compute_question_logits(&text, qid, q, &q.render_options())
+                    self.compute_question_logits(&text, qid, q, &rendered[*qid])
                 };
-                qids.iter().map(one).collect()
+                let res = qids.iter().map(one).collect();
+                progress.inc(1);
+                res
             };
             let logits = crate::model::native::map_items(items, score);
+            progress.finish();
             return logits.into_iter().collect();
         };
         let texts: Vec<String> = items.iter().map(|(i, _)| i.state_text().into()).collect();
@@ -1292,6 +1608,109 @@ impl LayaClassifier {
             Ok(qids.iter().map(of).collect())
         };
         items.iter().zip(replies).map(of_item).collect()
+    }
+
+    /// GPU-batched path for [`Self::compute_logits`] (used by `calibrate`), grouping items into
+    /// length-sorted mega-batches and reporting progress on stderr.
+    fn compute_logits_batched(
+        &self,
+        items: &[(&DataItem, Vec<&str>)],
+        questions: &BTreeMap<String, Question>,
+        size: usize,
+    ) -> Result<Vec<Vec<Vec<f64>>>> {
+        use crate::model::native;
+        let size = size.max(1);
+        let mega = (size.saturating_mul(256)).clamp(size, 8192);
+        let max_pass_seqs = size.saturating_mul(questions.len().max(1));
+        let rendered: BTreeMap<&str, Vec<String>> = questions
+            .iter()
+            .map(|(qid, q)| (qid.as_str(), q.render_options()))
+            .collect();
+        let progress = ScoringProgress::stderr(items.len(), &self.progress_label());
+        let mut all_out: Vec<Vec<Vec<f64>>> = Vec::with_capacity(items.len());
+        let mut completed_items = 0usize;
+
+        type LogitSlot<'a> = (usize, usize, &'a str);
+        for chunk in items.chunks(mega) {
+            let texts: Vec<String> = chunk
+                .iter()
+                .map(|(item, _)| item.state_text().into_owned())
+                .collect();
+            let mut chunk_out: Vec<Vec<Option<Vec<f64>>>> = chunk
+                .iter()
+                .map(|(_, qids)| vec![None; qids.len()])
+                .collect();
+            let mut by_ckpt: Vec<(Checkpoint, Vec<LogitSlot<'_>>)> = Vec::new();
+            for (ci, ((_, qids), text)) in chunk.iter().zip(&texts).enumerate() {
+                for (qi, &qid) in qids.iter().enumerate() {
+                    let q = &questions[qid];
+                    let ckpt = if self.config.checkpoint == Checkpoint::AutoRoute {
+                        let mut qmap = BTreeMap::new();
+                        qmap.insert("q".to_string(), q.clone());
+                        Self::route_auto(text, &qmap).0
+                    } else {
+                        self.config.checkpoint
+                    };
+                    let dir = self.weights_dir(ckpt);
+                    if native::uses_native(ckpt, &dir) {
+                        if let Some((_, entries)) = by_ckpt.iter_mut().find(|(c, _)| *c == ckpt) {
+                            entries.push((ci, qi, qid));
+                        } else {
+                            by_ckpt.push((ckpt, vec![(ci, qi, qid)]));
+                        }
+                    } else {
+                        let logits = self.compute_question_logits(text, qid, q, &rendered[qid])?;
+                        chunk_out[ci][qi] = Some(logits);
+                    }
+                }
+            }
+            let total_native_reqs: usize = by_ckpt.iter().map(|(_, e)| e.len()).sum();
+            let req_counter = AtomicUsize::new(0);
+            let on_req = |delta_reqs: usize| {
+                let done_reqs = req_counter.fetch_add(delta_reqs, Ordering::Relaxed) + delta_reqs;
+                let chunk_items = (done_reqs * chunk.len())
+                    .checked_div(total_native_reqs)
+                    .map_or(chunk.len(), |n| n.min(chunk.len()));
+                progress.set_position((completed_items + chunk_items) as u64);
+            };
+            let progress_cb: Option<&(dyn Fn(usize) + Sync)> = progress
+                .is_visible()
+                .then_some(&on_req as &(dyn Fn(usize) + Sync));
+
+            for (ckpt, entries) in by_ckpt {
+                let dir = self.weights_dir(ckpt);
+                let adir = self.adapter_dir(ckpt);
+                let model = native::shared_with_adapter(ckpt, &dir, adir)?;
+                let reqs: Vec<native::ScoreRequest> = entries
+                    .iter()
+                    .map(|&(ci, _, qid)| native::ScoreRequest {
+                        state: &texts[ci],
+                        question: &questions[qid],
+                        question_id: Some(qid),
+                        options: &rendered[qid],
+                        strategy: self.config.chunk_strategy,
+                        hypothesis_template: self.config.hypothesis_template.as_deref(),
+                        multi_label: self.config.multi_label,
+                    })
+                    .collect();
+                let scored = model.score_batch_bounded_with_progress(
+                    &reqs,
+                    max_pass_seqs,
+                    None,
+                    progress_cb,
+                )?;
+                for ((ci, qi, _), s) in entries.into_iter().zip(scored) {
+                    chunk_out[ci][qi] = Some(self.numbers(s, ckpt)?.logits);
+                }
+            }
+            for row in chunk_out {
+                all_out.push(row.into_iter().flatten().collect());
+            }
+            completed_items += chunk.len();
+            progress.set_position(completed_items as u64);
+        }
+        progress.finish();
+        Ok(all_out)
     }
 
     /// Score `options` for `ckpt`. `chunked` applies the configured chunk strategy to long text.

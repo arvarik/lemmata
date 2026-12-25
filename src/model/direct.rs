@@ -21,7 +21,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use candle_core::{DType, Device, Tensor};
 use candle_nn::{Linear, VarBuilder};
 use candle_transformers::models::debertav2::{Config as DebertaConfig, DebertaV2Model};
-use candle_transformers::models::modernbert::ModernBert;
+use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -32,8 +32,9 @@ use super::bert::{self, Bert};
 use super::chunking::window_evidence;
 use super::eurobert::EuroBert;
 use super::native::{
-    PairFrame, ScoreRequest, Scored, Windows, device, encoder_config, framed, in_passes,
-    json_usize, load_tokenizer, padded, pooled, read_json, state_windows_capped, text_windows,
+    FastModernBert, PairFrame, ScoreRequest, Scored, Windows, device, encoder_config, framed,
+    in_passes_bounded, json_usize, load_tokenizer, padded, pooled, read_json, state_windows_capped,
+    text_windows,
 };
 use super::neobert::NeoBert;
 use super::safetensors::{inspect_safetensors, weights_file};
@@ -145,7 +146,7 @@ fn text_key(state: &str, strategy: ChunkStrategy) -> TextKey {
 }
 
 enum Encoder {
-    ModernBert(ModernBert),
+    ModernBert(FastModernBert),
     Deberta(Box<DebertaV2Model>),
     EuroBert(EuroBert),
     NeoBert(NeoBert),
@@ -154,12 +155,13 @@ enum Encoder {
 
 impl Encoder {
     /// Last hidden states (batch, seq, hidden) of padded `ids`. `mask` (F32) is 1 on real tokens.
+    /// Callers must already hold `cuda_f32_guard()`.
     fn forward(&self, ids: &Tensor, mask: &Tensor) -> Result<Tensor> {
         Ok(match self {
             Self::ModernBert(m) => m.forward(ids, mask)?,
             Self::Deberta(m) => m.forward(ids, None, Some(mask.to_dtype(DType::I64)?))?,
-            Self::EuroBert(m) => m.forward(ids, Some(mask))?,
-            Self::NeoBert(m) => m.forward(ids, Some(mask))?,
+            Self::EuroBert(m) => m.forward_unpinned(ids, Some(mask))?,
+            Self::NeoBert(m) => m.forward_unpinned(ids, Some(mask))?,
             Self::Bert(m) => m.forward(ids, Some(mask), None)?,
         })
     }
@@ -255,10 +257,12 @@ impl DirectModel {
         let last = special(["sep_token", "eos_token"], |f| f.last)?;
 
         let device = device()?;
-        let (vb, peft) = encoder_weights(base_dir, artifacts_dir, embeddings, &device)?;
+        let _f32 = super::native::cuda_f32_guard();
+        let dtype = DType::F32;
+        let (vb, peft) = encoder_weights(base_dir, artifacts_dir, embeddings, dtype, &device)?;
         let encoder = match model_type {
             // candle names ModernBERT's tensors `model.*`.
-            "modernbert" => Encoder::ModernBert(ModernBert::load(
+            "modernbert" => Encoder::ModernBert(FastModernBert::load(
                 vb.rename_f(|n| n.strip_prefix("model.").unwrap_or(n).to_string()),
                 &encoder_config(&cfg)?,
             )?),
@@ -276,8 +280,7 @@ impl DirectModel {
 
         let weights_path = artifacts_dir.join(HEAD_WEIGHTS);
         // SAFETY: the file is memory-mapped read-only and is not modified while lemmata runs.
-        let hvb =
-            unsafe { VarBuilder::from_mmaped_safetensors(&[&weights_path], DType::F32, &device)? };
+        let hvb = unsafe { VarBuilder::from_mmaped_safetensors(&[&weights_path], dtype, &device)? };
         let mismatch = || format!("{} does not match {HEAD_CONFIG}", weights_path.display());
         // The layers of the pooled heads, then of the token heads.
         let mut layers = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
@@ -345,8 +348,19 @@ impl DirectModel {
     /// Score several requests. Each distinct text goes through the encoder once, however many
     /// questions ask about it: one window per pass on the CPU, padded passes on a GPU.
     pub fn score_batch(&self, reqs: &[ScoreRequest]) -> Result<Vec<Scored>> {
+        self.score_batch_bounded(reqs, usize::MAX, None)
+    }
+
+    /// Like [`Self::score_batch`], bounding each GPU forward pass to at most `max_batch` windows
+    /// and ticking `on_progress` as requests finish across passes.
+    pub fn score_batch_bounded(
+        &self,
+        reqs: &[ScoreRequest],
+        max_batch: usize,
+        on_progress: Option<&(dyn Fn(usize) + Sync)>,
+    ) -> Result<Vec<Scored>> {
         let states: Vec<_> = reqs.iter().map(|r| (r.state, r.strategy)).collect();
-        let texts = self.read(&states)?;
+        let texts = self.read_bounded(&states, max_batch, on_progress)?;
         // The first question about a text carries its tokens, so each text counts once.
         let mut counted = HashSet::new();
         reqs.iter()
@@ -361,10 +375,24 @@ impl DirectModel {
     /// Every head's logits for each text, with the text's key. A distinct text goes through the
     /// encoder once, or not at all while it is cached.
     fn read(&self, states: &[(&str, ChunkStrategy)]) -> Result<Vec<(TextKey, Arc<TextLogits>)>> {
+        self.read_bounded(states, usize::MAX, None)
+    }
+
+    fn read_bounded(
+        &self,
+        states: &[(&str, ChunkStrategy)],
+        max_batch: usize,
+        on_progress: Option<&(dyn Fn(usize) + Sync)>,
+    ) -> Result<Vec<(TextKey, Arc<TextLogits>)>> {
         let keys: Vec<TextKey> = states.iter().map(|&(s, c)| text_key(s, c)).collect();
+        let mut key_req_counts: HashMap<TextKey, usize> = HashMap::new();
+        for &key in &keys {
+            *key_req_counts.entry(key).or_insert(0) += 1;
+        }
         let mut texts: HashMap<TextKey, Arc<TextLogits>> = HashMap::new();
-        let mut fresh = Vec::new();
+        let mut to_tokenize = Vec::new();
         let mut seen = HashSet::new();
+        let mut cached_reqs = 0usize;
         for (&(state, strategy), &key) in states.iter().zip(&keys) {
             if !seen.insert(key) {
                 continue;
@@ -372,15 +400,71 @@ impl DirectModel {
             match self.recall(&key) {
                 Some(text) => {
                     texts.insert(key, text);
+                    cached_reqs += key_req_counts[&key];
                 }
-                None => fresh.push((key, state, strategy, self.windows(state, strategy)?)),
+                None => to_tokenize.push((key, state, strategy)),
             }
         }
-        let seqs: Vec<Vec<u32>> = fresh
-            .iter()
-            .flat_map(|(_, _, _, (w, _))| w.iter().cloned())
-            .collect();
-        let mut rows = self.passes(&seqs, |pass| self.text_pass(pass))?.into_iter();
+        if cached_reqs > 0
+            && let Some(cb) = on_progress
+        {
+            cb(cached_reqs);
+        }
+        let fresh: Vec<_> = if to_tokenize.len() >= 16 {
+            to_tokenize
+                .into_par_iter()
+                .map(|(key, state, strategy)| {
+                    Ok((key, state, strategy, self.windows(state, strategy)?))
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            to_tokenize
+                .into_iter()
+                .map(|(key, state, strategy)| {
+                    Ok((key, state, strategy, self.windows(state, strategy)?))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        let mut jobs: Vec<(Vec<u32>, usize)> = Vec::new();
+        let mut win_remaining: Vec<usize> = Vec::with_capacity(fresh.len());
+        let mut req_counts: Vec<usize> = Vec::with_capacity(fresh.len());
+        for (fi, (key, _, _, (windows, _))) in fresh.iter().enumerate() {
+            let count = key_req_counts[key];
+            win_remaining.push(windows.len());
+            req_counts.push(count);
+            if windows.is_empty()
+                && let Some(cb) = on_progress
+            {
+                cb(count);
+            }
+            for w in windows {
+                jobs.push((w.clone(), fi));
+            }
+        }
+        let mut rows = self
+            .passes_bounded(
+                &jobs,
+                max_batch,
+                |(ids, _)| ids.len(),
+                |chunk| {
+                    let seqs: Vec<Vec<u32>> = chunk.iter().map(|(ids, _)| ids.clone()).collect();
+                    let out = self.text_pass(&seqs)?;
+                    if let Some(cb) = on_progress {
+                        let mut done = 0usize;
+                        for &(_, fi) in chunk {
+                            win_remaining[fi] = win_remaining[fi].saturating_sub(1);
+                            if win_remaining[fi] == 0 {
+                                done += req_counts[fi];
+                            }
+                        }
+                        if done > 0 {
+                            cb(done);
+                        }
+                    }
+                    Ok(out)
+                },
+            )?
+            .into_iter();
         for (key, state, strategy, (windows, spans)) in fresh {
             let rows: Vec<WindowLogits> = rows.by_ref().take(windows.len()).collect();
             let text = Arc::new(TextLogits {
@@ -550,6 +634,7 @@ impl DirectModel {
 
     /// The pooled encoder output of each window of `text`, for linear probes.
     pub fn window_embeddings(&self, text: &str, strategy: ChunkStrategy) -> Result<Vec<Vec<f32>>> {
+        let _f32 = super::native::cuda_f32_guard();
         self.windows(text, strategy)?
             .0
             .iter()
@@ -557,6 +642,7 @@ impl DirectModel {
                 Ok(self
                     .pooled(std::slice::from_ref(w))?
                     .squeeze(0)?
+                    .to_dtype(DType::F32)?
                     .to_vec1::<f32>()?)
             })
             .collect()
@@ -634,14 +720,19 @@ impl DirectModel {
 
     /// Every pooled head's logits for each framed window or pair.
     fn forward(&self, seqs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
-        self.passes(seqs, |pass| self.logits(&self.pooled(pass)?))
+        let _f32 = super::native::cuda_f32_guard();
+        self.passes_bounded(seqs, usize::MAX, Vec::len, |pass| {
+            self.logits(&self.pooled(pass)?)
+        })
     }
 
-    /// `run` over `seqs`, one result per sequence.
-    fn passes<R>(
+    /// `run` over `seqs`, one result per sequence, bounding GPU passes to `max_batch`.
+    fn passes_bounded<S: Clone, R>(
         &self,
-        seqs: &[Vec<u32>],
-        run: impl Fn(&[Vec<u32>]) -> Result<Vec<R>>,
+        seqs: &[S],
+        max_batch: usize,
+        len: impl Fn(&S) -> usize,
+        mut run: impl FnMut(&[S]) -> Result<Vec<R>>,
     ) -> Result<Vec<R>> {
         if self.device.is_cpu() {
             // One window per pass: padding would only add work, and memory holds one window.
@@ -649,15 +740,19 @@ impl DirectModel {
                 .map(|s| Ok(run(std::slice::from_ref(s))?.remove(0)))
                 .collect()
         } else {
-            in_passes(seqs, Vec::len, run)
+            in_passes_bounded(seqs, max_batch, len, run)
         }
     }
 
     /// Every head's logits for each window of a text.
     fn text_pass(&self, seqs: &[Vec<u32>]) -> Result<Vec<WindowLogits>> {
+        let _f32 = super::native::cuda_f32_guard();
         let (hidden, mask) = self.hidden(seqs)?;
         let tokens = match &self.token_heads {
-            Some(heads) => hidden.apply(heads)?.to_vec3::<f32>()?,
+            Some(heads) => hidden
+                .apply(heads)?
+                .to_dtype(DType::F32)?
+                .to_vec3::<f32>()?,
             None => vec![Vec::new(); seqs.len()],
         };
         let logits = self.logits(&masked_mean(&hidden, &mask)?)?;
@@ -670,7 +765,10 @@ impl DirectModel {
     /// Every pooled head's logits for each row of `pooled`. A model can have `span` heads only.
     fn logits(&self, pooled: &Tensor) -> Result<Vec<Vec<f32>>> {
         Ok(match &self.heads {
-            Some(heads) => pooled.apply(heads)?.to_vec2::<f32>()?,
+            Some(heads) => pooled
+                .apply(heads)?
+                .to_dtype(DType::F32)?
+                .to_vec2::<f32>()?,
             None => vec![Vec::new(); pooled.dim(0)?],
         })
     }
@@ -715,7 +813,7 @@ fn refuse_nan(id: &str, mut logits: impl Iterator<Item = f32>) -> Result<()> {
 }
 
 fn masked_mean(hidden: &Tensor, mask: &Tensor) -> Result<Tensor> {
-    let m = mask.unsqueeze(2)?;
+    let m = mask.unsqueeze(2)?.to_dtype(hidden.dtype())?;
     let sum = hidden.broadcast_mul(&m)?.sum(1)?;
     Ok(sum.broadcast_div(&m.sum(1)?)?)
 }
@@ -728,13 +826,14 @@ fn encoder_weights(
     base_dir: &Path,
     artifacts_dir: &Path,
     embeddings: &str,
+    dtype: DType,
     device: &Device,
 ) -> Result<(VarBuilder<'static>, Option<Arc<PeftBackend>>)> {
     if artifacts_dir.join("adapter_config.json").exists() {
         let base = weights_file(base_dir)?;
         let prefix = tensor_prefix(&base, embeddings)?;
         let peft = Arc::new(PeftBackend::open_under(&base, artifacts_dir, &prefix)?);
-        return Ok((peft.into_var_builder(DType::F32, device), Some(peft)));
+        return Ok((peft.into_var_builder(dtype, device), Some(peft)));
     }
     let tuned = artifacts_dir.join("model.safetensors");
     let file = if tuned.exists() {
@@ -744,7 +843,7 @@ fn encoder_weights(
     };
     let prefix = tensor_prefix(&file, embeddings)?;
     // SAFETY: the file is memory-mapped read-only and is not modified while lemmata runs.
-    let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[&file], DType::F32, device)? };
+    let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[&file], dtype, device)? };
     Ok((vb.rename_f(move |name| format!("{prefix}{name}")), None))
 }
 
