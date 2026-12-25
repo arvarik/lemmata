@@ -163,8 +163,8 @@ fn make_rich_artifacts(dir: &Path, questions: &[&str], gpu_util_median: f64) -> 
             "val_pre_train_per_question": pre_pq,
             "val_best_per_question": best_pq,
             "cal_post_temp": {
-                "temperatures": {"choice:3-5": 1.246, "noul:2": 0.575},
-                "ece_after": 0.072
+                "fitted_temperatures": {"choice:3-5": 1.246, "noul:2": 0.575},
+                "ece": 0.072
             }
         },
         "environment": {
@@ -377,6 +377,43 @@ fn dashboard_displays_compact_per_question_and_activity_lines_within_80_cols() {
             line.chars().count()
         );
     }
+
+    // Rev-P5 #6: leading question with NaN metrics must not emit `"  val: | q2"`, and fresher
+    // Eval/Done `activity_secs` must supersede stale Step timings.
+    let term2 = CaptureTerm::new();
+    let target2 = ProgressDrawTarget::term_like_with_hz(Box::new(term2.clone()), 100);
+    let mut dash2 = Dashboard::with_terminal(
+        "finetune run",
+        target2,
+        Box::new(|| (24, 80)),
+        Box::new(Vec::new()),
+    );
+    dash2.add_job("ft_edge", None);
+    dash2.state("ft_edge", JobState::Running, "");
+    dash2.event(
+        "ft_edge",
+        &Event::parse(
+            r#"{"event":"step","run_id":"ft_edge","step":10,"total_steps":20,"elapsed_s":10.0,"train_loss":0.4,"activity_secs":{"forward_backward":9.0,"load_setup":1.0,"batching_tokens":0.0,"validation":0.0,"checkpoints":0.0}}"#,
+        )
+        .unwrap(),
+    );
+    dash2.event(
+        "ft_edge",
+        &Event::parse(
+            r#"{"event":"eval","run_id":"ft_edge","step":10,"val_loss":0.3,"val_acc":0.8,"is_best":true,"per_question":{"a_nan":{"loss":NaN,"n":10},"z_ok":{"loss":0.25,"accuracy":0.8,"n":10}},"activity_secs":{"forward_backward":9.0,"load_setup":1.0,"batching_tokens":0.0,"validation":10.0,"checkpoints":0.0}}"#,
+        )
+        .unwrap(),
+    );
+    dash2.tick(t0 + Duration::from_secs(25));
+    let out2 = term2.snapshot();
+    assert!(
+        !out2.contains("val: |"),
+        "skipped NaN first question must not leave leading pipe:\n{out2}"
+    );
+    assert!(
+        out2.contains("val: z_ok 80.0%") && out2.contains("val 50%"),
+        "expected fresh Eval activity_secs (val 50%) and clean z_ok:\n{out2}"
+    );
 }
 
 const TAGS: &str = "html head meta title style body header main footer h1 h2 h3 p div span \
@@ -579,6 +616,10 @@ fn training_html_matches_u1_layout_json_parity_and_handles_edge_cases() {
         "Validation summary",
         "All validation steps",
         "Settings and fingerprints",
+        "Cal temperatures",
+        "choice:3-5 1.246",
+        "post-temp cal ECE 0.072",
+        "Equal-weight precision-recall score across labels. 1 is perfect.",
         "76.4 %",
         "42.3 %",
         "+34.1 pts",
@@ -586,19 +627,36 @@ fn training_html_matches_u1_layout_json_parity_and_handles_edge_cases() {
         "0.321",
         "0.468",
         "0.069",
-        "lemmata eval -c multilingual",
-        "lemmata compare --paired --base multilingual",
+        "lemmata eval",
+        "--adapter",
+        "lemmata compare",
     ] {
         assert!(
             html3.contains(needle),
             "3-q training HTML missing {needle:?}"
         );
     }
+    assert!(
+        !html3.contains("Equal-weight average F1"),
+        "circular Macro-F1 copy must not appear"
+    );
+    assert!(
+        html3.contains("35.2\u{00a0}s"),
+        "headline duration must bind value and unit with non-breaking space"
+    );
 
-    // 2. 1-question edge case + hostile XSS + RTL Arabic name (zero raw <script> leaked)
+    // 2. 1-question edge case + hostile XSS + RTL Arabic name (side-by-side 2-col Loss & Acc, zero XSS)
     let d1 = root.join("one_q_hostile");
     let art1 = make_rich_artifacts(&d1, &[&format!("قسم_الفواتير {HOSTILE}")], 91.0);
-    let p1 = write_training_report_with_options(&art1, Some(0.02), None, None).unwrap();
+    let ctx_1q_no_split = ReportContext {
+        checkpoint: "multilingual".to_string(),
+        schema: PathBuf::from("schema.json"),
+        split_dir: None,
+        val: Some(PathBuf::from("custom_val.jsonl")),
+        artifacts: art1.clone(),
+    };
+    let p1 = write_training_report_with_options(&art1, Some(0.02), None, Some(&ctx_1q_no_split))
+        .unwrap();
     let html1 = std::fs::read_to_string(&p1).unwrap();
     check_html_strict(&html1);
     assert!(!html1.contains("<script>alert(1)"), "raw XSS leaked!");
@@ -607,6 +665,15 @@ fn training_html_matches_u1_layout_json_parity_and_handles_edge_cases() {
         "false idle hint at 91% GPU!"
     );
     assert!(html1.contains("قسم_"), "RTL Arabic question missing");
+    assert!(
+        html1.contains("charts-2 curves-2"),
+        "1-question report must lay out Loss and Val accuracy side-by-side"
+    );
+    assert!(
+        !html1.contains("--file</span> custom_val.jsonl")
+            && !html1.contains("--file custom_val.jsonl"),
+        "Next: must never recommend evaluating on the val file it just warned against"
+    );
 
     // 3. Many questions (> MAX_VISIBLE_MULTIPLES = 9) -> caps visible multiples, lists all 11 in folded table
     let d11 = root.join("eleven_q");
@@ -620,7 +687,7 @@ fn training_html_matches_u1_layout_json_parity_and_handles_edge_cases() {
     assert!(html11.contains("Showing 9 of 11 questions"));
     assert!(html11.contains("q11"));
 
-    // 4. 1-step smoke test edge case + NaN/Inf resilience
+    // 4. 1-step smoke test edge case + NaN/Inf resilience + best_step == 0 no `from X` self-repetition
     let d_smoke = root.join("smoke_one_step");
     let art_smoke = d_smoke.join("artifacts");
     std::fs::create_dir_all(&art_smoke).unwrap();
@@ -629,12 +696,13 @@ fn training_html_matches_u1_layout_json_parity_and_handles_edge_cases() {
         r#"{
             "manifest_version":"1","run_id":"ft_smoke","status":"completed",
             "created_by_lemmata_version":"0.3.0",
+            "trained_as":{"flags":{"smoke_test":true,"max_steps":1}},
             "base_model":{"checkpoint_slug":"english","repo_id":"org/english","max_len":512},
             "schema":{"schema_sha256":"abc"},
             "dataset_provenance":{"train":{"rows":8,"file_sha256":"11"},"val":{"rows":4,"file_sha256":"22"}},
             "method":{"mode":"lora","r":8},
             "hyperparameters":{"epochs":1,"batch_size":4,"grad_accum":1},
-            "results":{"best_step":1,"last_step":1,"val_pre_train":{"nll":0.7,"accuracy":0.5,"macro_f1":0.5,"ece":0.1},"val_best_raw":{"nll":0.6,"accuracy":0.75,"macro_f1":0.74,"ece":0.08},"val_best_per_question":{"sentiment":{"loss":0.6,"accuracy":0.75,"macro_f1":0.74,"ece":0.08,"n":4}}},
+            "results":{"best_step":0,"last_step":1,"val_pre_train":{"nll":0.7,"accuracy":0.75,"macro_f1":0.74,"ece":0.08},"val_best_raw":{"nll":0.7,"accuracy":0.75,"macro_f1":0.74,"ece":0.08},"val_best_per_question":{"sentiment":{"loss":0.7,"accuracy":0.75,"macro_f1":0.74,"ece":0.08,"n":4}}},
             "environment":{"gpu_name":"CPU","wall_time_secs":1.2,"activity_secs":{"forward_backward":0.6,"load_setup":0.4,"batching_tokens":0.1,"validation":0.05,"checkpoints":0.05}}
         }"#,
     )
@@ -642,7 +710,7 @@ fn training_html_matches_u1_layout_json_parity_and_handles_edge_cases() {
     std::fs::write(
         art_smoke.join("events.jsonl"),
         "{\"event\":\"step\",\"step\":1,\"total_steps\":1,\"train_loss\":NaN}\n\
-         {\"event\":\"eval\",\"step\":1,\"val_loss\":0.6,\"val_acc\":0.75,\"is_best\":true,\"per_question\":{\"sentiment\":{\"loss\":0.6,\"accuracy\":0.75,\"n\":4}}}\n",
+         {\"event\":\"eval\",\"step\":1,\"val_loss\":0.9,\"val_acc\":0.75,\"is_best\":false,\"per_question\":{\"sentiment\":{\"loss\":0.9,\"accuracy\":0.75,\"n\":4}}}\n",
     )
     .unwrap();
     let p_smoke = write_training_report_with_options(&art_smoke, Some(0.01), None, None).unwrap();
@@ -656,6 +724,10 @@ fn training_html_matches_u1_layout_json_parity_and_handles_edge_cases() {
     assert!(
         !html_smoke.contains("$0.01"),
         "CPU run must not display a bogus GPU cloud dollar estimate"
+    );
+    assert!(
+        !html_smoke.contains("from 0.740") && !html_smoke.contains("Fewer --epochs"),
+        "best_step == 0 smoke test must omit self-repeating `from X` and `--epochs` hint"
     );
 
     // 5. Legacy events.jsonl without `per_question`, `activity_secs`, or `gpu_util_pct`
@@ -680,7 +752,7 @@ fn training_html_matches_u1_layout_json_parity_and_handles_edge_cases() {
     std::fs::write(
         art_leg.join("events.jsonl"),
         "{\"event\":\"step\",\"step\":3,\"train_loss\":0.7}\n\
-         {\"event\":\"eval\",\"step\":6,\"val_loss\":0.45,\"val_acc\":0.8,\"is_best\":true}\n\
+         {\"event\":\"eval\",\"step\":6,\"val_loss\":0.45,\"val_true_nll\":0.52,\"val_acc\":0.8,\"is_best\":true}\n\
          {\"event\":\"step\",\"step\":10,\"train_loss\":0.4}\n",
     )
     .unwrap();
@@ -689,8 +761,89 @@ fn training_html_matches_u1_layout_json_parity_and_handles_edge_cases() {
     check_html_strict(&html_leg);
     assert!(html_leg.contains("Loss during training"));
     assert!(html_leg.contains("80.0 %"));
+    assert!(
+        !html_leg.contains("The numbers"),
+        "unified legacy report must not duplicate validation steps in `The numbers` disclosures"
+    );
 
-    // 6. CLI `--html-out` flag is documented and accepted by `lemmata finetune run --help`
+    // 6. Interrupted, diverged, high-loss-spike, and primitive (`rank`/`span`) edge cases (rev-p5 #4 & #7)
+    let d_int = root.join("interrupted");
+    let art_int = d_int.join("artifacts");
+    std::fs::create_dir_all(&art_int).unwrap();
+    std::fs::write(
+        art_int.join("training_manifest.json"),
+        r#"{
+            "manifest_version":"1","run_id":"ft_int","status":"interrupted_resumable",
+            "interruption_reason":"spot termination notice received",
+            "created_by_lemmata_version":"0.3.0",
+            "base_model":{"checkpoint_slug":"english","repo_id":"org/english","max_len":512},
+            "schema":{"schema_sha256":"abc"},
+            "dataset_provenance":{"train":{"rows":40,"file_sha256":"11"},"val":{"rows":10,"file_sha256":"22"}},
+            "method":{"mode":"lora","r":16},
+            "results":{},
+            "environment":{"gpu_name":"NVIDIA L4","wall_time_secs":18.5}
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        art_int.join("events.jsonl"),
+        "{\"event\":\"step\",\"step\":12,\"train_loss\":0.7}\n",
+    )
+    .unwrap();
+    let p_int = write_training_report_with_options(&art_int, None, None, None).unwrap();
+    let html_int = std::fs::read_to_string(&p_int).unwrap();
+    check_html_strict(&html_int);
+    assert!(
+        html_int.contains("Interrupted.")
+            && html_int.contains("spot termination notice received")
+            && !html_int.contains("Converged cleanly."),
+        "interrupted run must render warn Interrupted verdict with reason"
+    );
+
+    let d_div = root.join("diverged_and_primitive");
+    let art_div = d_div.join("artifacts");
+    std::fs::create_dir_all(&art_div).unwrap();
+    std::fs::write(
+        art_div.join("training_manifest.json"),
+        r#"{
+            "manifest_version":"1","run_id":"ft_div","status":"completed",
+            "created_by_lemmata_version":"0.3.0",
+            "base_model":{"checkpoint_slug":"english","repo_id":"org/english","max_len":512},
+            "schema":{"schema_sha256":"abc"},
+            "dataset_provenance":{"train":{"rows":40,"file_sha256":"11"},"val":{"rows":10,"file_sha256":"22"}},
+            "method":{"mode":"lora","r":16},
+            "results":{
+                "best_step":4,"last_step":8,
+                "diverged":"The model's logits are NaN or infinite after 8 steps.",
+                "val_pre_train":{"nll":2.0,"accuracy":0.5,"macro_f1":0.5,"ece":0.1},
+                "val_best_raw":{"nll":1.2,"accuracy":0.7,"macro_f1":0.7,"ece":0.08},
+                "val_best_per_question":{
+                    "q_spike":{"loss":1.2,"accuracy":0.7,"n":10},
+                    "q_rank":{"loss":0.55,"n":10}
+                }
+            },
+            "environment":{"gpu_name":"NVIDIA L4","wall_time_secs":15.0}
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        art_div.join("events.jsonl"),
+        "{\"event\":\"step\",\"step\":4,\"train_loss\":25000.0}\n\
+         {\"event\":\"eval\",\"step\":0,\"val_loss\":2.0,\"val_acc\":0.5,\"per_question\":{\"q_spike\":{\"loss\":2.0,\"accuracy\":0.5,\"n\":10},\"q_rank\":{\"loss\":0.8,\"n\":10}}}\n\
+         {\"event\":\"eval\",\"step\":4,\"val_loss\":1.2,\"val_acc\":0.7,\"is_best\":true,\"per_question\":{\"q_spike\":{\"loss\":1.2,\"accuracy\":0.7,\"n\":10},\"q_rank\":{\"loss\":0.55,\"n\":10}}}\n",
+    )
+    .unwrap();
+    let p_div = write_training_report_with_options(&art_div, None, None, None).unwrap();
+    let html_div = std::fs::read_to_string(&p_div).unwrap();
+    check_html_strict(&html_div);
+    assert!(
+        html_div.contains("Diverged.")
+            && html_div.contains("logits are NaN or infinite")
+            && html_div.contains("viewBox=\"0 0 320 140\""),
+        "diverged + primitive + high-loss spike must pass strict SVG bounds and emit loss-only primitive chart"
+    );
+
+    // 7. CLI `--html-out` help, path-clash protection, directory refusal, and `--detach` refusal (rev-p5 #2 & #3)
     let help = Command::new(env!("CARGO_BIN_EXE_lemmata"))
         .args(["finetune", "run", "--help"])
         .output()
@@ -699,6 +852,79 @@ fn training_html_matches_u1_layout_json_parity_and_handles_edge_cases() {
     assert!(
         help.status.success() && help_out.contains("--html-out"),
         "finetune run --help missing --html-out:\n{help_out}"
+    );
+
+    let guard_schema = root.join("guard_schema.json");
+    std::fs::write(&guard_schema, "{}").unwrap();
+    let guard_dir = root.join("guard_dir");
+    std::fs::create_dir_all(&guard_dir).unwrap();
+    let guard_out = root.join("guard_out");
+
+    let clash_schema = Command::new(env!("CARGO_BIN_EXE_lemmata"))
+        .args([
+            "finetune",
+            "run",
+            "--schema",
+            guard_schema.to_str().unwrap(),
+            "--out",
+            guard_out.to_str().unwrap(),
+            "--html-out",
+            guard_schema.to_str().unwrap(),
+            "--no-ledger",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !clash_schema.status.success()
+            && String::from_utf8_lossy(&clash_schema.stderr).contains("would replace"),
+        "expected keep_inputs clash refusal on --html-out == --schema: {:?}",
+        String::from_utf8_lossy(&clash_schema.stderr)
+    );
+
+    let clash_dir = Command::new(env!("CARGO_BIN_EXE_lemmata"))
+        .args([
+            "finetune",
+            "run",
+            "--schema",
+            guard_schema.to_str().unwrap(),
+            "--out",
+            guard_out.to_str().unwrap(),
+            "--html-out",
+            guard_dir.to_str().unwrap(),
+            "--no-ledger",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !clash_dir.status.success()
+            && String::from_utf8_lossy(&clash_dir.stderr).contains("is a directory"),
+        "expected directory refusal on --html-out <dir>: {:?}",
+        String::from_utf8_lossy(&clash_dir.stderr)
+    );
+
+    let detach_clash = Command::new(env!("CARGO_BIN_EXE_lemmata"))
+        .args([
+            "finetune",
+            "run",
+            "--provider",
+            "aws",
+            "--detach",
+            "--schema",
+            guard_schema.to_str().unwrap(),
+            "--out",
+            guard_out.to_str().unwrap(),
+            "--html-out",
+            root.join("detached.html").to_str().unwrap(),
+            "--no-ledger",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !detach_clash.status.success()
+            && String::from_utf8_lossy(&detach_clash.stderr)
+                .contains("cannot be combined with --detach"),
+        "expected upfront refusal on --detach --html-out: {:?}",
+        String::from_utf8_lossy(&detach_clash.stderr)
     );
 
     std::fs::remove_dir_all(&root).unwrap();

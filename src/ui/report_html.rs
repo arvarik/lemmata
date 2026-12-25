@@ -550,6 +550,7 @@ impl Report {
 
 struct TrainingPage {
     manifest: TrainingManifest,
+    raw_manifest: Value,
     events: Vec<Event>,
     cost_usd: Option<f64>,
     ctx: Option<ReportContext>,
@@ -559,6 +560,10 @@ struct TrainingPage {
 impl TrainingPage {
     fn read(artifacts: &Path, cost_usd: Option<f64>, ctx: Option<&ReportContext>) -> Result<Self> {
         let manifest = TrainingManifest::load(artifacts)?;
+        let raw_manifest = std::fs::read_to_string(artifacts.join("training_manifest.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .unwrap_or(Value::Null);
         let path = artifacts.join("events.jsonl");
         let events = EventTail::new(&path)
             .read()
@@ -566,11 +571,41 @@ impl TrainingPage {
         let legacy_report = Report::from_manifest(&manifest, events.clone(), cost_usd);
         Ok(Self {
             manifest,
+            raw_manifest,
             events,
             cost_usd,
             ctx: ctx.cloned(),
             legacy_report,
         })
+    }
+
+    fn trained_as_flag(&self, key: &str) -> Option<&Value> {
+        self.raw_manifest.get("trained_as")?.get("flags")?.get(key)
+    }
+
+    fn is_smoke_test(&self) -> bool {
+        self.manifest
+            .hyperparameters
+            .get("smoke_test")
+            .and_then(Value::as_bool)
+            .or_else(|| self.trained_as_flag("smoke_test").and_then(Value::as_bool))
+            .unwrap_or(false)
+    }
+
+    fn max_steps_limit(&self) -> Option<u64> {
+        self.manifest
+            .hyperparameters
+            .get("max_steps")
+            .and_then(Value::as_u64)
+            .or_else(|| self.trained_as_flag("max_steps").and_then(Value::as_u64))
+    }
+
+    fn interruption_reason(&self) -> Option<String> {
+        self.raw_manifest
+            .get("interruption_reason")
+            .and_then(Value::as_str)
+            .map(clean)
+            .filter(|s| !s.is_empty())
     }
 
     fn res_u64(&self, key: &str) -> Option<u64> {
@@ -834,11 +869,16 @@ impl TrainingPage {
                 .unwrap_or(best_step)
         });
         let wall_secs = self.env_f64("wall_time_secs");
+        let status_lc = self.manifest.status.to_ascii_lowercase();
+        let is_interrupted = status_lc.starts_with("interrupted");
+        let is_failed = status_lc.starts_with("failed");
+        let interruption_reason = self.interruption_reason();
         let diverged = self
             .manifest
             .results
             .get("diverged")
             .and_then(Value::as_str)
+            .map(clean)
             .filter(|s| !s.is_empty());
         let early_stopped = self
             .manifest
@@ -846,17 +886,16 @@ impl TrainingPage {
             .get("early_stopped")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let max_steps_hit = self
-            .manifest
-            .hyperparameters
-            .get("max_steps")
-            .and_then(Value::as_u64)
-            .is_some_and(|ms| last_step >= ms);
+        let max_steps_hit = self.max_steps_limit().is_some_and(|ms| last_step >= ms);
 
         let before_acc = self.res_f64("val_pre_train", "accuracy");
         let best_acc = self.res_f64("val_best_raw", "accuracy");
 
-        let (tone, verdict_word) = if diverged.is_some() {
+        let (tone, verdict_word) = if is_failed {
+            (Tone::Bad, "Failed.")
+        } else if is_interrupted {
+            (Tone::Warn, "Interrupted.")
+        } else if diverged.is_some() {
             (Tone::Bad, "Diverged.")
         } else if best_step == 0 && last_step > 0 {
             (Tone::Warn, "No improvement.")
@@ -881,39 +920,56 @@ impl TrainingPage {
                 }
             }
             (None, Some(a)) => format!("Validation accuracy reached {}", fmt_ratio_of_100(a)),
+            _ if is_failed => "Training failed before finishing".to_string(),
+            _ if is_interrupted => "Training stopped before finishing".to_string(),
             _ => "Training finished".to_string(),
         };
         let step_phrase = if last_step > 0 {
-            format!(
-                " at best step {} of {}",
-                fmt_count(best_step),
-                fmt_count(last_step)
-            )
+            if is_interrupted || is_failed {
+                format!(" at step {}", fmt_count(last_step))
+            } else {
+                format!(
+                    " at best step {} of {}",
+                    fmt_count(best_step),
+                    fmt_count(last_step)
+                )
+            }
         } else {
             String::new()
         };
-        let time_cost_phrase = match (wall_secs, self.shown_cost_usd()) {
-            (Some(s), Some(c)) => format!(", in {} ({})", fmt_secs(s), fmt_cost_usd(c)),
-            (Some(s), None) => format!(", in {}", fmt_secs(s)),
+        let wall_nb = wall_secs.map(|s| fmt_secs(s).replace(' ', "\u{00a0}"));
+        let time_cost_phrase = match (wall_nb, self.shown_cost_usd()) {
+            (Some(s), Some(c)) => format!(", in {s} ({})", fmt_cost_usd(c)),
+            (Some(s), None) => format!(", in {s}"),
             (None, Some(c)) => format!(" ({})", fmt_cost_usd(c)),
             (None, None) => String::new(),
         };
         let headline = format!("{acc_phrase}{step_phrase}{time_cost_phrase}.");
 
-        let mut page =
-            Page::new(title, kicker_left, kicker_right, headline).verdict(tone, verdict_word);
+        let mut page = Page::new(title, kicker_left, kicker_right, headline)
+            .verdict(tone, verdict_word)
+            .nowrap_next_flags(true);
 
         let gpu_series = self.gpu_util_series();
         let med_gpu = self.median_gpu_util(&gpu_series);
         let activity = self.activity_secs();
 
-        if let Some(hint) = self.build_hint(
-            hw.as_deref(),
-            med_gpu,
-            activity.as_ref(),
-            best_step,
-            last_step,
-        ) {
+        if let Some(reason) = &diverged {
+            page = page.hint(format!("! {reason}"));
+        } else if let Some(reason) = &interruption_reason
+            && is_interrupted
+        {
+            page = page.hint(format!("! {reason}"));
+        } else if !is_interrupted
+            && !is_failed
+            && let Some(hint) = self.build_hint(
+                hw.as_deref(),
+                med_gpu,
+                activity.as_ref(),
+                best_step,
+                last_step,
+            )
+        {
             page = page.hint(hint);
         }
 
@@ -930,15 +986,25 @@ impl TrainingPage {
             .and_then(|c| c.split_dir.as_ref())
             .map(|d| d.join("test.jsonl").display().to_string())
             .unwrap_or_else(|| "test.jsonl".to_string());
-        let mut lead = format!(
-            "Training picked step {} on {val_name}, so these validation numbers flatter the model. \
-             Evaluate on {test_name} for the real check.",
-            fmt_count(best_step)
-        );
-        if let (Some(ev_r), Some(tot_r)) = (
-            self.res_u64("val_eval_rows"),
-            self.res_u64("val_total_rows"),
-        ) && ev_r < tot_r
+        let mut lead = if is_interrupted {
+            "Training stopped before exporting a final adapter. Re-run with --resume to continue from the last checkpoint."
+                .to_string()
+        } else if is_failed {
+            "Training did not complete, so no final adapter was exported.".to_string()
+        } else {
+            format!(
+                "Training picked step {} on {val_name}, so these validation numbers flatter the model. \
+                 Evaluate on {test_name} for the real check.",
+                fmt_count(best_step)
+            )
+        };
+        if !is_interrupted
+            && !is_failed
+            && let (Some(ev_r), Some(tot_r)) = (
+                self.res_u64("val_eval_rows"),
+                self.res_u64("val_total_rows"),
+            )
+            && ev_r < tot_r
         {
             let _ = write!(
                 lead,
@@ -949,7 +1015,7 @@ impl TrainingPage {
         }
         page = page.lead_note(lead);
 
-        // Section 1: Per-question small multiples (or fallback to overall curves on legacy runs)
+        // Section 1: Per-question small multiples (or unified P5-style overall curves on legacy runs)
         let questions = self.question_names();
         if !questions.is_empty() {
             if let Some(sec_html) =
@@ -957,21 +1023,8 @@ impl TrainingPage {
             {
                 page = page.section("curves", "Loss and accuracy by question", sec_html);
             }
-        } else {
-            let chart_blocks: Vec<Block> =
-                [self.legacy_report.loss(), self.legacy_report.quality()]
-                    .into_iter()
-                    .flatten()
-                    .collect();
-            if !chart_blocks.is_empty() {
-                let figures: String = chart_blocks.iter().map(Block::figure_html).collect();
-                let body = if chart_blocks.len() > 1 {
-                    format!("<div class=\"charts-2\">\n{figures}</div>\n")
-                } else {
-                    figures
-                };
-                page = page.section_sr_heading("curves", "Training curves", body);
-            }
+        } else if let Some(sec_html) = self.render_overall_curves(best_step, last_step) {
+            page = page.section_sr_heading("curves", "Training curves", sec_html);
         }
 
         // Section 2: Hardware and where time went (when GPU telemetry or activity breakdown exists)
@@ -1023,16 +1076,11 @@ impl TrainingPage {
         best_step: u64,
         last_step: u64,
     ) -> Option<String> {
-        let is_smoke = self
-            .manifest
-            .hyperparameters
-            .get("smoke_test")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        if self.is_smoke_test() || last_step < 4 {
+            return None;
+        }
         let is_gpu = hw.is_some_and(|g| !g.eq_ignore_ascii_case("cpu"));
         if is_gpu
-            && !is_smoke
-            && last_step >= 4
             && let Some(u) = med_gpu
             && u < 70.0
         {
@@ -1212,9 +1260,62 @@ impl TrainingPage {
             ),
         ]);
 
+        // For 1 question, lay out Loss and Val accuracy side-by-side (2 columns) to avoid a blank right half.
+        if visible.len() == 1 {
+            let q = visible[0];
+            let t_pts: Vec<(f64, f64)> = train_per_q
+                .get(q)
+                .filter(|m| !m.is_empty())
+                .unwrap_or(&train_overall)
+                .iter()
+                .map(|(&s, &v)| (s as f64, v))
+                .collect();
+            let vl_pts: Vec<(f64, f64)> = val_loss_per_q
+                .get(q)
+                .into_iter()
+                .flat_map(|m| m.iter().map(|(&s, &v)| (s as f64, v)))
+                .collect();
+            let va_pts: Vec<(f64, f64)> = val_acc_per_q
+                .get(q)
+                .into_iter()
+                .flat_map(|m| m.iter().map(|(&s, &v)| (s as f64, v)))
+                .collect();
+            let best_q = best_pq.get(q);
+            let _ = writeln!(out, "<h3>{}</h3>", ident(q));
+            let loss_svg = single_panel_loss_svg(
+                q,
+                &t_pts,
+                &vl_pts,
+                &[],
+                best_step,
+                max_step,
+                loss_ymax,
+                best_q.and_then(|m| m.loss),
+            );
+            let has_acc = !va_pts.is_empty() || best_q.and_then(|m| m.accuracy).is_some();
+            if has_acc {
+                let acc_svg = single_panel_acc_svg(
+                    q,
+                    &va_pts,
+                    best_step,
+                    max_step,
+                    best_q.and_then(|m| m.accuracy),
+                );
+                let _ = writeln!(
+                    out,
+                    "<div class=\"charts-2 curves-2\">\n<figure>\n{loss_svg}\n</figure>\n<figure>\n{acc_svg}\n</figure>\n</div>"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "<div class=\"chart-solo\">\n<figure>\n{loss_svg}\n</figure>\n</div>"
+                );
+            }
+            return Some(out);
+        }
+
         let grid_cls = match visible.len() {
-            1 => "chart-solo",
-            2 => "charts-2",
+            2 => "charts-2 curves-2",
             _ => "multiples-3",
         };
         let _ = writeln!(out, "<div class=\"{grid_cls}\">");
@@ -1255,6 +1356,142 @@ impl TrainingPage {
                 questions.len(),
                 questions.len()
             );
+        }
+        Some(out)
+    }
+
+    /// Unified P5-style overall Loss and Val accuracy charts for legacy `events.jsonl` runs that
+    /// lack `per_question` metrics (zero overlapping labels, tight x-axis, no redundant tables).
+    fn render_overall_curves(&self, best_step: u64, last_step: u64) -> Option<String> {
+        let mut train_loss: BTreeMap<u64, f64> = BTreeMap::new();
+        let mut val_loss: BTreeMap<u64, f64> = BTreeMap::new();
+        let mut val_nll: BTreeMap<u64, f64> = BTreeMap::new();
+        let mut val_acc: BTreeMap<u64, f64> = BTreeMap::new();
+
+        for ev in &self.events {
+            let Some(step) = ev.step else { continue };
+            match ev.kind {
+                EventKind::Step => {
+                    if let Some(l) = ev.train_loss.filter(|v| v.is_finite() && *v >= 0.0) {
+                        train_loss.insert(step, l);
+                    }
+                }
+                EventKind::Eval if ev.val_scope.as_deref() != Some("full") => {
+                    if let Some(l) = ev.val_loss.filter(|v| v.is_finite() && *v >= 0.0) {
+                        val_loss.insert(step, l);
+                    }
+                    if let Some(n) = ev.val_true_nll.filter(|v| v.is_finite() && *v >= 0.0) {
+                        val_nll.insert(step, n);
+                    }
+                    if let Some(a) = ev.val_acc.filter(|v| v.is_finite()) {
+                        val_acc.insert(step, a.clamp(0.0, 1.0));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let has_loss = !train_loss.is_empty() || !val_loss.is_empty() || !val_nll.is_empty();
+        let has_acc = !val_acc.is_empty();
+        if !has_loss && !has_acc {
+            return None;
+        }
+
+        let show_nll = !val_nll.is_empty()
+            && val_nll
+                .iter()
+                .any(|(s, n)| val_loss.get(s).is_none_or(|l| (*n - *l).abs() > 1e-4));
+
+        let max_step = train_loss
+            .keys()
+            .chain(val_loss.keys())
+            .chain(val_nll.keys())
+            .chain(val_acc.keys())
+            .copied()
+            .chain([best_step, last_step])
+            .max()
+            .unwrap_or(0);
+
+        let max_loss = train_loss
+            .values()
+            .chain(val_loss.values())
+            .chain(if show_nll {
+                val_nll.values()
+            } else {
+                Default::default()
+            })
+            .copied()
+            .filter(|v| v.is_finite() && *v < 1e6)
+            .fold(0.5_f64, f64::max);
+        let loss_ymax = nice_loss_ceiling(max_loss);
+
+        let mut leg = Vec::new();
+        if !train_loss.is_empty() {
+            leg.push(TrackLegendItem::new(LegendKind::TrainLine, "train loss"));
+        }
+        if !val_loss.is_empty() || has_acc {
+            leg.push(TrackLegendItem::new(
+                LegendKind::ValLine,
+                "validation (loss / accuracy)",
+            ));
+        }
+        if show_nll {
+            leg.push(TrackLegendItem::new(
+                LegendKind::BoundLine,
+                "validation NLL",
+            ));
+        }
+        leg.push(TrackLegendItem::new(
+            LegendKind::BestStep,
+            format!("best step {}", fmt_count(best_step)),
+        ));
+        let mut out = track_legend(&leg);
+
+        let t_pts: Vec<(f64, f64)> = train_loss.iter().map(|(&s, &v)| (s as f64, v)).collect();
+        let vl_pts: Vec<(f64, f64)> = val_loss.iter().map(|(&s, &v)| (s as f64, v)).collect();
+        let vn_pts: Vec<(f64, f64)> = if show_nll {
+            val_nll.iter().map(|(&s, &v)| (s as f64, v)).collect()
+        } else {
+            Vec::new()
+        };
+        let va_pts: Vec<(f64, f64)> = val_acc.iter().map(|(&s, &v)| (s as f64, v)).collect();
+
+        let mut figs = Vec::new();
+        if has_loss {
+            let svg = single_panel_loss_svg(
+                "Overall",
+                &t_pts,
+                &vl_pts,
+                &vn_pts,
+                best_step,
+                max_step,
+                loss_ymax,
+                self.res_f64("val_best_raw", "nll"),
+            );
+            figs.push(format!(
+                "<figure>\n{svg}\n<figcaption><strong>Loss during training</strong></figcaption>\n</figure>\n"
+            ));
+        }
+        if has_acc {
+            let svg = single_panel_acc_svg(
+                "Overall",
+                &va_pts,
+                best_step,
+                max_step,
+                self.res_f64("val_best_raw", "accuracy"),
+            );
+            figs.push(format!(
+                "<figure>\n{svg}\n<figcaption><strong>Validation accuracy during training</strong></figcaption>\n</figure>\n"
+            ));
+        }
+        if figs.len() > 1 {
+            let _ = writeln!(
+                out,
+                "<div class=\"charts-2 curves-2\">\n{}</div>",
+                figs.concat()
+            );
+        } else {
+            let _ = writeln!(out, "<div class=\"chart-solo\">\n{}</div>", figs.concat());
         }
         Some(out)
     }
@@ -1391,8 +1628,13 @@ impl TrainingPage {
             } else {
                 format!("<p class=\"note\">{}</p>\n", escape(&note))
             };
+            let panel_cls = if has_gpu_panel {
+                "time-panel"
+            } else {
+                "time-panel time-panel-solo"
+            };
             Some(format!(
-                "<div>\n<h3>Where the {} went</h3>\n{}{note_html}</div>\n",
+                "<div class=\"{panel_cls}\">\n<h3>Where the {} went</h3>\n{}{note_html}</div>\n",
                 escape(&fmt_secs(shown_wall)),
                 proportion_bars(&rows)
             ))
@@ -1431,6 +1673,7 @@ impl TrainingPage {
 
         let mut out = String::new();
         if best_acc.is_some() {
+            out.push_str("<div class=\"training-track\">\n");
             out.push_str(&track_legend(&[
                 TrackLegendItem::new(LegendKind::BaseRing, "before training (step 0)"),
                 TrackLegendItem::new(
@@ -1449,8 +1692,8 @@ impl TrainingPage {
                 selected: true,
                 value_text: fmt_pct_opt(best_acc),
                 extra_cells: vec![
-                    TrackCell::num(fmt_pct_opt(before_acc), "base-cell"),
-                    TrackCell::num(fmt_pct_opt(best_acc), "new-cell"),
+                    TrackCell::num(fmt_pct_opt(before_acc), "base-cell").with_data_label("Before"),
+                    TrackCell::num(fmt_pct_opt(best_acc), "new-cell").with_data_label("Best"),
                     TrackCell::num(
                         overall_delta.map_or_else(|| html::DASH.to_string(), fmt_pts_delta),
                         "delta-cell",
@@ -1485,8 +1728,8 @@ impl TrainingPage {
                         selected: true,
                         value_text: fmt_pct_opt(a_a),
                         extra_cells: vec![
-                            TrackCell::num(fmt_pct_opt(b_a), "base-cell"),
-                            TrackCell::num(fmt_pct_opt(a_a), "new-cell"),
+                            TrackCell::num(fmt_pct_opt(b_a), "base-cell").with_data_label("Before"),
+                            TrackCell::num(fmt_pct_opt(a_a), "new-cell").with_data_label("Best"),
                             TrackCell::num(
                                 d.map_or_else(|| html::DASH.to_string(), fmt_pts_delta),
                                 "delta-cell",
@@ -1506,16 +1749,20 @@ impl TrainingPage {
                 TrackScale::Percent,
                 TrackBaseStyle::Ring,
                 None,
-                &[("Before", true), ("Best step", true), ("Change", true)],
+                &[("Before", true), ("Best", true), ("Change", true)],
                 &rows,
             ));
+            out.push_str("</div>\n");
         }
 
         let mut strip = Vec::new();
         let mut push_metric = |name: &str, best: Option<f64>, before: Option<f64>, desc: &str| {
             if let Some(v) = best {
                 let mut item = MetricItem::new(name, fmt_score(v)).with_description(desc);
-                if let Some(b) = before {
+                if best_step > 0
+                    && let Some(b) = before
+                    && (v - b).abs() >= 5e-4
+                {
                     item = item.with_sub_note(format!("from {}", fmt_score(b)));
                 }
                 strip.push(item);
@@ -1525,7 +1772,8 @@ impl TrainingPage {
             "Macro-F1",
             best_f1,
             before_f1,
-            "Equal-weight average F1 across labels. 1 is perfect.",
+            metric_glossary("Macro-F1")
+                .unwrap_or("Equal-weight precision-recall score across labels. 1 is perfect."),
         );
         push_metric(
             "Validation loss",
@@ -1775,7 +2023,11 @@ impl TrainingPage {
         // Calibration temperatures
         if let Some(cal) = m.results.get("cal_post_temp").and_then(Value::as_object) {
             let mut parts = Vec::new();
-            if let Some(temps) = cal.get("temperatures").and_then(Value::as_object) {
+            if let Some(temps) = cal
+                .get("fitted_temperatures")
+                .or_else(|| cal.get("temperatures"))
+                .and_then(Value::as_object)
+            {
                 for (b, t) in temps {
                     if let Some(v) = t.as_f64().filter(|v| v.is_finite()) {
                         parts.push(format!("{b} {v:.3}"));
@@ -1783,7 +2035,8 @@ impl TrainingPage {
                 }
             }
             if let Some(ece) = cal
-                .get("ece_after")
+                .get("ece")
+                .or_else(|| cal.get("ece_after"))
                 .and_then(Value::as_f64)
                 .filter(|v| v.is_finite())
             {
@@ -1851,8 +2104,7 @@ impl TrainingPage {
             .split_dir
             .as_ref()
             .map(|d| d.join("test.jsonl").display().to_string())
-            .or_else(|| ctx.val.as_ref().map(|p| p.display().to_string()))
-            .unwrap_or_else(|| "splits/test.jsonl".to_string());
+            .unwrap_or_else(|| "test.jsonl".to_string());
         let mut cmds = vec![format!(
             "lemmata eval -c {ckpt} --adapter {art} --file {test_path} --schema {schema} --html-out eval.html"
         )];
@@ -1909,8 +2161,280 @@ fn svg_text_w_est(s: &str) -> f64 {
         .sum()
 }
 
-/// Renders one `viewBox="0 0 320 256"` stacked Loss + Val accuracy small-multiple SVG matching
-/// `design/training.html`, with guaranteed in-bounds coordinates and zero text collisions.
+fn fmt_loss_tick(v: f64) -> String {
+    if !v.is_finite() {
+        return "0.0".to_string();
+    }
+    let a = v.abs();
+    if a >= 1_000_000.0 {
+        format!("{:.0}M", v / 1_000_000.0)
+    } else if a >= 10_000.0 {
+        format!("{:.0}k", v / 1_000.0)
+    } else if a >= 1_000.0 {
+        format!("{:.1}k", v / 1_000.0)
+    } else if a >= 100.0 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+fn emit_step_x_axis(out: &mut String, left: f64, right: f64, y: f64, font_size: u8, max_step: u64) {
+    if max_step == 0 {
+        let _ = writeln!(
+            out,
+            "<text x=\"{:.1}\" y=\"{y:.0}\" font-size=\"{font_size}\" text-anchor=\"middle\">step 0</text>",
+            (left + right) * 0.5
+        );
+        return;
+    }
+    let end_lbl = if max_step == 1 {
+        "1 step".to_string()
+    } else {
+        format!("{} steps", fmt_count(max_step))
+    };
+    let _ = writeln!(
+        out,
+        "<text x=\"{left:.0}\" y=\"{y:.0}\" font-size=\"{font_size}\" text-anchor=\"start\">0</text>"
+    );
+    if max_step >= 2 {
+        let mid_lbl = fmt_count(max_step / 2);
+        let mid_x = (left + right) * 0.5;
+        let mid_w = svg_text_w_est(&mid_lbl);
+        let end_w = svg_text_w_est(&end_lbl);
+        if mid_x - mid_w * 0.5 > left + 16.0 && mid_x + mid_w * 0.5 < right - end_w - 8.0 {
+            let _ = writeln!(
+                out,
+                "<text x=\"{mid_x:.1}\" y=\"{y:.0}\" font-size=\"{font_size}\" text-anchor=\"middle\">{}</text>",
+                escape(&mid_lbl)
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "<text x=\"{right:.0}\" y=\"{y:.0}\" font-size=\"{font_size}\" text-anchor=\"end\">{}</text>",
+        escape(&end_lbl)
+    );
+}
+
+/// Renders one `viewBox="0 0 460 176"` Loss chart (used for 1-question side-by-side layout and
+/// legacy overall training runs).
+#[allow(clippy::too_many_arguments)]
+fn single_panel_loss_svg(
+    label: &str,
+    train_pts: &[(f64, f64)],
+    val_loss_pts: &[(f64, f64)],
+    val_nll_pts: &[(f64, f64)],
+    best_step: u64,
+    max_step: u64,
+    loss_ymax: f64,
+    fallback_best_loss: Option<f64>,
+) -> String {
+    let left = 48.0_f64;
+    let right = 446.0_f64;
+    let top = 26.0_f64;
+    let bot = 148.0_f64;
+    let mid = (top + bot) * 0.5;
+    let max_s = max_step.max(1) as f64;
+    let single_step = max_step == 0;
+    let to_x = |s: f64| -> f64 {
+        if single_step {
+            (left + right) * 0.5
+        } else {
+            left + (s.clamp(0.0, max_s) / max_s) * (right - left)
+        }
+    };
+    let to_y = |v: f64| -> f64 { bot - (v.clamp(0.0, loss_ymax) / loss_ymax) * (bot - top) };
+
+    let best_x = to_x(best_step as f64);
+    let first_vl = val_loss_pts.first().map(|p| p.1);
+    let dot_vl = val_loss_pts
+        .iter()
+        .find(|p| p.0 == best_step as f64)
+        .map(|p| p.1)
+        .or(fallback_best_loss)
+        .or_else(|| val_loss_pts.last().map(|p| p.1));
+
+    let aria = format!(
+        "{label} loss over steps 0 to {}: validation loss {} to {} at best step {}.",
+        fmt_count(max_step),
+        fmt_score_opt(first_vl),
+        fmt_score_opt(dot_vl),
+        fmt_count(best_step),
+    );
+    let mut out = format!(
+        "<svg class=\"chart\" viewBox=\"0 0 460 176\" role=\"img\" aria-label=\"{}\">\n",
+        escape(&aria)
+    );
+    let _ = writeln!(
+        out,
+        "<text x=\"{left:.0}\" y=\"14\" font-size=\"13\">Loss (0 to {})</text>",
+        fmt_loss_tick(loss_ymax)
+    );
+    let _ = writeln!(
+        out,
+        "<text x=\"{right:.0}\" y=\"14\" font-size=\"13\" text-anchor=\"end\">best {}</text>",
+        escape(&fmt_count(best_step))
+    );
+    let _ = writeln!(
+        out,
+        "<line x1=\"{left:.0}\" y1=\"{bot:.0}\" x2=\"{right:.0}\" y2=\"{bot:.0}\" class=\"axis-line\"/>"
+    );
+    let _ = writeln!(
+        out,
+        "<line x1=\"{left:.0}\" y1=\"{mid:.0}\" x2=\"{right:.0}\" y2=\"{mid:.0}\" class=\"grid-line\"/>"
+    );
+    let _ = writeln!(
+        out,
+        "<line x1=\"{left:.0}\" y1=\"{top:.0}\" x2=\"{right:.0}\" y2=\"{top:.0}\" class=\"grid-line\"/>"
+    );
+    let _ = writeln!(
+        out,
+        "<text x=\"40\" y=\"{:.0}\" font-size=\"13\" text-anchor=\"end\">0.0</text>",
+        bot + 4.0
+    );
+    let _ = writeln!(
+        out,
+        "<text x=\"40\" y=\"{:.0}\" font-size=\"13\" text-anchor=\"end\">{}</text>",
+        mid + 4.0,
+        fmt_loss_tick(loss_ymax * 0.5)
+    );
+    let _ = writeln!(
+        out,
+        "<text x=\"40\" y=\"{:.0}\" font-size=\"13\" text-anchor=\"end\">{}</text>",
+        top + 4.0,
+        fmt_loss_tick(loss_ymax)
+    );
+    let _ = writeln!(
+        out,
+        "<line x1=\"{best_x:.1}\" y1=\"{top:.0}\" x2=\"{best_x:.1}\" y2=\"{bot:.0}\" class=\"ref-line\"/>"
+    );
+
+    let t_thin = thin_points(train_pts);
+    emit_series(&mut out, &t_thin, "series-base", "dot-base", to_x, to_y);
+    if !val_nll_pts.is_empty() {
+        let vn_thin = thin_points(val_nll_pts);
+        emit_series(&mut out, &vn_thin, "bound-new", "dot-new", to_x, to_y);
+    }
+    let vl_thin = thin_points(val_loss_pts);
+    emit_series(&mut out, &vl_thin, "series-new", "dot-new", to_x, to_y);
+    if let Some(bvl) = dot_vl.filter(|v| v.is_finite())
+        && !val_loss_pts.is_empty()
+    {
+        let _ = writeln!(
+            out,
+            "<circle cx=\"{best_x:.1}\" cy=\"{:.1}\" r=\"3.5\" class=\"dot-new\"/>",
+            to_y(bvl)
+        );
+    }
+    emit_step_x_axis(&mut out, left, right, 166.0, 13, max_step);
+    out.push_str("</svg>");
+    out
+}
+
+/// Renders one `viewBox="0 0 460 176"` Val accuracy chart (used for 1-question side-by-side layout
+/// and legacy overall training runs).
+fn single_panel_acc_svg(
+    label: &str,
+    val_acc_pts: &[(f64, f64)],
+    best_step: u64,
+    max_step: u64,
+    fallback_best_acc: Option<f64>,
+) -> String {
+    let left = 48.0_f64;
+    let right = 446.0_f64;
+    let top = 26.0_f64;
+    let bot = 148.0_f64;
+    let mid = (top + bot) * 0.5;
+    let max_s = max_step.max(1) as f64;
+    let single_step = max_step == 0;
+    let to_x = |s: f64| -> f64 {
+        if single_step {
+            (left + right) * 0.5
+        } else {
+            left + (s.clamp(0.0, max_s) / max_s) * (right - left)
+        }
+    };
+    let to_y = |v: f64| -> f64 { bot - v.clamp(0.0, 1.0) * (bot - top) };
+
+    let best_x = to_x(best_step as f64);
+    let first_va = val_acc_pts.first().map(|p| p.1);
+    let dot_va = val_acc_pts
+        .iter()
+        .find(|p| p.0 == best_step as f64)
+        .map(|p| p.1)
+        .or(fallback_best_acc)
+        .or_else(|| val_acc_pts.last().map(|p| p.1));
+
+    let aria = format!(
+        "{label} validation accuracy over steps 0 to {}: {} to {} at best step {}.",
+        fmt_count(max_step),
+        fmt_pct_opt(first_va),
+        fmt_pct_opt(dot_va),
+        fmt_count(best_step),
+    );
+    let mut out = format!(
+        "<svg class=\"chart\" viewBox=\"0 0 460 176\" role=\"img\" aria-label=\"{}\">\n",
+        escape(&aria)
+    );
+    let _ = writeln!(
+        out,
+        "<text x=\"{left:.0}\" y=\"14\" font-size=\"13\">Val accuracy (0 to 100 %)</text>"
+    );
+    let _ = writeln!(
+        out,
+        "<text x=\"{right:.0}\" y=\"14\" font-size=\"13\" text-anchor=\"end\">best {}</text>",
+        escape(&fmt_count(best_step))
+    );
+    let _ = writeln!(
+        out,
+        "<line x1=\"{left:.0}\" y1=\"{bot:.0}\" x2=\"{right:.0}\" y2=\"{bot:.0}\" class=\"axis-line\"/>"
+    );
+    let _ = writeln!(
+        out,
+        "<line x1=\"{left:.0}\" y1=\"{mid:.0}\" x2=\"{right:.0}\" y2=\"{mid:.0}\" class=\"grid-line\"/>"
+    );
+    let _ = writeln!(
+        out,
+        "<line x1=\"{left:.0}\" y1=\"{top:.0}\" x2=\"{right:.0}\" y2=\"{top:.0}\" class=\"grid-line\"/>"
+    );
+    let _ = writeln!(
+        out,
+        "<text x=\"40\" y=\"{:.0}\" font-size=\"13\" text-anchor=\"end\">0 %</text>",
+        bot + 4.0
+    );
+    let _ = writeln!(
+        out,
+        "<text x=\"40\" y=\"{:.0}\" font-size=\"13\" text-anchor=\"end\">50</text>",
+        mid + 4.0
+    );
+    let _ = writeln!(
+        out,
+        "<text x=\"40\" y=\"{:.0}\" font-size=\"13\" text-anchor=\"end\">100 %</text>",
+        top + 4.0
+    );
+    let _ = writeln!(
+        out,
+        "<line x1=\"{best_x:.1}\" y1=\"{top:.0}\" x2=\"{best_x:.1}\" y2=\"{bot:.0}\" class=\"ref-line\"/>"
+    );
+
+    let va_thin = thin_points(val_acc_pts);
+    emit_series(&mut out, &va_thin, "series-new", "dot-new", to_x, to_y);
+    if let Some(bva) = dot_va.filter(|v| v.is_finite()) {
+        let _ = writeln!(
+            out,
+            "<circle cx=\"{best_x:.1}\" cy=\"{:.1}\" r=\"3.5\" class=\"dot-new\"/>",
+            to_y(bva)
+        );
+    }
+    emit_step_x_axis(&mut out, left, right, 166.0, 13, max_step);
+    out.push_str("</svg>");
+    out
+}
+
+/// Renders one `viewBox="0 0 320 256"` stacked Loss + Val accuracy small-multiple SVG (or a
+/// compact `viewBox="0 0 320 140"` loss-only SVG for primitive `rank`/`span` questions), with
+/// guaranteed in-bounds coordinates and zero text collisions.
 #[allow(clippy::too_many_arguments)]
 fn per_question_svg(
     qid: &str,
@@ -1943,7 +2467,7 @@ fn per_question_svg(
         loss_bot - (v.clamp(0.0, loss_ymax) / loss_ymax) * (loss_bot - loss_top)
     };
 
-    // Bottom panel: Val accuracy (`y: 150..228`)
+    // Bottom panel: Val accuracy (`y: 150..228`) — omitted for primitive (`rank`/`span`) questions.
     let acc_top = 150.0_f64;
     let acc_bot = 228.0_f64;
     let acc_mid = (acc_top + acc_bot) * 0.5;
@@ -1951,45 +2475,59 @@ fn per_question_svg(
 
     let best_x = to_x(best_step as f64);
     let first_vl = val_loss_pts.first().map(|p| p.1);
-    let best_vl = best_q
-        .and_then(|m| m.loss)
-        .or_else(|| {
-            val_loss_pts
-                .iter()
-                .find(|p| p.0 == best_step as f64)
-                .map(|p| p.1)
-        })
+    // Anchor the best-step dot to the curve's own point at `best_step` first so sampled mid-run
+    // curves never show a detached dot when `val_eval_store != val_store`.
+    let best_vl = val_loss_pts
+        .iter()
+        .find(|p| p.0 == best_step as f64)
+        .map(|p| p.1)
+        .or_else(|| best_q.and_then(|m| m.loss))
         .or_else(|| val_loss_pts.last().map(|p| p.1));
     let first_va = val_acc_pts.first().map(|p| p.1);
-    let best_va = best_q
-        .and_then(|m| m.accuracy)
-        .or_else(|| {
-            val_acc_pts
-                .iter()
-                .find(|p| p.0 == best_step as f64)
-                .map(|p| p.1)
-        })
+    let best_va = val_acc_pts
+        .iter()
+        .find(|p| p.0 == best_step as f64)
+        .map(|p| p.1)
+        .or_else(|| best_q.and_then(|m| m.accuracy))
         .or_else(|| val_acc_pts.last().map(|p| p.1));
+    let has_acc = !val_acc_pts.is_empty() || best_va.is_some();
 
-    let aria = format!(
-        "{qid} loss and validation accuracy over steps 0 to {}: validation loss {} to {} at best step {}; accuracy {} to {}.",
-        fmt_count(max_step),
-        fmt_score_opt(first_vl),
-        fmt_score_opt(best_vl),
-        fmt_count(best_step),
-        fmt_pct_opt(first_va),
-        fmt_pct_opt(best_va)
-    );
+    let aria = if has_acc {
+        format!(
+            "{qid} loss and validation accuracy over steps 0 to {}: validation loss {} to {} at best step {}; accuracy {} to {}.",
+            fmt_count(max_step),
+            fmt_score_opt(first_vl),
+            fmt_score_opt(best_vl),
+            fmt_count(best_step),
+            fmt_pct_opt(first_va),
+            fmt_pct_opt(best_va)
+        )
+    } else {
+        format!(
+            "{qid} loss over steps 0 to {}: validation loss {} to {} at best step {}.",
+            fmt_count(max_step),
+            fmt_score_opt(first_vl),
+            fmt_score_opt(best_vl),
+            fmt_count(best_step),
+        )
+    };
 
+    let height = if has_acc { 256 } else { 140 };
     let mut out = format!(
-        "<svg class=\"chart\" viewBox=\"0 0 320 256\" role=\"img\" aria-label=\"{}\">\n",
+        "<svg class=\"chart\" viewBox=\"0 0 320 {height}\" role=\"img\" aria-label=\"{}\">\n",
         escape(&aria)
     );
 
     // Top panel axes & ticks
     let _ = writeln!(
         out,
-        "<text x=\"{left:.0}\" y=\"13\" font-size=\"12\">Loss (0 to {loss_ymax:.1})</text>"
+        "<text x=\"{left:.0}\" y=\"13\" font-size=\"12\">Loss (0 to {})</text>",
+        fmt_loss_tick(loss_ymax)
+    );
+    let _ = writeln!(
+        out,
+        "<text x=\"{right:.0}\" y=\"13\" font-size=\"11\" text-anchor=\"end\">best {}</text>",
+        escape(&fmt_count(best_step))
     );
     let _ = writeln!(
         out,
@@ -2010,14 +2548,15 @@ fn per_question_svg(
     );
     let _ = writeln!(
         out,
-        "<text x=\"38\" y=\"{:.0}\" font-size=\"11\" text-anchor=\"end\">{:.1}</text>",
+        "<text x=\"38\" y=\"{:.0}\" font-size=\"11\" text-anchor=\"end\">{}</text>",
         loss_mid + 4.0,
-        loss_ymax * 0.5
+        fmt_loss_tick(loss_ymax * 0.5)
     );
     let _ = writeln!(
         out,
-        "<text x=\"38\" y=\"{:.0}\" font-size=\"11\" text-anchor=\"end\">{loss_ymax:.1}</text>",
-        loss_top + 4.0
+        "<text x=\"38\" y=\"{:.0}\" font-size=\"11\" text-anchor=\"end\">{}</text>",
+        loss_top + 4.0,
+        fmt_loss_tick(loss_ymax)
     );
 
     // Vertical best-step marker in Loss panel
@@ -2041,7 +2580,7 @@ fn per_question_svg(
     let vl_thin = thin_points(val_loss_pts);
     emit_series(&mut out, &vl_thin, "series-new", "dot-new", to_x, to_y_loss);
 
-    // Best-step dot & label in Loss panel
+    // Best-step dot in Loss panel
     if let Some(bvl) = best_vl.filter(|v| v.is_finite()) {
         let _ = writeln!(
             out,
@@ -2049,113 +2588,58 @@ fn per_question_svg(
             to_y_loss(bvl)
         );
     }
-    let best_lbl = format!("best {}", fmt_count(best_step));
-    let best_lbl_w = svg_text_w_est(&best_lbl);
-    if best_x + 6.0 + best_lbl_w <= right {
-        let _ = writeln!(
-            out,
-            "<text x=\"{:.1}\" y=\"35\" font-size=\"11\">{}</text>",
-            best_x + 6.0,
-            escape(&best_lbl)
-        );
-    } else if best_x - 6.0 - best_lbl_w >= left {
-        let _ = writeln!(
-            out,
-            "<text x=\"{:.1}\" y=\"35\" font-size=\"11\" text-anchor=\"end\">{}</text>",
-            best_x - 6.0,
-            escape(&best_lbl)
-        );
-    }
 
-    // Bottom panel: Val accuracy
-    let _ = writeln!(
-        out,
-        "<text x=\"{left:.0}\" y=\"139\" font-size=\"12\">Val accuracy (0 to 100 %)</text>"
-    );
-    let _ = writeln!(
-        out,
-        "<line x1=\"{left:.0}\" y1=\"{acc_bot:.0}\" x2=\"{right:.0}\" y2=\"{acc_bot:.0}\" class=\"axis-line\"/>"
-    );
-    let _ = writeln!(
-        out,
-        "<line x1=\"{left:.0}\" y1=\"{acc_mid:.0}\" x2=\"{right:.0}\" y2=\"{acc_mid:.0}\" class=\"grid-line\"/>"
-    );
-    let _ = writeln!(
-        out,
-        "<line x1=\"{left:.0}\" y1=\"{acc_top:.0}\" x2=\"{right:.0}\" y2=\"{acc_top:.0}\" class=\"grid-line\"/>"
-    );
-    let _ = writeln!(
-        out,
-        "<text x=\"38\" y=\"{:.0}\" font-size=\"11\" text-anchor=\"end\">0 %</text>",
-        acc_bot + 4.0
-    );
-    let _ = writeln!(
-        out,
-        "<text x=\"38\" y=\"{:.0}\" font-size=\"11\" text-anchor=\"end\">50</text>",
-        acc_mid + 4.0
-    );
-    let _ = writeln!(
-        out,
-        "<text x=\"38\" y=\"{:.0}\" font-size=\"11\" text-anchor=\"end\">100</text>",
-        acc_top + 4.0
-    );
-    let _ = writeln!(
-        out,
-        "<line x1=\"{best_x:.1}\" y1=\"{acc_top:.0}\" x2=\"{best_x:.1}\" y2=\"{acc_bot:.0}\" class=\"ref-line\"/>"
-    );
+    if has_acc {
+        // Bottom panel: Val accuracy (exact `%` appears once in Validation summary below)
+        let _ = writeln!(
+            out,
+            "<text x=\"{left:.0}\" y=\"139\" font-size=\"12\">Val accuracy (0 to 100 %)</text>"
+        );
+        let _ = writeln!(
+            out,
+            "<line x1=\"{left:.0}\" y1=\"{acc_bot:.0}\" x2=\"{right:.0}\" y2=\"{acc_bot:.0}\" class=\"axis-line\"/>"
+        );
+        let _ = writeln!(
+            out,
+            "<line x1=\"{left:.0}\" y1=\"{acc_mid:.0}\" x2=\"{right:.0}\" y2=\"{acc_mid:.0}\" class=\"grid-line\"/>"
+        );
+        let _ = writeln!(
+            out,
+            "<line x1=\"{left:.0}\" y1=\"{acc_top:.0}\" x2=\"{right:.0}\" y2=\"{acc_top:.0}\" class=\"grid-line\"/>"
+        );
+        let _ = writeln!(
+            out,
+            "<text x=\"38\" y=\"{:.0}\" font-size=\"11\" text-anchor=\"end\">0 %</text>",
+            acc_bot + 4.0
+        );
+        let _ = writeln!(
+            out,
+            "<text x=\"38\" y=\"{:.0}\" font-size=\"11\" text-anchor=\"end\">50</text>",
+            acc_mid + 4.0
+        );
+        let _ = writeln!(
+            out,
+            "<text x=\"38\" y=\"{:.0}\" font-size=\"11\" text-anchor=\"end\">100</text>",
+            acc_top + 4.0
+        );
+        let _ = writeln!(
+            out,
+            "<line x1=\"{best_x:.1}\" y1=\"{acc_top:.0}\" x2=\"{best_x:.1}\" y2=\"{acc_bot:.0}\" class=\"ref-line\"/>"
+        );
 
-    let va_thin = thin_points(val_acc_pts);
-    emit_series(&mut out, &va_thin, "series-new", "dot-new", to_x, to_y_acc);
+        let va_thin = thin_points(val_acc_pts);
+        emit_series(&mut out, &va_thin, "series-new", "dot-new", to_x, to_y_acc);
 
-    if let Some(bva) = best_va.filter(|v| v.is_finite()) {
-        let by = to_y_acc(bva);
-        let _ = writeln!(
-            out,
-            "<circle cx=\"{best_x:.1}\" cy=\"{by:.1}\" r=\"3.5\" class=\"dot-new\"/>"
-        );
-        let acc_lbl = fmt_pct(bva);
-        let _ = writeln!(
-            out,
-            "<text x=\"{right:.0}\" y=\"139\" font-size=\"12\" text-anchor=\"end\" class=\"lbl-ink\">{}</text>",
-            escape(&acc_lbl)
-        );
-    }
-
-    // X-axis ticks (`y = 246`)
-    if single_step {
-        let _ = writeln!(
-            out,
-            "<text x=\"{:.1}\" y=\"246\" font-size=\"11\" text-anchor=\"middle\">step 0</text>",
-            (left + right) * 0.5
-        );
-    } else {
-        let end_lbl = if max_step == 1 {
-            "1 step".to_string()
-        } else {
-            format!("{} steps", fmt_count(max_step))
-        };
-        let _ = writeln!(
-            out,
-            "<text x=\"{left:.0}\" y=\"246\" font-size=\"11\" text-anchor=\"start\">0</text>"
-        );
-        if max_step >= 2 {
-            let mid_lbl = fmt_count(max_step / 2);
-            let mid_x = (left + right) * 0.5;
-            let mid_w = svg_text_w_est(&mid_lbl);
-            let end_w = svg_text_w_est(&end_lbl);
-            if mid_x - mid_w * 0.5 > left + 16.0 && mid_x + mid_w * 0.5 < right - end_w - 8.0 {
-                let _ = writeln!(
-                    out,
-                    "<text x=\"{mid_x:.1}\" y=\"246\" font-size=\"11\" text-anchor=\"middle\">{}</text>",
-                    escape(&mid_lbl)
-                );
-            }
+        if let Some(bva) = best_va.filter(|v| v.is_finite()) {
+            let by = to_y_acc(bva);
+            let _ = writeln!(
+                out,
+                "<circle cx=\"{best_x:.1}\" cy=\"{by:.1}\" r=\"3.5\" class=\"dot-new\"/>"
+            );
         }
-        let _ = writeln!(
-            out,
-            "<text x=\"{right:.0}\" y=\"246\" font-size=\"11\" text-anchor=\"end\">{}</text>",
-            escape(&end_lbl)
-        );
+        emit_step_x_axis(&mut out, left, right, 246.0, 11, max_step);
+    } else {
+        emit_step_x_axis(&mut out, left, right, 130.0, 11, max_step);
     }
 
     out.push_str("</svg>");

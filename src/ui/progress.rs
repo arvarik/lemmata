@@ -626,7 +626,7 @@ impl Job {
         let pq = eval.per_question.as_ref().filter(|m| !m.is_empty())?;
         let mut parts = vec![(0u8, "  val:".to_string())];
         let mut rank = 1u8;
-        for (idx, (qid, qm)) in pq.iter().enumerate() {
+        for (qid, qm) in pq {
             let name = shorten(&plain(qid), 18);
             let metric = if let Some(acc) = qm.accuracy.filter(|v| v.is_finite()) {
                 if let Some(loss) = qm.loss.filter(|v| v.is_finite()) {
@@ -639,29 +639,38 @@ impl Job {
             } else {
                 continue;
             };
-            let sep = if idx == 0 { " " } else { " | " };
+            let sep = if parts.len() == 1 { " " } else { " | " };
             parts.push((rank, format!("{sep}{metric}")));
             rank = rank.saturating_add(1);
         }
-        (parts.len() > 1).then(|| fit(parts, cols))
+        if parts.len() <= 1 {
+            return None;
+        }
+        let line = fit(parts, cols);
+        (line.trim() != "val:").then_some(line)
     }
 
     /// Compact time-by-activity line (<= `cols`, frameless) when `activity_secs` is present.
     fn activity_line(&self, cols: usize) -> Option<String> {
-        let act = self
-            .progress
-            .newest(EventKind::Step)
-            .and_then(|e| e.activity_secs.as_ref())
-            .or_else(|| {
-                self.progress
-                    .newest(EventKind::Eval)
-                    .and_then(|e| e.activity_secs.as_ref())
-            })?;
+        let act = [EventKind::Step, EventKind::Eval, EventKind::Done]
+            .into_iter()
+            .filter_map(|kind| self.progress.newest(kind)?.activity_secs.as_ref())
+            .filter(|a| {
+                let t = a.total();
+                t.is_finite() && t > 0.0
+            })
+            .max_by(|a, b| a.total().total_cmp(&b.total()))?;
         let total = act.total();
-        if total <= 0.0 {
+        if !total.is_finite() || total <= 0.0 {
             return None;
         }
-        let pct = |s: f64| ((s.max(0.0) / total) * 100.0).round() as u64;
+        let pct = |s: f64| {
+            if s.is_finite() && s > 0.0 {
+                ((s / total) * 100.0).round() as u64
+            } else {
+                0
+            }
+        };
         let parts = vec![
             (0u8, format!("  time: train {}%", pct(act.forward_backward))),
             (2, format!(" | load {}%", pct(act.load_setup))),

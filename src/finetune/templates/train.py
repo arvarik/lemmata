@@ -2150,6 +2150,7 @@ def per_question_validation_metrics(
     def f1(tp: int, fp: int, fn: int) -> float:
         return 2.0 * tp / (2 * tp + fp + fn)
 
+    q_seen: dict[str, int] = {}
     q_losses: dict[str, list[float]] = {}
     q_nlls: dict[str, list[float]] = {}
     q_right: dict[str, list[bool]] = {}
@@ -2160,6 +2161,7 @@ def per_question_validation_metrics(
         qid = ex["qid"]
         if qid in parts:
             continue
+        q_seen[qid] = q_seen.get(qid, 0) + 1
         if math.isfinite(loss_val):
             q_losses.setdefault(qid, []).append(float(loss_val))
         else:
@@ -2180,9 +2182,9 @@ def per_question_validation_metrics(
             options[i][kind] += 1
 
     out: dict[str, dict[str, Any]] = {}
-    for qid in sorted(q_losses):
-        ls = q_losses[qid]
-        entry: dict[str, Any] = {"n": len(ls)}
+    for qid in sorted(q_seen):
+        ls = q_losses.get(qid, [])
+        entry: dict[str, Any] = {"n": q_seen[qid]}
         if ls:
             entry["loss"] = round(mean(ls), 6)
         if qid in q_right and q_right[qid]:
@@ -4667,12 +4669,13 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
             store: ExampleStore,
         ) -> tuple[dict[str, float], dict[str, list[tuple[list[float], int]]], dict[str, dict[str, Any]]]:
             model.eval()
-            losses, scored = fit_memory(lambda: score_examples(store))
+            raw_losses, scored = fit_memory(lambda: score_examples(store))
             metrics, buckets = validation_metrics(scored, parts)
+            losses = raw_losses
             if paradigm == "direct_classifier":
                 nlls = {bucket: calibrated_nll(samples) for bucket, samples in buckets.items()}
-                losses = [nlls.get(ex.get("bucket"), loss) for loss, (_, ex) in zip(losses, scored)]
-            per_q = per_question_validation_metrics(scored, losses, parts)
+                losses = [nlls.get(ex.get("bucket"), loss) for loss, (_, ex) in zip(raw_losses, scored)]
+            per_q = per_question_validation_metrics(scored, raw_losses, parts)
             return {"nll": round(sum(losses) / max(len(losses), 1), 6), **metrics}, buckets, per_q
 
         def build_epoch_schedule(store: ExampleStore, ep_seed: int) -> tuple[array, array, array]:
@@ -5367,6 +5370,8 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
         def interrupted(wall_time_secs: float) -> None:
             if any((artifacts_dir / name).exists() for name in EXPORTED_FILES):
                 return
+            env_now = environment()
+            env_now["wall_time_secs"] = round(max(float(env_now["wall_time_secs"]), float(wall_time_secs)), 2)
             interrupted_manifest = {
                 "manifest_version": MANIFEST_VERSION,
                 "run_id": bundle["run_id"],
@@ -5379,7 +5384,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                     "split_id": bundle.get("split_id"),
                     **split_prov,
                 },
-                "environment": {**environment(), "wall_time_secs": wall_time_secs},
+                "environment": env_now,
             }
             (artifacts_dir / "training_manifest.json").write_text(
                 json.dumps(interrupted_manifest, indent=2), encoding="utf-8"
@@ -5523,7 +5528,10 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
         activity.add("checkpoints", time.monotonic() - exp_t0)
         env = environment()
         early_stopped = bool(
-            progress.bad_evals >= patience and progress.global_step < total_steps and not args.smoke_test
+            diverged is None
+            and progress.bad_evals >= patience
+            and progress.global_step < total_steps
+            and not args.smoke_test
         )
         final_manifest = {
             "manifest_version": MANIFEST_VERSION,
@@ -7196,6 +7204,32 @@ def self_test_metrics() -> int:
     torch.set_num_threads(1)
     torch.manual_seed(321)
 
+    # 1. Unit check across ALL question families: choice, score (no ECE), multi_label (no ECE),
+    #    rank & span primitives (loss + n only), extract `parts` excluded, 0-row skipped absent,
+    #    and non-finite loss_val still counted in `n`.
+    synth_scored = [
+        ([2.0, 0.1], {"qid": "q_choice", "qtype": "choice", "target_kind": "single", "target": 0, "bucket": "choice:2"}),
+        ([0.1, 2.0], {"qid": "q_choice", "qtype": "choice", "target_kind": "single", "target": 1, "bucket": "choice:2"}),
+        ([1.5, 0.2, -0.3], {"qid": "q_score", "qtype": "score", "target_kind": "single", "target": 0, "bucket": "score:3"}),
+        ([2.0, -2.0, 2.0], {"qid": "q_multi", "qtype": "choice", "target_kind": "multi_label", "target": [1, 0, 1], "bucket": "choice:3"}),
+        ([1.0, -1.0], {"qid": "q_rank", "qtype": "rank", "target_kind": "rank", "target": [0, 1], "bucket": "rank"}),
+        ([0.5, 1.5], {"qid": "q_span", "qtype": "span", "target_kind": "span", "target": [0, 1], "bucket": "span"}),
+        ([2.0, -1.0], {"qid": "q_extract_part", "qtype": "choice", "target_kind": "single", "target": 0, "bucket": "choice:2"}),
+    ]
+    synth_losses = [0.2, float("nan"), 0.4, 0.3, 0.55, 0.65, 0.1]
+    pq_unit = per_question_validation_metrics(synth_scored, synth_losses, parts={"q_extract_part"})
+    assert set(pq_unit.keys()) == {"q_choice", "q_score", "q_multi", "q_rank", "q_span"}, pq_unit
+    assert "q_extract_part" not in pq_unit and "q_zero_rows" not in pq_unit
+    # Non-finite loss_val still increments `n` (2 rows seen), while mean finite loss is 0.2.
+    assert pq_unit["q_choice"]["n"] == 2 and abs(pq_unit["q_choice"]["loss"] - 0.2) < 1e-6
+    assert pq_unit["q_choice"]["accuracy"] == 1.0 and "ece" in pq_unit["q_choice"]
+    # `score` and `multi_label` exclude ECE.
+    assert pq_unit["q_score"]["n"] == 1 and "ece" not in pq_unit["q_score"]
+    assert pq_unit["q_multi"]["n"] == 1 and pq_unit["q_multi"]["accuracy"] == 1.0 and "ece" not in pq_unit["q_multi"]
+    # Primitives (`rank`, `span`) record `loss` and `n`, omitting `accuracy`.
+    assert pq_unit["q_rank"] == {"n": 1, "loss": 0.55}, pq_unit["q_rank"]
+    assert pq_unit["q_span"] == {"n": 1, "loss": 0.65}, pq_unit["q_span"]
+
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         write_tiny_base(root / "nli_base", "nli_cross_encoder")
@@ -7244,6 +7278,14 @@ def self_test_metrics() -> int:
         assert train_tiny(
             root / "nli_base", b_dir, out, "--eval-steps", "3", "--patience", "99", stop_at=4
         ) == EXIT_SPOT_INTERRUPTED
+        int_manifest = read_manifest(out)
+        assert int_manifest["status"] == "interrupted_resumable", int_manifest
+        act_before = int_manifest["environment"]["activity_secs"]
+        act_before_sum = sum(act_before.values())
+        assert act_before_sum > 0.0 and act_before_sum <= int_manifest["environment"]["wall_time_secs"] + 0.5, (
+            act_before_sum,
+            int_manifest["environment"]["wall_time_secs"],
+        )
         assert train_tiny(
             root / "nli_base", b_dir, out, "--resume", "--eval-steps", "3", "--patience", "99"
         ) == 0
@@ -7287,6 +7329,7 @@ def self_test_metrics() -> int:
         act_final = env["activity_secs"]
         assert set(act_final.keys()) == set(ActivityTracker.KEYS), act_final
         act_sum = sum(act_final.values())
+        assert act_sum > act_before_sum, (act_before_sum, act_sum, act_final)
         assert act_sum > 0.0 and act_sum <= env["wall_time_secs"] + 0.5, (act_sum, env["wall_time_secs"], act_final)
         assert env["eval_passes"] >= 3, env
         if sys.platform != "win32":
