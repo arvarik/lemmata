@@ -19,10 +19,11 @@ use crate::engine::hierarchical::deciding_answers;
 use crate::engine::metrics::label_warning;
 use crate::model::{DecisionAnswer, DecisionResult, Question};
 use crate::ui::html::{
-    self, CoveragePoint, ExampleRow, LegendKind, Page, TableCol, TableRow, Tone, TrackBaseStyle,
-    TrackLegendItem, data_table, escape, example_list, examples_included_note,
-    examples_omitted_note, figure, fmt_cost_usd, fmt_count, fmt_pct, fmt_pct_opt, fmt_ratio_of_100,
-    fmt_score, kv_table, metric_glossary, selective_accuracy_chart, track_legend, track_svg,
+    self, ChartUnit, CoveragePoint, ExampleRow, LegendKind, LineChart, LineSeries, Page, TableCol,
+    TableRow, Tone, TrackBaseStyle, TrackLegendItem, data_table, escape, example_list,
+    examples_included_note, examples_omitted_note, figure, fmt_cost_usd, fmt_count, fmt_pct,
+    fmt_pct_opt, fmt_ratio_of_100, fmt_score, kv_table, line_chart, metric_glossary,
+    selective_accuracy_chart, track_legend, track_svg,
 };
 
 /// Where an item goes.
@@ -359,7 +360,7 @@ impl CascadeRouter {
                 };
                 let abstained = risk.is_infinite();
                 let deferred = match threshold {
-                    Some(tau) => abstained || risk > tau,
+                    Some(tau) => abstained || risk.is_nan() || risk > tau,
                     None => true,
                 };
                 if !deferred {
@@ -732,9 +733,50 @@ fn defer_example_reason(pred: &crate::engine::eval::Prediction) -> String {
         })
         .unwrap_or_default();
     if label.is_empty() {
-        format!("{qid}: top confidence {}", fmt_pct(prob))
+        format!("{qid}: top confidence {}", nbsp_pct(prob))
     } else {
-        format!("{qid}: {label} {}", fmt_pct(prob))
+        format!("{qid}: {label} {}", nbsp_pct(prob))
+    }
+}
+
+fn nbsp_pct(share: f64) -> String {
+    fmt_pct(share).replace(" %", "\u{00A0}%")
+}
+
+fn nbsp_nonzero_pct(share: f64) -> String {
+    if !share.is_finite() {
+        return html::DASH.to_string();
+    }
+    if share > 0.0 && share * 100.0 < 0.05 {
+        "<\u{00A0}0.1\u{00A0}%".to_string()
+    } else {
+        nbsp_pct(share)
+    }
+}
+
+fn format_alpha(alpha: f64) -> String {
+    if !alpha.is_finite() || alpha < 0.0 {
+        return html::DASH.to_string();
+    }
+    if alpha > 0.0 && alpha < 0.0001 {
+        format!("{alpha:.2e}")
+    } else {
+        format!("{alpha:.4}")
+    }
+}
+
+fn is_exact_full_coverage(fit: &DeferFit, policy: &DeferPolicy) -> bool {
+    if fit.abstain_rate > 0.0 || policy.abstain_rate > 0.0 {
+        return false;
+    }
+    if let Some(chosen) = fit
+        .points
+        .iter()
+        .find(|p| (p.threshold - policy.threshold).abs() < 1e-12)
+    {
+        chosen.kept == fit.labelled_items
+    } else {
+        policy.coverage >= 1.0 - 1e-12 && policy.deferral_rate <= 1e-12
     }
 }
 
@@ -753,9 +795,9 @@ fn format_conf_pct(confidence: f64) -> String {
     }
     let pct = confidence * 100.0;
     if (pct - pct.round()).abs() < 0.05 {
-        format!("{:.0} %", pct.round())
+        format!("{:.0}\u{00A0}%", pct.round())
     } else {
-        fmt_pct(confidence)
+        nbsp_pct(confidence)
     }
 }
 
@@ -779,18 +821,26 @@ pub fn render_defer_html(fit: &DeferFit, ctx: &DeferHtmlContext) -> String {
             String::new(),
         ),
     };
+    let item_word = if fit.labelled_items == 1 {
+        "item"
+    } else {
+        "items"
+    };
     let counts = match fit.labelled_groups {
-        Some(g) => format!(
-            "{} items, {} groups",
-            fmt_count(fit.labelled_items as u64),
-            fmt_count(g as u64)
-        ),
-        None => format!("{} items", fmt_count(fit.labelled_items as u64)),
+        Some(g) => {
+            let grp_word = if g == 1 { "group" } else { "groups" };
+            format!(
+                "{} {item_word}, {} {grp_word}",
+                fmt_count(fit.labelled_items as u64),
+                fmt_count(g as u64)
+            )
+        }
+        None => format!("{} {item_word}", fmt_count(fit.labelled_items as u64)),
     };
     let kicker_right = format!("defer fit · {} ({counts})", ctx.val_data);
 
     let conf_str = format_conf_pct(ctx.confidence);
-    let target_str = fmt_pct(ctx.target_accuracy);
+    let target_str = nbsp_pct(ctx.target_accuracy);
     let unit = if fit.labelled_groups.is_some() {
         "group"
     } else {
@@ -801,7 +851,7 @@ pub fn render_defer_html(fit: &DeferFit, ctx: &DeferHtmlContext) -> String {
     let (verdict_tone, verdict_word, headline, lead_note, hint_line) = if let Some(policy) =
         &fit.policy
     {
-        let full = policy.coverage >= 0.9995 && policy.abstain_rate == 0.0;
+        let full = is_exact_full_coverage(fit, policy);
         let (word, headline, lead) = if full {
             (
                 "Certified at full coverage.".to_string(),
@@ -809,7 +859,7 @@ pub fn render_defer_html(fit: &DeferFit, ctx: &DeferHtmlContext) -> String {
                     "The model can answer every {scope_word}item alone and hold above the {target_str} accuracy promise."
                 ),
                 format!(
-                    "Fitted at {conf_str} confidence across {} candidate thresholds (none deferred, none abstained).",
+                    "Fitted at {conf_str} confidence across {} candidate thresholds.",
                     fmt_count(fit.points.len() as u64),
                 ),
             )
@@ -819,8 +869,8 @@ pub fn render_defer_html(fit: &DeferFit, ctx: &DeferHtmlContext) -> String {
                 format!(
                     "The model answers {} {scope_word}items alone, abstains on {}, and defers {} to hold above the {target_str} accuracy promise.",
                     fmt_ratio_of_100(policy.coverage),
-                    fmt_pct(policy.abstain_rate),
-                    fmt_pct(policy.deferral_rate)
+                    nbsp_nonzero_pct(policy.abstain_rate),
+                    nbsp_nonzero_pct(policy.deferral_rate)
                 ),
                 format!(
                     "Fitted at {conf_str} confidence across {} candidate thresholds (abstained items go to System 2 before the risk limit).",
@@ -833,37 +883,39 @@ pub fn render_defer_html(fit: &DeferFit, ctx: &DeferHtmlContext) -> String {
                 format!(
                     "The model answers {} {scope_word}items alone and defers {} to hold above the {target_str} accuracy promise.",
                     fmt_ratio_of_100(policy.coverage),
-                    fmt_pct(policy.deferral_rate)
+                    nbsp_nonzero_pct(policy.deferral_rate)
                 ),
                 format!(
-                    "Fitted at {conf_str} confidence across {} candidate thresholds (none abstained).",
+                    "Fitted at {conf_str} confidence across {} candidate thresholds.",
                     fmt_count(fit.points.len() as u64),
                 ),
             )
         };
         let hint = (eff_n < 120).then(|| {
-                format!(
-                    "! Small calibration split ({} {unit}s). Allocate at least 120 labelled {unit}s to certify stricter targets with tighter bounds.",
-                    fmt_count(eff_n as u64)
-                )
-            });
+            format!(
+                "! Small calibration split ({} {unit}s). Allocate at least 120 labelled {unit}s to certify stricter targets with tighter bounds.",
+                fmt_count(eff_n as u64)
+            )
+        });
         (Tone::Good, word, headline, lead, hint)
     } else {
         let has_kept = fit.points.iter().any(|p| p.kept > 0);
         let headline = if has_kept {
-            format!(
-                "No threshold reaches the {target_str} accuracy promise at {conf_str} confidence."
-            )
+            format!("Nothing reaches the {target_str} accuracy promise at {conf_str} confidence.")
         } else {
             format!(
-                "No threshold kept any labelled item against the {target_str} accuracy promise at {conf_str} confidence."
+                "No tested threshold kept any labelled item against the {target_str} accuracy promise at {conf_str} confidence."
             )
         };
+        let abstain_suffix = if fit.abstain_rate > 0.0 {
+            format!(" Abstain rate: {}.", nbsp_nonzero_pct(fit.abstain_rate))
+        } else {
+            String::new()
+        };
         let lead = format!(
-            "Fitted at {conf_str} confidence across {} candidate thresholds. Certifying {target_str} needs at least {} kept {unit}s with zero errors (abstain rate {}).",
+            "Tested {} candidate thresholds; certifying this target needs at least {} kept {unit}s with zero errors.{abstain_suffix}",
             fmt_count(fit.points.len() as u64),
             fmt_count(fit.min_items_needed as u64),
-            fmt_pct(fit.abstain_rate)
         );
         let hint = Some(
             "! Add labelled calibration data, or lower --target-accuracy or --confidence."
@@ -1013,7 +1065,11 @@ fn build_defer_curve_section(fit: &DeferFit, ctx: &DeferHtmlContext, conf_str: &
         TrackLegendItem::new(LegendKind::RefLine, "accuracy promise"),
     ]);
     let svg = selective_accuracy_chart(&curve_points, Some(ctx.target_accuracy), y_min, &aria);
-    let cap_lead = format!("Operating curve ({scale_desc}).");
+    let cap_lead = if y_min >= 0.49 {
+        "Operating curve (50 to 100\u{00A0}% scale).".to_string()
+    } else {
+        "Operating curve.".to_string()
+    };
     let cap_rest = match &fit.policy {
         Some(_) => format!(
             "The circled blue point selects the highest coverage whose {conf_str} lower bound stays above the dashed promise line.",
@@ -1022,10 +1078,54 @@ fn build_defer_curve_section(fit: &DeferFit, ctx: &DeferHtmlContext, conf_str: &
             "The {conf_str} lower bound stays below the dashed promise line across all tested thresholds.",
         ),
     };
-    format!(
-        "{legend}<div class=\"curve-fig\">\n{}</div>\n",
-        figure(&svg, &cap_lead, &cap_rest)
-    )
+    let left_fig = figure(&svg, &cap_lead, &cap_rest);
+
+    // Side-by-side companion chart (460x198, matching eval's `.charts-2` geometry & typography):
+    // share answered alone across the tested risk limits, with chosen limit marked when certified.
+    let cov_pts: Vec<(f64, f64)> = fit
+        .points
+        .iter()
+        .filter(|p| p.threshold.is_finite() && p.coverage.is_finite())
+        .map(|p| (p.threshold, p.coverage))
+        .collect();
+    let cov_svg = line_chart(&LineChart {
+        x_title: "Risk limit".to_string(),
+        y_title: String::new(),
+        x_unit: ChartUnit::Number,
+        y_unit: ChartUnit::Percent,
+        x_bounds: Some((0.0, 1.0)),
+        y_bounds: Some((0.0, 1.0)),
+        series: vec![LineSeries {
+            name: String::new(),
+            points: cov_pts,
+            highlight: true,
+            dashed: false,
+            show_dots: true,
+        }],
+        v_marker: chosen_threshold.map(|tau| (tau, String::new())),
+        width: 460.0,
+        height: 198.0,
+        aria_label: format!(
+            "Share of items answered alone across {} tested risk limits from 0.0 to 1.0.",
+            fit.points.len()
+        ),
+        ..LineChart::default()
+    });
+    if let Some(right_svg) = cov_svg {
+        let right_rest = if fit.policy.is_some() {
+            "Tightening the risk limit defers uncertain items to System 2; the vertical dashed line marks the chosen limit."
+        } else {
+            "Tightening the risk limit defers uncertain items to System 2 across the tested risk limits."
+        };
+        let right_fig = figure(
+            &right_svg,
+            "Share answered alone by risk limit.",
+            right_rest,
+        );
+        format!("{legend}<div class=\"charts-2\">\n{left_fig}{right_fig}</div>\n")
+    } else {
+        format!("{legend}<div class=\"curve-fig\">\n{left_fig}</div>\n")
+    }
 }
 
 fn select_key_operating_points<'a>(fit: &'a DeferFit) -> Vec<(&'static str, &'a DeferPoint, bool)> {
@@ -1136,7 +1236,7 @@ fn build_key_points_section(fit: &DeferFit, ctx: &DeferHtmlContext, conf_str: &s
         let bound_head = format!("{conf_str} bound");
         out.push_str(
             "<div class=\"track-axis-mobile\" aria-hidden=\"true\">\
-             <span>0 %</span><span>25</span><span>50</span><span>75</span><span>100 %</span></div>\n",
+             <span>0\u{00A0}%</span><span>25</span><span>50</span><span>75</span><span>100\u{00A0}%</span></div>\n",
         );
         let _ = writeln!(
             out,
@@ -1144,7 +1244,7 @@ fn build_key_points_section(fit: &DeferFit, ctx: &DeferHtmlContext, conf_str: &s
              <table class=\"stack-table\">\n<thead>\n<tr>\
              <th scope=\"col\">Operating point</th>\
              <th scope=\"col\" class=\"track-col track-col-compact\">\
-             <div class=\"scale-head\" aria-hidden=\"true\"><span>0 %</span><span class=\"mid-tick\">25</span><span>50</span><span class=\"mid-tick\">75</span><span>100 %</span></div>\
+             <div class=\"scale-head\" aria-hidden=\"true\"><span>0\u{00A0}%</span><span class=\"mid-tick\">25</span><span>50</span><span class=\"mid-tick\">75</span><span>100\u{00A0}%</span></div>\
              </th>\
              <th scope=\"col\" class=\"num\">Risk limit</th>\
              <th scope=\"col\" class=\"num\">Kept</th>\
@@ -1234,7 +1334,7 @@ fn build_deferred_examples_section(
         if fit
             .policy
             .as_ref()
-            .is_some_and(|p| p.coverage >= 0.9995 && fit.abstain_rate == 0.0)
+            .is_some_and(|p| is_exact_full_coverage(fit, p))
         {
             return (
                 "<p><span class=\"good\">✓ No items deferred at the chosen threshold.</span> \
@@ -1270,17 +1370,9 @@ fn build_deferred_examples_section(
     let rows: Vec<ExampleRow> = sorted
         .into_iter()
         .map(|ex| {
-            let (kind, badge) = if ex.abstained {
-                (
-                    "abstained".to_string(),
-                    Some((format!("item {}", ex.item_id), Some(Tone::Warn))),
-                )
-            } else {
-                (
-                    "deferred".to_string(),
-                    Some((format!("item {}", ex.item_id), None)),
-                )
-            };
+            let badge = ex
+                .abstained
+                .then(|| ("abstained".to_string(), Some(Tone::Warn)));
             let mut meta = Vec::new();
             if ex.abstained {
                 meta.push((
@@ -1299,7 +1391,7 @@ fn build_deferred_examples_section(
             }
             ExampleRow {
                 id: None,
-                question: kind,
+                question: format!("item {}", ex.item_id),
                 badge,
                 data_kind: None,
                 text: {
@@ -1330,7 +1422,12 @@ fn build_deferred_examples_section(
                 fmt_count(omitted as u64)
             )
         } else {
-            format!("Remaining {} deferred items", fmt_count(folded_n as u64))
+            let def_word = if folded_n == 1 {
+                "deferred item"
+            } else {
+                "deferred items"
+            };
+            format!("Remaining {} {def_word}", fmt_count(folded_n as u64))
         };
         let mut body = example_list(&rows[visible_n..]);
         if omitted > 0 {
@@ -1453,9 +1550,9 @@ fn build_defer_settings_details(
     rows.push((
         "Certification floor".to_string(),
         format!(
-            "{} {unit}s minimum for {target_str} target at {conf_str} confidence (Bonferroni alpha {:.4} across {} thresholds)",
+            "{} {unit}s minimum for {target_str} target at {conf_str} confidence (Bonferroni alpha {} across {} thresholds)",
             fmt_count(fit.min_items_needed as u64),
-            fit.alpha,
+            format_alpha(fit.alpha),
             fit.points.len()
         ),
         false,

@@ -78,11 +78,6 @@ fn plain(s: &str) -> String {
 /// unique IDs, resolved `#anchor` links, strict CSP, zero external URLs, and SVG geometry bounds.
 fn validate_page(html: &str) -> Vec<Element> {
     assert!(!html.contains("<script"), "unexpected <script>");
-    for forbidden in ["http://", "https://", "javascript:", "onerror=", "onload="] {
-        // Hostile user content may contain escaped literal text like `javascript:alert(1)`, so
-        // check raw structural active vectors in tags/CSS below; here verify no raw `<script`.
-        let _ = forbidden;
-    }
     assert!(
         html.chars().all(|c| c == '\n' || !c.is_control()),
         "control char leaked into HTML"
@@ -157,9 +152,17 @@ fn validate_page(html: &str) -> Vec<Element> {
     }
     assert_eq!((rest, open.len()), ("\n", 0));
 
-    // Exact CSP and clean CSS.
+    // Exact CSP and clean CSS (zero external URLs or boxes/gradients).
     let style = out.iter().find(|e| e.tag == "style").expect("style tag");
-    for forbidden in ["url(", "@import", "@font-face", "box-shadow", "gradient("] {
+    for forbidden in [
+        "url(",
+        "@import",
+        "@font-face",
+        "http://",
+        "https://",
+        "box-shadow",
+        "gradient(",
+    ] {
         assert!(
             !style.text.contains(forbidden),
             "forbidden CSS token {forbidden}"
@@ -674,6 +677,11 @@ fn eval_handles_zero_wrong_answers_high_cardinality_and_hostile_rtl_text() {
     assert!(perfect_html.contains("No wrong answers on this split."));
     assert!(perfect_html.contains("class=\"good\""));
     assert!(!perfect_html.contains("Invoice refund"));
+    // 0-error matrix must not tell users to click links or add --html-examples to link.
+    assert!(!perfect_html.contains("Select a count to jump."));
+    assert!(!perfect_html.contains("Add <code>--html-examples</code> to link."));
+    // Single-question eval must omit duplicate `All answers` row.
+    assert!(!perfect_html.contains(">All answers<"));
 
     // 2. Hostile + RTL Arabic text in wrong answers -> strictly escaped, dir="auto", safe links.
     let hostile_labels = [HOSTILE, "billing"];
@@ -1044,7 +1052,7 @@ fn defer_html_handles_abstain_groups_hostile_text_and_500_row_cap() {
         "must state exact omitted deferred count"
     );
     assert!(html.contains("ARABIC_AND_HOSTILE تم الرفض"));
-    assert!(html.contains(&fmt_pct(fit.abstain_rate)));
+    assert!(html.contains(&fmt_pct(fit.abstain_rate).replace(" %", "\u{00A0}%")));
     assert!(html.contains("600 groups"));
 
     // Also test a small all-abstained edge case (0 kept items across all thresholds).
@@ -1068,6 +1076,179 @@ fn defer_html_handles_abstain_groups_hostile_text_and_500_row_cap() {
     let empty_html = render_defer_html(&empty_fit, &empty_ctx);
     validate_page(&empty_html);
     assert!(empty_html.contains("No threshold certified."));
+}
+
+#[test]
+fn defer_large_split_near_full_coverage_nan_guards_and_boundary_cli_targets() {
+    // 1. 2,499/2,500 kept (coverage 0.9996, 1 deferred item) must NOT claim full coverage or
+    //    "No items deferred", and must preserve the --html-examples rerun command.
+    let mut samples = vec![(0.05, true); 2499];
+    samples.push((0.95, false));
+    let fit = fit_samples(&samples, 0.9975, 0.95, 0.005, "english");
+    let pol = fit.policy.as_ref().expect("2499/2500 certifies at 0.9975");
+    assert!(pol.coverage > 0.9995 && pol.coverage < 1.0);
+    let ctx = DeferHtmlContext {
+        checkpoint: "english".to_string(),
+        questions: vec!["dept".to_string()],
+        val_data: "splits/cal.jsonl".to_string(),
+        val_data_sha256: None,
+        target_accuracy: 0.9975,
+        confidence: 0.95,
+        system2_cost: 0.005,
+        include_examples: false,
+        deferred_examples: Vec::new(),
+        rerun_cmd: Some(
+            "lemmata defer fit -c english --val-data splits/cal.jsonl --schema schema.json --html-out defer.html --html-examples"
+                .to_string(),
+        ),
+        next_cmd: None,
+    };
+    let html = render_defer_html(&fit, &ctx);
+    validate_page(&html);
+    assert!(
+        !html.contains("Certified at full coverage."),
+        "2499/2500 kept must not claim full coverage"
+    );
+    assert!(
+        !html.contains("No items deferred"),
+        "2499/2500 kept must not claim no items deferred"
+    );
+    assert!(
+        html.contains("&lt;\u{00A0}0.1\u{00A0}%"),
+        "tiny non-zero deferral rate must render as < 0.1 %"
+    );
+    assert!(html.contains("--html-examples"));
+
+    // 2. Non-finite floats (NaN/Inf) and tiny alpha (< 1e-4) in render_defer_html & eval HTML.
+    let mut nan_fit = fit.clone();
+    nan_fit.alpha = f64::NAN;
+    nan_fit.abstain_rate = f64::INFINITY;
+    if let Some(p) = nan_fit.points.first_mut() {
+        p.coverage = f64::NAN;
+        p.kept_accuracy = Some(f64::INFINITY);
+        p.accuracy_lower_bound = f64::NAN;
+        p.deferral_cost_per_1000 = f64::INFINITY;
+    }
+    let nan_ctx = DeferHtmlContext {
+        target_accuracy: f64::NAN,
+        confidence: f64::INFINITY,
+        system2_cost: f64::NAN,
+        ..ctx.clone()
+    };
+    let nan_html = render_defer_html(&nan_fit, &nan_ctx);
+    validate_page(&nan_html);
+    assert!(!nan_html.contains("NaN") && !nan_html.contains("inf"));
+
+    let mut tiny_alpha_fit = fit.clone();
+    tiny_alpha_fit.alpha = 5e-6;
+    let tiny_html = render_defer_html(&tiny_alpha_fit, &ctx);
+    validate_page(&tiny_html);
+    assert!(
+        tiny_html.contains("5.00e-6") && !tiny_html.contains("alpha 0.0000"),
+        "tiny alpha must not round to 0.0000"
+    );
+
+    let labels = ["billing", "sales"];
+    let cases: Vec<ChoiceCase<'_>> = vec![(
+        "T1",
+        "Invoice refund",
+        "billing",
+        &[("billing", 0.2), ("sales", 0.8)],
+    )];
+    let (mut eval, items) = make_choice_eval("department", &labels, &cases);
+    if let Some(bin) = eval.report.reliability.first_mut() {
+        bin.count = 10;
+        bin.low = f64::NAN;
+        bin.high = f64::INFINITY;
+        bin.mean_confidence = Some(f64::NAN);
+        bin.accuracy = Some(f64::INFINITY);
+    }
+    if let Some(lat) = eval.report.latency.as_mut() {
+        lat.p50_ms = f64::NAN;
+    }
+    let eval_nan_html = eval
+        .to_html_with_examples(Some(&items), Some("splits/test.jsonl"), None, None)
+        .unwrap();
+    validate_page(&eval_nan_html);
+    assert!(!eval_nan_html.contains("NaN") && !eval_nan_html.contains("inf"));
+
+    // 3. Boundary CLI targets: 0.9995 stays valid (not rounded to 1.000) and 0.08 suggests < 0.08.
+    let dir = TempDir::new("defer_boundary");
+    let schema = json!({
+        "department": {
+            "type": "choice",
+            "instructions": "Which team?",
+            "criteria": {"billing": "invoices", "technical": "errors"}
+        }
+    });
+    dir.write("schema.json", &schema.to_string());
+    dir.write(
+        "cal.jsonl",
+        "{\"id\":\"C1\",\"state\":{\"text\":\"invoice\"},\"ground_truth\":{\"department\":\"billing\"}}\n\
+         {\"id\":\"C2\",\"state\":{\"text\":\"error\"},\"ground_truth\":{\"department\":\"technical\"}}\n",
+    );
+
+    let out_hi = dir.run(&[
+        "defer",
+        "fit",
+        "-c",
+        "english",
+        "-v",
+        "cal.jsonl",
+        "-s",
+        "schema.json",
+        "--target-accuracy",
+        "0.9995",
+        "--confidence",
+        "0.9995",
+        "--html-out",
+        "hi.html",
+        "--no-ledger",
+    ]);
+    assert!(!out_hi.status.success());
+    let hi_html = std::fs::read_to_string(dir.0.join("hi.html")).unwrap();
+    validate_page(&hi_html);
+    assert!(
+        hi_html.contains("--target-accuracy 0.9995") && hi_html.contains("--confidence 0.9995"),
+        "rerun command must not round 0.9995 to invalid 1.000"
+    );
+
+    let out_lo = dir.run(&[
+        "defer",
+        "fit",
+        "-c",
+        "english",
+        "-v",
+        "cal.jsonl",
+        "-s",
+        "schema.json",
+        "--target-accuracy",
+        "0.08",
+        "--confidence",
+        "0.95",
+        "--html-out",
+        "lo.html",
+        "--no-ledger",
+    ]);
+    assert!(!out_lo.status.success());
+    let lo_html = std::fs::read_to_string(dir.0.join("lo.html")).unwrap();
+    let elems = validate_page(&lo_html);
+    let next_cmd = elems
+        .iter()
+        .rfind(|e| e.tag == "code" && e.get("class") == "cmd")
+        .unwrap();
+    let suggested: f64 = next_cmd
+        .text
+        .split_whitespace()
+        .skip_while(|&tok| tok != "--target-accuracy")
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        suggested > 0.0 && suggested < 0.08,
+        "uncertified Next: at target 0.08 must suggest 0 < target < 0.08, got {suggested}"
+    );
 }
 
 #[test]

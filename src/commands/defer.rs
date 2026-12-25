@@ -379,17 +379,25 @@ fn defer_model_flags(args: &lemmata::cli::DeferFitArgs) -> String {
     parts.join(" ")
 }
 
+fn fmt_cli_prob(v: f64) -> String {
+    if !v.is_finite() {
+        return "0.95".to_string();
+    }
+    // Preserve exact precision for boundary targets like 0.9995 without rounding to 1.000.
+    format!("{v}")
+}
+
 fn defer_rerun_with_examples_cmd(
     args: &lemmata::cli::DeferFitArgs,
     html_path: &std::path::Path,
 ) -> String {
     let mut cmd = format!(
-        "lemmata defer fit {} --val-data {} --schema {} --target-accuracy {:.3} --confidence {:.3}",
+        "lemmata defer fit {} --val-data {} --schema {} --target-accuracy {} --confidence {}",
         defer_model_flags(args),
         shell_arg(&args.val_data.display().to_string()),
         shell_arg(&args.schema.display().to_string()),
-        args.target_accuracy,
-        args.confidence
+        fmt_cli_prob(args.target_accuracy),
+        fmt_cli_prob(args.confidence)
     );
     if let Some(pol) = &args.export_policy {
         cmd.push_str(&format!(
@@ -429,13 +437,13 @@ fn defer_next_cmd(args: &lemmata::cli::DeferFitArgs, fit: &lemmata::engine::Defe
             .filter(|p| p.kept > 0)
             .map(|p| p.accuracy_lower_bound)
             .fold(0.0_f64, f64::max);
-        let suggested = if best_lb >= 0.10 {
-            ((best_lb * 20.0).floor() / 20.0)
-                .min(args.target_accuracy - 0.05)
-                .max(0.05)
+        let raw = if best_lb >= 0.05 {
+            (best_lb * 20.0).floor() / 20.0
         } else {
-            (args.target_accuracy - 0.10).max(0.10)
+            args.target_accuracy * 0.5
         };
+        let ceiling = (args.target_accuracy - 0.05).max(args.target_accuracy * 0.5);
+        let suggested = raw.min(ceiling).clamp(0.01, 0.99);
         let html_flag = args
             .html_out
             .as_ref()

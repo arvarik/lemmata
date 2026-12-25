@@ -68,8 +68,19 @@ impl Evaluation {
     ) -> Result<String> {
         let report = &self.report;
         let display_model = short_model_name(&report.model);
+        let item_word = if report.items == 1 { "item" } else { "items" };
+        let ans_word = if report.overall.sample_count == 1 {
+            "answer"
+        } else {
+            "answers"
+        };
+        let grp_word = if report.clusters == 1 {
+            "group"
+        } else {
+            "groups"
+        };
         let counts_text = format!(
-            "{} items, {} answers, {} groups",
+            "{} {item_word}, {} {ans_word}, {} {grp_word}",
             fmt_count(report.items as u64),
             fmt_count(report.overall.sample_count as u64),
             fmt_count(report.clusters as u64)
@@ -80,12 +91,12 @@ impl Evaluation {
         };
         let answer_noun = split_answer_noun(source_label);
         let headline = match (report.overall.accuracy, &report.latency) {
-            (Some(acc), Some(lat)) => format!(
+            (Some(acc), Some(lat)) if lat.p50_ms.is_finite() => format!(
                 "Right on {} {answer_noun}, at {} per item.",
                 fmt_ratio_of_100(acc),
-                fmt_ms(lat.p50_ms)
+                nbsp_ms(lat.p50_ms)
             ),
-            (Some(acc), None) => format!("Right on {} {answer_noun}.", fmt_ratio_of_100(acc)),
+            (Some(acc), _) => format!("Right on {} {answer_noun}.", fmt_ratio_of_100(acc)),
             (None, _) => "No judged answers on this split.".to_string(),
         };
 
@@ -117,10 +128,15 @@ impl Evaluation {
         let wrong_total = judged.iter().filter(|a| !a.judged.correct).count();
         let include_examples = items.is_some();
 
+        let single_question = report.questions.len() == 1;
         let (example_rows, assigned_anchors) = match items {
-            Some(items_slice) if wrong_total > 0 => {
-                collect_wrong_examples(&self.predictions, &judged, &judges, items_slice)
-            }
+            Some(items_slice) if wrong_total > 0 => collect_wrong_examples(
+                &self.predictions,
+                &judged,
+                &judges,
+                items_slice,
+                single_question,
+            ),
             _ => (Vec::new(), HashSet::new()),
         };
 
@@ -146,7 +162,7 @@ impl Evaluation {
             let wrong_html = if wrong_total == 0 {
                 format!(
                     "<p><span class=\"good\">✓ No wrong answers on this split.</span> \
-                     All {} items ({} answers) matched the ground-truth labels.</p>\n",
+                     All {} {item_word} ({} {ans_word}) matched the ground-truth labels.</p>\n",
                     fmt_count(report.items as u64),
                     fmt_count(report.overall.sample_count as u64)
                 )
@@ -177,7 +193,12 @@ impl Evaluation {
                             fmt_count(omitted as u64)
                         )
                     } else {
-                        format!("Remaining {} wrong answers", fmt_count(folded_n as u64))
+                        let wrong_word = if folded_n == 1 {
+                            "wrong answer"
+                        } else {
+                            "wrong answers"
+                        };
+                        format!("Remaining {} {wrong_word}", fmt_count(folded_n as u64))
                     };
                     let mut body = example_list(&example_rows[visible_n..]);
                     if omitted > 0 {
@@ -214,6 +235,26 @@ impl Evaluation {
         }
 
         Ok(page.render())
+    }
+}
+
+/// Non-breaking percentage for wrapping prose/captions/metadata (`79.4\u{00A0}%`).
+fn nbsp_pct(share: f64) -> String {
+    fmt_pct(share).replace(" %", "\u{00A0}%")
+}
+
+/// Non-breaking millisecond latency with thousands grouping from 1,000 ms up (`3,349.1\u{00A0}ms`).
+fn nbsp_ms(ms: f64) -> String {
+    if !ms.is_finite() {
+        return html::DASH.to_string();
+    }
+    let clean = if ms.abs() < 0.05 { 0.0 } else { ms };
+    if clean.abs() >= 1000.0 {
+        let sign = if clean < 0.0 { "-" } else { "" };
+        let tenths = (clean.abs() * 10.0).round() as u64;
+        format!("{sign}{}.{}\u{00A0}ms", fmt_count(tenths / 10), tenths % 10)
+    } else {
+        fmt_ms(clean).replace(" ms", "\u{00A0}ms")
     }
 }
 
@@ -300,6 +341,7 @@ fn collect_wrong_examples(
     judged: &[JudgedAnswer<'_>],
     judges: &BTreeMap<&str, QuestionJudge>,
     items: &[DataItem],
+    single_question: bool,
 ) -> (Vec<ExampleRow>, HashSet<String>) {
     let mut by_id: Option<HashMap<&str, &DataItem>> = None;
     let mut wrong: Vec<WrongAnswerRecord> = Vec::new();
@@ -351,6 +393,11 @@ fn collect_wrong_examples(
     });
     wrong.truncate(MAX_WRONG_EXAMPLES);
 
+    // Avoid squeezing long question names (> 24 chars) or single-question names into the narrow
+    // left column: place concise `item <id>` in the left column instead.
+    let use_item_in_left =
+        single_question || wrong.iter().any(|w| w.question_id.chars().count() > 24);
+
     let mut assigned = HashSet::new();
     let rows = wrong
         .into_iter()
@@ -358,20 +405,32 @@ fn collect_wrong_examples(
             let id = w
                 .pair_anchor
                 .filter(|anchor| assigned.insert(anchor.clone()));
+            let pred_with_conf = format!("{} {}", w.pred_label, nbsp_pct(w.confidence));
+            let (left_label, meta_segments) = if use_item_in_left {
+                let mut meta = Vec::new();
+                if !single_question {
+                    meta.push(("question: ".to_string(), Some(w.question_id)));
+                }
+                meta.push(("right: ".to_string(), Some(w.truth_label)));
+                meta.push(("predicted: ".to_string(), Some(pred_with_conf)));
+                (format!("item {}", w.item_id), meta)
+            } else {
+                (
+                    w.question_id,
+                    vec![
+                        ("right: ".to_string(), Some(w.truth_label)),
+                        ("predicted: ".to_string(), Some(pred_with_conf)),
+                        ("item ".to_string(), Some(w.item_id)),
+                    ],
+                )
+            };
             ExampleRow {
                 id,
-                question: w.question_id,
+                question: left_label,
                 badge: None,
                 data_kind: None,
                 text: w.text,
-                meta_segments: vec![
-                    ("right: ".to_string(), Some(w.truth_label)),
-                    (
-                        "predicted: ".to_string(),
-                        Some(format!("{} {}", w.pred_label, fmt_pct(w.confidence))),
-                    ),
-                    ("item ".to_string(), Some(w.item_id)),
-                ],
+                meta_segments,
             }
         })
         .collect();
@@ -381,6 +440,9 @@ fn collect_wrong_examples(
 /// Strips raw adapter/provenance suffixes (`+ft:...`, `@v2:...`) and org prefixes for the quiet
 /// page kicker while keeping the full identifier in `Settings and fingerprints`.
 fn short_model_name(model: &str) -> String {
+    if let Some(rest) = model.strip_prefix("mock:") {
+        return format!("mock:{}", short_model_name(rest));
+    }
     if let Some((base, _)) = model.split_once("+ft:") {
         let base = base.split_once('@').map_or(base, |(b, _)| b);
         let short = base.rsplit('/').next().unwrap_or(base);
@@ -441,29 +503,32 @@ fn build_lead_section(report: &EvalReport) -> String {
     }
     legend.push(TrackLegendItem::new(
         LegendKind::NewDotInterval,
-        "model accuracy and 95 % interval",
+        "model accuracy and 95\u{00A0}% interval",
     ));
     out.push_str(&track_legend(&legend));
 
     let mut rows = Vec::new();
-    let overall_base = overall_majority_baseline(report);
-    let (overall_ci, overall_ci_str) = format_ci(&report.overall);
-    rows.push(TrackRow {
-        label: "All answers".to_string(),
-        value: report.overall.accuracy,
-        interval: overall_ci,
-        base: overall_base,
-        is_summary: true,
-        selected: true,
-        value_text: fmt_pct_opt(report.overall.accuracy),
-        extra_cells: vec![TrackCell::num(overall_ci_str.clone(), "ci-cell")],
-        aria_label: format!(
-            "All answers: {} accuracy, 95 percent interval {}, most common label baseline {}.",
-            fmt_pct_opt(report.overall.accuracy),
-            overall_ci_str,
-            fmt_pct_opt(overall_base)
-        ),
-    });
+    let single_question = report.questions.len() == 1;
+    if !single_question {
+        let overall_base = overall_majority_baseline(report);
+        let (overall_ci, overall_ci_str) = format_ci(&report.overall);
+        rows.push(TrackRow {
+            label: "All answers".to_string(),
+            value: report.overall.accuracy,
+            interval: overall_ci,
+            base: overall_base,
+            is_summary: true,
+            selected: true,
+            value_text: fmt_pct_opt(report.overall.accuracy),
+            extra_cells: vec![TrackCell::num(overall_ci_str.clone(), "ci-cell")],
+            aria_label: format!(
+                "All answers: {} accuracy, 95 percent interval {}, most common label baseline {}.",
+                fmt_pct_opt(report.overall.accuracy),
+                overall_ci_str,
+                fmt_pct_opt(overall_base)
+            ),
+        });
+    }
 
     let mut questions: Vec<(&String, &QuestionReport)> = report.questions.iter().collect();
     questions.sort_by(|a, b| {
@@ -481,7 +546,7 @@ fn build_lead_section(report: &EvalReport) -> String {
             value: q.metrics.accuracy,
             interval: ci,
             base,
-            is_summary: false,
+            is_summary: single_question,
             selected: true,
             value_text: fmt_pct_opt(q.metrics.accuracy),
             extra_cells: vec![TrackCell::num(ci_str.clone(), "ci-cell")],
@@ -504,7 +569,7 @@ fn build_lead_section(report: &EvalReport) -> String {
         TrackScale::Percent,
         base_style,
         Some("Accuracy"),
-        &[("95 % interval", true)],
+        &[("95\u{00A0}% interval", true)],
         &rows,
     ));
 
@@ -547,6 +612,14 @@ fn all_off_diagonal_cells_have_targets(
     has_off_diag
 }
 
+fn matrix_has_off_diagonal_errors(counts: &[Vec<usize>]) -> bool {
+    counts.iter().enumerate().any(|(r, row)| {
+        row.iter()
+            .enumerate()
+            .any(|(c, &count)| r != c && count > 0)
+    })
+}
+
 fn build_mixups_section(
     report: &EvalReport,
     include_examples: bool,
@@ -554,7 +627,6 @@ fn build_mixups_section(
 ) -> String {
     let mut matrices = Vec::new();
     let mut high_card = String::new();
-    let mut any_linked = false;
 
     for (qid, q) in &report.questions {
         if q.metrics.sample_count == 0 {
@@ -568,7 +640,6 @@ fn build_mixups_section(
             let link_question = if include_examples
                 && all_off_diagonal_cells_have_targets(qid, &labels, counts, assigned_anchors)
             {
-                any_linked = true;
                 Some(qid.clone())
             } else {
                 None
@@ -603,9 +674,6 @@ fn build_mixups_section(
                         } else {
                             None
                         };
-                        if href_id.is_some() {
-                            any_linked = true;
-                        }
                         MixupPair {
                             truth: p.truth.clone(),
                             predicted: p.predicted.clone(),
@@ -649,7 +717,7 @@ fn build_mixups_section(
                             value_text: f1_str.clone(),
                             extra_cells: vec![TrackCell::num(sup_str, "support-cell")],
                             aria_label: format!(
-                                "{}: F1 {f1_str} across {} items.",
+                                "{}: F1 {f1_str} across {} {sup_word}.",
                                 l.label, l.support
                             ),
                         }
@@ -672,16 +740,20 @@ fn build_mixups_section(
     }
     let mut out = String::new();
     if !matrices.is_empty() {
-        if any_linked {
+        let matrices_linked = matrices.iter().any(|m| m.link_question.is_some());
+        let matrices_have_errors = matrices
+            .iter()
+            .any(|m| matrix_has_off_diagonal_errors(&m.counts));
+        if matrices_linked {
             out.push_str(
                 "<p class=\"note\">Rows are right labels, columns are predicted. Select a count to jump.</p>\n",
             );
-        } else if include_examples {
-            out.push_str("<p class=\"note\">Rows are right labels, columns are predicted.</p>\n");
-        } else {
+        } else if !include_examples && matrices_have_errors {
             out.push_str(
                 "<p class=\"note\">Rows are right labels, columns are predicted. Add <code>--html-examples</code> to link.</p>\n",
             );
+        } else {
+            out.push_str("<p class=\"note\">Rows are right labels, columns are predicted.</p>\n");
         }
         out.push_str("<div class=\"mixups-grid\">\n");
         for m in &matrices {
@@ -711,14 +783,14 @@ fn build_calibration_section(report: &EvalReport) -> String {
         let top_note = report
             .reliability
             .iter()
-            .filter(|b| b.count > 0)
+            .filter(|b| b.count > 0 && b.low.is_finite() && b.high.is_finite())
             .max_by_key(|b| b.count)
             .map(|b| {
                 format!(
-                    "Dots on the dashed line are well calibrated; grey bars show answers per bin ({} in {:.0}–{:.0} %).",
+                    "Dots on the dashed line are well calibrated; grey bars show answers per bin ({} in {:.0}–{:.0}\u{00A0}%).",
                     fmt_count(b.count as u64),
-                    b.low * 100.0,
-                    b.high * 100.0
+                    b.low.clamp(0.0, 1.0) * 100.0,
+                    b.high.clamp(0.0, 1.0) * 100.0
                 )
             })
             .unwrap_or_else(|| {
@@ -753,9 +825,9 @@ fn build_calibration_section(report: &EvalReport) -> String {
             .map(|l| {
                 format!(
                     "Keeping the {} most confident answers gives {} accuracy (confidence at least {}).",
-                    fmt_pct(l.coverage),
-                    fmt_pct(l.accuracy),
-                    fmt_pct(l.min_probability)
+                    nbsp_pct(l.coverage),
+                    nbsp_pct(l.accuracy),
+                    nbsp_pct(l.min_probability)
                 )
             })
             .unwrap_or_default();
@@ -920,16 +992,16 @@ fn build_all_numbers_details(report: &EvalReport, judged: &[JudgedAnswer<'_>]) -
     if let (Some(mean), Some(l)) = (report.avg_latency_ms, &report.latency) {
         let esc = report
             .act_escalate_rate
-            .map(|r| format!(", escalated answers {}", fmt_pct(r)))
+            .map(|r| format!(", escalated answers {}", nbsp_pct(r)))
             .unwrap_or_default();
         let _ = writeln!(
             out,
             "<p class=\"note\">Latency per item: p50 {}, p90 {}, p95 {}, p99 {} (mean {}{esc}).</p>",
-            escape(&fmt_ms(l.p50_ms)),
-            escape(&fmt_ms(l.p90_ms)),
-            escape(&fmt_ms(l.p95_ms)),
-            escape(&fmt_ms(l.p99_ms)),
-            escape(&fmt_ms(mean))
+            escape(&nbsp_ms(l.p50_ms)),
+            escape(&nbsp_ms(l.p90_ms)),
+            escape(&nbsp_ms(l.p95_ms)),
+            escape(&nbsp_ms(l.p99_ms)),
+            escape(&nbsp_ms(mean))
         );
     }
 
@@ -1022,7 +1094,7 @@ fn threshold_charts(curve: &Curve, thresholds: &Thresholds, metrics: &Metrics) -
     );
     let pr_cap = format!(
         "The dashed line is the share of true answers ({}).",
-        fmt_pct(share)
+        nbsp_pct(share)
     );
     format!(
         "<div class=\"charts-2\">\n{}{}</div>\n",
@@ -1097,10 +1169,15 @@ fn build_fingerprints_details(report: &EvalReport) -> String {
         report.items_sha256.clone(),
         true,
     ));
+    let grp_word = if report.clusters == 1 {
+        "independent group"
+    } else {
+        "independent groups"
+    };
     rows.push((
         "Bootstrap".to_string(),
         format!(
-            "{} resamples over {} independent groups, seed {}",
+            "{} resamples over {} {grp_word}, seed {}",
             fmt_count(report.bootstrap_samples as u64),
             fmt_count(report.clusters as u64),
             report.bootstrap_seed
