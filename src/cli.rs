@@ -2457,6 +2457,15 @@ pub struct DatasetDoctorArgs {
     #[arg(long, value_name = "FILE")]
     pub compare_to: Option<PathBuf>,
 
+    /// Write the report as one standalone offline HTML page
+    #[arg(long, value_name = "FILE")]
+    pub html_out: Option<PathBuf>,
+
+    /// Include user row text (before/after text repair diffs and suspicious labels) in
+    /// `--html-out` (omitted by default so the page is safe to share)
+    #[arg(long, requires = "html_out")]
+    pub html_examples: bool,
+
     /// Print the report as JSON
     #[arg(long)]
     pub json: bool,

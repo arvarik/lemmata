@@ -925,6 +925,10 @@ mod tests {
             label_errors: Some(report),
             drift: None,
             notes: Vec::new(),
+            total_repairs: None,
+            label_counts: BTreeMap::new(),
+            split_labels: None,
+            text_lengths: None,
         };
         let json_str = super::super::format_json(&doctor_report).unwrap();
         assert!(json_str.contains("\"sampled_rows\": 100000"), "{json_str}");

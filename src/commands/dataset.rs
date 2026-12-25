@@ -13,7 +13,7 @@ use lemmata::engine::{
 use lemmata::load_questions_from_file;
 use lemmata::model::ModelSpec;
 
-use super::{chunk_strategy_arg, parse_checkpoint};
+use super::{chunk_strategy_arg, ensure_parent_dir, keep_inputs, parse_checkpoint};
 
 fn parse_csv_list(opt: &Option<String>) -> Vec<String> {
     opt.as_deref()
@@ -175,7 +175,45 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
             Ok(())
         }
         DatasetCommands::Doctor(d) => {
+            use lemmata::engine::cache::write_output;
             use lemmata::engine::doctor;
+            use lemmata::engine::file_sha256_hex;
+
+            let report_dir_path = match (&d.report_dir, &d.out) {
+                (Some(dir), _) => dir.clone(),
+                (None, Some(out)) => out
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(std::path::Path::new("."))
+                    .to_path_buf(),
+                (None, None) => std::path::PathBuf::from("."),
+            };
+            let writes_report = d.fix || d.find_label_errors || d.report_dir.is_some();
+            let report_json = writes_report.then(|| report_dir_path.join(doctor::REPORT_FILE));
+            let conflicts_jsonl =
+                writes_report.then(|| report_dir_path.join(doctor::CONFLICTS_FILE));
+            let suspects_jsonl = (writes_report && d.find_label_errors)
+                .then(|| report_dir_path.join(doctor::SUSPECTS_FILE));
+
+            if d.html_out.is_some() {
+                let inputs = [
+                    ("--file", Some(d.file.as_path())),
+                    ("--schema", Some(d.schema.as_path())),
+                    ("--compare-to", d.compare_to.as_deref()),
+                    ("--embedding-cache", d.embedding_cache.as_deref()),
+                ];
+                let outputs = [
+                    ("--html-out", d.html_out.as_deref()),
+                    ("--out", d.out.as_deref()),
+                    ("doctor_report.json", report_json.as_deref()),
+                    ("conflicts.jsonl", conflicts_jsonl.as_deref()),
+                    ("suspected_mislabels.jsonl", suspects_jsonl.as_deref()),
+                ];
+                keep_inputs(&outputs, &inputs)?;
+            }
+
+            let questions = load_questions_from_file(&d.schema)?;
+            let schema_sha256 = file_sha256_hex(&d.schema).ok();
             let opts = doctor::DoctorOptions {
                 file: d.file,
                 id_col: d.id_col,
@@ -206,7 +244,22 @@ pub fn handle_dataset(args: DatasetArgs) -> Result<()> {
                 embedding_cache: d.embedding_cache,
                 compare_to: d.compare_to,
             };
-            let report = doctor::run(&opts, &load_questions_from_file(&d.schema)?)?;
+            let report = doctor::run(&opts, &questions)?;
+            if let Some(html_path) = &d.html_out {
+                let html_opts = doctor::html::DoctorHtmlOptions {
+                    include_examples: d.html_examples,
+                    schema_path: Some(d.schema.clone()),
+                    schema_sha256,
+                    questions: Some(questions),
+                    seed: Some(opts.seed),
+                    dedup_sim: Some(opts.dedup_sim),
+                    report_dir: opts.report_dir.clone(),
+                };
+                let html = doctor::html::render(&report, &html_opts);
+                ensure_parent_dir(html_path)?;
+                write_output(html_path, html)?;
+                eprintln!("HTML report written to: {}", html_path.display());
+            }
             if d.json {
                 println!("{}", doctor::format_json(&report)?);
             } else {

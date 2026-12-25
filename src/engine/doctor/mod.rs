@@ -6,6 +6,7 @@
 //! (one text with two labels, a label that no option is close to) is reported, not guessed.
 
 mod drift;
+pub mod html;
 mod label_errors;
 mod trajectory;
 
@@ -213,6 +214,46 @@ pub struct TruncationAudit {
     pub label_collisions: usize,
 }
 
+/// One bin of a text-length distribution histogram.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LengthBin {
+    pub low: usize,
+    pub high: usize,
+    pub count: usize,
+}
+
+/// Summary statistics and histogram bins of text lengths across surviving rows.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TextLengthSummary {
+    /// `"tokens"` when counted with a model tokenizer, otherwise `"estimated_tokens"`.
+    pub unit: String,
+    pub rows: usize,
+    pub min: usize,
+    pub p50: usize,
+    pub p95: usize,
+    pub max: usize,
+    /// Model context window limit when a checkpoint was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_limit: Option<usize>,
+    /// Tightest per-question token room inside `model_limit`, when audited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tightest_room: Option<usize>,
+    pub bins: Vec<LengthBin>,
+}
+
+/// Optional per-split label counts loaded from a matching `dataset_manifest.json` or
+/// `--compare-to`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SplitLabelSummary {
+    /// Column headings in order (e.g. `["Train", "Val", "Cal", "Test"]` or `["Input", "Compare"]`).
+    pub split_names: Vec<String>,
+    /// `question -> label -> counts` aligned with `split_names`.
+    pub per_question: BTreeMap<String, BTreeMap<String, Vec<usize>>>,
+    /// Optional note from the split manifest (such as calibration items/groups).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// Everything `dataset doctor` found and did: the contents of `doctor_report.json`.
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorReport {
@@ -237,6 +278,25 @@ pub struct DoctorReport {
     /// What was not checked, and why, and which columns the loader is not sure about.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// Exact repair count across all rows when streaming capped `repairs` at 50,000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_repairs: Option<usize>,
+    /// Per-question label counts across surviving rows (`question -> label -> rows`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub label_counts: BTreeMap<String, BTreeMap<String, usize>>,
+    /// Per-split label counts when a nearby `dataset_manifest.json` matches or `--compare-to` ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_labels: Option<SplitLabelSummary>,
+    /// Lightweight text-length summary and histogram bins across surviving rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_lengths: Option<TextLengthSummary>,
+}
+
+impl DoctorReport {
+    /// Total repairs recorded or counted across all rows.
+    pub fn total_repairs(&self) -> usize {
+        self.total_repairs.unwrap_or(self.repairs.len())
+    }
 }
 
 /// A repair rule, its finding's code and severity, the flaw, and what `--fix` does.
@@ -391,25 +451,33 @@ fn examine_in_memory(
 
     let mut notes = std::mem::take(&mut doctor.notes);
     let items = doctor.items(&opts.file)?;
-    let truncation = match &opts.model {
+    let (truncation, text_lengths) = match &opts.model {
         Some(spec) => match audit_truncation(spec, &items, questions, opts.chunk_strategy)? {
-            Ok(audit) => Some(audit),
+            Ok((audit, lengths)) => (Some(audit), lengths),
             Err(why) => {
                 notes.push(why);
-                None
+                (
+                    None,
+                    estimate_length_summary(&items, Some(spec.family.context_window())),
+                )
             }
         },
         None => {
             notes.push("The truncation audit needs a model: name it with --checkpoint.".into());
-            None
+            (None, estimate_length_summary(&items, None))
         }
     };
+    let mut label_counts: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    for item in &items {
+        record_item_labels(&mut label_counts, item, questions);
+    }
     doctor.check(&items, truncation.as_ref())?;
     let trajectories = trajectory::audit(&doctor.rows, opts.model.as_ref())?;
     let trajectories = trajectories.map(|(audit, findings)| {
         doctor.findings.extend(findings);
         audit
     });
+    let mut compare_split_labels: Option<SplitLabelSummary> = None;
     let drift = match &opts.compare_to {
         Some(path) if items.is_empty() => {
             notes.push(format!(
@@ -422,8 +490,19 @@ fn examine_in_memory(
             let mut other = Doctor::new(opts, questions);
             let other_file = other.read(path)?;
             other.fix_values()?;
-            let mut report =
-                drift::compare(&items, other_file, &other.items(path)?, questions, opts)?;
+            let other_items = other.items(path)?;
+            let mut other_counts: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+            for item in &other_items {
+                record_item_labels(&mut other_counts, item, questions);
+            }
+            compare_split_labels = build_compare_split_labels(
+                &opts.file,
+                path,
+                &label_counts,
+                &other_counts,
+                questions,
+            );
+            let mut report = drift::compare(&items, other_file, &other_items, questions, opts)?;
             let unreadable = other.repairs.iter().filter(|r| r.rule == "unreadable_row");
             let unreadable = unreadable.count();
             if unreadable > 0 {
@@ -458,9 +537,15 @@ fn examine_in_memory(
         label_errors,
         drift,
         notes,
+        total_repairs: None,
+        label_counts,
+        split_labels: compare_split_labels,
+        text_lengths,
     };
     if writes {
         write_files(&doctor, &mut report)?;
+    } else if report.split_labels.is_none() {
+        report.split_labels = load_manifest_split_labels(opts, &report.input.sha256, None);
     }
     Ok(report)
 }
@@ -807,6 +892,13 @@ fn write_files(doctor: &Doctor, report: &mut DoctorReport) -> Result<()> {
     if let Some(out) = &doctor.opts.out {
         let rec = write_jsonl_atomic(out, doctor.rows.iter().map(|r| &r.item))?;
         report.output = Some(rec);
+    }
+    if report.split_labels.is_none() {
+        report.split_labels = load_manifest_split_labels(
+            doctor.opts,
+            &report.input.sha256,
+            report.output.as_ref().map(|o| o.sha256.as_str()),
+        );
     }
     write_report_atomic(&dir.join(REPORT_FILE), report)
 }
@@ -2794,7 +2886,7 @@ fn audit_truncation(
     items: &[DataItem],
     questions: &Questions,
     strategy: Option<ChunkStrategy>,
-) -> Result<Result<TruncationAudit, String>> {
+) -> Result<Result<(TruncationAudit, Option<TextLengthSummary>), String>> {
     let name = spec.display_model_id();
     if spec.family == Checkpoint::AutoRoute {
         return Ok(Err("route picks a model for each text, so its truncation is not checked. Name one model with --checkpoint.".into()));
@@ -2859,7 +2951,9 @@ fn audit_truncation(
     }
     let mut lengths: Vec<usize> = tokens.iter().map(Vec::len).collect();
     lengths.sort_unstable();
-    Ok(Ok(TruncationAudit {
+    let tightest = rooms.values().map(|r| r.tokens).min();
+    let summary = build_length_summary(&lengths, "tokens", Some(model.max_len()), tightest);
+    let audit = TruncationAudit {
         model: name,
         max_len: model.max_len(),
         chunk_strategy: strategy,
@@ -2868,7 +2962,287 @@ fn audit_truncation(
         text_tokens_max: percentile(&lengths, 1.0),
         questions: rooms,
         label_collisions,
-    }))
+    };
+    Ok(Ok((audit, summary)))
+}
+
+fn record_item_labels(
+    counts: &mut BTreeMap<String, BTreeMap<String, usize>>,
+    item: &DataItem,
+    questions: &Questions,
+) {
+    for (qid, q) in questions {
+        if let Some(label) = label_key(item, qid, q) {
+            let entry = counts.entry(qid.clone()).or_default();
+            for part in label.split(" + ") {
+                let clean_part = part.trim_matches('"');
+                *entry.entry(clean_part.to_string()).or_default() += 1;
+            }
+        }
+    }
+}
+
+fn build_length_summary(
+    sorted: &[usize],
+    unit: &str,
+    model_limit: Option<usize>,
+    tightest_room: Option<usize>,
+) -> Option<TextLengthSummary> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let min = sorted[0];
+    let max = *sorted.last().unwrap();
+    let p50 = percentile(sorted, 0.5);
+    let p95 = percentile(sorted, 0.95);
+    let domain_max = model_limit.unwrap_or(0).max(max).max(1);
+    let bin_width = domain_max.div_ceil(64).max(1);
+    let mut bins: Vec<LengthBin> = Vec::new();
+    for &len in sorted {
+        let low = (len / bin_width) * bin_width;
+        let high = (low + bin_width).max(low + 1);
+        if let Some(last) = bins.last_mut()
+            && last.low == low
+            && last.high == high
+        {
+            last.count += 1;
+        } else {
+            bins.push(LengthBin {
+                low,
+                high,
+                count: 1,
+            });
+        }
+    }
+    Some(TextLengthSummary {
+        unit: unit.to_string(),
+        rows: sorted.len(),
+        min,
+        p50,
+        p95,
+        max,
+        model_limit,
+        tightest_room,
+        bins,
+    })
+}
+
+fn build_length_summary_u32(
+    sorted: &[u32],
+    unit: &str,
+    model_limit: Option<usize>,
+    tightest_room: Option<usize>,
+) -> Option<TextLengthSummary> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let pct = |share: f64| -> usize {
+        let at = (sorted.len().saturating_sub(1) as f64 * share).round() as usize;
+        sorted.get(at).copied().unwrap_or(0) as usize
+    };
+    let min = sorted[0] as usize;
+    let max = *sorted.last().unwrap() as usize;
+    let p50 = pct(0.5);
+    let p95 = pct(0.95);
+    let domain_max = model_limit.unwrap_or(0).max(max).max(1);
+    let bin_width = domain_max.div_ceil(64).max(1);
+    let mut bins: Vec<LengthBin> = Vec::new();
+    for &len_u32 in sorted {
+        let len = len_u32 as usize;
+        let low = (len / bin_width) * bin_width;
+        let high = (low + bin_width).max(low + 1);
+        if let Some(last) = bins.last_mut()
+            && last.low == low
+            && last.high == high
+        {
+            last.count += 1;
+        } else {
+            bins.push(LengthBin {
+                low,
+                high,
+                count: 1,
+            });
+        }
+    }
+    Some(TextLengthSummary {
+        unit: unit.to_string(),
+        rows: sorted.len(),
+        min,
+        p50,
+        p95,
+        max,
+        model_limit,
+        tightest_room,
+        bins,
+    })
+}
+
+fn estimate_length_summary(
+    items: &[DataItem],
+    model_limit: Option<usize>,
+) -> Option<TextLengthSummary> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut lengths: Vec<usize> = items
+        .par_iter()
+        .map(|item| estimate_tokens(&item.state_text()))
+        .collect();
+    lengths.par_sort_unstable();
+    build_length_summary(&lengths, "estimated_tokens", model_limit, None)
+}
+
+fn build_compare_split_labels(
+    input_path: &Path,
+    other_path: &Path,
+    input_counts: &BTreeMap<String, BTreeMap<String, usize>>,
+    other_counts: &BTreeMap<String, BTreeMap<String, usize>>,
+    questions: &Questions,
+) -> Option<SplitLabelSummary> {
+    let mut per_question: BTreeMap<String, BTreeMap<String, Vec<usize>>> = BTreeMap::new();
+    for qid in questions.keys() {
+        let a = input_counts.get(qid);
+        let b = other_counts.get(qid);
+        let labels: BTreeSet<&String> = a
+            .into_iter()
+            .flat_map(BTreeMap::keys)
+            .chain(b.into_iter().flat_map(BTreeMap::keys))
+            .collect();
+        if labels.is_empty() {
+            continue;
+        }
+        let mut qmap = BTreeMap::new();
+        for lbl in labels {
+            let ca = a.and_then(|m| m.get(lbl)).copied().unwrap_or(0);
+            let cb = b.and_then(|m| m.get(lbl)).copied().unwrap_or(0);
+            qmap.insert(lbl.clone(), vec![ca, cb]);
+        }
+        per_question.insert(qid.clone(), qmap);
+    }
+    if per_question.is_empty() {
+        return None;
+    }
+    let a_name = input_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Input".into());
+    let b_name = other_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Compare".into());
+    let split_names = if a_name == b_name {
+        vec!["Input".into(), "Compare".into()]
+    } else {
+        vec![a_name, b_name]
+    };
+    Some(SplitLabelSummary {
+        split_names,
+        per_question,
+        note: None,
+    })
+}
+
+fn load_manifest_split_labels(
+    opts: &DoctorOptions,
+    input_sha: &str,
+    output_sha: Option<&str>,
+) -> Option<SplitLabelSummary> {
+    let real = opts.file.canonicalize().ok()?;
+    for (dir, path) in nearby_manifests(opts, &real) {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let src_sha = manifest["source_sha256"].as_str().unwrap_or_default();
+        let matches_source =
+            !src_sha.is_empty() && (src_sha == input_sha || output_sha == Some(src_sha));
+        let mut matched_split: Option<String> = None;
+        if let Some(splits) = manifest["splits"].as_object() {
+            for (name, sp) in splits {
+                let file = sp["file"].as_str().unwrap_or_default();
+                let sp_sha = sp["sha256"].as_str().unwrap_or_default();
+                if (!file.is_empty() && same_file(&dir.join(file), &opts.file))
+                    || (!sp_sha.is_empty() && sp_sha == input_sha)
+                {
+                    matched_split = Some(name.clone());
+                    break;
+                }
+            }
+        }
+        if !matches_source && matched_split.is_none() {
+            continue;
+        }
+        let Some(pqs) = manifest["per_question_support"].as_object() else {
+            continue;
+        };
+        let order = [
+            ("train", "Train"),
+            ("val", "Val"),
+            ("cal", "Cal"),
+            ("test", "Test"),
+        ];
+        let present: Vec<(&str, &str)> = order
+            .into_iter()
+            .filter(|(k, _)| {
+                manifest["splits"]
+                    .as_object()
+                    .is_some_and(|s| s.contains_key(*k))
+            })
+            .collect();
+        if present.len() < 2 {
+            continue;
+        }
+        let mut per_question: BTreeMap<String, BTreeMap<String, Vec<usize>>> = BTreeMap::new();
+        for (qid, lbls_val) in pqs {
+            let Some(lbls) = lbls_val.as_object() else {
+                continue;
+            };
+            let mut qmap = BTreeMap::new();
+            for (lbl, sp_counts) in lbls {
+                let counts: Vec<usize> = present
+                    .iter()
+                    .map(|(k, _)| sp_counts.get(*k).and_then(Value::as_u64).unwrap_or(0) as usize)
+                    .collect();
+                qmap.insert(lbl.clone(), counts);
+            }
+            if !qmap.is_empty() {
+                per_question.insert(qid.clone(), qmap);
+            }
+        }
+        if per_question.is_empty() {
+            continue;
+        }
+        let mut note_parts = Vec::new();
+        if let Some(cal) = manifest["splits"].get("cal")
+            && let Some(items) = cal["items"].as_u64()
+        {
+            let groups = cal["groups"].as_u64();
+            match groups {
+                Some(g) => {
+                    note_parts.push(format!("Calibration split has {items} items ({g} groups)."))
+                }
+                None => note_parts.push(format!("Calibration split has {items} items.")),
+            }
+        }
+        if let Some(ref sp_name) = matched_split {
+            note_parts.push(format!(
+                "Split counts come from {}; this run checked the {sp_name} split.",
+                path.display()
+            ));
+        }
+        let note = (!note_parts.is_empty()).then(|| note_parts.join(" "));
+        return Some(SplitLabelSummary {
+            split_names: present
+                .iter()
+                .map(|(_, disp)| (*disp).to_string())
+                .collect(),
+            per_question,
+            note,
+        });
+    }
+    None
 }
 
 fn percentile(sorted: &[usize], share: f64) -> usize {
@@ -3911,7 +4285,7 @@ impl StreamingTruncation {
         Ok(())
     }
 
-    fn finish(mut self) -> TruncationAudit {
+    fn finish(mut self) -> (TruncationAudit, Option<TextLengthSummary>) {
         let total = self.lengths.len().max(1);
         let mut rooms_out = BTreeMap::new();
         let mut label_collisions = 0usize;
@@ -3937,7 +4311,10 @@ impl StreamingTruncation {
             let at = (self.lengths.len().saturating_sub(1) as f64 * share).round() as usize;
             self.lengths.get(at).copied().unwrap_or(0) as usize
         };
-        TruncationAudit {
+        let tightest = rooms_out.values().map(|r| r.tokens).min();
+        let summary =
+            build_length_summary_u32(&self.lengths, "tokens", Some(self.max_len), tightest);
+        let audit = TruncationAudit {
             model: self.model_name,
             max_len: self.max_len,
             chunk_strategy: self.strategy,
@@ -3946,7 +4323,8 @@ impl StreamingTruncation {
             text_tokens_max: pct(1.0),
             questions: rooms_out,
             label_collisions,
-        }
+        };
+        (audit, summary)
     }
 }
 
@@ -4948,6 +5326,9 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
     let mut seen_post_norm: HashSet<[u8; 16]> = HashSet::new();
     let mut exact_dup_count = 0usize;
     let mut exact_dup_samples: Vec<String> = Vec::new();
+    let mut label_counts: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut est_lengths: Vec<u32> = Vec::new();
+    let collect_est_lengths = trunc_acc.is_none();
 
     let mut run_pass2 = |mut out_writer: Option<
         &mut HashingWriter<&mut std::io::BufWriter<std::fs::File>>,
@@ -4991,6 +5372,7 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
                 })
                 .collect();
             for (item, (nh, has_repl)) in items.iter().zip(batch_norm) {
+                record_item_labels(&mut label_counts, item, questions);
                 if !seen_post_norm.insert(nh) {
                     exact_dup_count += 1;
                     if exact_dup_samples.len() < 5 {
@@ -5085,6 +5467,12 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
             verify_stream.push_batch(0, &prepared, base)?;
             if let Some(ref mut ta) = trunc_acc {
                 ta.push_batch(&prepared)?;
+            } else if collect_est_lengths {
+                let batch_est: Vec<u32> = prepared
+                    .par_iter()
+                    .map(|it| estimate_tokens(&it.state_text()) as u32)
+                    .collect();
+                est_lengths.extend(batch_est);
             }
             Ok(())
         };
@@ -5184,7 +5572,18 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
     }
 
     let verify_report = verify_stream.finish(Vec::new(), None)?;
-    let truncation = trunc_acc.map(StreamingTruncation::finish);
+    let (truncation, text_lengths) = match trunc_acc.map(StreamingTruncation::finish) {
+        Some((audit, summary)) => (Some(audit), summary),
+        None => {
+            est_lengths.par_sort_unstable();
+            let model_limit = opts.model.as_ref().map(|spec| spec.family.context_window());
+            (
+                None,
+                build_length_summary_u32(&est_lengths, "estimated_tokens", model_limit, None),
+            )
+        }
+    };
+    drop(est_lengths);
     let trajectories = traj_acc.finish().map(|(audit, traj_findings)| {
         extra_findings.extend(traj_findings);
         audit
@@ -5410,6 +5809,14 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
         ));
     }
 
+    let total_repairs =
+        (repairs.total_repairs > repairs.repairs.len()).then_some(repairs.total_repairs);
+    let split_labels = load_manifest_split_labels(
+        opts,
+        &input_sha256,
+        output_record.as_ref().map(|o| o.sha256.as_str()),
+    );
+
     let mut report = DoctorReport {
         kind: REPORT_KIND.into(),
         input: FileRecord {
@@ -5427,6 +5834,10 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
         label_errors,
         drift: None,
         notes,
+        total_repairs,
+        label_counts,
+        split_labels,
+        text_lengths,
     };
 
     if writes {
@@ -5707,6 +6118,8 @@ mod tests {
                 .collect()
         };
         assert_eq!(codes(&rep_mem), codes(&rep_str));
+        assert_eq!(rep_mem.label_counts, rep_str.label_counts);
+        assert_eq!(rep_mem.text_lengths, rep_str.text_lengths);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
