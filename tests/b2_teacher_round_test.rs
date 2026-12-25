@@ -1349,7 +1349,11 @@ esac
     #[test]
     fn teacher_round_aws_refuses_detach_and_cpu_before_work() {
         let env = FakeAwsEnv::new("aws_refuse", false);
-        for (extra, reason_word) in [(vec!["--detach"], "gate"), (vec!["--cpu"], "GPU")] {
+        for (extra, reason_word) in [
+            (vec!["--detach"], "gate"),
+            (vec!["--cpu"], "GPU"),
+            (vec!["--send-hf-token"], "HF_TOKEN"),
+        ] {
             let mut args = vec![
                 "teacher",
                 "round",
@@ -1574,9 +1578,92 @@ esac
             "expected budget refusal error, got:\n{err}"
         );
         assert!(
+            !env.path().join("asked_teacher.txt").exists(),
+            "tiny AWS budget must fail BEFORE calling the paid teacher"
+        );
+        assert!(
             env.calls("ec2", "run-instances").is_empty(),
             "over-budget run must never launch an EC2 instance"
         );
+    }
+
+    #[test]
+    fn teacher_round_aws_deducts_budget_across_rounds_before_labelling_round_2() {
+        if !Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        let env = FakeAwsEnv::new("aws_budget_multiround", false);
+        let dir = env.path().to_path_buf();
+        let done = AtomicBool::new(false);
+        // Worst case for 0.05 h on g6.xlarge is ~$0.0686; Round 1 bills ~$0.0073.
+        // A $0.072 budget covers Round 1, leaving ~$0.0647 (< $0.0686), so Round 2 must stop
+        // cleanly BEFORE calling the paid teacher or launching a second EC2 instance!
+        let out = std::thread::scope(|s| {
+            let worker = s.spawn(|| simulate_remote_worker(&dir, false, None, &done));
+            let out = env
+                .lemmata(&[
+                    "teacher",
+                    "round",
+                    "--unlabeled",
+                    "pool.jsonl",
+                    "--split-dir",
+                    "splits",
+                    "--schema",
+                    "schema.json",
+                    "-c",
+                    "english",
+                    "--teacher-cmd",
+                    "python3 teacher.py",
+                    "--tier",
+                    "2",
+                    "--rounds",
+                    "2",
+                    "--max-queries-per-round",
+                    "4",
+                    "--provider",
+                    "aws",
+                    "--max-hours",
+                    "0.05",
+                    "--budget-usd",
+                    "0.072",
+                    "--progress",
+                    "none",
+                    "--out",
+                    "flywheel",
+                ])
+                .output()
+                .unwrap();
+            done.store(true, Ordering::Relaxed);
+            let _ = worker.join().unwrap();
+            out
+        });
+        assert_ok(&out);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("AWS training budget is spent"),
+            "expected clean cross-round AWS budget stop message:\n{stdout}"
+        );
+        assert_eq!(
+            env.calls("ec2", "run-instances").len(),
+            1,
+            "Round 2 must not launch a second EC2 instance"
+        );
+        let asked: Vec<String> = std::fs::read_to_string(env.path().join("asked_teacher.txt"))
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            asked.len(),
+            4,
+            "Round 2 must stop before calling the paid teacher: {asked:?}"
+        );
+        assert!(env.path().join("flywheel/round_1/round.json").exists());
+        assert!(!env.path().join("flywheel/round_2/round.json").exists());
     }
 
     #[test]

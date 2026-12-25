@@ -33,6 +33,13 @@ pub const DEFAULT_MAX_SIMILARITY: f64 = 0.75;
 /// round-robin waves by group count so unbounded selections on large pools stay fast.
 const PAIRWISE_BACKFILL_LIMIT: usize = 2_000;
 
+/// Above this kept-set size, exact/near-duplicate and diversity similarity checks switch from
+/// linear scans to 16-band LSH + rarest-prefix inverted token posting lists.
+const INDEX_SCAN_THRESHOLD: usize = 256;
+
+/// Number of bands in [`MinHashIndex`] (128 permutations = 16 bands x 8 rows).
+const LSH_BANDS: usize = 16;
+
 fn is_zero(n: &usize) -> bool {
     *n == 0
 }
@@ -379,31 +386,281 @@ struct Candidate {
     tokens: Vec<u64>,
     group: Option<String>,
     max_sim: f64,
+    /// Number of kept rows already checked for hard near-duplicate against this candidate.
+    hard_checked_len: usize,
+    /// Number of kept rows already checked for diversity similarity (`max_sim`) against this candidate.
+    sim_checked_len: usize,
+}
+
+fn minhash_jaccard(a: Option<&[u64; 128]>, b: Option<&[u64; 128]>) -> f64 {
+    match (a, b) {
+        (Some(sa), Some(sb)) => MinHashIndex::jaccard_estimate(sa, sb),
+        _ => 0.0,
+    }
 }
 
 fn similarity(a: &Candidate, b: &Candidate) -> f64 {
-    let mh = match (&a.sig, &b.sig) {
-        (Some(sa), Some(sb)) => MinHashIndex::jaccard_estimate(sa, sb),
-        _ => 0.0,
-    };
-    mh.max(token_cosine(&a.tokens, &b.tokens))
+    minhash_jaccard(a.sig.as_ref(), b.sig.as_ref()).max(token_cosine(&a.tokens, &b.tokens))
 }
 
-fn is_hard_dup(
-    norm: &str,
-    sig: Option<&[u64; 128]>,
-    seen_exact: &HashSet<String>,
-    kept: &[Candidate],
-    near_dup_threshold: f64,
-) -> bool {
-    if seen_exact.contains(norm) {
-        return true;
+enum Pass1Verdict {
+    HardDup,
+    DiverseDefer {
+        max_sim: f64,
+        sim_checked_len: usize,
+    },
+    Keep,
+}
+
+/// Indexed set of kept rows: linear scan for small `kept` (`<= 256`), switching automatically to
+/// 16-band MinHash LSH and rarest-prefix inverted token posting lists for large `kept`.
+struct KeptIndex {
+    kept: Vec<Candidate>,
+    seen_exact: HashSet<String>,
+    lsh_bands: [HashMap<u64, Vec<usize>>; LSH_BANDS],
+    token_postings: HashMap<u64, Vec<usize>>,
+    visited: Vec<u32>,
+    stamp: u32,
+}
+
+impl KeptIndex {
+    fn new() -> Self {
+        Self {
+            kept: Vec::new(),
+            seen_exact: HashSet::new(),
+            lsh_bands: std::array::from_fn(|_| HashMap::new()),
+            token_postings: HashMap::new(),
+            visited: Vec::new(),
+            stamp: 0,
+        }
     }
-    sig.is_some_and(|s| {
-        kept.iter()
-            .filter_map(|k| k.sig.as_ref())
-            .any(|ks| MinHashIndex::jaccard_estimate(s, ks) >= near_dup_threshold)
-    })
+
+    fn len(&self) -> usize {
+        self.kept.len()
+    }
+
+    fn next_stamp(&mut self) -> u32 {
+        if self.stamp == u32::MAX {
+            self.visited.fill(0);
+            self.stamp = 1;
+        } else {
+            self.stamp += 1;
+        }
+        self.stamp
+    }
+
+    fn push(&mut self, cand: Candidate, index_tokens: bool) {
+        let idx = self.kept.len();
+        self.seen_exact.insert(cand.norm.clone());
+        if let Some(sig) = &cand.sig {
+            for (b, table) in self.lsh_bands.iter_mut().enumerate() {
+                table
+                    .entry(MinHashIndex::band_hash(sig, b))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+        if index_tokens {
+            for &tok in &cand.tokens {
+                self.token_postings.entry(tok).or_default().push(idx);
+            }
+        }
+        self.kept.push(cand);
+        self.visited.push(0);
+    }
+
+    /// True if `norm`/`sig` is an exact duplicate or hard near-duplicate (`>= threshold`) of any
+    /// kept row. Uses 16-band LSH once `kept` exceeds [`INDEX_SCAN_THRESHOLD`] and `threshold >= 0.75`.
+    fn is_hard_dup(&mut self, norm: &str, sig: Option<&[u64; 128]>, threshold: f64) -> bool {
+        if self.seen_exact.contains(norm) {
+            return true;
+        }
+        let Some(s) = sig else {
+            return false;
+        };
+        if self.kept.len() <= INDEX_SCAN_THRESHOLD || threshold < 0.75 {
+            return self
+                .kept
+                .iter()
+                .filter_map(|k| k.sig.as_ref())
+                .any(|ks| MinHashIndex::jaccard_estimate(s, ks) >= threshold);
+        }
+        self.lsh_hit(s, threshold).is_some()
+    }
+
+    /// Returns the first MinHash Jaccard `>= threshold` among LSH band collisions, if any.
+    fn lsh_hit(&mut self, sig: &[u64; 128], threshold: f64) -> Option<f64> {
+        let stamp = self.next_stamp();
+        for b in 0..LSH_BANDS {
+            let hash = MinHashIndex::band_hash(sig, b);
+            let Some(bucket) = self.lsh_bands[b].get(&hash) else {
+                continue;
+            };
+            for &k in bucket {
+                if self.visited[k] == stamp {
+                    continue;
+                }
+                self.visited[k] = stamp;
+                if let Some(ks) = self.kept[k].sig.as_ref() {
+                    let j = MinHashIndex::jaccard_estimate(sig, ks);
+                    if j >= threshold {
+                        return Some(j);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Exact rarest-prefix inverted-index probe for `token_cosine(tokens, kept[k]) >= threshold`.
+    ///
+    /// Proof: if `|A ∩ B| / sqrt(|A| * |B|) >= t` with `|A| = m`, since `|B| >= |A ∩ B|` we have
+    /// `|A ∩ B| >= ceil(t^2 * m) = L`. By the pigeonhole principle, any qualifying `B` must appear
+    /// in the posting list of at least one of the `m - L + 1` rarest tokens of `A`.
+    fn token_cosine_hit(&mut self, tokens: &[u64], threshold: f64) -> Option<f64> {
+        let m = tokens.len();
+        if m == 0 || self.kept.is_empty() {
+            return None;
+        }
+        if threshold <= 0.0 {
+            return Some(0.0);
+        }
+        let required = ((threshold * threshold * m as f64) - 1e-9)
+            .ceil()
+            .max(1.0)
+            .min(m as f64) as usize;
+        let prefix_len = m - required + 1;
+        let mut by_rarity: Vec<(usize, u64)> = tokens
+            .iter()
+            .map(|&tok| (self.token_postings.get(&tok).map_or(0, Vec::len), tok))
+            .collect();
+        if prefix_len < m {
+            by_rarity.select_nth_unstable_by_key(prefix_len - 1, |&(len, _)| len);
+        }
+        let stamp = self.next_stamp();
+        for &(_, tok) in &by_rarity[..prefix_len] {
+            let Some(postings) = self.token_postings.get(&tok) else {
+                continue;
+            };
+            for &k in postings {
+                if self.visited[k] == stamp {
+                    continue;
+                }
+                self.visited[k] = stamp;
+                let s = token_cosine(tokens, &self.kept[k].tokens);
+                if s >= threshold {
+                    return Some(s);
+                }
+            }
+        }
+        None
+    }
+
+    /// Classify a Pass 1 candidate in a single pass without recomputing MinHash twice or scanning
+    /// similarity when `same_group` is already true or `kept` is empty.
+    fn check_pass1(
+        &mut self,
+        cand: &Candidate,
+        near_dup_threshold: f64,
+        diverse: bool,
+        same_group: bool,
+        max_similarity: f64,
+    ) -> Pass1Verdict {
+        if self.seen_exact.contains(&cand.norm) {
+            return Pass1Verdict::HardDup;
+        }
+        if self.kept.is_empty() {
+            return Pass1Verdict::Keep;
+        }
+        if !diverse || same_group {
+            return if self.is_hard_dup(&cand.norm, cand.sig.as_ref(), near_dup_threshold) {
+                Pass1Verdict::HardDup
+            } else if diverse {
+                Pass1Verdict::DiverseDefer {
+                    max_sim: 0.0,
+                    sim_checked_len: 0,
+                }
+            } else {
+                Pass1Verdict::Keep
+            };
+        }
+
+        // Small kept set: one fused loop computes MinHash once per pair and stops computing
+        // token_cosine as soon as a similarity hit >= max_similarity is found.
+        if self.kept.len() <= INDEX_SCAN_THRESHOLD {
+            let mut max_sim = 0.0_f64;
+            let mut deferred_at: Option<usize> = None;
+            for (idx, k) in self.kept.iter().enumerate() {
+                let mh = minhash_jaccard(cand.sig.as_ref(), k.sig.as_ref());
+                if mh >= near_dup_threshold {
+                    return Pass1Verdict::HardDup;
+                }
+                if deferred_at.is_none() {
+                    let s = if mh >= max_similarity {
+                        mh
+                    } else {
+                        mh.max(token_cosine(&cand.tokens, &k.tokens))
+                    };
+                    if s > max_sim {
+                        max_sim = s;
+                    }
+                    if max_sim >= max_similarity {
+                        deferred_at = Some(idx + 1);
+                        // Without a MinHash signature, no later kept row can trigger HardDup.
+                        if cand.sig.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+            return match deferred_at {
+                Some(checked_len) => Pass1Verdict::DiverseDefer {
+                    max_sim,
+                    sim_checked_len: checked_len,
+                },
+                None => Pass1Verdict::Keep,
+            };
+        }
+
+        // Large kept set: sub-quadratic LSH hard-dup check + LSH / rarest-prefix token check.
+        if self.is_hard_dup(&cand.norm, cand.sig.as_ref(), near_dup_threshold) {
+            return Pass1Verdict::HardDup;
+        }
+        if max_similarity <= 0.0 {
+            return Pass1Verdict::DiverseDefer {
+                max_sim: 0.0,
+                sim_checked_len: 0,
+            };
+        }
+        if let Some(s) = cand.sig.as_ref() {
+            if max_similarity >= 0.75 {
+                if let Some(mh) = self.lsh_hit(s, max_similarity) {
+                    return Pass1Verdict::DiverseDefer {
+                        max_sim: mh,
+                        sim_checked_len: 0,
+                    };
+                }
+            } else if let Some(mh) = self
+                .kept
+                .iter()
+                .filter_map(|k| k.sig.as_ref())
+                .map(|ks| MinHashIndex::jaccard_estimate(s, ks))
+                .find(|&j| j >= max_similarity)
+            {
+                return Pass1Verdict::DiverseDefer {
+                    max_sim: mh,
+                    sim_checked_len: 0,
+                };
+            }
+        }
+        if let Some(tc) = self.token_cosine_hit(&cand.tokens, max_similarity) {
+            return Pass1Verdict::DiverseDefer {
+                max_sim: tc,
+                sim_checked_len: 0,
+            };
+        }
+        Pass1Verdict::Keep
+    }
 }
 
 /// Select up to `max_queries` rows from `ranked`, dropping exact and hard near-duplicates
@@ -422,33 +679,34 @@ fn select_diverse(
         return (Vec::new(), 0, 0);
     }
     let minhash = MinHashIndex::new(42);
-    let mut kept: Vec<Candidate> = Vec::new();
+    let mut index = KeptIndex::new();
     let mut deferred: Vec<Candidate> = Vec::new();
-    let mut seen_exact: HashSet<String> = HashSet::new();
     let mut group_counts: HashMap<String, usize> = HashMap::new();
     let mut near_duplicates = 0usize;
     let mut diversity_deferred = 0usize;
 
     // Pass 1: priority order, dropping hard near-duplicates and deferring similar / same-group rows.
     for (pool_idx, priority, reasons) in ranked {
-        if max_queries.is_some_and(|m| kept.len() >= m) {
+        if max_queries.is_some_and(|m| index.len() >= m) {
             break;
         }
         let norm = normalize_state_for_leakage(&pool[pool_idx].state_text());
-        let sig = minhash.signature(&norm);
-        if is_hard_dup(&norm, sig.as_ref(), &seen_exact, &kept, near_dup_threshold) {
+        if index.seen_exact.contains(&norm) {
             near_duplicates += 1;
             continue;
         }
-        let tokens = if diverse {
-            token_hashes(&norm)
-        } else {
-            Vec::new()
-        };
+        let sig = minhash.signature(&norm);
         let group = if diverse {
             leakage_group(&pool[pool_idx])
         } else {
             None
+        };
+        let same_group = group.as_ref().is_some_and(|g| group_counts.contains_key(g));
+        // Skip token hashing when not needed (no diversity, or first item is always kept unless dup).
+        let tokens = if diverse {
+            token_hashes(&norm)
+        } else {
+            Vec::new()
         };
         let mut cand = Candidate {
             pool_idx,
@@ -459,67 +717,76 @@ fn select_diverse(
             tokens,
             group,
             max_sim: 0.0,
+            hard_checked_len: index.len(),
+            sim_checked_len: 0,
         };
-        if diverse {
-            let same_group = cand
-                .group
-                .as_ref()
-                .is_some_and(|g| group_counts.contains_key(g));
-            let mut max_sim = 0.0_f64;
-            for k in &kept {
-                let s = similarity(&cand, k);
-                if s > max_sim {
-                    max_sim = s;
-                }
+        match index.check_pass1(
+            &cand,
+            near_dup_threshold,
+            diverse,
+            same_group,
+            max_similarity,
+        ) {
+            Pass1Verdict::HardDup => {
+                near_duplicates += 1;
+                continue;
             }
-            cand.max_sim = max_sim;
-            if same_group || max_sim >= max_similarity {
+            Pass1Verdict::DiverseDefer {
+                max_sim,
+                sim_checked_len,
+            } => {
+                cand.max_sim = max_sim;
+                cand.hard_checked_len = index.len();
+                cand.sim_checked_len = sim_checked_len;
                 diversity_deferred += 1;
                 deferred.push(cand);
                 continue;
             }
+            Pass1Verdict::Keep => {}
         }
-        seen_exact.insert(cand.norm.clone());
         if let Some(g) = &cand.group {
             *group_counts.entry(g.clone()).or_insert(0) += 1;
         }
-        kept.push(cand);
+        index.push(cand, diverse);
     }
 
     // Pass 2: if remaining budget exists after covering all distinct clusters/groups, backfill from
     // deferred rows while still dropping any exact or hard near-duplicates of newly kept rows.
-    if diverse && !deferred.is_empty() && max_queries.is_none_or(|m| kept.len() < m) {
+    if diverse && !deferred.is_empty() && max_queries.is_none_or(|m| index.len() < m) {
         if deferred.len() <= PAIRWISE_BACKFILL_LIMIT {
-            // Recompute max_sim against all Pass 1 kept rows (including those added after deferral).
-            for d in &mut deferred {
-                for k in &kept {
-                    let s = similarity(d, k);
+            // One pass against only the kept rows added since deferral: filter out any newly hard
+            // duplicates and complete `max_sim` before entering the greedy backfill loop.
+            let mut active: Vec<Option<Candidate>> = Vec::with_capacity(deferred.len());
+            for mut d in deferred {
+                if index.seen_exact.contains(&d.norm) {
+                    near_duplicates += 1;
+                    continue;
+                }
+                let mut dup = false;
+                for k in &index.kept[d.hard_checked_len..] {
+                    if minhash_jaccard(d.sig.as_ref(), k.sig.as_ref()) >= near_dup_threshold {
+                        dup = true;
+                        break;
+                    }
+                }
+                if dup {
+                    near_duplicates += 1;
+                    continue;
+                }
+                for k in &index.kept[d.sim_checked_len..] {
+                    let s = similarity(&d, k);
                     if s > d.max_sim {
                         d.max_sim = s;
                     }
                 }
+                active.push(Some(d));
             }
-            let mut active: Vec<Option<Candidate>> = deferred.into_iter().map(Some).collect();
             let mut remaining = active.len();
-            while remaining > 0 && max_queries.is_none_or(|m| kept.len() < m) {
-                // Pick deterministically: smallest current group count (ungrouped deferred items
-                // count as 1 since they matched an already-kept cluster), then highest priority,
-                // then lowest max_sim to kept items, then earliest pool order.
+            while remaining > 0 && max_queries.is_none_or(|m| index.len() < m) {
+                // O(D) scan: all surviving entries are already verified not to be hard dups of `kept`.
                 let mut best: Option<(usize, usize, f64, f64, usize)> = None;
-                for (idx, slot) in active.iter_mut().enumerate() {
+                for (idx, slot) in active.iter().enumerate() {
                     let Some(c) = slot.as_ref() else { continue };
-                    if is_hard_dup(
-                        &c.norm,
-                        c.sig.as_ref(),
-                        &seen_exact,
-                        &kept,
-                        near_dup_threshold,
-                    ) {
-                        *slot = None;
-                        remaining -= 1;
-                        near_duplicates += 1;
-                        continue;
-                    }
                     let cg = c
                         .group
                         .as_ref()
@@ -541,36 +808,38 @@ fn select_diverse(
                 let Some((idx, _, _, _, _)) = best else { break };
                 let chosen = active[idx].take().unwrap();
                 remaining -= 1;
-                seen_exact.insert(chosen.norm.clone());
                 if let Some(g) = &chosen.group {
                     *group_counts.entry(g.clone()).or_insert(0) += 1;
                 }
-                // Update incremental max_sim for remaining deferred candidates against chosen.
-                for c in active.iter_mut().flatten() {
-                    let s = similarity(c, &chosen);
+                // Incremental O(D) update against only the newly added `chosen`: drop any active
+                // candidate that is an exact/hard near-dup of `chosen`, and update `max_sim`.
+                for slot in &mut active {
+                    let Some(c) = slot.as_mut() else { continue };
+                    let mh = minhash_jaccard(c.sig.as_ref(), chosen.sig.as_ref());
+                    if c.norm == chosen.norm || mh >= near_dup_threshold {
+                        *slot = None;
+                        remaining -= 1;
+                        near_duplicates += 1;
+                        continue;
+                    }
+                    let s = mh.max(token_cosine(&c.tokens, &chosen.tokens));
                     if s > c.max_sim {
                         c.max_sim = s;
                     }
                 }
-                kept.push(chosen);
+                index.push(chosen, false);
             }
         } else {
-            // Large-pool O(N) round-robin waves by group count in priority order.
+            // Large-pool round-robin waves by group count using the LSH-backed index.
             let mut queue = deferred;
             let mut cap = 2usize;
-            while !queue.is_empty() && max_queries.is_none_or(|m| kept.len() < m) {
+            while !queue.is_empty() && max_queries.is_none_or(|m| index.len() < m) {
                 let mut next_wave = Vec::new();
                 for cand in queue {
-                    if max_queries.is_some_and(|m| kept.len() >= m) {
+                    if max_queries.is_some_and(|m| index.len() >= m) {
                         break;
                     }
-                    if is_hard_dup(
-                        &cand.norm,
-                        cand.sig.as_ref(),
-                        &seen_exact,
-                        &kept,
-                        near_dup_threshold,
-                    ) {
+                    if index.is_hard_dup(&cand.norm, cand.sig.as_ref(), near_dup_threshold) {
                         near_duplicates += 1;
                         continue;
                     }
@@ -582,11 +851,10 @@ fn select_diverse(
                         next_wave.push(cand);
                         continue;
                     }
-                    seen_exact.insert(cand.norm.clone());
                     if let Some(g) = &cand.group {
                         *group_counts.entry(g.clone()).or_insert(0) += 1;
                     }
-                    kept.push(cand);
+                    index.push(cand, false);
                 }
                 queue = next_wave;
                 cap += 1;
@@ -594,7 +862,11 @@ fn select_diverse(
         }
     }
 
-    let out = kept.into_iter().map(|c| (c.pool_idx, c.reasons)).collect();
+    let out = index
+        .kept
+        .into_iter()
+        .map(|c| (c.pool_idx, c.reasons))
+        .collect();
     (out, near_duplicates, diversity_deferred)
 }
 
@@ -715,5 +987,77 @@ mod tests {
         assert_eq!(s.diverse, None);
         assert_eq!(s.max_similarity, None);
         assert_eq!(s.diversity_deferred, 0);
+    }
+
+    #[test]
+    fn select_diverse_handles_max_similarity_zero_without_inverting_priority() {
+        // Item 0 is highest-priority ungrouped; items 1..2 are lower-priority grouped.
+        // At max_similarity = 0.0, item 0 must still be selected first in Pass 1 (not deferred!).
+        let pool = vec![
+            item("top_ungrouped", "Billing invoice discrepancy urgent", None),
+            item(
+                "low_grouped_1",
+                "Technical outage database server",
+                Some("g1"),
+            ),
+            item(
+                "low_grouped_2",
+                "Customer asks about security audit",
+                Some("g2"),
+            ),
+        ];
+        let ranked = vec![
+            (0, 1.9, vec!["defer_risk=0.9000".into()]),
+            (1, 0.3, vec![]),
+            (2, 0.2, vec![]),
+        ];
+        let (kept, near, deferred) =
+            select_diverse(&pool, ranked, Some(3), NEAR_DUP_THRESHOLD, true, 0.0);
+        assert_eq!(near, 0);
+        assert_eq!(deferred, 2);
+        let picked: Vec<&str> = kept.iter().map(|(i, _)| pool[*i].id.as_str()).collect();
+        assert_eq!(picked[0], "top_ungrouped");
+        assert_eq!(picked.len(), 3);
+    }
+
+    #[test]
+    fn select_diverse_scales_cleanly_to_10k_rows() {
+        // 10,000 rows: 2,500 clusters of 4 near-similar phrasings each, selecting 2,500 rows
+        // (exercises both >256 indexed Pass 1 and >2000 large-pool Pass 2 cleanly).
+        let mut pool = Vec::with_capacity(10_000);
+        let mut ranked = Vec::with_capacity(10_000);
+        for cluster in 0..2_500usize {
+            for copy in 0..4usize {
+                let idx = pool.len();
+                let text = format!(
+                    "Case c{cluster:04} variant v{copy} domain alpha{cluster:04} beta{cluster:04} gamma{cluster:04} delta{cluster:04} epsilon{cluster:04} zeta{cluster:04}"
+                );
+                pool.push(item(&format!("r_{cluster}_{copy}"), &text, None));
+                let priority = 1.5 - (idx as f64) * 1e-6;
+                ranked.push((idx, priority, Vec::new()));
+            }
+        }
+        let started = std::time::Instant::now();
+        let (kept, _near, deferred) = select_diverse(
+            &pool,
+            ranked,
+            Some(3_000),
+            NEAR_DUP_THRESHOLD,
+            true,
+            DEFAULT_MAX_SIMILARITY,
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(kept.len(), 3_000);
+        assert!(deferred >= 2_500, "expected deferred variants: {deferred}");
+        // First 2,500 picks should represent all 2,500 distinct clusters before repeating.
+        let first_clusters: HashSet<&str> = kept[..2_500]
+            .iter()
+            .map(|(i, _)| pool[*i].id.rsplit_once('_').map(|(c, _)| c).unwrap_or(""))
+            .collect();
+        assert_eq!(first_clusters.len(), 2_500);
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "10k diversity selection took too long: {elapsed:?}"
+        );
     }
 }

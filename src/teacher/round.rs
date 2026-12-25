@@ -36,12 +36,7 @@ use crate::engine::{
 use crate::finetune::RunOutcome;
 use crate::model::{ModelSpec, Question};
 use crate::provider::aws::AwsProvider;
-use crate::provider::spec::remote_run;
-use crate::provider::watch::{Watch, explain};
-use crate::provider::{
-    ComputeProvider, DispatchOpts, JobState, active_launch_id, run_jobs, worst_case_usd,
-};
-use crate::ui::progress::Dashboard;
+use crate::provider::{ComputeProvider, JobHardwareSpec, ModelKind, Secret, worst_case_usd};
 
 /// A round's system: what `-c` loads, the probe bundle it scores with, and its deferral policy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -138,12 +133,23 @@ struct Flywheel<'a> {
     val_sha: String,
     inputs: String,
     rates: Rates,
+    /// Lower-bound worst-case USD for one AWS Tier 2 launch (`Some` when `--provider aws` trains Tier 2).
+    aws_min_launch_usd: Option<(f64, f64)>,
 }
 
 /// Tier 2 trainer hook: trains a prepared `FinetuneRunArgs` locally or on a remote provider and
 /// returns the training outcome alongside optional provider-billed USD.
 pub type Tier2Trainer<'a> =
     dyn Fn(&FinetuneRunArgs, Option<u32>) -> Result<(RunOutcome, Option<f64>)> + 'a;
+
+/// Sum of AWS-billed Tier 2 training USD across completed rounds in `done`.
+fn aws_spent_usd(done: &[Round]) -> f64 {
+    done.iter()
+        .filter(|r| r.provider.as_deref() == Some("aws"))
+        .filter_map(|r| r.training.as_ref())
+        .map(|t| t.estimated_train_cost_usd)
+        .sum()
+}
 
 /// Validate hyperparameter, diversity, and remote-provider bounds before spending teacher budget
 /// or touching cloud resources.
@@ -178,6 +184,12 @@ fn validate_args(a: &TeacherRoundArgs) -> Result<()> {
     if a.remote.on.provider.is_some() && a.cpu {
         bail!("--cpu does not work with --provider: the rented machine has a GPU.");
     }
+    if a.remote.on.provider.is_some()
+        && a.remote.on.send_hf_token
+        && Secret::from_env("HF_TOKEN").is_none()
+    {
+        bail!("--send-hf-token sends the variable HF_TOKEN, and it is not set.");
+    }
     if let Some(budget) = a.remote.budget_usd
         && !(budget.is_finite() && budget > 0.0)
     {
@@ -192,74 +204,45 @@ fn validate_args(a: &TeacherRoundArgs) -> Result<()> {
 }
 
 /// Default Tier 2 trainer for direct library callers of [`run`]: runs locally via
-/// [`crate::finetune::run_from_args`] or on AWS via [`crate::provider`].
+/// [`crate::finetune::run_from_args`].
 fn default_tier2_trainer(
     ft: &FinetuneRunArgs,
     max_len: Option<u32>,
 ) -> Result<(RunOutcome, Option<f64>)> {
     match ft.remote.on.provider {
         None => Ok((crate::finetune::run_from_args(ft, max_len)?, None)),
-        Some(ProviderName::Aws) => train_on_aws_direct(ft, max_len),
+        Some(ProviderName::Aws) => bail!(
+            "`teacher::round::run` trains locally; pass an AWS trainer via `teacher::round::run_with_trainer` (as `lemmata teacher round --provider aws` does)"
+        ),
     }
 }
 
-/// Runs a Tier 2 fine-tune on AWS via the shared provider pipeline (respecting budgets,
-/// time limits, leakage checks, and 5-layer verification).
-fn train_on_aws_direct(
-    ft: &FinetuneRunArgs,
-    max_len: Option<u32>,
-) -> Result<(RunOutcome, Option<f64>)> {
-    let aws = AwsProvider::open(ft.remote.on.aws.options())?;
-    aws.identity()?;
-    let remote = remote_run(ft, max_len)?;
-    for w in &remote.bundle.warnings {
-        eprintln!("⚠️  {w}");
-    }
-    let name = remote.request.spec.name.clone();
-    let opts = DispatchOpts {
-        max_hours: ft.remote.max_hours,
-        budget_usd: ft.remote.budget_usd,
-        budget_scope: name.clone(),
-        spot: ft.remote.on.on_demand.then_some(false),
-        keep_warm: ft.remote.on.keep_warm,
-        ..DispatchOpts::default()
+/// Minimum worst-case USD and TTL hours for one Tier 2 AWS launch, used to fail/stop before
+/// spending paid teacher budget when the remaining AWS budget cannot cover another launch.
+fn aws_min_launch_cost(
+    aws: &AwsProvider,
+    a: &TeacherRoundArgs,
+    start_spec: &ModelSpec,
+) -> Result<(f64, f64)> {
+    let params_billion = start_spec
+        .family
+        .param_count()
+        .strip_suffix('M')
+        .and_then(|m| m.parse::<f64>().ok())
+        .map(|m| m / 1e3);
+    let hardware = JobHardwareSpec {
+        kind: ModelKind::Encoder,
+        params_billion,
+        qlora: false,
+        expected_minutes: None,
+        instance_type: a.remote.on.instance_type.clone(),
+        dataset_bytes: None,
+        dataset_rows: None,
+        estimated_tokens: None,
     };
-    let hours = opts.max_hours.unwrap_or(aws.config().max_hours_default);
-    let (_, rationale) = aws.explain_instance(&remote.request.spec.hardware)?;
-    let hourly = aws.estimate_hourly_usd(&remote.request.spec.hardware)?;
-    println!("==> Machine: {rationale}");
-    println!(
-        "==> {name} trains on AWS in {}. The instance powers itself off {hours} h after its boot, and costs at most ${:.2}",
-        aws.region(),
-        worst_case_usd(hourly, (hours * 3600.0) as u64)
-    );
-    let active_launch = active_launch_id(&remote.request.out_dir, aws.name())?;
-    let before: f64 = aws
-        .budget()
-        .reservations()?
-        .iter()
-        .filter(|r| r.scope == name)
-        .filter(|r| !(r.is_open() && active_launch.as_deref() == Some(r.id.as_str())))
-        .map(|r| r.spent_usd.unwrap_or(r.reserved_usd))
-        .sum();
-    let requests = [remote.request.clone()];
-    let mut watch = Watch::new(
-        Dashboard::new(ft.progress, &format!("finetune {name}")),
-        &requests,
-        opts.budget_usd,
-        before,
-    );
-    let outcomes = run_jobs(&aws, &requests, &opts, &mut |update| watch.update(update))?;
-    watch.finish(&outcomes);
-    let end = outcomes.first().context("The job has no outcome")?;
-    let why = match (end.state, end.error.as_deref()) {
-        (JobState::Interrupted, Some(why)) => format!(" ({})", explain(why).trim_end_matches('.')),
-        _ => String::new(),
-    };
-    let usd = aws.budget().committed_usd(&name)?;
-    let mins = end.uptime_secs as i64 / 60;
-    println!("==> {name}: {mins} min on AWS, ${usd:.2} for all launches of this run{why}");
-    Ok((remote.outcome(end)?, Some(usd)))
+    let hours = a.remote.max_hours.unwrap_or(aws.config().max_hours_default);
+    let hourly = aws.estimate_hourly_usd(&hardware)?;
+    Ok((worst_case_usd(hourly, (hours * 3600.0) as u64), hours))
 }
 
 /// Run rounds 1 to `--rounds` after the starting system, skipping the complete ones; one that
@@ -277,17 +260,25 @@ pub fn run_with_trainer(
     trainer: &Tier2Trainer<'_>,
 ) -> Result<ControlFlow<PathBuf, Vec<Round>>> {
     validate_args(a)?;
-    if a.remote.on.provider == Some(ProviderName::Aws) {
+    let adapter = a.adapter.as_deref();
+    let start_spec = ModelSpec::locate(&a.checkpoint, adapter)?;
+    let aws_min_launch_usd = if a.remote.on.provider == Some(ProviderName::Aws) {
         if a.tier == Tier::One {
             eprintln!(
                 "⚠️  --provider aws applies to Tier 2 fine-tuning; pass --tier 2 or --tier both to train on AWS."
             );
+            None
         } else if a.rounds > 0 {
-            // Fail fast on missing AWS credentials/config before spending teacher budget.
+            // Fail fast on missing AWS credentials/config/pricing before spending teacher budget.
             let aws = AwsProvider::open(a.remote.on.aws.options())?;
             aws.identity()?;
+            Some(aws_min_launch_cost(&aws, a, &start_spec)?)
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
     let questions = crate::load_questions_from_file(&a.schema)?;
     crate::datasource::trajectory::ensure_split_rewrite(&a.split_dir)?;
     let split = |name: &str| a.split_dir.join(format!("{name}.jsonl"));
@@ -306,8 +297,7 @@ pub fn run_with_trainer(
     let (val, cal) = (held_out("val")?, held_out("cal")?);
     let train = split("train");
     let gold = read_dataset_items(&train, &questions)?;
-    let adapter = a.adapter.as_deref();
-    let start = ModelSpec::locate(&a.checkpoint, adapter)?.as_arg(&a.checkpoint, adapter);
+    let start = start_spec.as_arg(&a.checkpoint, adapter);
     let mut shas = Vec::new();
     for path in [
         &a.unlabeled,
@@ -334,6 +324,7 @@ pub fn run_with_trainer(
             ..Rates::default()
         },
         questions,
+        aws_min_launch_usd,
     };
 
     let r0 = match fw.load(0)? {
@@ -446,6 +437,33 @@ impl Flywheel<'_> {
         Ok(vec![path])
     }
 
+    /// Check whether the remaining `--budget-usd` can cover another AWS Tier 2 launch.
+    /// Returns `Ok(Some(remaining))` when a launch is covered (or no AWS budget cap is set),
+    /// `Ok(None)` when prior rounds already spent the AWS budget (clean early stop), or `Err`
+    /// when the configured `--budget-usd` cannot cover even a single launch.
+    fn check_aws_budget(&self, done: &[Round]) -> Result<Option<f64>> {
+        let Some(max_aws) = self.a.remote.budget_usd else {
+            return Ok(None);
+        };
+        let spent_aws = aws_spent_usd(done);
+        let remaining = (max_aws - spent_aws).max(0.0);
+        let Some((min_launch_usd, hours)) = self.aws_min_launch_usd else {
+            return Ok(Some(remaining));
+        };
+        if remaining + 1e-9 < min_launch_usd {
+            if spent_aws > 0.0 {
+                println!(
+                    "⏹  The AWS training budget is spent: ${spent_aws:.4} of ${max_aws} (${remaining:.2} left, need at least ${min_launch_usd:.2} for another launch)"
+                );
+                return Ok(None);
+            }
+            bail!(
+                "--budget-usd {max_aws} cannot cover an AWS training launch (worst case ${min_launch_usd:.2} for {hours} h); raise --budget-usd or lower --max-hours."
+            );
+        }
+        Ok(Some(remaining))
+    }
+
     /// Round `k` after `done`: `None` when it stopped before selecting anything.
     fn round(
         &self,
@@ -480,22 +498,11 @@ impl Flywheel<'_> {
                     println!("⏹  The teacher budget is spent: ${spent:.4} of ${max}");
                     return Ok(ControlFlow::Continue(None));
                 }
-                if a.remote.on.provider == Some(ProviderName::Aws)
-                    && matches!(a.tier, Tier::Two | Tier::Both)
-                    && let Some(max_aws) = a.remote.budget_usd
+                if self.aws_min_launch_usd.is_some()
+                    && a.remote.budget_usd.is_some()
+                    && self.check_aws_budget(done)?.is_none()
                 {
-                    let spent_aws: f64 = done
-                        .iter()
-                        .filter(|prev_r| prev_r.provider.as_deref() == Some("aws"))
-                        .filter_map(|prev_r| prev_r.training.as_ref())
-                        .map(|t| t.estimated_train_cost_usd)
-                        .sum();
-                    if spent_aws >= max_aws {
-                        println!(
-                            "⏹  The AWS training budget is spent: ${spent_aws:.4} of ${max_aws}"
-                        );
-                        return Ok(ControlFlow::Continue(None));
-                    }
+                    return Ok(ControlFlow::Continue(None));
                 }
                 // 1. Select, leaving out the rows answered in earlier rounds. The queue of an
                 // earlier attempt at this round is kept, so label reuses its answers item for item. An
@@ -690,6 +697,15 @@ impl Flywheel<'_> {
         // 5. Tier 2: fine-tune the base on the merged rows with distillation; val and cal come
         // from the split, and its test.jsonl only guards against overlap.
         if matches!(a.tier, Tier::Two | Tier::Both) && r.tier2.is_none() {
+            let aws_remaining =
+                if self.aws_min_launch_usd.is_some() && a.remote.budget_usd.is_some() {
+                    match self.check_aws_budget(done)? {
+                        Some(rem) => Some(rem),
+                        None => return Ok(ControlFlow::Continue(None)),
+                    }
+                } else {
+                    a.remote.budget_usd
+                };
             let out = dir.join("tier2");
             let argv: [OsString; 2] = ["--schema".into(), a.schema.clone().into()];
             let mut ft = FinetuneArgv::try_parse_from(argv)?.run;
@@ -707,16 +723,7 @@ impl Flywheel<'_> {
             ft.cpu = a.cpu;
             ft.progress = a.progress;
             ft.remote = a.remote.clone();
-            // Cap total AWS training spend across rounds when `--budget-usd` is set.
-            if let Some(budget) = ft.remote.budget_usd {
-                let spent_aws: f64 = done
-                    .iter()
-                    .filter(|prev_r| prev_r.provider.as_deref() == Some("aws"))
-                    .filter_map(|prev_r| prev_r.training.as_ref())
-                    .map(|t| t.estimated_train_cost_usd)
-                    .sum();
-                ft.remote.budget_usd = Some((budget - spent_aws).max(0.0));
-            }
+            ft.remote.budget_usd = aws_remaining;
             ft.resume = out.join("checkpoints/last/trainer_state.pt").exists();
             let max_len = tier2_settings(a, &mut ft.prepare, max_len)?;
             let (outcome, billed_usd) = trainer(&ft, max_len)?;
@@ -1246,6 +1253,7 @@ mod tests {
             val_sha: String::new(),
             inputs: String::new(),
             rates: Rates::default(),
+            aws_min_launch_usd: None,
         };
         let written = fw.answered_before(2).unwrap();
         assert_eq!(written, vec![target.clone()]);
@@ -1325,6 +1333,10 @@ mod tests {
         assert!(err.to_string().contains("--detach"), "{err}");
         let err = validate_args(&parse(&["--provider", "aws", "--cpu"])).unwrap_err();
         assert!(err.to_string().contains("--cpu"), "{err}");
+        if std::env::var_os("HF_TOKEN").is_none() {
+            let err = validate_args(&parse(&["--provider", "aws", "--send-hf-token"])).unwrap_err();
+            assert!(err.to_string().contains("HF_TOKEN"), "{err}");
+        }
         assert!(validate_args(&parse(&["--provider", "aws", "--budget-usd", "0"])).is_err());
         assert!(validate_args(&parse(&["--provider", "aws", "--max-hours", "0"])).is_err());
     }
