@@ -28,8 +28,6 @@ pub(crate) struct Section {
     pub notes: Vec<String>,
     pub header: Vec<String>,
     pub rows: Vec<Vec<String>>,
-    /// The first column of a confusion matrix, which goes to the last column.
-    pub matrix_from: Option<usize>,
 }
 
 impl Section {
@@ -39,7 +37,6 @@ impl Section {
             notes: Vec::new(),
             header: header.iter().map(|h| h.to_string()).collect(),
             rows,
-            matrix_from: None,
         }
     }
 
@@ -435,7 +432,6 @@ fn question_sections(qid: &str, question: &QuestionReport, sections: &mut Vec<Se
         .iter()
         .map(|l| format!("Predicted {}", l.label))
         .collect();
-    let matrix_from = matrix.is_some().then_some(header.len());
     if matrix.is_some() {
         header.extend(predicted.iter().map(String::as_str));
     }
@@ -463,8 +459,7 @@ fn question_sections(qid: &str, question: &QuestionReport, sections: &mut Vec<Se
         );
         row
     });
-    let mut section = Section::new(title, &header, rows.collect());
-    section.matrix_from = matrix_from;
+    let section = Section::new(title, &header, rows.collect());
     sections.push(section);
 
     if matrix.is_none() {

@@ -1,31 +1,46 @@
 //! The report of a training run, as one HTML file and as Markdown.
 //!
-//! The HTML file opens offline and asks the network for nothing. Its charts are inline SVG that
-//! this module draws, and it has no scripts. Under each chart is a table with the numbers. The
-//! Markdown file has the same tables and no charts. How good a model is on a dataset is on another
-//! page, which `engine::eval` writes.
+//! The HTML file is built on [`crate::ui::html`], opens offline, and asks the network for nothing.
+//! Under each inline SVG chart is a folded table with the numbers. The Markdown file has the same
+//! tables and no charts. How good a model is on a dataset is on another page, which
+//! `engine::eval` writes.
 //!
 //! All text in a report counts as untrusted, because file names and model names come from other
-//! people: `esc` and `md` are its only ways into a document.
+//! people: [`html::escape`] and `md` are its only ways into a document.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
 
+use super::html::{
+    self, ChartUnit, LineChart, LineSeries, Page, TableCol, TableRow, data_table, details_block,
+    escape, fmt_count, fmt_pct, fmt_pts_delta, fmt_score, fmt_score_delta, kv_table, line_chart,
+    metric_glossary,
+};
 use super::progress::{Event, EventKind, EventTail};
 use super::{clean, clock};
+use crate::engine::cache::replace_file;
 use crate::model::TrainingManifest;
 
-/// Writes `training_report.html` and `training_report.md` beside `artifacts`, from the manifest
-/// and the events that a finished training left in there. Returns the path of the HTML file.
+/// How many points of a line have a hover tooltip and a row in the table.
+const ROWS: usize = 24;
+
+/// Writes `training_report.html` and `training_report.md` atomically beside `artifacts`, from the
+/// manifest and the events that a finished training left in there. Returns the path of the HTML
+/// file.
 pub fn write_training_report(artifacts: &Path, cost_usd: Option<f64>) -> Result<PathBuf> {
     let report = Report::read(artifacts, cost_usd)?;
     let html = artifacts.with_file_name("training_report.html");
     let markdown = html.with_extension("md");
     for (path, text) in [(&html, report.to_html()), (&markdown, report.to_markdown())] {
-        std::fs::write(path, text).with_context(|| format!("Cannot write {}", path.display()))?;
+        replace_file(path, |out| {
+            out.write_all(text.as_bytes())?;
+            Ok(())
+        })
+        .with_context(|| format!("Cannot write {}", path.display()))?;
     }
     Ok(html)
 }
@@ -62,11 +77,13 @@ pub enum Unit {
     /// `0.842`
     #[default]
     Number,
-    /// A fraction of 1, as `84.2%`
+    /// A fraction of 1, as `84.2 %` (HTML) or `84.2%` (Markdown)
     Share,
     /// `1,204`
     Count,
 }
+
+type Point = (f64, f64);
 
 impl Report {
     fn read(artifacts: &Path, cost_usd: Option<f64>) -> Result<Self> {
@@ -101,7 +118,7 @@ impl Report {
         let result = |key: &str| run.results.get(key).and_then(text);
         let (base, data, method) = (&run.base_model, &run.dataset_provenance, &run.method);
         let split = |rows: usize, sha256: &str| {
-            format!("{} rows, SHA-256 {sha256}", Unit::Count.text(rows as f64))
+            format!("{} rows, SHA-256 {sha256}", fmt_count(rows as u64))
         };
         let (val, cal) = (data.val.as_ref(), data.cal.as_ref());
         let secs = run.environment.get("wall_time_secs");
@@ -141,7 +158,7 @@ impl Report {
             ("Diverged", result("diverged")),
             ("Hardware", run.environment.get("gpu_name").and_then(text)),
             ("Training time", secs.and_then(Value::as_f64).map(clock)),
-            ("Estimated cost", cost_usd.map(|usd| format!("${usd:.2}"))),
+            ("Estimated cost", cost_usd.map(html::fmt_cost_usd)),
             (
                 "Prepared by",
                 Some(format!("lemmata {}", run.created_by_lemmata_version)),
@@ -158,19 +175,71 @@ impl Report {
         })
     }
 
-    /// One HTML file without any other file.
+    fn fact_value(&self, key: &str) -> Option<&str> {
+        self.facts
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// One standalone offline HTML file using [`crate::ui::html`].
     pub fn to_html(&self) -> String {
-        let title = esc(&self.title);
-        let body: String = self.blocks().iter().map(Block::html).collect();
-        format!(
-            "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\"/>\n\
-             <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
-             style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\"/>\n\
-             <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"/>\n\
-             <title>{title}</title>\n<style>{STYLE}</style>\n</head>\n\
-             <body>\n<main>\n<h1>{title}</h1>\n<div class=\"cards\">\n{body}</div>\n</main>\n\
-             </body>\n</html>\n"
-        )
+        let kicker_left = self
+            .fact_value("Base model")
+            .unwrap_or("lemmata training")
+            .to_string();
+        let mut right_parts = vec!["training".to_string()];
+        if let Some(hw) = self.fact_value("Hardware") {
+            right_parts.push(hw.to_string());
+        }
+        if let Some(t) = self.fact_value("Training time") {
+            right_parts.push(t.to_string());
+        }
+        let kicker_right = right_parts.join(" · ");
+
+        let mut page = Page::new(&self.title, kicker_left, kicker_right, &self.title);
+        if !self.metrics.is_empty() {
+            page = page.lead_note(
+                "Training chose its best step on this data, so these numbers flatter the model. \
+                 Data that it has never seen is the real check.",
+            );
+        }
+
+        // Curves above the fold (matching U1 training layout)
+        let chart_blocks: Vec<Block> = [self.loss(), self.quality()]
+            .into_iter()
+            .flatten()
+            .collect();
+        if !chart_blocks.is_empty() {
+            let figures: String = chart_blocks.iter().map(Block::figure_html).collect();
+            let body = if chart_blocks.len() > 1 {
+                format!("<div class=\"charts-2\">\n{figures}</div>\n")
+            } else {
+                figures
+            };
+            page = page.section_sr_heading("curves", "Training curves", body);
+        }
+
+        // Validation summary table with in-place plain-language metric explanations
+        if let Some(summary) = self.summary_html() {
+            page = page.section("validation", "On the validation data", summary);
+        }
+
+        // Run facts & settings folded at the end
+        if !self.facts.is_empty() {
+            let kv_rows: Vec<(String, String, bool)> = self
+                .facts
+                .iter()
+                .map(|(k, v)| {
+                    let is_code = matches!(k.as_str(), "Base model" | "Revision" | "Schema")
+                        || v.contains("SHA-256");
+                    (k.clone(), v.clone(), is_code)
+                })
+                .collect();
+            page = page.details("About this run", kv_table(&kv_rows));
+        }
+
+        page.render()
     }
 
     /// The same report without the charts, for a pull request or a model card.
@@ -188,13 +257,58 @@ impl Report {
         blocks.into_iter().flatten().collect()
     }
 
+    fn summary_html(&self) -> Option<String> {
+        if self.metrics.is_empty() {
+            return None;
+        }
+        let has_before = self.metrics.iter().any(|m| m.before.is_some());
+        let has_change = self
+            .metrics
+            .iter()
+            .any(|m| m.before.is_some_and(|b| (m.value - b).is_finite()));
+        let mut cols = vec![TableCol::text("Metric"), TableCol::num("Trained")];
+        if has_before {
+            cols.push(TableCol::num("Before training"));
+        }
+        if has_change {
+            cols.push(TableCol::num("Change"));
+        }
+        let rows: Vec<TableRow> = self
+            .metrics
+            .iter()
+            .map(|m| {
+                let mut cells = vec![m.name.clone(), m.unit.html_text(m.value)];
+                if has_before {
+                    cells.push(
+                        m.before
+                            .map_or_else(|| html::DASH.to_string(), |b| m.unit.html_text(b)),
+                    );
+                }
+                if has_change {
+                    let delta = m
+                        .before
+                        .map(|b| m.value - b)
+                        .filter(|d| d.is_finite())
+                        .map_or_else(|| html::DASH.to_string(), |d| m.unit.html_delta(d));
+                    cells.push(delta);
+                }
+                let mut row = TableRow::new(cells);
+                if let Some(desc) = metric_glossary(&m.name) {
+                    row = row.with_description(desc);
+                }
+                row
+            })
+            .collect();
+        Some(data_table("Validation metrics", &cols, &rows, true))
+    }
+
     fn summary(&self) -> Option<Block> {
         let row = |m: &Metric| {
             let delta = m.before.map(|b| m.value - b).filter(|d| d.is_finite());
             let change = delta.map(|delta| {
                 let text = match m.unit {
-                    Unit::Share => Unit::Share.text(delta).replace('%', " pts"),
-                    unit => unit.text(delta),
+                    Unit::Share => Unit::Share.md_text(delta).replace('%', " pts"),
+                    unit => unit.md_text(delta),
                 };
                 if !text.contains(|c| ('1'..='9').contains(&c)) {
                     return "the same".to_string();
@@ -205,8 +319,8 @@ impl Report {
             });
             vec![
                 Some(m.name.clone()),
-                Some(m.unit.text(m.value)),
-                m.before.map(|b| m.unit.text(b)),
+                Some(m.unit.md_text(m.value)),
+                m.before.map(|b| m.unit.md_text(b)),
                 change,
             ]
         };
@@ -232,11 +346,23 @@ impl Report {
 
     fn loss(&self) -> Option<Block> {
         let lines = vec![
-            ("Training", self.curve(EventKind::Step, |e| e.train_loss)),
-            ("Validation", self.curve(EventKind::Eval, |e| e.val_loss)),
+            (
+                "Training",
+                self.curve(EventKind::Step, |e| e.train_loss),
+                false,
+                false,
+            ),
+            (
+                "Validation",
+                self.curve(EventKind::Eval, |e| e.val_loss),
+                true,
+                false,
+            ),
             (
                 "Validation NLL",
                 self.curve(EventKind::Eval, |e| e.val_true_nll),
+                true,
+                true,
             ),
         ];
         self.chart("Loss during training", ("Loss", Unit::Number), lines)
@@ -244,8 +370,18 @@ impl Report {
 
     fn quality(&self) -> Option<Block> {
         let lines = vec![
-            ("Accuracy", self.curve(EventKind::Eval, |e| e.val_acc)),
-            ("Macro-F1", self.curve(EventKind::Eval, |e| e.val_macro_f1)),
+            (
+                "Accuracy",
+                self.curve(EventKind::Eval, |e| e.val_acc),
+                true,
+                false,
+            ),
+            (
+                "Macro-F1",
+                self.curve(EventKind::Eval, |e| e.val_macro_f1),
+                false,
+                false,
+            ),
         ];
         let y = ("Accuracy and macro-F1", Unit::Share);
         self.chart("Validation quality during training", y, lines)
@@ -254,40 +390,135 @@ impl Report {
     fn chart(
         &self,
         title: &'static str,
-        y: (&'static str, Unit),
-        lines: Vec<(&'static str, Vec<Point>)>,
+        (y_label, y_unit): (&'static str, Unit),
+        raw_lines: Vec<(&'static str, Vec<Point>, bool, bool)>,
     ) -> Option<Block> {
-        let best = self.events.iter().rev().find(|e| e.is_best == Some(true));
-        let best = best.and_then(|e| e.step).map(|step| step as f64);
-        let chart = Chart {
-            title,
-            y,
-            lines,
-            best,
+        let lines: Vec<_> = raw_lines
+            .into_iter()
+            .filter(|(_, pts, _, _)| !pts.is_empty())
+            .collect();
+        if lines.is_empty() {
+            return None;
+        }
+        let best = self
+            .events
+            .iter()
+            .rev()
+            .find(|e| e.is_best == Some(true))
+            .and_then(|e| e.step)
+            .map(|step| step as f64);
+
+        let some = lines.iter().flat_map(|(_, pts, _, _)| sample(pts, ROWS));
+        let mut steps: Vec<f64> = some.map(|p| p.0).collect();
+        steps.sort_by(f64::total_cmp);
+        steps.dedup();
+
+        let (mut md_rows, mut html_rows, mut tips) = (Vec::new(), Vec::new(), Vec::new());
+        for step in steps {
+            let step_str = Unit::Count.md_text(step);
+            let mut md_row = vec![step_str.clone()];
+            let mut html_row = vec![step_str.clone()];
+            let mut tip = Vec::new();
+            for (name, points, _, _) in &lines {
+                let y = points.iter().rfind(|p| p.0 == step).map(|p| p.1);
+                let md_val = y.map_or_else(|| html::DASH.to_string(), |v| y_unit.md_text(v));
+                let html_val = y.map_or_else(|| html::DASH.to_string(), |v| y_unit.html_text(v));
+                if y.is_some() {
+                    tip.push(format!("{name} {html_val}"));
+                }
+                md_row.push(md_val);
+                html_row.push(html_val);
+            }
+            tips.push((step, format!("Step {step_str}: {}", tip.join(", "))));
+            md_rows.push(md_row);
+            html_rows.push(html_row);
+        }
+
+        let non_finite = lines
+            .iter()
+            .flat_map(|(_, pts, _, _)| pts.iter())
+            .filter(|p| !(p.1.is_finite() && p.1.abs() < 1e100))
+            .count();
+        let note = match non_finite {
+            0 => String::new(),
+            1 => "One value is not a finite number.".to_string(),
+            n => format!("{n} values are not finite numbers."),
         };
-        chart.block()
+
+        let mut words = format!("{title}. {y_label} by training step.");
+        for (name, points, _, _) in &lines {
+            let (first, last) = (points[0], points[points.len() - 1]);
+            words += &format!(
+                " {name}: {} at step {}, {} at step {}.",
+                y_unit.html_text(first.1),
+                Unit::Count.md_text(first.0),
+                y_unit.html_text(last.1),
+                Unit::Count.md_text(last.0)
+            );
+        }
+        if let Some(b) = best {
+            words += &format!(
+                " The best validation was at step {}.",
+                Unit::Count.md_text(b)
+            );
+        }
+
+        let series: Vec<LineSeries> = lines
+            .iter()
+            .map(|(name, points, highlight, dashed)| LineSeries {
+                name: (*name).to_string(),
+                points: points.clone(),
+                highlight: *highlight,
+                dashed: *dashed,
+                show_dots: false,
+            })
+            .collect();
+        let chart = LineChart {
+            x_title: "Training step".to_string(),
+            y_title: y_label.to_string(),
+            x_unit: ChartUnit::Count,
+            y_unit: match y_unit {
+                Unit::Share => ChartUnit::Percent,
+                Unit::Number => ChartUnit::Number,
+                Unit::Count => ChartUnit::Count,
+            },
+            series,
+            v_marker: best.map(|b| (b, format!("best, step {}", Unit::Count.md_text(b)))),
+            tooltips: tips,
+            width: 520.0,
+            height: 288.0,
+            aria_label: words,
+            ..LineChart::default()
+        };
+        let svg = line_chart(&chart).unwrap_or_default();
+        let names = lines.iter().map(|(name, ..)| (*name).to_string());
+        Some(Block {
+            title: title.to_string(),
+            note,
+            chart: svg,
+            head: ["Step".to_string()].into_iter().chain(names).collect(),
+            names: 0,
+            rows: md_rows,
+            html_rows,
+        })
     }
 }
 
 // ============================================================================
-// The two formats
+// Shared block representation for Markdown and chart figures
 // ============================================================================
 
-/// A piece of a report: a table, and in HTML the chart of its numbers.
 #[derive(Default)]
 struct Block {
     title: String,
-    /// What a reader needs to know to read it.
     note: String,
-    /// An `<svg>`, or nothing.
     chart: String,
     head: Vec<String>,
-    /// How many columns hold names. The others hold numbers.
     names: usize,
     rows: Vec<Vec<String>>,
+    html_rows: Vec<Vec<String>>,
 }
 
-/// A block without a chart. A column without any value is left out.
 fn table(
     title: &str,
     names: usize,
@@ -296,47 +527,51 @@ fn table(
 ) -> Option<Block> {
     let used = |c: &usize| rows.iter().any(|row| row[*c].is_some());
     let used: Vec<usize> = (0..head.len()).filter(used).collect();
-    let cell = |row: &[Option<String>], c: &usize| row[*c].clone().unwrap_or("–".to_string());
-    (!rows.is_empty()).then(|| Block {
-        title: title.to_string(),
-        head: used.iter().map(|c| head[*c].to_string()).collect(),
-        names,
-        rows: rows
+    let cell = |row: &[Option<String>], c: &usize| {
+        row[*c].clone().unwrap_or_else(|| html::DASH.to_string())
+    };
+    (!rows.is_empty()).then(|| {
+        let built: Vec<Vec<String>> = rows
             .iter()
             .map(|row| used.iter().map(|c| cell(row, c)).collect())
-            .collect(),
-        ..Block::default()
+            .collect();
+        Block {
+            title: title.to_string(),
+            head: used.iter().map(|c| head[*c].to_string()).collect(),
+            names,
+            html_rows: built.clone(),
+            rows: built,
+            ..Block::default()
+        }
     })
 }
 
 impl Block {
-    fn html(&self) -> String {
-        let (title, chart) = (esc(&self.title), &self.chart);
+    fn figure_html(&self) -> String {
+        let title = escape(&self.title);
         let note = match self.note.as_str() {
             "" => String::new(),
-            note => format!("<p>{}</p>\n", esc(note)),
+            note => format!("<p class=\"note\">{}</p>\n", escape(note)),
         };
-        let cells = |row: &[String], tag: &str| -> String {
-            let cell = |(i, text): (usize, &String)| {
-                let class = if i < self.names { " class=\"t\"" } else { "" };
-                // A long name breaks at an underscore first.
-                let text = esc(text).replace('_', "_<wbr/>");
-                format!("<{tag}{class}>{text}</{tag}>")
-            };
-            let cells: String = row.iter().enumerate().map(cell).collect();
-            format!("<tr>{cells}</tr>\n")
-        };
-        let rows: String = self.rows.iter().map(|row| cells(row, "td")).collect();
-        let table = format!(
-            "<div class=\"scroll\"><table>\n<thead>{}</thead>\n<tbody>\n{rows}</tbody>\n</table></div>\n",
-            cells(&self.head, "th")
-        );
-        if chart.is_empty() {
-            return format!("<section>\n<h2>{title}</h2>\n{note}{table}</section>\n");
-        }
+        let cols: Vec<TableCol> = self
+            .head
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                if i < self.names {
+                    TableCol::text(h)
+                } else {
+                    TableCol::num(h)
+                }
+            })
+            .collect();
+        let rows: Vec<TableRow> = self.html_rows.iter().cloned().map(TableRow::new).collect();
+        let tbl = data_table(&self.title, &cols, &rows, false);
+        let folded = details_block("The numbers", &tbl);
         format!(
-            "<figure>\n<figcaption>{title}</figcaption>\n<div class=\"scroll\">{chart}</div>\n{note}\
-             <details><summary>The numbers</summary>\n{table}</details>\n</figure>\n"
+            "<figure>\n<figcaption><strong>{title}</strong></figcaption>\n\
+             {}\n{note}{folded}</figure>\n",
+            self.chart
         )
     }
 
@@ -362,24 +597,6 @@ impl Block {
         }
         out
     }
-}
-
-/// `s` as text for HTML and SVG, in an element or in a quoted attribute.
-fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in clean(s).chars() {
-        match c {
-            '&' => out += "&amp;",
-            '<' => out += "&lt;",
-            '>' => out += "&gt;",
-            '"' => out += "&quot;",
-            '\'' => out += "&#39;",
-            // Two characters that no XML document may hold.
-            '\u{fffe}' | '\u{ffff}' => out.push('\u{fffd}'),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// `s` as text for a Markdown heading, line, or table cell. Text with a character that could mean
@@ -415,62 +632,6 @@ fn md(s: &str) -> String {
     format!("{fence} {s} {fence}")
 }
 
-impl Unit {
-    fn text(self, v: f64) -> String {
-        let decimals = match self {
-            Self::Number => 3,
-            Self::Share => 1,
-            Self::Count => 0,
-        };
-        self.with_decimals(v, decimals)
-    }
-
-    fn with_decimals(self, v: f64, decimals: usize) -> String {
-        let v = if self == Self::Share { v * 100.0 } else { v };
-        if !v.is_finite() {
-            return v.to_string().replace("inf", "∞");
-        }
-        let mut text = format!("{:.decimals$}", v.abs());
-        if v.abs() >= 1e9 || (decimals > 6 && v != 0.0) {
-            text = format!("{:.4e}", v.abs());
-            let (digits, power) = text.split_once('e').unwrap_or((&text, "0"));
-            let digits = digits.trim_end_matches('0').trim_end_matches('.');
-            text = format!("{digits}e{power}");
-        } else {
-            let whole = text.find('.').unwrap_or(text.len());
-            for at in (1..whole).rev().filter(|at| (whole - at) % 3 == 0) {
-                text.insert(at, ',');
-            }
-        }
-        // A value that rounds to zero has no sign.
-        let negative = v < 0.0 && text.contains(|c| ('1'..='9').contains(&c));
-        let sign = if negative { "-" } else { "" };
-        let end = if self == Self::Share { "%" } else { "" };
-        format!("{sign}{text}{end}")
-    }
-}
-
-// ============================================================================
-// Drawing
-// ============================================================================
-
-/// The width of a chart in SVG units. One is a CSS pixel, or less in a narrow window.
-const WIDTH: f64 = 520.0;
-/// The left edge, the top, and the bottom of a plot. Its axes' numbers and names go around it. Long
-/// numbers move the left edge.
-const LEFT: f64 = 60.0;
-const TOP: f64 = 24.0;
-const BOTTOM: f64 = 240.0;
-/// How many points of a line have a tooltip and a row in the table.
-const ROWS: usize = 24;
-
-type Point = (f64, f64);
-
-/// Whether a number has a place on an axis.
-fn drawable(v: f64) -> bool {
-    v.abs() < 1e100
-}
-
 /// At most `max` of `items`, evenly spread, with the first and the last.
 fn sample<T: Copy>(items: &[T], max: usize) -> Vec<T> {
     match items.len() <= max {
@@ -481,394 +642,66 @@ fn sample<T: Copy>(items: &[T], max: usize) -> Vec<T> {
     }
 }
 
-/// About how wide `s` is in the 12-pixel font of the charts. The font is the reader's, so this goes
-/// by a wide one.
-fn text_width(s: &str) -> f64 {
-    let width = |c: char| match c {
-        '\u{1100}'.. => 12.5,
-        c if c.is_uppercase() => 8.6,
-        _ => 7.0,
-    };
-    s.chars().map(width).sum()
-}
-
-/// Adds text to a picture. The class `e` puts its end at the point, and `m` its middle.
-fn text(out: &mut String, (x, y): Point, class: &str, text: &str) {
-    if text.is_empty() {
-        return;
+impl Unit {
+    fn html_text(self, v: f64) -> String {
+        match self {
+            Self::Share => fmt_pct(v),
+            Self::Number => fmt_score(v),
+            Self::Count => {
+                if !v.is_finite() {
+                    html::DASH.to_string()
+                } else if v < 0.0 {
+                    format!("-{}", fmt_count(v.abs().round() as u64))
+                } else {
+                    fmt_count(v.round() as u64)
+                }
+            }
+        }
     }
-    *out += &format!(
-        "<text x=\"{x:.1}\" y=\"{y:.1}\" class=\"{class}\">{}</text>\n",
-        esc(text)
-    );
-}
 
-/// An axis: its round numbers, the first and the last of them at its ends, and where the ends are in
-/// the picture.
-struct Axis {
-    title: &'static str,
-    ticks: Vec<(f64, String)>,
-    from: f64,
-    to: f64,
-}
+    fn html_delta(self, delta: f64) -> String {
+        match self {
+            Self::Share => fmt_pts_delta(delta),
+            Self::Number => fmt_score_delta(delta),
+            Self::Count => {
+                if !delta.is_finite() {
+                    html::DASH.to_string()
+                } else if delta > 0.5 {
+                    format!("+{}", fmt_count(delta.round() as u64))
+                } else if delta < -0.5 {
+                    format!("-{}", fmt_count(delta.abs().round() as u64))
+                } else {
+                    "0".to_string()
+                }
+            }
+        }
+    }
 
-impl Axis {
-    /// Between round numbers around `values`. None when none of the values has a place.
-    fn around((title, unit): (&'static str, Unit), values: &[f64]) -> Option<Self> {
-        let values = values.iter().copied().filter(|v| drawable(*v));
-        let (lo, hi) = values.fold(None, |range, v| match range {
-            None => Some((v, v)),
-            Some((lo, hi)) => Some((v.min(lo), v.max(hi))),
-        })?;
-        let size = lo.abs().max(hi.abs());
-        // Values that differ by less than the report's numbers show are one flat line.
-        let pad = match hi - lo > (size * 1e-3).max(1e-90) {
-            true => 0.0,
-            false if unit == Unit::Count || size < 1e-90 => (size * 1e-3).max(1.0),
-            false => size * 0.1,
+    fn md_text(self, v: f64) -> String {
+        let decimals = match self {
+            Self::Number => 3,
+            Self::Share => 1,
+            Self::Count => 0,
         };
-        let (mut a, mut b) = (lo - pad, hi + pad);
-        if unit == Unit::Share && lo >= 0.0 && hi <= 1.0 {
-            (a, b) = (a.max(0.0), b.min(1.0));
+        let v = if self == Self::Share { v * 100.0 } else { v };
+        if !v.is_finite() {
+            return v.to_string().replace("inf", "∞");
         }
-        let rough = (b - a) / 5.0;
-        let power = 10f64.powf(rough.log10().floor());
-        let round = [1.0, 2.0, 5.0].map(|m| m * power);
-        let mut step = round
-            .into_iter()
-            .find(|s| *s >= rough * 0.999)
-            .unwrap_or(10.0 * power);
-        if unit == Unit::Count {
-            step = step.max(1.0);
-        }
-        let (first, last) = ((a / step + 1e-6).floor(), (b / step - 1e-6).ceil());
-        let ticks = (0..=(last - first) as u32).map(|i| (first + f64::from(i)) * step);
-        Some(Self {
-            title,
-            ticks: ticks.map(|v| (v, tick(v, unit, step))).collect(),
-            from: 0.0,
-            to: 0.0,
-        })
-    }
-
-    /// Where `v` is. A value past an end is at that end.
-    fn at(&self, v: f64) -> f64 {
-        let (lo, hi) = (self.ticks[0].0, self.ticks[self.ticks.len() - 1].0);
-        self.from + ((v - lo) / (hi - lo)).clamp(0.0, 1.0) * (self.to - self.from)
-    }
-}
-
-/// A number on an axis, with as many decimals as the `step` between them.
-fn tick(v: f64, unit: Unit, step: f64) -> String {
-    let shown = if unit == Unit::Share {
-        step * 100.0
-    } else {
-        step
-    };
-    let mut decimals = (-shown.log10() - 1e-9).ceil().max(0.0) as usize;
-    // `2e6` is short enough for the vertical axis, and `0` beside `2e-9`.
-    if v.abs() >= 1e6 {
-        decimals = 7;
-    } else if v == 0.0 && decimals > 6 {
-        decimals = 0;
-    }
-    unit.with_decimals(v, decimals)
-}
-
-/// A picture with two axes, in which values have a place.
-struct Plot {
-    x: Axis,
-    y: Axis,
-    out: String,
-    /// The areas that no name may cover: left, top, right, bottom.
-    taken: Vec<[f64; 4]>,
-}
-
-impl Plot {
-    fn new(mut x: Axis, mut y: Axis, left: f64, right: f64) -> Self {
-        (x.from, x.to, y.from, y.to) = (left, right, BOTTOM, TOP);
-        let mut out = String::new();
-        for (v, label) in &y.ticks {
-            let at = y.at(*v);
-            out += &format!("<path class=\"g\" d=\"M{left:.1} {at:.1}H{right:.1}\"/>\n");
-            text(&mut out, (left - 8.0, at + 4.0), "e", label);
-        }
-        for (v, label) in &x.ticks {
-            text(&mut out, (x.at(*v), BOTTOM + 18.0), "m", label);
-        }
-        out += &format!("<path class=\"a\" d=\"M{left:.1} {BOTTOM}H{right:.1}\"/>\n");
-        let middle = (left + right) / 2.0;
-        text(&mut out, (left - 8.0, TOP - 11.0), "", y.title);
-        text(&mut out, (middle, BOTTOM + 37.0), "m", x.title);
-        let taken = Vec::new();
-        Self { x, y, out, taken }
-    }
-
-    fn at(&self, (x, y): Point) -> Point {
-        (self.x.at(x), self.y.at(y))
-    }
-
-    /// Keeps names away from the stretch between two points of the picture.
-    fn take(&mut self, (x1, y1): Point, (x2, y2): Point) {
-        let steps = ((x2 - x1).abs().max((y2 - y1).abs()) / 6.0).ceil().max(1.0);
-        for i in 0..=steps as u32 {
-            let t = f64::from(i) / steps;
-            let (x, y) = (x1 + t * (x2 - x1), y1 + t * (y2 - y1));
-            self.taken.push([x - 3.0, y - 3.0, x + 3.0, y + 3.0]);
-        }
-    }
-
-    /// A line with a gap where a point has no place. A few points show as dots too.
-    fn line(&mut self, points: &[Point], class: &str) {
-        let mut path = String::new();
-        let mut dots = Vec::new();
-        for part in points.split(|p| !drawable(p.1)) {
-            let part: Vec<Point> = part.iter().map(|p| self.at(*p)).collect();
-            for (i, (x, y)) in part.iter().enumerate() {
-                path += &format!("{}{x:.1} {y:.1}", if i == 0 { 'M' } else { 'L' });
-            }
-            for pair in part.windows(2) {
-                self.take(pair[0], pair[1]);
-            }
-            if points.len() <= ROWS || part.len() == 1 {
-                dots.extend(part);
+        let mut text = format!("{:.decimals$}", v.abs());
+        if v.abs() >= 1e9 {
+            text = format!("{:.4e}", v.abs());
+            let (digits, power) = text.split_once('e').unwrap_or((&text, "0"));
+            let digits = digits.trim_end_matches('0').trim_end_matches('.');
+            text = format!("{digits}e{power}");
+        } else {
+            let whole = text.find('.').unwrap_or(text.len());
+            for at in (1..whole).rev().filter(|at| (whole - at) % 3 == 0) {
+                text.insert(at, ',');
             }
         }
-        self.out += &format!("<path class=\"l {class}\" d=\"{path}\"/>\n");
-        for at in dots {
-            self.dot(at, class);
-        }
-    }
-
-    fn dot(&mut self, (x, y): Point, class: &str) {
-        self.out += &format!("<circle class=\"d {class}\" cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"5\"/>\n");
-    }
-
-    /// Writes `name` at the first of `spots` where it covers nothing. A spot is the middle height
-    /// of a text, and its left end, or with the class `e` its right end. Without such a spot, the
-    /// name is left to the tooltips and the table.
-    fn name(&mut self, name: &str, spots: impl IntoIterator<Item = (Point, &'static str)>) {
-        let width = text_width(name);
-        let area = |((x, y), class): (Point, &str)| {
-            let left = if class == "e" { x - width } else { x };
-            [left - 2.0, y - 7.0, left + width + 2.0, y + 7.0]
-        };
-        let free = |spot: &(Point, &str)| {
-            let a = area(*spot);
-            let covers = |b: &[f64; 4]| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
-            a[0] >= self.x.from && a[2] <= WIDTH && !self.taken.iter().any(covers)
-        };
-        if let Some(((x, y), class)) = spots.into_iter().find(free) {
-            self.taken.push(area(((x, y), class)));
-            text(&mut self.out, (x, y + 4.0), &format!("o {class}"), name);
-        }
-    }
-
-    /// Tooltips on upright strips, one around each value of the horizontal axis.
-    fn tips(&mut self, tips: &[(f64, String)]) {
-        // The strips meet halfway between two values.
-        let at: Vec<f64> = tips.iter().map(|(x, _)| self.x.at(*x)).collect();
-        let mut edges = vec![self.x.from];
-        edges.extend(at.windows(2).map(|pair| (pair[0] + pair[1]) / 2.0));
-        edges.push(self.x.to);
-        for ((_, tip), edge) in tips.iter().zip(edges.windows(2)) {
-            let (left, width) = (edge[0], edge[1] - edge[0]);
-            if width > 0.5 {
-                self.out += &format!(
-                    "<rect class=\"h\" x=\"{left:.1}\" y=\"{TOP}\" width=\"{width:.1}\" \
-                     height=\"{:.1}\"><title>{}</title></rect>\n",
-                    BOTTOM - TOP,
-                    esc(tip)
-                );
-            }
-        }
+        let negative = v < 0.0 && text.contains(|c| ('1'..='9').contains(&c));
+        let sign = if negative { "-" } else { "" };
+        let end = if self == Self::Share { "%" } else { "" };
+        format!("{sign}{text}{end}")
     }
 }
-
-/// A chart of lines over the training steps.
-struct Chart {
-    title: &'static str,
-    /// What the vertical axis shows.
-    y: (&'static str, Unit),
-    /// At most three, with their names.
-    lines: Vec<(&'static str, Vec<Point>)>,
-    /// The step of the best validation.
-    best: Option<f64>,
-}
-
-impl Chart {
-    /// The lines that have points, each with the colour of its place in the list.
-    fn lines(&self) -> Vec<(&'static str, &[Point], &'static str)> {
-        let lines = self.lines.iter().zip(["c1", "c2", "c3"]);
-        let lines = lines.map(|((name, points), class)| (*name, points.as_slice(), class));
-        lines.filter(|(_, points, _)| !points.is_empty()).collect()
-    }
-
-    /// The chart with its table: a row for some points of each line.
-    fn block(&self) -> Option<Block> {
-        let lines = self.lines();
-        let some = lines.iter().flat_map(|(_, points, _)| sample(points, ROWS));
-        let mut steps: Vec<f64> = some.map(|p| p.0).collect();
-        steps.sort_by(f64::total_cmp);
-        steps.dedup();
-        let (mut rows, mut tips) = (Vec::new(), Vec::new());
-        for step in steps {
-            let (mut row, mut tip) = (vec![Unit::Count.text(step)], Vec::new());
-            for (name, points, _) in &lines {
-                let y = points.iter().rfind(|p| p.0 == step);
-                let y = y.map(|p| self.y.1.text(p.1));
-                tip.extend(y.as_ref().map(|y| format!("{name} {y}")));
-                row.push(y.unwrap_or("–".to_string()));
-            }
-            tips.push((step, format!("Step {}: {}", row[0], tip.join(", "))));
-            rows.push(row);
-        }
-        let ys = lines.iter().flat_map(|(_, points, _)| *points);
-        let note = match ys.filter(|p| !drawable(p.1)).count() {
-            0 => String::new(),
-            1 => "One value is not a finite number.".to_string(),
-            n => format!("{n} values are not finite numbers."),
-        };
-        let names = lines.iter().map(|(name, ..)| name.to_string());
-        (!rows.is_empty()).then(|| Block {
-            title: self.title.to_string(),
-            note,
-            chart: self.svg(&tips).unwrap_or_default(),
-            head: ["Step".to_string()].into_iter().chain(names).collect(),
-            names: 0,
-            rows,
-        })
-    }
-
-    /// The picture, or None when nothing in it can be drawn.
-    fn svg(&self, tips: &[(f64, String)]) -> Option<String> {
-        let lines = self.lines();
-        let points = lines.iter().flat_map(|(_, points, _)| *points);
-        let drawn = points.filter(|p| drawable(p.1)).copied();
-        let (mut xs, ys): (Vec<f64>, Vec<f64>) = drawn.unzip();
-        let y = Axis::around(self.y, &ys)?;
-        xs.extend(self.best);
-        let x = Axis::around(("Training step", Unit::Count), &xs)?;
-        let numbers = y.ticks.iter().map(|(_, label)| text_width(label) + 16.0);
-        let left = numbers.fold(LEFT, f64::max);
-        let names = lines.iter().map(|(name, ..)| text_width(name));
-        let right = WIDTH - 24.0 - names.fold(0.0, f64::max);
-        let mut plot = Plot::new(x, y, left, right);
-        if let Some(best) = self.best {
-            let x = plot.x.at(best);
-            plot.out += &format!("<path class=\"r\" d=\"M{x:.1} {BOTTOM}V{TOP}\"/>\n");
-            plot.take((x, BOTTOM), (x, TOP));
-        }
-        for (_, points, class) in &lines {
-            plot.line(&thin(points), class);
-        }
-        plot.tips(tips);
-
-        let ends = lines.iter().filter_map(|(name, points, class)| {
-            let last = points.iter().rfind(|p| drawable(p.1))?;
-            Some((plot.at(*last), *name, *class))
-        });
-        let mut ends: Vec<(Point, &str, &str)> = ends.collect();
-        ends.sort_by(|a, b| a.0.1.total_cmp(&b.0.1));
-        // Below each other in the order of the lines, and all of them above the axis.
-        let (left, mut above) = (plot.x.to + 20.0, 0.0);
-        for (i, (end, name, class)) in ends.iter().enumerate() {
-            let lowest = BOTTOM - 15.0 * (ends.len() - 1 - i) as f64;
-            let y = end.1.max(above + 15.0).min(lowest);
-            above = y;
-            if left - end.0 > 40.0 || (y - end.1).abs() > 4.0 {
-                let (x1, y1, x2) = (end.0 + 5.0, end.1, left - 8.0);
-                plot.out +=
-                    &format!("<path class=\"lead\" d=\"M{x1:.1} {y1:.1}L{x2:.1} {y:.1}\"/>\n");
-            }
-            plot.dot((left - 8.0, y), class);
-            plot.name(name, [((left, y), "")]);
-        }
-        if let Some(best) = self.best {
-            let x = plot.x.at(best);
-            // From the top down, on both sides of the line.
-            let spots = (1..20).flat_map(|i| {
-                let y = TOP + (BOTTOM - TOP) * f64::from(i) / 20.0;
-                [((x + 8.0, y), ""), ((x - 8.0, y), "e")]
-            });
-            plot.name(&format!("best, step {}", Unit::Count.text(best)), spots);
-        }
-        Some(format!(
-            "<svg viewBox=\"0 0 {WIDTH} {0}\" width=\"{WIDTH}\" role=\"img\" aria-label=\"{1}\">\n{2}</svg>",
-            BOTTOM + 48.0,
-            esc(&self.words()),
-            plot.out
-        ))
-    }
-
-    /// What the chart shows, for somebody who cannot see it.
-    fn words(&self) -> String {
-        let (what, unit) = self.y;
-        let mut words = format!("{}. {what} by training step.", self.title);
-        for (name, points, _) in self.lines() {
-            let at =
-                |(step, y): Point| format!("{} at step {}", unit.text(y), Unit::Count.text(step));
-            let (first, last) = (points[0], points[points.len() - 1]);
-            words += &format!(" {name}: {}, {}.", at(first), at(last));
-        }
-        if let Some(best) = self.best {
-            words += &format!(
-                " The best validation was at step {}.",
-                Unit::Count.text(best)
-            );
-        }
-        words
-    }
-}
-
-/// A long line in at most 1,000 points: the lowest and the highest of each stretch, so that its
-/// peaks still show.
-fn thin(points: &[Point]) -> Vec<Point> {
-    if points.len() <= 1000 {
-        return points.to_vec();
-    }
-    let ends = |part: &[Point]| {
-        let by = |a: &usize, b: &usize| part[*a].1.total_cmp(&part[*b].1);
-        let low = (0..part.len()).min_by(by).unwrap_or(0);
-        let high = (0..part.len()).max_by(by).unwrap_or(0);
-        [part[low.min(high)], part[low.max(high)]]
-    };
-    points
-        .chunks(points.len().div_ceil(500))
-        .flat_map(ends)
-        .collect()
-}
-
-/// The colours are from a checked palette: in both modes the three lines differ for every kind of
-/// colour vision. Paper always gets the light mode.
-const STYLE: &str = r#"
-:root{color-scheme:light;--page:#f9f9f9;--card:#ffffff;--ink:#191919;--soft:#666666;--grid:#e7e7e7;--axis:#c2c2c2;--c1:#257de0;--c2:#f47230;--c3:#00b894}
-@media screen and (prefers-color-scheme:dark){:root{color-scheme:dark;--page:#0b0b0b;--card:#191919;--ink:#efefef;--soft:#9c9c9c;--grid:#303030;--axis:#474747;--c1:#338ced;--c2:#e76624;--c3:#00a888}}
-*{box-sizing:border-box}
-body{margin:0;background:var(--page);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:76rem;margin:0 auto;padding:1.5rem}
-h1{font-size:1.6rem;margin:0 0 1rem;overflow-wrap:anywhere}
-h2,figcaption{font-size:1rem;font-weight:600;margin:0 0 .75rem}
-p{color:var(--soft);font-size:.85rem;margin:.5rem 0}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,30rem),1fr));gap:1rem}
-section,figure{background:var(--card);border:1px solid var(--grid);border-radius:8px;padding:1rem;margin:0;min-width:0}
-section{grid-column:1/-1}
-.scroll{overflow-x:auto}
-table{border-collapse:collapse;font-size:.85rem;font-variant-numeric:tabular-nums}
-th,td{padding:.3rem .75rem;border-bottom:1px solid var(--grid);text-align:right;vertical-align:top;white-space:nowrap}
-th{color:var(--soft);font-weight:500}
-.t{text-align:left;white-space:normal;overflow-wrap:anywhere;min-width:8rem;max-width:60rem}
-summary{cursor:pointer;color:var(--soft);font-size:.85rem}
-svg{display:block;max-width:100%;min-width:29rem;height:auto;font-size:12px}
-text{fill:var(--soft);font-variant-numeric:tabular-nums}
-.e{text-anchor:end}.m{text-anchor:middle}
-.o{fill:var(--ink);paint-order:stroke;stroke:var(--card);stroke-width:4px;stroke-linejoin:round}
-.g{stroke:var(--grid)}.a{stroke:var(--axis)}.lead{stroke:var(--soft)}
-.r{stroke:var(--soft);stroke-width:1.5;stroke-dasharray:6 4}
-.l{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
-.l.c1{stroke:var(--c1)}.l.c2{stroke:var(--c2)}.l.c3{stroke:var(--c3)}
-.d{stroke:var(--card);stroke-width:2}
-.d.c1{fill:var(--c1)}.d.c2{fill:var(--c2)}.d.c3{fill:var(--c3)}
-.h{fill:transparent}.h:hover{fill:var(--soft);fill-opacity:.15}
-@media print{body{background:none;font-size:12px}main{padding:0}.cards{display:block}section,figure{break-inside:avoid;margin-bottom:1rem}h2,figcaption{break-after:avoid}tr{break-inside:avoid}details:not([open]){display:none}}
-"#;
