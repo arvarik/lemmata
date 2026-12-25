@@ -1,23 +1,51 @@
 //! `lemmata compare` and `lemmata experiment`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 
 use lemmata::cli::{CompareArgs, ExperimentArgs, ExperimentFormat};
+use lemmata::engine::cache::write_output;
+use lemmata::engine::compare_html::{
+    ArenaHtmlOptions, CompareHtmlOptions, render_arena_html, render_paired_reports_html,
+};
 use lemmata::engine::{
     CalibrationMode, ClassifierConfig, ConsensusEngine, ExperimentParticipant, ExperimentRunner,
     ExperimentVerdict, LayaClassifier, PairedExperimentConfig, PairedExperimentRunner,
     infer_base_checkpoint_from_artifact, read_dataset_items,
 };
-use lemmata::model::{ChunkStrategy, ModelSpec, QuestionType};
+use lemmata::model::{Checkpoint, ChunkStrategy, ModelSpec, QuestionType};
 use lemmata::{load_questions_from_file, resolve_data_source};
 
 use super::{
-    chunk_strategy_arg, keep_inputs, load_questions_or_inline, load_schema_or_default, log_status,
+    chunk_strategy_arg, ensure_parent_dir, keep_data_dir, keep_inputs, load_questions_or_inline,
+    load_schema_or_default, log_status,
 };
 
+fn reject_html_out_dir(html_out: Option<&Path>) -> Result<()> {
+    if let Some(path) = html_out
+        && path.is_dir()
+    {
+        bail!(
+            "--html-out {} is an existing directory; pass a file path such as {}",
+            path.display(),
+            path.join("compare.html").display()
+        );
+    }
+    Ok(())
+}
+
 pub fn handle_compare(args: CompareArgs) -> Result<()> {
+    reject_html_out_dir(args.html_out.as_deref())?;
+    let outputs = [("--html-out", args.html_out.as_deref())];
+    keep_inputs(
+        &outputs,
+        &[
+            ("--file", args.file.as_deref()),
+            ("--schema", args.schema.as_deref()),
+        ],
+    )?;
+
     let chunk_strategy = chunk_strategy_arg(&args.chunk_strategy)?;
     let mut questions =
         load_questions_or_inline(args.schema.as_deref(), "Classify the topic or sentiment")?;
@@ -28,8 +56,9 @@ pub fn handle_compare(args: CompareArgs) -> Result<()> {
             }
         }
     }
-    let items = resolve_data_source(&args.data_dir, args.file.as_deref(), false, None)?
-        .read_items_for(&questions)?;
+    let source = resolve_data_source(&args.data_dir, args.file.as_deref(), false, None)?;
+    keep_data_dir(&outputs, &*source)?;
+    let items = source.read_items_for(&questions)?;
     if items.is_empty() {
         bail!("No data items found for Model Arena comparison.");
     }
@@ -61,6 +90,30 @@ pub fn handle_compare(args: CompareArgs) -> Result<()> {
         slice_mode.as_ref(),
     )?;
 
+    let html_written = args.html_out.as_deref().map(|path| {
+        let source_label = args
+            .file
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .or_else(|| Some(args.data_dir.display().to_string()));
+        let html = render_arena_html(
+            &report,
+            &ArenaHtmlOptions {
+                source_label,
+                file_path: args.file.clone(),
+                data_dir: args.file.is_none().then(|| args.data_dir.clone()),
+                checkpoints_arg: Some(args.checkpoints.clone()),
+                schema_path: args.schema.clone(),
+                include_examples: args.html_examples,
+                html_out_path: Some(path.to_path_buf()),
+            },
+        );
+        ensure_parent_dir(path)?;
+        write_output(path, html)?;
+        eprintln!("HTML report written to: {}", path.display());
+        anyhow::Ok(())
+    });
+
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -69,6 +122,7 @@ pub fn handle_compare(args: CompareArgs) -> Result<()> {
             lemmata::engine::print_arena_slice_matrix(&matrix.slices, &matrix.rows);
         }
     }
+    html_written.transpose()?;
     Ok(())
 }
 
@@ -127,6 +181,7 @@ fn resolve_experiment_candidate(
 }
 
 pub fn handle_experiment(args: ExperimentArgs) -> Result<()> {
+    reject_html_out_dir(args.html_out.as_deref())?;
     let test_path = match (&args.file, &args.split_dir) {
         (Some(f), _) => f.clone(),
         (None, Some(sdir)) => {
@@ -172,13 +227,22 @@ pub fn handle_experiment(args: ExperimentArgs) -> Result<()> {
         ),
         ("--schema", args.schema.as_deref()),
     ];
+    if let Some(base) = args.base.as_deref() {
+        inputs.push(("--base", Some(Path::new(base))));
+    }
     // An ensemble candidate is a file.
     inputs.extend(
         args.candidate
             .iter()
             .map(|c| ("--candidate", Some(Path::new(c)))),
     );
-    keep_inputs(&[("--output", args.output.as_deref())], &inputs)?;
+    keep_inputs(
+        &[
+            ("--output", args.output.as_deref()),
+            ("--html-out", args.html_out.as_deref()),
+        ],
+        &inputs,
+    )?;
 
     let mut resolved_candidates = Vec::with_capacity(args.candidate.len());
     for raw_c in &args.candidate {
@@ -206,6 +270,32 @@ pub fn handle_experiment(args: ExperimentArgs) -> Result<()> {
         .and_then(|art| art.parent())
         .map(|run_dir| run_dir.join("bundle/schema.json"))
         .filter(|p| p.exists());
+    let default_schema_path = (args.schema.is_none() && inferred_bundle_schema.is_none())
+        .then(|| PathBuf::from("schema/questions.json"))
+        .filter(|p| p.exists());
+    let resolved_schema_path = args
+        .schema
+        .clone()
+        .or(inferred_bundle_schema.clone())
+        .or(default_schema_path.clone());
+    if let Some(bs) = &inferred_bundle_schema {
+        keep_inputs(
+            &[
+                ("--output", args.output.as_deref()),
+                ("--html-out", args.html_out.as_deref()),
+            ],
+            &[("bundle/schema.json", Some(bs.as_path()))],
+        )?;
+    }
+    if let Some(ds) = &default_schema_path {
+        keep_inputs(
+            &[
+                ("--output", args.output.as_deref()),
+                ("--html-out", args.html_out.as_deref()),
+            ],
+            &[("schema/questions.json", Some(ds.as_path()))],
+        )?;
+    }
     let questions = if let Some(s) = &args.schema {
         load_questions_from_file(s)?
     } else if let Some(bs) = &inferred_bundle_schema {
@@ -296,6 +386,15 @@ pub fn handle_experiment(args: ExperimentArgs) -> Result<()> {
         allow_calibration_only_promote: args.allow_calibration_only_promote,
     };
 
+    let candidate_serve_flags: Vec<String> = args
+        .candidate
+        .iter()
+        .zip(&resolved_candidates)
+        .map(|(raw_c, (cand_spec, _art_dir, ensemble))| {
+            resolved_candidate_serve_flags(raw_c, cand_spec, ensemble.is_some())
+        })
+        .collect();
+
     let mut reports = Vec::with_capacity(resolved_candidates.len());
     for (cand_spec, art_dir, ensemble) in resolved_candidates {
         let cand_participant = match ensemble {
@@ -339,6 +438,37 @@ pub fn handle_experiment(args: ExperimentArgs) -> Result<()> {
         );
         anyhow::Ok(())
     });
+    let html_written = args.html_out.as_deref().map(|path| {
+        let html_opts = CompareHtmlOptions {
+            include_examples: args.html_examples,
+            test_path: Some(test_path.clone()),
+            cal_path: cal_path.clone(),
+            cal_items: cal_items.as_ref().map(Vec::len),
+            schema_path: resolved_schema_path.clone(),
+            base_arg: args.base.clone(),
+            candidate_args: args.candidate.clone(),
+            candidate_serve_flags: candidate_serve_flags.clone(),
+            split_dir: args.split_dir.clone(),
+            calibration_mode: Some(calibration_mode),
+            bootstrap_samples: Some(args.bootstrap_samples),
+            permutations: Some(args.permutations),
+            alpha: Some(args.alpha),
+            seed: Some(args.seed),
+            target_accuracy: Some(args.target_accuracy),
+            system2_cost: Some(args.system2_cost),
+            html_out_path: Some(path.to_path_buf()),
+            command_line: Some(build_paired_command_line(
+                &args,
+                &test_path,
+                cal_path.as_deref(),
+            )),
+        };
+        let html = render_paired_reports_html(&reports, &html_opts);
+        ensure_parent_dir(path)?;
+        write_output(path, html)?;
+        eprintln!("HTML report written to: {}", path.display());
+        anyhow::Ok(())
+    });
     if want_json {
         match reports.as_slice() {
             [report] => println!("{}", PairedExperimentRunner::format_json(report)?),
@@ -357,6 +487,7 @@ pub fn handle_experiment(args: ExperimentArgs) -> Result<()> {
         }
     }
     written.transpose()?;
+    html_written.transpose()?;
 
     if args.fail_on_regression
         && let Some(reg) = reports
@@ -371,4 +502,115 @@ pub fn handle_experiment(args: ExperimentArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn build_paired_command_line(
+    args: &ExperimentArgs,
+    test_path: &Path,
+    cal_path: Option<&Path>,
+) -> String {
+    let quote = |s: &str| {
+        if !s.is_empty()
+            && s.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':' | '=')
+            })
+        {
+            s.to_string()
+        } else {
+            format!("'{}'", s.replace('\'', "'\\''"))
+        }
+    };
+    let mut parts = vec![
+        "lemmata".to_string(),
+        "compare".to_string(),
+        "--paired".to_string(),
+    ];
+    if let Some(b) = &args.base {
+        parts.push("--base".to_string());
+        parts.push(quote(b));
+    }
+    for c in &args.candidate {
+        parts.push("--candidate".to_string());
+        parts.push(quote(c));
+    }
+    if let Some(sd) = &args.split_dir {
+        parts.push("--split-dir".to_string());
+        parts.push(quote(&sd.display().to_string()));
+    } else {
+        parts.push("--file".to_string());
+        parts.push(quote(&test_path.display().to_string()));
+        if let Some(cp) = cal_path {
+            parts.push("--cal-file".to_string());
+            parts.push(quote(&cp.display().to_string()));
+        }
+    }
+    if let Some(s) = &args.schema {
+        parts.push("--schema".to_string());
+        parts.push(quote(&s.display().to_string()));
+    }
+    if args.calibration_mode != "both" {
+        parts.push("--calibration-mode".to_string());
+        parts.push(quote(&args.calibration_mode));
+    }
+    if args.allow_leakage {
+        parts.push("--allow-leakage".to_string());
+    }
+    if let Some(h) = &args.html_out {
+        parts.push("--html-out".to_string());
+        parts.push(quote(&h.display().to_string()));
+    }
+    if args.html_examples {
+        parts.push("--html-examples".to_string());
+    }
+    parts.join(" ")
+}
+
+fn checkpoint_cli_slug(family: Checkpoint) -> &'static str {
+    match family {
+        Checkpoint::English => "english",
+        Checkpoint::Multilingual => "multilingual",
+        Checkpoint::TypedDecisions => "typed-decisions",
+        Checkpoint::AutoRoute => "route",
+        Checkpoint::ModernBertZeroShot => "modernbert-zeroshot",
+        Checkpoint::DebertaV3ZeroShot => "deberta-v3",
+        Checkpoint::EuroBert => "eurobert",
+        Checkpoint::NeoBert => "neobert",
+        Checkpoint::ModernBertNli => "modernbert-nli",
+        Checkpoint::MiniLmNli => "minilm-nli",
+        Checkpoint::Remote => "remote",
+    }
+}
+
+fn quote_cli_arg(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':' | '='))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn resolved_candidate_serve_flags(raw_c: &str, spec: &ModelSpec, is_ensemble: bool) -> String {
+    let norm = normalize_candidate_arg(raw_c);
+    if is_ensemble {
+        return format!("--ensemble {}", quote_cli_arg(&norm));
+    }
+    if let Some(adapter_dir) = &spec.adapter_dir {
+        let base_str = spec
+            .model_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| checkpoint_cli_slug(spec.family).to_string());
+        return format!(
+            "-c {} --adapter {}",
+            quote_cli_arg(&base_str),
+            quote_cli_arg(&adapter_dir.display().to_string())
+        );
+    }
+    if let Some(model_dir) = &spec.model_dir {
+        return format!("-c {}", quote_cli_arg(&model_dir.display().to_string()));
+    }
+    format!("-c {}", quote_cli_arg(raw_c.trim()))
 }

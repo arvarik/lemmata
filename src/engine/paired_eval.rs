@@ -170,6 +170,12 @@ impl ExperimentParticipant {
 /// Default of `PairedExperimentConfig::min_promote_units`.
 pub const MIN_PROMOTE_UNITS: usize = 20;
 
+/// Maximum number of changed-answer rows retained for standalone HTML reports (`--html-examples`).
+pub const MAX_HTML_CHANGED_ANSWERS: usize = 500;
+
+/// Maximum character count retained per changed-answer user text so 500 rows stay well under 2 MB.
+const MAX_CHANGED_TEXT_CHARS: usize = 360;
+
 /// Configuration for `PairedExperimentRunner`.
 #[derive(Debug, Clone)]
 pub struct PairedExperimentConfig {
@@ -1149,6 +1155,34 @@ pub struct RegressionCase {
     pub candidate_prob: f64,
 }
 
+/// One answer whose correctness changed between `base` and `candidate`, retained for HTML reports.
+#[derive(Debug, Clone)]
+pub struct ChangedAnswer {
+    pub item_id: String,
+    pub question_id: String,
+    pub text: String,
+    pub truth: String,
+    pub base_pred: String,
+    pub base_prob: f64,
+    pub candidate_pred: String,
+    pub candidate_prob: f64,
+    /// `true` when `base` was right and `candidate` was wrong (`broken`); `false` when `fixed`.
+    pub broken: bool,
+}
+
+/// Paired reliability and selective-accuracy curve points used for HTML calibration charts.
+#[derive(Debug, Clone, Default)]
+pub struct PairedCurves {
+    /// `(mean_confidence, accuracy, count)` for non-empty equal-width bins (`base`).
+    pub base_reliability: Vec<(f64, f64, usize)>,
+    /// `(mean_confidence, accuracy, count)` for non-empty equal-width bins (`candidate`).
+    pub candidate_reliability: Vec<(f64, f64, usize)>,
+    /// `(coverage, accuracy, count)` across deciles (`base`).
+    pub base_risk_coverage: Vec<(f64, f64, usize)>,
+    /// `(coverage, accuracy, count)` across deciles (`candidate`).
+    pub candidate_risk_coverage: Vec<(f64, f64, usize)>,
+}
+
 /// Per-question paired evaluation breakdown.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuestionPairedReport {
@@ -1276,6 +1310,16 @@ pub struct PairedComparisonSummary {
     pub base_fitted_temperatures: BTreeMap<String, f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub candidate_fitted_temperatures: BTreeMap<String, f64>,
+    /// Changed answers (`broken` first, then `fixed`), capped at [`MAX_HTML_CHANGED_ANSWERS`].
+    /// Skipped in JSON to keep `--json` backward-compatible and free of bulk user row text.
+    #[serde(skip)]
+    pub changed_answers: Vec<ChangedAnswer>,
+    /// Total changed answers before capping (`overall_mcnemar.n10_broken + n01_fixed`).
+    #[serde(skip)]
+    pub changed_answers_total: usize,
+    /// Paired reliability and selective-accuracy curves for HTML charts.
+    #[serde(skip)]
+    pub curves: PairedCurves,
 }
 
 impl PairedComparisonSummary {
@@ -3606,8 +3650,26 @@ fn evaluate_paired_decisions(
         let id = |p: &Pair| &base.rows[p.base.row].id;
         probability(b)
             .total_cmp(&probability(a))
+            .then_with(|| a.base.question_id.cmp(b.base.question_id))
             .then_with(|| id(a).cmp(id(b)))
     });
+    let mut fixes: Vec<&Pair> = pairs
+        .iter()
+        .filter(|p| !p.base.judged.correct && p.cand.judged.correct)
+        .collect();
+    fixes.sort_by(|a, b| {
+        let probability = |p: &Pair| p.cand.judged.confidence;
+        let id = |p: &Pair| &base.rows[p.base.row].id;
+        probability(b)
+            .total_cmp(&probability(a))
+            .then_with(|| a.base.question_id.cmp(b.base.question_id))
+            .then_with(|| id(a).cmp(id(b)))
+    });
+
+    let changed_answers_total = regressions.len() + fixes.len();
+    let changed_answers = collect_changed_answers(&regressions, &fixes, base, &judges, items);
+    let curves = compute_paired_curves(&all);
+
     regressions.truncate(config.top_regressions);
 
     let temperatures = |side: usize| {
@@ -3665,7 +3727,162 @@ fn evaluate_paired_decisions(
         invalid_labels,
         base_fitted_temperatures: temperatures(0),
         candidate_fitted_temperatures: temperatures(1),
+        changed_answers,
+        changed_answers_total,
+        curves,
     })
+}
+
+/// Extracts human-readable item text for HTML example rows, unwrapping `{"text": "..."}` cleanly.
+fn changed_item_text(item: &DataItem) -> String {
+    let raw = item
+        .state
+        .as_object()
+        .and_then(|map| map.get("text"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let text = match raw {
+        Some(s) => s.to_string(),
+        None => item.state_text().into_owned(),
+    };
+    let mut iter = text.chars();
+    let head: String = iter.by_ref().take(MAX_CHANGED_TEXT_CHARS).collect();
+    if iter.next().is_some() {
+        let trimmed = head.trim_end().trim_end_matches(['.', '…']);
+        format!("{trimmed}…")
+    } else {
+        head
+    }
+}
+
+/// Captures up to [`MAX_HTML_CHANGED_ANSWERS`] changed answers (`broken` first, then `fixed`).
+///
+/// Only touches user item text for the capped rows so 100k-row comparisons add negligible overhead.
+fn collect_changed_answers(
+    broken: &[&Pair],
+    fixed: &[&Pair],
+    base: &Predictions,
+    judges: &BTreeMap<&str, QuestionJudge>,
+    items: &[DataItem],
+) -> Vec<ChangedAnswer> {
+    let total = broken.len() + fixed.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    let (take_broken, take_fixed) = if total <= MAX_HTML_CHANGED_ANSWERS {
+        (broken.len(), fixed.len())
+    } else if fixed.is_empty() {
+        (MAX_HTML_CHANGED_ANSWERS, 0)
+    } else if broken.len() <= MAX_HTML_CHANGED_ANSWERS.saturating_sub(100) {
+        (broken.len(), MAX_HTML_CHANGED_ANSWERS - broken.len())
+    } else {
+        let f = fixed.len().min(100);
+        (MAX_HTML_CHANGED_ANSWERS - f, f)
+    };
+
+    let mut by_id: Option<HashMap<&str, &DataItem>> = None;
+    let mut make_row = |p: &Pair, is_broken: bool| {
+        let judge = &judges[p.base.question_id];
+        let row_id = &base.rows[p.base.row].id;
+        let item = items
+            .get(p.base.row)
+            .filter(|it| it.id == *row_id)
+            .or_else(|| {
+                let map = by_id
+                    .get_or_insert_with(|| items.iter().map(|it| (it.id.as_str(), it)).collect());
+                map.get(row_id.as_str()).copied()
+            });
+        ChangedAnswer {
+            item_id: row_id.clone(),
+            question_id: p.base.question_id.to_string(),
+            text: item.map(changed_item_text).unwrap_or_default(),
+            truth: label_names(judge, &p.base.judged.gold),
+            base_pred: label_names(judge, &p.base.judged.predicted),
+            base_prob: round4(p.base.judged.confidence),
+            candidate_pred: label_names(judge, &p.cand.judged.predicted),
+            candidate_prob: round4(p.cand.judged.confidence),
+            broken: is_broken,
+        }
+    };
+
+    let mut out = Vec::with_capacity(take_broken + take_fixed);
+    for p in broken.iter().take(take_broken) {
+        out.push(make_row(p, true));
+    }
+    for p in fixed.iter().take(take_fixed) {
+        out.push(make_row(p, false));
+    }
+    out
+}
+
+/// Computes paired equal-width reliability bins and decile selective-accuracy curves for HTML.
+fn compute_paired_curves(all: &[&Pair]) -> PairedCurves {
+    let reliability_for = |side: usize| -> Vec<(f64, f64, usize)> {
+        let mut sums = [(0.0f64, 0.0f64, 0usize); BINS];
+        for p in with_calibration(all) {
+            let a = p.sides()[side];
+            let conf = a.judged.confidence;
+            if !conf.is_finite() {
+                continue;
+            }
+            let bin = (1..BINS)
+                .filter(|b| conf >= *b as f64 / BINS as f64)
+                .count();
+            sums[bin].0 += conf;
+            sums[bin].1 += f64::from(a.judged.correct);
+            sums[bin].2 += 1;
+        }
+        sums.into_iter()
+            .filter(|(_, _, n)| *n > 0)
+            .map(|(c, ok, n)| (round4(c / n as f64), round4(ok / n as f64), n))
+            .collect()
+    };
+
+    let coverage_for = |side: usize| -> Vec<(f64, f64, usize)> {
+        let mut ranked: Vec<(f64, f64)> = all
+            .iter()
+            .filter_map(|p| {
+                let a = p.sides()[side];
+                (a.answer.abstained != Some(true) && a.judged.top_probability.is_finite())
+                    .then_some((a.judged.top_probability, f64::from(a.judged.correct)))
+            })
+            .collect();
+        if ranked.is_empty() {
+            return Vec::new();
+        }
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for tied in ranked.chunk_by_mut(|a, b| a.0 == b.0) {
+            let share = tied.iter().map(|t| t.1).sum::<f64>() / tied.len() as f64;
+            tied.iter_mut().for_each(|t| t.1 = share);
+        }
+        let mut prefix_ok = Vec::with_capacity(ranked.len());
+        let mut acc = 0.0;
+        for &(_, ok) in &ranked {
+            acc += ok;
+            prefix_ok.push(acc);
+        }
+        let n = ranked.len();
+        let mut out = Vec::with_capacity(10);
+        let mut last_count = 0usize;
+        for tenth in 1..=10usize {
+            let count = (tenth * n).div_ceil(10).min(n);
+            if count == 0 || count == last_count {
+                continue;
+            }
+            last_count = count;
+            let cov = round4(count as f64 / n as f64);
+            let accuracy = round4(prefix_ok[count - 1] / count as f64);
+            out.push((cov, accuracy, count));
+        }
+        out
+    };
+
+    PairedCurves {
+        base_reliability: reliability_for(0),
+        candidate_reliability: reliability_for(1),
+        base_risk_coverage: coverage_for(0),
+        candidate_risk_coverage: coverage_for(1),
+    }
 }
 
 /// The labels at these indices, a set with `;` between them.

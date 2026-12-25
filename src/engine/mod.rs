@@ -5,6 +5,7 @@ pub mod cascade;
 pub mod classifier;
 pub mod climb;
 pub mod climb_html;
+pub mod compare_html;
 pub mod conformal;
 pub mod consensus;
 pub mod dataset;
