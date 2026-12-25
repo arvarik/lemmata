@@ -171,7 +171,7 @@ def leakage_texts(row: dict[str, Any]) -> set[str]:
     `src/engine/dataset.rs`: the row's own, and with sorted keys, as lemmata 0.1.5 split files."""
     base = extract_state_text(row)
     texts = {base}
-    if "state" in row and isinstance(row["state"], dict):
+    if "state" in row and isinstance(row["state"], (dict, list)):
         ordered = json.loads(json.dumps(row["state"], sort_keys=True))
         texts.add(extract_state_text({"state": ordered}))
     return texts
@@ -284,22 +284,44 @@ class IndexedSplit:
         self.teacher_rows = teacher_rows
         self.teacher_soft_rows = teacher_soft_rows
         self._fd: int | None = None
+        self._lock = threading.Lock()
+        self._use_pread = hasattr(os, "pread")
 
     def open_fd(self) -> int:
-        if self._fd is None:
-            self._fd = os.open(self.path, os.O_RDONLY)
-        return self._fd
+        fd = self._fd
+        if fd is not None:
+            return fd
+        with self._lock:
+            if self._fd is None:
+                self._fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            return self._fd
 
     def read_row(self, row_idx: int) -> dict[str, Any]:
         fd = self.open_fd()
-        raw = os.pread(fd, self.row_lengths[row_idx], self.row_offsets[row_idx])
+        length = self.row_lengths[row_idx]
+        offset = self.row_offsets[row_idx]
+        if self._use_pread:
+            raw = os.pread(fd, length, offset)
+        else:
+            with self._lock:
+                os.lseek(fd, offset, os.SEEK_SET)
+                chunks: list[bytes] = []
+                rem = length
+                while rem > 0:
+                    chunk = os.read(fd, rem)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    rem -= len(chunk)
+                raw = b"".join(chunks)
         return json.loads(raw.decode("utf-8"))
 
     def close(self) -> None:
-        if self._fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(self._fd)
-            self._fd = None
+        with self._lock:
+            if self._fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(self._fd)
+                self._fd = None
 
 
 class ExampleStore:
@@ -892,6 +914,8 @@ def compute_batch_task_losses(
 
     b_size = len(batch)
     is_tensor = isinstance(logits_or_list, torch.Tensor)
+    if b_size == 0:
+        return torch.empty(0, dtype=torch.float32, device=logits_or_list.device if is_tensor else "cpu")
     device = logits_or_list.device if is_tensor else logits_or_list[0].device
 
     def group_loss(
@@ -1057,6 +1081,9 @@ def compute_batch_rdrop_kl(logits_1: Any, logits_2: Any) -> Any:
     import torch
     import torch.nn.functional as F
 
+    if len(logits_1) == 0:
+        dev = logits_1.device if isinstance(logits_1, torch.Tensor) else "cpu"
+        return torch.tensor(0.0, dtype=torch.float32, device=dev)
     if isinstance(logits_1, torch.Tensor) and isinstance(logits_2, torch.Tensor):
         z1, z2 = logits_1.float(), logits_2.float()
         p1, lp1 = F.softmax(z1, -1), F.log_softmax(z1, -1)
@@ -2165,8 +2192,8 @@ def refuse_foreign_checkpoint(state: dict[str, Any], run: dict[str, Any], ckpt_d
         ("total_steps", "another number of steps, as --smoke-test sets"),
     ):
         there, here = state.get(key), run[key]
-        if key == "flags":  # name only those that differ
-            differ = [k for k in here if there.get(k) != here[k]]
+        if key == "flags" and isinstance(there, dict) and isinstance(here, dict):  # name only those that differ
+            differ = sorted(k for k in (set(here) | set(there)) if there.get(k) != here.get(k))
             there, here = ({k: flags.get(k) for k in differ} for flags in (there, here))
         if there != here:
             raise SystemExit(
@@ -2707,7 +2734,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
 
         if "val" not in stores:
             tr_info = bundle["splits"]["train"]
-            _, val_fallback, _, _, _, _ = index_split_streaming(
+            val_fallback_sp, val_fallback, _, _, _, _ = index_split_streaming(
                 "val",
                 bundle_dir / tr_info["rel_path"],
                 schema,
@@ -2716,6 +2743,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                 skip_teacher=True,
                 max_rows=32,
             )
+            indexed_splits["val_fallback"] = val_fallback_sp
             stores["val"] = val_fallback
         if "cal" not in stores:
             stores["cal"] = stores["val"]
@@ -3205,8 +3233,11 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
         if len(val_store) == 0:
             raise RuntimeError("Zero valid labeled validation examples matched schema")
 
-        # On-the-fly batch collator: reads rows by byte offset (`os.pread`), batch-tokenizes with
-        # Rust fast tokenizer, and builds compact tensors.
+        # On-the-fly batch collator: reads rows by byte offset, batch-tokenizes with Rust fast
+        # tokenizer (serialized via `tok_lock` so prefetch + mid-epoch eval never race on PyO3
+        # `&mut self` state), and builds compact tensors.
+        tok_lock = threading.Lock()
+
         def collate_batch(
             store: ExampleStore, ex_indices: list[int]
         ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
@@ -3222,15 +3253,16 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                     raw_texts = [st_texts[r].replace(mask_token_str, " ") for r in unique_rows]
                 else:
                     raw_texts = [st_texts[r] for r in unique_rows]
-                if chunk_strategy == "truncate-prefix" and not has_rank:
-                    ids_batch = tokenizer(
-                        raw_texts,
-                        add_special_tokens=False,
-                        truncation=True,
-                        max_length=max_prompt_room,
-                    )["input_ids"]
-                else:
-                    ids_batch = tokenizer(raw_texts, add_special_tokens=False)["input_ids"]
+                with tok_lock:
+                    if chunk_strategy == "truncate-prefix" and not has_rank:
+                        ids_batch = tokenizer(
+                            raw_texts,
+                            add_special_tokens=False,
+                            truncation=True,
+                            max_length=max_prompt_room,
+                        )["input_ids"]
+                    else:
+                        ids_batch = tokenizer(raw_texts, add_special_tokens=False)["input_ids"]
                 enc_map = dict(zip(unique_rows, ids_batch))
 
             # Fast path: single-window Laya with uniform K options -> build padded tensors directly.
@@ -3312,10 +3344,9 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                     if qt == "rank":
                         listed = row_metadata(row_obj)[q["candidates_field"]]
                         cand_texts = [c["text"] for c in listed]
-                        ends = [
-                            ids[:half_rank]
-                            for ids in tokenizer(cand_texts, add_special_tokens=False)["input_ids"]
-                        ]
+                        with tok_lock:
+                            cand_batch = tokenizer(cand_texts, add_special_tokens=False)["input_ids"]
+                        ends = [ids[:half_rank] for ids in cand_batch]
                         room = state_room(qid, max(map(len, ends)) + 3)
                         cuts = state_windows(enc_map[r_idx], room, chunk_strategy, max_windows)
                         grades = [float(label[c["id"]]) for c in listed]
@@ -3338,7 +3369,8 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                         )
                     else:
                         text = st_texts[r_idx]
-                        enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+                        with tok_lock:
+                            enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
                         offsets = byte_offsets(text, enc["offset_mapping"])
                         cuts = state_windows(list(range(len(offsets))), qc["room"], chunk_strategy, max_windows)
                         ex_sp, _ = span_example(
@@ -3847,7 +3879,12 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                     auto_fit_bs = True
                     batch_size = 16
                 else:
-                    batch_size = int(args.batch_size)
+                    try:
+                        batch_size = int(args.batch_size)
+                    except ValueError:
+                        raise SystemExit(
+                            f"--batch-size must be >= 1 or 'auto', not {args.batch_size!r}"
+                        ) from None
                     if batch_size < 1:
                         raise SystemExit(f"--batch-size must be >= 1 or 'auto', not {args.batch_size!r}")
                     user_pinned_bs = True
@@ -3870,9 +3907,10 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                     f"Refusing {state_path}: it does not load as tensors and plain values ({e}). "
                     f"Delete {last_ckpt} to train from the start."
                 ) from None
-            if auto_fit_bs and "batch_size" in resumed_state and "grad_accum" in resumed_state:
+            if auto_fit_bs and "batch_size" in resumed_state:
                 batch_size = int(resumed_state["batch_size"])
-                grad_accum = int(resumed_state["grad_accum"])
+                if args.grad_accum is None and "grad_accum" in resumed_state:
+                    grad_accum = int(resumed_state["grad_accum"])
 
         # Temporary `progress` stub for probing before full initialization.
         progress = SimpleNamespace(pass_size=batch_size, rank_chunk_seqs=max(batch_size * 2, 16))
@@ -3960,6 +3998,15 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                     if not ok:
                         break
                     fitted_results.append((cand, tps, pgb))
+                if not fitted_results:
+                    for cand in (4, 2, 1):
+                        if cand < candidates[0]:
+                            ok, tps, pgb = probe_batch_fits(cand, probe_pool)
+                            if ok:
+                                fitted_results.append((cand, tps, pgb))
+                                break
+                    if not fitted_results:
+                        best_cand, best_tps, best_gb = 1, 0.0, 0.0
                 if fitted_results:
                     peak_tps = max(r[1] for r in fitted_results)
                     # Prefer larger batches (up to 64) that keep >= 78% of eager peak tok/s so the
@@ -3996,23 +4043,35 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
         scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
         def fit_memory(run: Any) -> Any:
-            """`run()`, halving examples per pass (or rank candidate chunks) on OOM."""
+            """`run()`, un-coalescing or halving examples per pass (or rank candidate chunks) on OOM."""
+            nonlocal coalesce_pass_size
             while True:
                 try:
                     return run()
                 except RuntimeError as e:
                     if not is_out_of_memory(e):
                         raise
+                    can_uncoalesce = coalesce_pass_size > progress.pass_size
                     can_halve_pass = progress.pass_size > max(batch_size // 8, 1)
                     can_halve_rank = has_rank and progress.rank_chunk_seqs > 1
-                    if not can_halve_pass and not can_halve_rank:
+                    if not can_uncoalesce and not can_halve_pass and not can_halve_rank:
                         raise
                 # Not in the except clause: the exception keeps the tensors of the failed pass alive.
                 optimizer.zero_grad(set_to_none=True)
                 if torch.accelerator.is_available():
                     torch.accelerator.empty_cache()
-                if progress.pass_size > max(batch_size // 8, 1):
+                if coalesce_pass_size > progress.pass_size:
+                    coalesce_pass_size = progress.pass_size
+                    passes = math.ceil(batch_size / progress.pass_size) * grad_accum
+                    print(
+                        f"[warn] Out of GPU memory at step {progress.global_step} on coalesced pass; "
+                        f"running {passes} passes of {progress.pass_size} example(s) per step.",
+                        file=sys.stderr,
+                    )
+                    emit("oom_backoff", batch_size=progress.pass_size, grad_accum=passes)
+                elif progress.pass_size > max(batch_size // 8, 1):
                     progress.pass_size //= 2
+                    coalesce_pass_size = min(coalesce_pass_size, progress.pass_size)
                     passes = math.ceil(batch_size / progress.pass_size) * grad_accum
                     print(
                         f"[warn] Out of GPU memory at step {progress.global_step}. Each optimizer step now takes "
@@ -4042,6 +4101,16 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
             ):
                 return
             try:
+                if torch.cuda.get_device_capability(device) < (7, 0):
+                    return
+                if not any(shutil.which(cc) for cc in ("gcc", "g++", "clang", "cc")):
+                    print(
+                        "[info] torch.compile skipped (no C compiler in PATH); continuing in eager mode.",
+                        file=sys.stderr,
+                    )
+                    return
+                import triton  # noqa: F401
+
                 layer_lists = []
                 for attr in ("layers", "layer"):
                     cand = getattr(hf_encoder, attr, None)
@@ -4053,6 +4122,8 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                         layer_lists.append(inner.head.layers)
                 if not layer_lists:
                     return
+                with contextlib.suppress(Exception):
+                    torch._dynamo.config.suppress_errors = True
                 for mlist in layer_lists:
                     for layer in mlist:
                         layer.compile(dynamic=True)
@@ -4166,10 +4237,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
         flags = {k: settings[k] for k in ("chunking", "class_weights", "focal_gamma", "distill")}
         flags |= {"max_len": max_seq_len, "head_max_len": head_max_len, "lr_head": lr_head}
         flags |= {"eval_every": eval_every, "patience": patience, "smoke_test": args.smoke_test}
-        if args.batch_size is not None:
-            flags["batch_size"] = batch_size
-        if args.grad_accum is not None:
-            flags["grad_accum"] = grad_accum
+        flags |= {"batch_size": batch_size, "grad_accum": grad_accum}
         if paradigm == "direct_classifier":
             flags["val_loss"] = "calibrated"
         identity = {
@@ -4397,7 +4465,10 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
             n_w = ex["n_state_windows"]
             c_step = max(progress.rank_chunk_seqs // max(n_w, 1), 1)
             chunks = [(c0, min(c0 + c_step, n_c)) for c0 in range(0, n_c, c_step)]
-            saved_rng: list[tuple[Any, Any]] = []
+            has_mps_rng = (
+                device.type == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "get_rng_state")
+            )
+            saved_rng: list[tuple[Any, Any, Any]] = []
             z_parts: list[torch.Tensor] = []
             with torch.no_grad():
                 for c0, c1 in chunks:
@@ -4405,6 +4476,7 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                         (
                             torch.get_rng_state(),
                             torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+                            torch.mps.get_rng_state() if has_mps_rng else None,
                         )
                     )
                     with autocast():
@@ -4414,10 +4486,12 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
             loss_unscaled = primitive_loss(z_leaf, ex) * float(ex["weight"])
             loss_for_grad = loss_unscaled * weight_scale
             (grad_z,) = torch.autograd.grad(loss_for_grad, z_leaf)
-            for (c0, c1), (th_s, cu_s) in zip(chunks, saved_rng):
+            for (c0, c1), (th_s, cu_s, mps_s) in zip(chunks, saved_rng):
                 torch.set_rng_state(th_s)
                 if cu_s is not None:
                     torch.cuda.set_rng_state(cu_s, device)
+                if mps_s is not None:
+                    torch.mps.set_rng_state(mps_s)
                 with autocast():
                     z_chunk = rank_chunk_logits(ex, c0, c1)
                     surrogate = (z_chunk * grad_z[c0:c1]).sum()
@@ -4546,10 +4620,13 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                                     return
                                 grp = group_for(at_pos)
                                 pref = None
+                                cur_pass = progress.pass_size
                                 if len(grp) == 1:
-                                    pref = collate_batch(train_store, grp[0])
+                                    if cur_pass >= len(grp[0]):
+                                        pref = collate_batch(train_store, grp[0])
                                 elif (
-                                    coalesce_pass_size >= sum(len(b) for b in grp)
+                                    cur_pass == batch_size
+                                    and coalesce_pass_size >= sum(len(b) for b in grp)
                                     and len({len(b) for b in grp}) == 1
                                 ):
                                     flat = [idx for b in grp for idx in b]
@@ -4561,7 +4638,12 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                                     except queue.Full:
                                         continue
                         except BaseException as exc:
-                            pref_q.put(("__err__", exc, None))
+                            while not stop_prefetch.is_set():
+                                try:
+                                    pref_q.put(("__err__", exc, None), timeout=0.2)
+                                    break
+                                except queue.Full:
+                                    continue
                         finally:
                             while not stop_prefetch.is_set():
                                 try:
@@ -5742,10 +5824,10 @@ def self_test_device() -> int:
     return 0
 
 
-def self_test_l2() -> int:
-    """Verify L2 correctness on CPU: batched-loss 1e-5 parity across all question types, streaming
-    index parity, exact mid-epoch resume row coverage, self_attn.out_proj LoRA training, val ECE
-    exclusions, rank candidate chunking, and explicit --batch-size handling."""
+def self_test_streaming() -> int:
+    """Verify streaming/batched correctness: batched-loss 1e-5 parity across all question types,
+    streaming index parity, exact mid-epoch resume row coverage, self_attn.out_proj LoRA training,
+    val ECE exclusions, rank candidate chunking, Windows fallback, and --batch-size / OOM recovery."""
     from collections import Counter
     import torch
     import torch.nn.functional as F
@@ -6089,12 +6171,162 @@ def self_test_l2() -> int:
         m_exp = read_manifest(root / "bs_explicit")
         assert m_exp["hyperparameters"]["batch_size"] == 5 and m_exp["hyperparameters"]["grad_accum"] == 2
         assert m_exp["trained_as"]["flags"]["batch_size"] == 5
+        assert m_exp["trained_as"]["flags"]["grad_accum"] == 2
         assert m_exp["results"]["last_step"] == 3 * math.ceil(30 / 10)
 
+        # 8. Resume refuses changed (batch_size, grad_accum) even with equal effective batch size,
+        # refuses invalid --batch-size, and checks symmetric flag diffs.
+        assert train_tiny(
+            root / "nli_base", root / "mid_bundle", root / "bs_change",
+            "--batch-size", "4", "--grad-accum", "2", "--eval-steps", "99", "--patience", "99", stop_at=1
+        ) == EXIT_SPOT_INTERRUPTED
+        for bad_flags in (
+            ("--batch-size", "8", "--grad-accum", "1"),  # equal eff_bs=8, different schedule!
+            (),  # bundle defaults (3, 1)
+        ):
+            try:
+                train_tiny(
+                    root / "nli_base", root / "mid_bundle", root / "bs_change",
+                    "--resume", *bad_flags, "--eval-steps", "99", "--patience", "99"
+                )
+            except SystemExit as e:
+                assert "Refusing to resume" in str(e) and "flags" in str(e), e
+            else:
+                raise AssertionError(f"accepted resumed checkpoint with changed flags {bad_flags}")
+        try:
+            train_tiny(root / "nli_base", root / "mid_bundle", root / "bs_bad", "--batch-size", "notanint")
+        except SystemExit as e:
+            assert "--batch-size" in str(e), e
+        else:
+            raise AssertionError("accepted non-integer --batch-size")
+        try:
+            refuse_foreign_checkpoint(
+                {"run_id": "r", "bundle_manifest_sha256": "b", "base_sha256": "w", "total_steps": 1,
+                 "flags": {"a": 1, "extra_old": 2}},
+                {"run_id": "r", "bundle_manifest_sha256": "b", "base_sha256": "w", "total_steps": 1,
+                 "flags": {"a": 1}},
+                root / "fake_ckpt",
+            )
+        except SystemExit as e:
+            assert "extra_old" in str(e), e
+        else:
+            raise AssertionError("refuse_foreign_checkpoint missed key present only in checkpoint")
+
+        # 9. Windows non-pread fallback + concurrent locked reads + val_fallback FD cleanup
+        sp_win, _, _, _, _, _ = index_split_streaming("train", tr_p, schema_mid, False, 0.7)
+        try:
+            ref_rows = [sp_win.read_row(i) for i in range(sp_win.n_rows)]
+            sp_win._use_pread = False
+            errs: list[BaseException] = []
+
+            def _read_worker(tid: int) -> None:
+                try:
+                    for i in range(sp_win.n_rows):
+                        idx = (i + tid * 7) % sp_win.n_rows
+                        assert sp_win.read_row(idx) == ref_rows[idx]
+                except BaseException as e:
+                    errs.append(e)
+
+            threads = [threading.Thread(target=_read_worker, args=(t,)) for t in range(4)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            assert not errs, errs
+        finally:
+            sp_win.close()
+            assert sp_win._fd is None
+
+        # Bundle without a `val` split exercises `val_fallback` and closes its FD cleanly.
+        no_val_b = root / "no_val_bundle"
+        write_tiny_bundle(no_val_b, "nli_cross_encoder", epochs=1, batch_size=4, grad_accum=1)
+        nv_m = json.loads((no_val_b / "bundle_manifest.json").read_text(encoding="utf-8"))
+        nv_m["splits"].pop("val", None)
+        nv_m["splits"].pop("cal", None)
+        (no_val_b / "bundle_manifest.json").write_text(json.dumps(nv_m), encoding="utf-8")
+        assert train_tiny(root / "nli_base", no_val_b, root / "no_val_out", "--eval-steps", "99") == 0
+
+        # 10. `leakage_texts` handles list-of-dict states + empty batch loss/rdrop guards
+        lt = leakage_texts({"state": [{"b": 1, "a": 2}]})
+        assert lt == {'[{"b":1,"a":2}]', '[{"a":2,"b":1}]'}, lt
+        assert compute_batch_task_losses(torch.empty((0, 3)), []).shape == (0,)
+        assert float(compute_batch_rdrop_kl([], []).item()) == 0.0
+        assert float(compute_batch_rdrop_kl(torch.empty((0, 3)), torch.empty((0, 3))).item()) == 0.0
+
+        # 11. Concurrent PreTrainedTokenizerFast calls serialized by lock never raise PyO3 borrow error
+        from transformers import AutoTokenizer
+
+        tok_c = AutoTokenizer.from_pretrained(str(root / "nli_base"), local_files_only=True)
+        tok_c_lock = threading.Lock()
+        tok_errs: list[BaseException] = []
+
+        def _tok_worker(tid: int) -> None:
+            try:
+                for step_i in range(40):
+                    with tok_c_lock:
+                        out = tok_c(
+                            [f"billing text {tid} {step_i}", f"other text {step_i}"],
+                            add_special_tokens=False,
+                            truncation=(step_i % 2 == 0),
+                            max_length=16 if step_i % 2 == 0 else None,
+                        )
+                    assert len(out["input_ids"]) == 2
+            except BaseException as e:
+                tok_errs.append(e)
+
+        t_threads = [threading.Thread(target=_tok_worker, args=(t,)) for t in range(4)]
+        for th in t_threads:
+            th.start()
+        for th in t_threads:
+            th.join()
+        assert not tok_errs, tok_errs
+
+        # 12. On CUDA: exercise real `_prefetch_loop` + mid-epoch `eval_steps=1` AND coalesced OOM
+        # recovery when `batch_size=1, grad_accum=4` un-coalesces instead of crashing.
+        if torch.cuda.is_available():
+            pref_b = root / "cuda_pref_bundle"
+            write_tiny_bundle(pref_b, "laya_joint_decision", epochs=1, batch_size=2, grad_accum=1)
+            out_pref = root / "cuda_pref_out"
+            argv_p = [
+                "--device", "cuda", "--local-base-dir", str(root / "laya_base"),
+                "--bundle-dir", str(pref_b), "--artifacts-dir", str(out_pref / "artifacts"),
+                "--checkpoints-dir", str(out_pref / "checkpoints"),
+                "--eval-steps", "1", "--patience", "99", "--no-save-every-eval", "--save-every-mins", "0",
+            ]
+            assert run_training(build_arg_parser().parse_args(argv_p), StopAtStep(0)) == 0
+
+            # Coalesced OOM backoff with batch_size=1, grad_accum=4: probe passes (3 forwards at bs=4),
+            # then step 1's coalesced pass (4th forward at bs=4) triggers OOM -> un-coalesces to bs=1!
+            coal_b = root / "cuda_coal_bundle"
+            write_tiny_bundle(coal_b, "laya_joint_decision", epochs=1, batch_size=1, grad_accum=4)
+            out_coal = root / "cuda_coal_out"
+            argv_c = [
+                "--device", "cuda", "--local-base-dir", str(root / "laya_base"),
+                "--bundle-dir", str(coal_b), "--artifacts-dir", str(out_coal / "artifacts"),
+                "--checkpoints-dir", str(out_coal / "checkpoints"),
+                "--eval-steps", "99", "--patience", "99", "--no-save-every-eval", "--save-every-mins", "0",
+            ]
+            big_seen = [0]
+
+            def _oom_coalesced(mod: Any, inp: Any) -> None:
+                if isinstance(mod, torch.nn.Embedding) and inp and isinstance(inp[0], torch.Tensor) and inp[0].dim() == 2:
+                    if int(inp[0].size(0)) >= 4:
+                        big_seen[0] += 1
+                        if big_seen[0] >= 4:
+                            raise torch.OutOfMemoryError("CUDA out of memory: simulated coalesced OOM")
+
+            h_coal = hooks.register_module_forward_pre_hook(_oom_coalesced)
+            try:
+                assert run_training(build_arg_parser().parse_args(argv_c), StopAtStep(0)) == 0
+            finally:
+                h_coal.remove()
+            oom_evs = [ev for ev in read_events(out_coal) if ev["event"] == "oom_backoff"]
+            assert oom_evs and oom_evs[0]["batch_size"] == 1 and oom_evs[0]["grad_accum"] == 4, oom_evs
+
     print(
-        f"L2 self-test OK: 9-type CPU loss parity (max loss diff={max_diff_seen:.2e}, "
+        f"Streaming self-test OK: 9-type CPU loss parity (max loss diff={max_diff_seen:.2e}, "
         f"grad diff={max_grad_diff_seen:.2e} < 1e-5), out_proj LoRA, val ECE, rank chunking, "
-        "exact mid-epoch resume (30x3 rows), streaming index, and --batch-size"
+        "exact mid-epoch resume (30x3 rows), streaming index, Windows fallback, and --batch-size"
     )
     return 0
 
@@ -6200,7 +6432,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--grad-checkpointing",
         choices=("auto", "on", "off"),
         default=None,
-        help="Activation checkpointing (default: the bundle's; auto = on past 1024 tokens or on a <=24 GB GPU)",
+        help="Activation checkpointing (default: the bundle's; auto = on when sampled p95 > 768 "
+        "tokens, > 512 on a <=16 GB GPU, or > 384 for full fine-tuning on a <=24 GB GPU)",
     )
     p.add_argument(
         "--check-cuda",
@@ -6336,9 +6569,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Check on tiny CPU runs that a reused directory keeps no earlier run's files, then exit",
     )
     p.add_argument(
-        "--self-test-l2",
+        "--self-test-streaming",
         action="store_true",
-        help="Check L2 CPU 1e-5 batched-loss parity, streaming index, mid-epoch resume row counts, "
+        help="Check CPU 1e-5 batched-loss parity, streaming index, mid-epoch resume row counts, "
         "out_proj LoRA, val ECE, rank chunking, and --batch-size, then exit",
     )
     return p
@@ -6408,8 +6641,8 @@ def main() -> int:
         self_tests.append(self_test_download)
     if args.self_test_foreign_code:
         self_tests.append(self_test_foreign_code)
-    if args.self_test_l2:
-        self_tests.append(self_test_l2)
+    if args.self_test_streaming:
+        self_tests.append(self_test_streaming)
     if self_tests:
         return max([check() for check in self_tests])
     if args.check_cuda:

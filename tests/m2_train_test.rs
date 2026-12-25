@@ -53,7 +53,7 @@ fn training_takes_the_best_device_there_is() {
 
 #[test]
 fn l2_batched_loss_streaming_resume_and_fixes_hold() {
-    self_test("--self-test-l2", "L2 self-test OK");
+    self_test("--self-test-streaming", "Streaming self-test OK");
 }
 
 /// A directory with a schema, two splits, and `bin/uv`, a shell script with this body.
