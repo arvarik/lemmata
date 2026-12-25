@@ -27,11 +27,12 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark, is_nf
 
 use super::dataset::{
     CheckSeverity, DatasetVerifier, DatasetVerifyConfig, DisjointSet, HashingWriter, ImportConfig,
-    LSH_BANDS, Loader, MinHashIndex, RawFile, STREAM_BATCH_BYTES, STREAM_BATCH_ROWS, StagingFile,
-    VerifyStream, bytes_progress, compute_leakage_clusters, file_sha256_hex,
-    merkle_hex_from_digests, normalize_state_for_leakage, normalize_template_from_normalized,
-    open_data_stream, read_parquet_rows, read_text_rows, run_lsh_union, sha256_128, sha256_bytes,
-    unpacked,
+    LSH_BANDS, Loader, MAX_BUFFERED_ARCHIVE_BYTES, MinHashIndex, RawFile, STREAM_BATCH_BYTES,
+    STREAM_BATCH_ROWS, StagingFile, VerifyStream, bytes_progress, compute_leakage_clusters,
+    file_sha256_hex, merkle_hex_from_digests, normalize_state_for_leakage,
+    normalize_template_from_normalized, open_data_stream, open_data_stream_with_limit,
+    read_parquet_rows, read_text_rows, run_lsh_union, sha256_128, sha256_bytes, unpacked,
+    write_file_atomic_or_direct,
 };
 use super::hierarchical::{is_path_label, is_taxonomy, label_names, label_nodes, node_columns};
 use super::metrics::{fnv1a64, parse_time_ms};
@@ -39,7 +40,6 @@ use super::primitives::offsets::{Cleaned, counts_bytes};
 use super::probe::choice_labels;
 use crate::datasource::DataItem;
 use crate::datasource::trajectory::prepare_file_items;
-use crate::engine::cache::replace_file;
 use crate::model::native::{self, NativeModel};
 use crate::model::{
     Checkpoint, ChunkStrategy, ModelSpec, Question, QuestionType, estimate_tokens,
@@ -754,8 +754,8 @@ fn check_outputs(opts: &DoctorOptions) -> Result<()> {
     Ok(())
 }
 
-/// Streams a JSONL file atomically via `replace_file` + `HashingWriter` (zero full-file buffer,
-/// `create_new` temp file + `sync_all` + atomic rename).
+/// Streams a JSONL file atomically for regular/missing files (or directly for symlinks/devices)
+/// via `write_file_atomic_or_direct` + `HashingWriter`.
 fn write_jsonl_atomic<T: Serialize>(
     path: &Path,
     rows: impl Iterator<Item = T>,
@@ -763,7 +763,7 @@ fn write_jsonl_atomic<T: Serialize>(
     std::fs::create_dir_all(folder(path))?;
     let mut sha = String::new();
     let mut count = 0usize;
-    replace_file(path, |buf_writer| {
+    write_file_atomic_or_direct(path, |buf_writer| {
         let mut hw = HashingWriter::new(buf_writer);
         for row in rows {
             serde_json::to_writer(&mut hw, &row)?;
@@ -781,11 +781,11 @@ fn write_jsonl_atomic<T: Serialize>(
     })
 }
 
-/// Writes `doctor_report.json` atomically via `replace_file`.
+/// Writes `doctor_report.json` atomically for regular/missing files (or directly for symlinks/devices).
 fn write_report_atomic(path: &Path, report: &DoctorReport) -> Result<()> {
     std::fs::create_dir_all(folder(path))?;
     let bytes = serde_json::to_vec_pretty(report)?;
-    replace_file(path, |buf_writer| Ok(buf_writer.write_all(&bytes)?))
+    write_file_atomic_or_direct(path, |buf_writer| Ok(buf_writer.write_all(&bytes)?))
         .with_context(|| format!("Failed to write {}", path.display()))
 }
 
@@ -1078,7 +1078,13 @@ impl<'a> Doctor<'a> {
             }
             raw
         } else {
-            let (mut reader, _) = open_data_stream(path, packing, false, None)?;
+            let (mut reader, _) = open_data_stream_with_limit(
+                path,
+                packing,
+                false,
+                None,
+                MAX_BUFFERED_ARCHIVE_BYTES,
+            )?;
             let mut bytes = Vec::new();
             reader
                 .read_to_end(&mut bytes)
@@ -3230,6 +3236,9 @@ impl DocIdArena {
 struct RepairBucket {
     row_count: usize,
     last_row: usize,
+    /// Exact row deduplication for rules that may visit rows non-monotonically or across multiple
+    /// questions (e.g. `conflict_majority`, `conflict_newest`, `label_error_*`, `duplicate_id`).
+    seen_rows: Option<HashSet<usize>>,
     sample_ids: Vec<String>,
     first_reason: Option<String>,
 }
@@ -3250,11 +3259,22 @@ impl RepairCollector {
             .strip_prefix("ground_truth.")
             .filter(|_| r.rule.contains("label") || r.rule.contains("score"))
             .map(String::from);
+        let needs_set = r.rule.starts_with("conflict_")
+            || r.rule.starts_with("label_error_")
+            || r.rule == "duplicate_id";
         let bucket = self
             .buckets
             .entry((r.rule.clone(), question.clone()))
             .or_default();
-        if bucket.row_count == 0 || bucket.last_row != r.row {
+        let is_new_row = if needs_set {
+            bucket
+                .seen_rows
+                .get_or_insert_with(HashSet::new)
+                .insert(r.row)
+        } else {
+            bucket.row_count == 0 || bucket.last_row != r.row
+        };
+        if is_new_row {
             bucket.row_count += 1;
             bucket.last_row = r.row;
             if bucket.sample_ids.len() < 5 {
@@ -3288,21 +3308,16 @@ impl RepairCollector {
         }
     }
 
-    fn record_bulk_score_offset(&mut self, qid: &str, count: usize, sample_ids: Vec<String>) {
-        if count == 0 {
+    fn record_extra_score_offset_rows(&mut self, qid: &str, extra_count: usize) {
+        if extra_count == 0 {
             return;
         }
-        self.total_repairs += count;
+        self.total_repairs += extra_count;
         let bucket = self
             .buckets
             .entry(("score_offset".to_string(), Some(qid.to_string())))
             .or_default();
-        bucket.row_count += count;
-        for id in sample_ids {
-            if bucket.sample_ids.len() < 5 {
-                bucket.sample_ids.push(id);
-            }
-        }
+        bucket.row_count += extra_count;
     }
 
     fn has_rule(&self, rule: &str) -> bool {
@@ -3386,15 +3401,11 @@ struct CleanedStreamRow {
     tmpl_hash: Option<[u8; 16]>,
     band_hashes: [u64; LSH_BANDS],
     has_sig: u8,
-    has_replacement: bool,
     has_multi_label: bool,
     state_sha256: Option<[u8; 32]>,
     serialized: Vec<u8>,
     known_labels: Vec<Option<String>>,
-    unknown_labels: Vec<(usize, String)>,
-    score_vals: Vec<(usize, f64)>,
-    orphan_keys: Vec<String>,
-    leaky_state_keys: Vec<String>,
+    score_vals: Vec<(usize, f64, Value)>,
     has_group_col: bool,
     time_val: Option<(i64, bool)>,
     has_time_col: bool,
@@ -3677,7 +3688,6 @@ fn process_stream_subchunk(
 
         // Collect compact per-row features for global checks.
         let state_text = item.state_text();
-        let has_replacement = state_text.contains(char::REPLACEMENT_CHARACTER);
         let state_sha256 = need_state_sha.then(|| sha256_bytes(state_text.as_bytes()));
         let norm = normalize_state_for_leakage(&state_text);
         let norm_hash = sha256_128(norm.as_bytes());
@@ -3696,45 +3706,14 @@ fn process_stream_subchunk(
             .any(Value::is_array);
 
         let mut known_labels = Vec::with_capacity(num_q);
-        let mut unknown_labels = Vec::new();
         let mut score_vals = Vec::new();
         for (qi, (qid, q)) in q_list.iter().enumerate() {
             known_labels.push(label_key(&item, qid, q));
-            if let Some(raw) = item.ground_truth.as_ref().and_then(|gt| gt.get(qid)) {
-                if matches!(read_label(q, raw), Label::Unknown) {
-                    unknown_labels.push((qi, raw.to_string()));
-                }
-                if q.qtype == QuestionType::Score
-                    && let Some(v) = raw.as_f64()
-                {
-                    score_vals.push((qi, v));
-                }
-            }
-        }
-
-        let mut orphan_keys = Vec::new();
-        if let Some(gt) = &item.ground_truth {
-            for k in gt.keys() {
-                if !questions.contains_key(k) {
-                    orphan_keys.push(k.clone());
-                }
-            }
-        }
-
-        let mut leaky_state_keys = Vec::new();
-        if let Some(obj) = item.state.as_object() {
-            for key in obj.keys() {
-                let lower = key.to_lowercase();
-                let prefixes = ["gt_", "gt:", "label_", "label:", "target_", "target:"];
-                let bare = prefixes
-                    .iter()
-                    .find_map(|p| lower.strip_prefix(p))
-                    .unwrap_or(&lower);
-                if matches!(lower.as_str(), "label" | "target" | "ground_truth")
-                    || questions.keys().any(|qid| qid.to_lowercase() == bare)
-                {
-                    leaky_state_keys.push(key.clone());
-                }
+            if q.qtype == QuestionType::Score
+                && let Some(raw) = item.ground_truth.as_ref().and_then(|gt| gt.get(qid))
+                && let Some(v) = raw.as_f64()
+            {
+                score_vals.push((qi, v, raw.clone()));
             }
         }
 
@@ -3759,15 +3738,11 @@ fn process_stream_subchunk(
             tmpl_hash,
             band_hashes,
             has_sig,
-            has_replacement,
             has_multi_label,
             state_sha256,
             serialized,
             known_labels,
-            unknown_labels,
             score_vals,
-            orphan_keys,
-            leaky_state_keys,
             has_group_col,
             time_val,
             has_time_col,
@@ -4043,17 +4018,23 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     let num_q = q_list.len();
-    let names = label_names(questions);
-    let open = |nm: String| (nm, Question::new_choice("", Vec::new()));
-    let open_cfg = ImportConfig {
-        schema: Some(names.into_iter().map(open).collect()),
-        id_col: opts.id_col.clone(),
-        text_col: opts.text_col.clone(),
-        state_cols: opts.state_cols.clone(),
-        meta_cols: opts.meta_cols.clone(),
-        label_map: opts.label_map.clone(),
-        ..ImportConfig::default()
+    let base_label_names = label_names(questions);
+    let build_open_cfg = |excluded_nodes: &BTreeMap<String, String>| -> ImportConfig {
+        let open = |nm: String| (nm, Question::new_choice("", Vec::new()));
+        let mut names = base_label_names.clone();
+        names.retain(|nm| !excluded_nodes.values().any(|node| node == nm));
+        ImportConfig {
+            schema: Some(names.into_iter().map(open).collect()),
+            id_col: opts.id_col.clone(),
+            text_col: opts.text_col.clone(),
+            state_cols: opts.state_cols.clone(),
+            meta_cols: opts.meta_cols.clone(),
+            label_map: opts.label_map.clone(),
+            ..ImportConfig::default()
+        }
     };
+    let mut open_cfg = build_open_cfg(&BTreeMap::new());
+    let mut taxonomy_nodes_checked = !is_taxonomy(questions);
 
     let use_lsh = opts.dedup_sim > 0.0 && opts.dedup_sim < 1.0;
     let mh = use_lsh.then(|| MinHashIndex::new(opts.seed));
@@ -4082,25 +4063,20 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
     let mut label_interns: Vec<HashMap<String, u16>> = (0..num_q).map(|_| HashMap::new()).collect();
     let mut compact_labels: Vec<u16> = Vec::new();
 
-    // Score-base tracking per question.
+    // Score-base tracking per question (`repair_samples` capped at `MAX_STORED_REPAIRS` so
+    // `doctor_report.json` gets real `score_offset` `Repair` entries when 1-indexed scores shift).
     struct ScoreAcc {
         count: usize,
         top: usize,
         all_in_1_to_levels: bool,
-        outside_count: usize,
-        outside_samples: Vec<String>,
-        all_ge_one: bool,
-        sample_ids: Vec<String>,
+        repair_samples: Vec<(usize, usize, Value, f64)>,
     }
     let mut score_accs: Vec<ScoreAcc> = (0..num_q)
         .map(|_| ScoreAcc {
             count: 0,
             top: 0,
             all_in_1_to_levels: true,
-            outside_count: 0,
-            outside_samples: Vec::new(),
-            all_ge_one: true,
-            sample_ids: Vec::new(),
+            repair_samples: Vec::new(),
         })
         .collect();
 
@@ -4110,13 +4086,6 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
     let mut notes_set: BTreeSet<String> = BTreeSet::new();
     let mut notes: Vec<String> = Vec::new();
 
-    let mut unknown_label_counts: Vec<BTreeMap<String, usize>> =
-        (0..num_q).map(|_| BTreeMap::new()).collect();
-    let mut unknown_label_rows: Vec<(usize, Vec<String>)> = vec![(0, Vec::new()); num_q];
-    let mut orphan_counts: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
-    let mut leaky_col_counts: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
-    let mut lost_char_count = 0usize;
-    let mut lost_char_samples: Vec<String> = Vec::new();
     let mut any_multi_label = false;
     let mut group_col_seen = false;
     let mut time_col_seen = false;
@@ -4153,6 +4122,30 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
             && (batch.len() >= STREAM_BATCH_ROWS || batch_bytes >= STREAM_BATCH_BYTES))
             || (eof && !batch.is_empty())
         {
+            if !taxonomy_nodes_checked {
+                let sample_maps: Vec<Map<String, Value>> = batch
+                    .iter()
+                    .filter_map(|(_, raw, _)| {
+                        let (txt, _, _, _) = decode_line_bytes(raw);
+                        match parse_json(&txt).ok()? {
+                            Value::Object(map) => Some(map),
+                            _ => None,
+                        }
+                    })
+                    .collect();
+                let node_cols = node_columns(sample_maps.iter(), questions, |id, _, value| {
+                    !matches!(read_label(&questions[id], value), Label::Unknown)
+                });
+                let inputs: BTreeMap<String, String> = node_cols
+                    .into_iter()
+                    .filter(|(_, (_, labels))| *labels == Some(false))
+                    .map(|(col, (node, _))| (col, node))
+                    .collect();
+                if !inputs.is_empty() {
+                    open_cfg = build_open_cfg(&inputs);
+                }
+                taxonomy_nodes_checked = true;
+            }
             const SUBCHUNK: usize = 256;
             let sub_results: Vec<SubchunkResult> = batch
                 .par_chunks(SUBCHUNK)
@@ -4213,26 +4206,6 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
                         time_col_seen = true;
                     }
                     any_multi_label |= row.has_multi_label;
-                    if row.has_replacement {
-                        lost_char_count += 1;
-                        if lost_char_samples.len() < 5 {
-                            lost_char_samples.push(row.id.clone());
-                        }
-                    }
-                    for k in row.orphan_keys {
-                        let e = orphan_counts.entry(k).or_insert((0, Vec::new()));
-                        e.0 += 1;
-                        if e.1.len() < 5 {
-                            e.1.push(row.id.clone());
-                        }
-                    }
-                    for k in row.leaky_state_keys {
-                        let e = leaky_col_counts.entry(k).or_insert((0, Vec::new()));
-                        e.0 += 1;
-                        if e.1.len() < 5 {
-                            e.1.push(row.id.clone());
-                        }
-                    }
                     for (qi, opt_lbl) in row.known_labels.into_iter().enumerate() {
                         let code = match opt_lbl {
                             Some(lbl) => {
@@ -4249,34 +4222,18 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
                         };
                         compact_labels.push(code);
                     }
-                    for (qi, unk_str) in row.unknown_labels {
-                        *unknown_label_counts[qi].entry(unk_str).or_default() += 1;
-                        unknown_label_rows[qi].0 += 1;
-                        if unknown_label_rows[qi].1.len() < 5 {
-                            unknown_label_rows[qi].1.push(row.id.clone());
-                        }
-                    }
-                    for (qi, v) in row.score_vals {
+                    for (qi, v, raw_val) in row.score_vals {
                         let levels = q_list[qi].1.render_options().len() as f64;
                         let acc = &mut score_accs[qi];
                         acc.count += 1;
-                        if acc.sample_ids.len() < 5 {
-                            acc.sample_ids.push(row.id.clone());
+                        if acc.repair_samples.len() < MAX_STORED_REPAIRS {
+                            acc.repair_samples.push((idx, row.row_num, raw_val, v));
                         }
                         if v == levels {
                             acc.top += 1;
                         }
                         if !(1.0..=levels).contains(&v) {
                             acc.all_in_1_to_levels = false;
-                        }
-                        if v < 1.0 {
-                            acc.all_ge_one = false;
-                        }
-                        if !(0.0..=levels - 1.0).contains(&v) {
-                            acc.outside_count += 1;
-                            if acc.outside_samples.len() < 5 {
-                                acc.outside_samples.push(row.id.clone());
-                            }
                         }
                     }
                 }
@@ -4390,12 +4347,48 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
         if q.qtype != QuestionType::Score {
             continue;
         }
-        let acc = &score_accs[qi];
+        let acc = &mut score_accs[qi];
         if acc.count > 0 && acc.top * 50 >= acc.count && acc.all_in_1_to_levels {
             score_shifted_questions.insert(qid.clone());
-            repairs.record_bulk_score_offset(qid, acc.count, acc.sample_ids.clone());
+            // Shift `label_interns[qi]` keys by -1 so `compact_labels` codes match shifted values
+            // during Step 3 conflict resolution and Step 5 near-duplicate conflict checks.
+            let mut shifted_intern = HashMap::with_capacity(label_interns[qi].len());
+            for (k, code) in label_interns[qi].drain() {
+                let new_k = match k.parse::<f64>() {
+                    Ok(v) if v.fract() == 0.0 => (v as i64 - 1).to_string(),
+                    Ok(v) => (v - 1.0).to_string(),
+                    Err(_) => k,
+                };
+                shifted_intern.insert(new_k, code);
+            }
+            label_interns[qi] = shifted_intern;
+
+            let samples = std::mem::take(&mut acc.repair_samples);
+            let pushed = samples.len();
+            let field = format!("ground_truth.{qid}");
+            for (idx, row_num, before, v) in samples {
+                let shifted = if v.fract() == 0.0 {
+                    json!(v as i64 - 1)
+                } else {
+                    json!(v - 1.0)
+                };
+                let id = id_overrides
+                    .get(&idx)
+                    .cloned()
+                    .unwrap_or_else(|| id_arena.get(id_spans[idx]).to_string());
+                repairs.push(Repair::new(
+                    row_num,
+                    &id,
+                    "score_offset",
+                    &field,
+                    before,
+                    shifted,
+                ));
+            }
+            repairs.record_extra_score_offset_rows(qid, acc.count.saturating_sub(pushed));
         }
     }
+    drop(score_accs);
 
     let load_repaired_item = |idx: usize,
                               id_ovr: &HashMap<usize, String>,
@@ -4476,8 +4469,6 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
     let mut dropped_rows: HashSet<usize> = HashSet::new();
     let mut label_overrides: HashMap<(usize, String), Option<Value>> = HashMap::new();
     let mut conflicts: Vec<DataItem> = Vec::new();
-    let mut exact_dup_count = 0usize;
-    let mut exact_dup_samples: Vec<String> = Vec::new();
 
     {
         let mut by_norm: Vec<([u8; 16], u32)> = norm_hashes
@@ -4499,13 +4490,6 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
                 let grp: Vec<usize> = by_norm[p..q].iter().map(|&(_, idx)| idx as usize).collect();
                 if has_disagreement(&grp, &dropped_rows, &compact_labels) {
                     conflict_groups.push(grp);
-                } else {
-                    exact_dup_count += grp.len() - 1;
-                    for &idx in &grp[1..] {
-                        if exact_dup_samples.len() < 5 {
-                            exact_dup_samples.push(row_id_of(idx, &id_overrides));
-                        }
-                    }
                 }
             }
             p = q;
@@ -4539,12 +4523,6 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
                 }
             }
             if disputed.is_empty() {
-                exact_dup_count += grp.len() - 1;
-                for &idx in &grp[1..] {
-                    if exact_dup_samples.len() < 5 {
-                        exact_dup_samples.push(row_id_of(idx, &id_overrides));
-                    }
-                }
                 continue;
             }
 
@@ -4647,9 +4625,19 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
                     let new_lbl_code = {
                         let mut dummy = DataItem::new("", Value::Null, "");
                         dummy.ground_truth = Some(BTreeMap::from([(qid.clone(), value.clone())]));
-                        label_key(&dummy, qid, &q_list[qi].1)
-                            .and_then(|k| label_interns[qi].get(&k).copied())
-                            .unwrap_or(u16::MAX)
+                        match label_key(&dummy, qid, &q_list[qi].1) {
+                            Some(k) => {
+                                let intern = &mut label_interns[qi];
+                                if let Some(&c) = intern.get(&k) {
+                                    c
+                                } else {
+                                    let next = (intern.len().min(u16::MAX as usize - 1)) as u16;
+                                    intern.insert(k, next);
+                                    next
+                                }
+                            }
+                            None => u16::MAX,
+                        }
                     };
                     for &pos in disputed[qid].values().flatten() {
                         let idx = grp[pos];
@@ -4672,12 +4660,6 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
                                 value.clone(),
                             ));
                         }
-                    }
-                }
-                exact_dup_count += grp.len() - 1;
-                for &idx in &grp[1..] {
-                    if exact_dup_samples.len() < 5 {
-                        exact_dup_samples.push(row_id_of(idx, &id_overrides));
                     }
                 }
             }
@@ -4906,8 +4888,8 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
     drop(id_spans);
     drop(id_arena);
 
-    // 6. Pass 2: Sequential stream over `StagingFile` -> atomic `--fix` write + VerifyStream +
-    //    StreamingTruncation + TrajectoryAccumulator.
+    // 6. Pass 2: Sequential stream over `StagingFile` -> post-drop finding checks + atomic
+    //    `--fix` write + VerifyStream + StreamingTruncation + TrajectoryAccumulator.
     let verify_cfg = DatasetVerifyConfig {
         checkpoint: opts
             .model
@@ -4923,7 +4905,7 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
         questions,
         vec!["dataset".to_string()],
         None,
-        false,
+        None,
     )?;
     let mut trunc_acc = match &opts.model {
         Some(spec) => match StreamingTruncation::try_new(spec, questions, opts.chunk_strategy)? {
@@ -4940,6 +4922,33 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
     };
     let mut traj_acc = trajectory::TrajectoryAccumulator::new(opts.model.as_ref())?;
 
+    // Post-drop finding accumulators (computed ONLY over surviving repaired items in Pass 2).
+    struct PostScoreAcc {
+        count: usize,
+        outside_count: usize,
+        outside_samples: Vec<String>,
+        all_ge_one: bool,
+    }
+    let mut post_score_accs: Vec<PostScoreAcc> = (0..num_q)
+        .map(|_| PostScoreAcc {
+            count: 0,
+            outside_count: 0,
+            outside_samples: Vec::new(),
+            all_ge_one: true,
+        })
+        .collect();
+    let mut unknown_label_counts: Vec<BTreeMap<String, usize>> =
+        (0..num_q).map(|_| BTreeMap::new()).collect();
+    let mut unknown_label_rows: Vec<(usize, Vec<String>)> = vec![(0, Vec::new()); num_q];
+    let mut orphan_counts: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
+    let mut leaky_col_counts: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
+    let mut post_node_status: BTreeMap<String, Option<bool>> = BTreeMap::new();
+    let mut lost_char_count = 0usize;
+    let mut lost_char_samples: Vec<String> = Vec::new();
+    let mut seen_post_norm: HashSet<[u8; 16]> = HashSet::new();
+    let mut exact_dup_count = 0usize;
+    let mut exact_dup_samples: Vec<String> = Vec::new();
+
     let mut run_pass2 = |mut out_writer: Option<
         &mut HashingWriter<&mut std::io::BufWriter<std::fs::File>>,
     >|
@@ -4951,37 +4960,134 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
         let mut kept_rows = 0usize;
         let pb2 = super::dataset::data_progress(Some(n as u64), "Doctor pass 2");
 
-        let mut flush_batch =
-            |items: &mut Vec<DataItem>,
-             writer: &mut Option<&mut HashingWriter<&mut std::io::BufWriter<std::fs::File>>>|
-             -> Result<()> {
-                if items.is_empty() {
-                    return Ok(());
-                }
-                if let Some(hw) = writer.as_deref_mut() {
-                    let encoded: Vec<Vec<u8>> = items
-                        .par_iter()
-                        .map(|it| -> Result<Vec<u8>> {
-                            let mut v = serde_json::to_vec(it)?;
-                            v.push(b'\n');
-                            Ok(v)
-                        })
-                        .collect::<Result<_>>()?;
-                    for bytes in encoded {
-                        hw.write_all(&bytes)?;
+        let mut flush_batch = |items: &mut Vec<DataItem>,
+                               writer: &mut Option<
+            &mut HashingWriter<&mut std::io::BufWriter<std::fs::File>>,
+        >|
+         -> Result<()> {
+            if items.is_empty() {
+                return Ok(());
+            }
+            if is_taxonomy(questions) {
+                let obj_states = items.iter().filter_map(|it| it.state.as_object());
+                for (col, (_, labels)) in node_columns(obj_states, questions, |id, _, val| {
+                    !matches!(read_label(&questions[id], val), Label::Unknown)
+                }) {
+                    let slot = post_node_status.entry(col).or_insert(None);
+                    if labels == Some(true) {
+                        *slot = Some(true);
+                    } else if slot.is_none() {
+                        *slot = labels;
                     }
                 }
-                let base = kept_rows;
-                kept_rows += items.len();
-                let raw_batch = std::mem::take(items);
-                traj_acc.push_batch(&raw_batch)?;
-                let prepared = prepare_file_items(&opts.file, raw_batch)?;
-                verify_stream.push_batch(0, &prepared, base)?;
-                if let Some(ref mut ta) = trunc_acc {
-                    ta.push_batch(&prepared)?;
+            }
+            // Post-drop checks computed in parallel for state text hashes & replacement chars.
+            let batch_norm: Vec<([u8; 16], bool)> = items
+                .par_iter()
+                .map(|it| {
+                    let st = it.state_text();
+                    let h = sha256_128(normalize_state_for_leakage(&st).as_bytes());
+                    (h, st.contains(char::REPLACEMENT_CHARACTER))
+                })
+                .collect();
+            for (item, (nh, has_repl)) in items.iter().zip(batch_norm) {
+                if !seen_post_norm.insert(nh) {
+                    exact_dup_count += 1;
+                    if exact_dup_samples.len() < 5 {
+                        exact_dup_samples.push(item.id.clone());
+                    }
                 }
-                Ok(())
-            };
+                if has_repl {
+                    lost_char_count += 1;
+                    if lost_char_samples.len() < 5 {
+                        lost_char_samples.push(item.id.clone());
+                    }
+                }
+                if let Some(gt) = &item.ground_truth {
+                    for k in gt.keys() {
+                        if !questions.contains_key(k) {
+                            let e = orphan_counts.entry(k.clone()).or_insert((0, Vec::new()));
+                            e.0 += 1;
+                            if e.1.len() < 5 {
+                                e.1.push(item.id.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(obj) = item.state.as_object() {
+                    for key in obj.keys() {
+                        let lower = key.to_lowercase();
+                        let prefixes = ["gt_", "gt:", "label_", "label:", "target_", "target:"];
+                        let bare = prefixes
+                            .iter()
+                            .find_map(|p| lower.strip_prefix(p))
+                            .unwrap_or(&lower);
+                        if matches!(lower.as_str(), "label" | "target" | "ground_truth")
+                            || questions.keys().any(|qid| qid.to_lowercase() == bare)
+                        {
+                            let e = leaky_col_counts
+                                .entry(key.clone())
+                                .or_insert((0, Vec::new()));
+                            e.0 += 1;
+                            if e.1.len() < 5 {
+                                e.1.push(item.id.clone());
+                            }
+                        }
+                    }
+                }
+                for (qi, (qid, q)) in q_list.iter().enumerate() {
+                    let Some(raw) = item.ground_truth.as_ref().and_then(|gt| gt.get(qid)) else {
+                        continue;
+                    };
+                    if matches!(read_label(q, raw), Label::Unknown) {
+                        *unknown_label_counts[qi].entry(raw.to_string()).or_default() += 1;
+                        unknown_label_rows[qi].0 += 1;
+                        if unknown_label_rows[qi].1.len() < 5 {
+                            unknown_label_rows[qi].1.push(item.id.clone());
+                        }
+                    }
+                    if q.qtype == QuestionType::Score
+                        && let Some(v) = raw.as_f64()
+                    {
+                        let levels = q.render_options().len() as f64;
+                        let acc = &mut post_score_accs[qi];
+                        acc.count += 1;
+                        if v < 1.0 {
+                            acc.all_ge_one = false;
+                        }
+                        if !(0.0..=levels - 1.0).contains(&v) {
+                            acc.outside_count += 1;
+                            if acc.outside_samples.len() < 5 {
+                                acc.outside_samples.push(item.id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(hw) = writer.as_deref_mut() {
+                let encoded: Vec<Vec<u8>> = items
+                    .par_iter()
+                    .map(|it| -> Result<Vec<u8>> {
+                        let mut v = serde_json::to_vec(it)?;
+                        v.push(b'\n');
+                        Ok(v)
+                    })
+                    .collect::<Result<_>>()?;
+                for bytes in encoded {
+                    hw.write_all(&bytes)?;
+                }
+            }
+            let base = kept_rows;
+            kept_rows += items.len();
+            let raw_batch = std::mem::take(items);
+            traj_acc.push_batch(&raw_batch)?;
+            let prepared = prepare_file_items(&opts.file, raw_batch)?;
+            verify_stream.push_batch(0, &prepared, base)?;
+            if let Some(ref mut ta) = trunc_acc {
+                ta.push_batch(&prepared)?;
+            }
+            Ok(())
+        };
 
         for idx in 0..n {
             line.clear();
@@ -5051,7 +5157,7 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
         std::fs::create_dir_all(folder(out))?;
         let mut sha = String::new();
         let mut rows_written = 0usize;
-        replace_file(out, |buf_writer| {
+        write_file_atomic_or_direct(out, |buf_writer| {
             let mut hw = HashingWriter::new(buf_writer);
             rows_written = run_pass2(Some(&mut hw))?;
             sha = hw.finish_hex()?;
@@ -5068,6 +5174,14 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
         run_pass2(None)?
     };
     drop(staging);
+    drop(seen_post_norm);
+
+    // Exclude taxonomy non-label input columns named like nodes from `TARGET_KEY_IN_STATE`.
+    for (col, status) in post_node_status {
+        if status == Some(false) {
+            leaky_col_counts.remove(&col);
+        }
+    }
 
     let verify_report = verify_stream.finish(Vec::new(), None)?;
     let truncation = trunc_acc.map(StreamingTruncation::finish);
@@ -5168,9 +5282,9 @@ fn examine_streaming(opts: &DoctorOptions, questions: &Questions) -> Result<Doct
             ));
         }
 
-        if q.qtype == QuestionType::Score && !score_shifted_questions.contains(qid) {
+        if q.qtype == QuestionType::Score {
             let levels = q.render_options().len() as f64;
-            let acc = &score_accs[qi];
+            let acc = &post_score_accs[qi];
             let no_zero = acc.count > 0 && acc.all_ge_one;
             let from_one =
                 "if the scores count from 1, run `lemmata dataset import --score-offset -1`";
@@ -5593,6 +5707,174 @@ mod tests {
                 .collect()
         };
         assert_eq!(codes(&rep_mem), codes(&rep_str));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_doctor_handles_one_indexed_scores_multi_question_conflicts_dropped_findings_and_taxonomy()
+     {
+        let dir = std::env::temp_dir().join(format!(
+            "lemmata_stream_doc_edge_{}_{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. 1-indexed scores (1..=3 on 3-level rubric), multi-question exact conflicts resolved
+        //    by majority, near-duplicate conflict on shifted score, plus a tied exact-conflict pair
+        //    moved/dropped whose bad fields (U+FFFD, orphan GT key, OOV label, leaky col) must NOT
+        //    pollute post-drop findings.
+        let mut qs = Questions::new();
+        qs.insert(
+            "team".into(),
+            Question::new_choice("?", vec!["billing".into(), "technical".into()]),
+        );
+        qs.insert(
+            "urgency".into(),
+            Question::new_score("?", vec!["low".into(), "med".into(), "high".into()]),
+        );
+        let input = dir.join("edge.jsonl");
+        let lines = [
+            // Majority conflict on BOTH `team` and `urgency` (2 vs 1): 1 row repaired across 2 questions!
+            r#"{"id":"m1","text":"duplicate login error on mobile app today","team":"billing","urgency":1}"#,
+            r#"{"id":"m2","text":"duplicate login error on mobile app today","team":"billing","urgency":1}"#,
+            r#"{"id":"m3","text":"duplicate login error on mobile app today","team":"technical","urgency":3}"#,
+            // Near-duplicate of m1..m3 (only ticket number differs), with urgency=3 (shifted 2 vs shifted 0) -> NEAR_DUPLICATE_CONFLICT!
+            r#"{"id":"n1","text":"duplicate login error on mobile app today 999","team":"billing","urgency":3}"#,
+            // Tied exact conflict (1 vs 1) -> moved/dropped! Has U+FFFD, orphan GT, OOV label, leaky state col.
+            r#"{"id":"d1","state":{"text":"tied conflict bad row \uFFFD here","target":"leak"},"ground_truth":{"team":"billing","urgency":2,"bogus":"x"}}"#,
+            r#"{"id":"d2","state":{"text":"tied conflict bad row \uFFFD here","target":"leak"},"ground_truth":{"team":"technical","urgency":2,"bogus":"x"}}"#,
+            // Extra clean row with level 3 so 1-indexed score detection triggers cleanly.
+            r#"{"id":"c1","text":"completely distinct clean ticket about refund","team":"billing","urgency":3}"#,
+        ];
+        std::fs::write(&input, lines.join("\n") + "\n").unwrap();
+
+        let out_mem = dir.join("mem.jsonl");
+        let mut opts_mem = DoctorOptions::new(&input);
+        opts_mem.fix = true;
+        opts_mem.resolve_conflicts = Some(ConflictPolicy::Majority);
+        opts_mem.out = Some(out_mem.clone());
+        opts_mem.report_dir = Some(dir.join("mem_rep"));
+        let mut no_term = None;
+        let rep_mem = examine_in_memory(&opts_mem, &qs, &mut no_term).unwrap();
+
+        let out_str = dir.join("str.jsonl");
+        let mut opts_str = DoctorOptions::new(&input);
+        opts_str.fix = true;
+        opts_str.resolve_conflicts = Some(ConflictPolicy::Majority);
+        opts_str.out = Some(out_str.clone());
+        opts_str.report_dir = Some(dir.join("str_rep"));
+        let rep_str = examine_streaming(&opts_str, &qs).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&out_mem).unwrap(),
+            std::fs::read_to_string(&out_str).unwrap(),
+            "streaming doctor output JSONL must match in-memory on 1-indexed scores + multi-q conflicts"
+        );
+        // `score_offset` repairs must be populated in `report.repairs` (not empty) and formatted cleanly.
+        assert!(
+            rep_str.repairs.iter().any(|r| r.rule == "score_offset"),
+            "score_offset repairs missing from streaming report"
+        );
+        assert!(
+            !format_table(&rep_str).contains("0 repairs"),
+            "format_table must not print 0 repairs"
+        );
+        // Multi-question `conflict_majority` must count row `m3` once, with zero duplicate sample_ids.
+        let mem_conf = rep_mem
+            .findings
+            .iter()
+            .find(|f| f.code == "CONFLICTING_DUPLICATE_LABELS" && f.rows == 1);
+        let str_conf = rep_str
+            .findings
+            .iter()
+            .find(|f| f.code == "CONFLICTING_DUPLICATE_LABELS" && f.rows == 1);
+        assert!(mem_conf.is_some() && str_conf.is_some());
+        assert_eq!(str_conf.unwrap().sample_ids, vec!["m3".to_string()]);
+        // Near-duplicate conflict on shifted urgency score must match in-memory!
+        let mem_near = rep_mem
+            .findings
+            .iter()
+            .find(|f| f.code == "NEAR_DUPLICATE_CONFLICT")
+            .map(|f| f.rows);
+        let str_near = rep_str
+            .findings
+            .iter()
+            .find(|f| f.code == "NEAR_DUPLICATE_CONFLICT")
+            .map(|f| f.rows);
+        assert_eq!(mem_near, str_near);
+        assert!(
+            str_near.unwrap_or(0) >= 2,
+            "expected NEAR_DUPLICATE_CONFLICT"
+        );
+        // Findings from dropped tied rows (`d1`/`d2`) must NOT appear in surviving findings!
+        for dropped_code in [
+            "LOST_CHARACTERS",
+            "ORPHAN_GROUND_TRUTH_KEY",
+            "TARGET_KEY_IN_STATE",
+        ] {
+            assert!(
+                !rep_str.findings.iter().any(|f| f.code == dropped_code),
+                "dropped row leaked finding {dropped_code}: {:?}",
+                rep_str.findings
+            );
+        }
+
+        // 2. Taxonomy with a non-label numeric input column named like a taxonomy node (`cards`).
+        let tree: crate::model::HierarchicalSchema = serde_json::from_value(json!({
+            "coarse": {"type": "choice", "instructions": "?", "criteria": ["cards", "wires"]},
+            "branches": {
+                "cards": {"type": "choice", "instructions": "?", "criteria": ["lost", "pin"]}
+            }
+        }))
+        .unwrap();
+        let tax_qs = tree.node_questions().unwrap();
+        let tax_in = dir.join("tax.jsonl");
+        let tax_lines = [
+            r#"{"id":"t1","text":"lost my debit card","cards":3,"coarse":"cards","fine":"lost"}"#,
+            r#"{"id":"t2","text":"forgot my atm pin","cards":1,"coarse":"cards","fine":"pin"}"#,
+        ];
+        std::fs::write(&tax_in, tax_lines.join("\n") + "\n").unwrap();
+
+        let tax_out_mem = dir.join("tax_mem.jsonl");
+        let mut tax_opts_mem = DoctorOptions::new(&tax_in);
+        tax_opts_mem.fix = true;
+        tax_opts_mem.out = Some(tax_out_mem.clone());
+        tax_opts_mem.report_dir = Some(dir.join("tax_mem_rep"));
+        let tax_rep_mem = examine_in_memory(&tax_opts_mem, &tax_qs, &mut no_term).unwrap();
+
+        let tax_out_str = dir.join("tax_str.jsonl");
+        let mut tax_opts_str = DoctorOptions::new(&tax_in);
+        tax_opts_str.fix = true;
+        tax_opts_str.out = Some(tax_out_str.clone());
+        tax_opts_str.report_dir = Some(dir.join("tax_str_rep"));
+        let tax_rep_str = examine_streaming(&tax_opts_str, &tax_qs).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&tax_out_mem).unwrap(),
+            std::fs::read_to_string(&tax_out_str).unwrap(),
+            "taxonomy input column named like node must be handled identically in streaming mode"
+        );
+        assert!(
+            !tax_rep_str
+                .findings
+                .iter()
+                .any(|f| f.code == "TARGET_KEY_IN_STATE"),
+            "non-label taxonomy node column falsely flagged as TARGET_KEY_IN_STATE: {:?}",
+            tax_rep_str.findings
+        );
+        assert_eq!(
+            tax_rep_mem
+                .findings
+                .iter()
+                .map(|f| (&f.code, f.rows))
+                .collect::<BTreeSet<_>>(),
+            tax_rep_str
+                .findings
+                .iter()
+                .map(|f| (&f.code, f.rows))
+                .collect::<BTreeSet<_>>()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

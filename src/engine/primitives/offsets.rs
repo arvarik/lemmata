@@ -50,7 +50,11 @@ pub(crate) fn validate_span_offsets(
 
 fn check_label_offsets(id: &str, label: &Value, text: &str, problems: &mut Vec<String>) {
     match label {
-        Value::Object(map) if map.contains_key("start") && map.contains_key("end") => {
+        Value::Object(map)
+            if map.contains_key("start")
+                && map.contains_key("end")
+                && (map["start"].is_number() || map["end"].is_number()) =>
+        {
             let start_v = &map["start"];
             let end_v = &map["end"];
             let is_neg = |v: &Value| {
@@ -218,6 +222,7 @@ impl<'a> Cleaned<'a> {
         if let Some(map) = label.as_object()
             && map.contains_key("start")
             && map.contains_key("end")
+            && (map["start"].is_number() || map["end"].is_number())
         {
             let at = |key: &str| map.get(key)?.as_u64().and_then(|n| usize::try_from(n).ok());
             let (Some(start), Some(end)) = (at("start"), at("end")) else {

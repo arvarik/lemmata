@@ -697,3 +697,120 @@ fn streaming_compressed_jsonl_and_bomb_protection() {
         "expected decompression-bomb rejection, got: {msg}"
     );
 }
+
+/// Regression: non-numeric `extract` labels with `{start, end}` fields (e.g. date strings or
+/// nested span objects) must NOT be misclassified as malformed byte-offset spans.
+#[test]
+fn extract_non_numeric_start_end_objects_and_nested_spans_are_preserved() {
+    let dir = TempDir::new("extract_start_end");
+    let raw = dir.write(
+        "extract.jsonl",
+        format!(
+            "{}\n{}\n",
+            json!({
+                "id": "dates",
+                "state": "Contract runs from 2024-01-01 to 2024-12-31.\r\n",
+                "ground_truth": {
+                    "window": {"start": "2024-01-01", "end": "2024-12-31"}
+                }
+            }),
+            json!({
+                "id": "nested_spans",
+                "state": "Hi\u{200B}\r\nAlice met Bob today",
+                "ground_truth": {
+                    "pair": {
+                        "start": {"start": 7, "end": 12, "label": "person"},
+                        "end": {"start": 17, "end": 20, "label": "person"}
+                    }
+                }
+            })
+        ),
+    );
+    let cfg = ImportConfig {
+        normalize_nfc: true,
+        strict: true,
+        ..ImportConfig::default()
+    };
+    let (items, report) = DatasetImporter::import(&cfg, &ImportSource::File(raw), None).unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(
+        report.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        report.warnings
+    );
+    let dates_gt = &items[0].ground_truth.as_ref().unwrap()["window"];
+    assert_eq!(dates_gt["start"], "2024-01-01");
+    assert_eq!(dates_gt["end"], "2024-12-31");
+
+    // Nested span objects must both be shifted accurately after `\u{200B}\r\n` -> `\n` (-4 bytes).
+    let clean_text = items[1].state_text();
+    let pair = &items[1].ground_truth.as_ref().unwrap()["pair"];
+    let s0 = pair["start"]["start"].as_u64().unwrap() as usize;
+    let e0 = pair["start"]["end"].as_u64().unwrap() as usize;
+    let s1 = pair["end"]["start"].as_u64().unwrap() as usize;
+    let e1 = pair["end"]["end"].as_u64().unwrap() as usize;
+    assert_eq!(&clean_text[s0..e0], "Alice");
+    assert_eq!(&clean_text[s1..e1], "Bob");
+}
+
+/// Regression: valid RFC-4180 comma CSVs whose quoted fields contain semicolons must NOT be
+/// misdetected as semicolon-delimited.
+#[test]
+fn csv_delimiter_keeps_comma_when_semicolons_are_quoted() {
+    let dir = TempDir::new("csv_quoted_semi");
+    let csv_path = dir.write(
+        "quoted.csv",
+        "id,\"text;a;b;c\"\n1,\"hello;world;foo;bar\"\n2,\"alpha;beta;gamma;delta\"\n",
+    );
+    let (items, _) = DatasetImporter::import(
+        &ImportConfig::default(),
+        &ImportSource::File(csv_path),
+        None,
+    )
+    .unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].id, "1");
+    assert_eq!(
+        items[0].state["text;a;b;c"].as_str(),
+        Some("hello;world;foo;bar")
+    );
+    assert_eq!(items[1].id, "2");
+    assert_eq!(
+        items[1].state["text;a;b;c"].as_str(),
+        Some("alpha;beta;gamma;delta")
+    );
+}
+
+/// Regression: atomic output writers must preserve symlinks (writing through them) and allow
+/// special device files like `/dev/null`.
+#[cfg(unix)]
+#[test]
+fn atomic_writes_preserve_symlinks_and_support_dev_null() {
+    let dir = TempDir::new("atomic_symlink_devnull");
+    let target = dir.write("real_target.jsonl", "old\n");
+    let link = dir.0.join("link.jsonl");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let item = DataItem::new("x1", json!("hello world"), "src");
+    write_dataset_jsonl(&link, std::slice::from_ref(&item)).unwrap();
+    assert!(
+        std::fs::symlink_metadata(&link).unwrap().is_symlink(),
+        "write_dataset_jsonl must preserve symlink instead of replacing it with a regular file"
+    );
+    assert!(std::fs::read_to_string(&target).unwrap().contains("x1"));
+
+    // Writing to `/dev/null` must succeed for both `write_dataset_jsonl` and `import_streaming`.
+    let dev_null = std::path::Path::new("/dev/null");
+    write_dataset_jsonl(dev_null, std::slice::from_ref(&item)).unwrap();
+    let src = dir.write(
+        "src.jsonl",
+        format!("{}\n", json!({"id": "n1", "text": "ok"})),
+    );
+    let rep = DatasetImporter::import_streaming(
+        &ImportConfig::default(),
+        &ImportSource::File(src),
+        Some(dev_null),
+    )
+    .unwrap();
+    assert_eq!(rep.imported_items, 1);
+}

@@ -822,15 +822,39 @@ impl TrainedInputsFilter {
 // Canonical Dataset File I/O
 // ============================================================================
 
+/// Writes to `path` atomically via `replace_file` for missing or regular files, or directly
+/// through `File::create` for symlinks and special files (`/dev/null`, `/dev/stdout`, FIFOs) so
+/// symlinks are preserved and device/pipe outputs succeed.
+pub(crate) fn write_file_atomic_or_direct<F>(path: &Path, write: F) -> Result<()>
+where
+    F: FnOnce(&mut BufWriter<File>) -> Result<()>,
+{
+    let atomic = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_file(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    };
+    if atomic {
+        replace_file(path, write)
+    } else {
+        let file =
+            File::create(path).with_context(|| format!("Failed to open {}", path.display()))?;
+        let mut writer = BufWriter::new(file);
+        write(&mut writer)?;
+        writer.flush()?;
+        Ok(())
+    }
+}
+
 /// Write canonical `DataItem` records as deterministic newline-delimited JSON atomically
-/// (temporary file + sync + rename).
+/// (temporary file + sync + rename for regular files; direct write for symlinks/devices).
 pub fn write_dataset_jsonl(path: &Path, items: &[DataItem]) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    replace_file(path, |writer| {
+    write_file_atomic_or_direct(path, |writer| {
         for item in items {
             serde_json::to_writer(&mut *writer, item)?;
             writer.write_all(b"\n")?;
@@ -1023,18 +1047,42 @@ pub fn parse_value_map_specs(
     Ok(out)
 }
 
+/// Sanitizes an arbitrary remote split name into a safe single-component ASCII filename stem
+/// (`[a-z0-9_-]`), preventing path traversal or directory escape.
+fn sanitize_hf_split_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_sep = false;
+    for ch in raw.trim().chars() {
+        let lc = ch.to_ascii_lowercase();
+        if lc.is_ascii_alphanumeric() || lc == '-' {
+            out.push(lc);
+            last_sep = false;
+        } else if !last_sep {
+            out.push('_');
+            last_sep = true;
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '_' || c == '-');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "split".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn canonical_hf_split_name(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "validation" | "val" | "dev" => "val".to_string(),
         "train" => "train".to_string(),
         "test" => "test".to_string(),
         "cal" => "cal".to_string(),
-        other => other.to_string(),
+        other => sanitize_hf_split_name(other),
     }
 }
 
 /// Output file path for an individual official HF split when multiple splits are present.
 fn hf_split_output_path(base: &Path, split: &str) -> (PathBuf, bool) {
+    let safe_split = sanitize_hf_split_name(split);
     let ext = base
         .extension()
         .and_then(|e| e.to_str())
@@ -1043,9 +1091,12 @@ fn hf_split_output_path(base: &Path, split: &str) -> (PathBuf, bool) {
     if is_jsonl_file {
         let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("data");
         let ext = base.extension().and_then(|s| s.to_str()).unwrap_or("jsonl");
-        (base.with_file_name(format!("{stem}.{split}.{ext}")), true)
+        (
+            base.with_file_name(format!("{stem}.{safe_split}.{ext}")),
+            true,
+        )
     } else {
-        (base.join(format!("{split}.jsonl")), false)
+        (base.join(format!("{safe_split}.jsonl")), false)
     }
 }
 
@@ -1244,7 +1295,7 @@ impl DatasetImporter {
             {
                 std::fs::create_dir_all(parent)?;
             }
-            let write_res = replace_file(out, |buf_writer| {
+            let write_res = write_file_atomic_or_direct(out, |buf_writer| {
                 let mut hw = Some(HashingWriter::new(buf_writer));
                 write_stream(&mut hw)?;
                 out_sha = Some(hw.take().unwrap().finish_hex()?);
@@ -1354,7 +1405,7 @@ impl DatasetImporter {
                 {
                     std::fs::create_dir_all(parent)?;
                 }
-                let write_res = replace_file(out, |buf_writer| {
+                let write_res = write_file_atomic_or_direct(out, |buf_writer| {
                     let mut hw = Some(HashingWriter::new(buf_writer));
                     run_split(&mut hw)?;
                     split_sha = Some(hw.take().unwrap().finish_hex()?);
@@ -2139,17 +2190,40 @@ pub(crate) struct StreamMeta {
 type ParseJson<'a> = &'a (dyn Fn(&str) -> serde_json::Result<serde_json::Value> + Sync);
 
 /// Detects `,` vs `;` for a CSV sample, handling headers that mix `;` and `,`
-/// (e.g. `id;text;team,notes`). Returns `(delimiter, optional_warning)`.
-pub(crate) fn detect_csv_delimiter(sample: &[u8]) -> (u8, Option<&'static str>) {
-    let probe = |delimiter: u8| -> (usize, usize, usize) {
+/// (e.g. `id;text;team,notes`) without misdetecting valid RFC-4180 comma CSVs that contain
+/// quoted semicolons. When `is_truncated` is true, trims any partial trailing line so a mid-row
+/// 64 KiB boundary cannot distort row-consistency scores.
+pub(crate) fn detect_csv_delimiter(
+    sample: &[u8],
+    is_truncated: bool,
+) -> (u8, Option<&'static str>) {
+    let trimmed = if is_truncated {
+        match sample.iter().rposition(|&b| b == b'\n') {
+            Some(pos) => &sample[..=pos],
+            None => sample,
+        }
+    } else {
+        sample
+    };
+    let count_unbalanced = |fields: &csv::ByteRecord| -> usize {
+        fields
+            .iter()
+            .filter(|f| f.iter().filter(|&&b| b == b'"').count() % 2 == 1)
+            .count()
+    };
+    let probe = |delimiter: u8| -> (usize, usize, usize, usize) {
         let mut rdr = csv::ReaderBuilder::new()
             .delimiter(delimiter)
             .flexible(true)
-            .from_reader(sample);
-        let header_cols = rdr.headers().map_or(0, |h| h.len());
+            .from_reader(trimmed);
+        let Ok(hdr) = rdr.byte_headers() else {
+            return (0, 0, 0, 0);
+        };
+        let header_cols = hdr.len();
         if header_cols <= 1 {
-            return (header_cols, 0, 0);
+            return (header_cols, 0, 0, 0);
         }
+        let mut unbalanced = count_unbalanced(hdr);
         let mut consistent = 0usize;
         let mut total = 0usize;
         for rec in rdr.byte_records().take(20).flatten() {
@@ -2157,26 +2231,32 @@ pub(crate) fn detect_csv_delimiter(sample: &[u8]) -> (u8, Option<&'static str>) 
                 continue;
             }
             total += 1;
+            unbalanced += count_unbalanced(&rec);
             if rec.len() == header_cols {
                 consistent += 1;
             }
         }
-        (header_cols, consistent, total)
+        (header_cols, consistent, total, unbalanced)
     };
-    let (comma_cols, comma_ok, comma_total) = probe(b',');
-    let (semi_cols, semi_ok, semi_total) = probe(b';');
+    let (comma_cols, comma_ok, comma_total, comma_unbal) = probe(b',');
+    let (semi_cols, semi_ok, semi_total, semi_unbal) = probe(b';');
 
-    if comma_cols == 1 && semi_cols > 1 {
+    if comma_cols == 1 && semi_cols > 1 && semi_unbal == 0 {
         return (
             b';',
             Some("the header has `;` and no `,` between its columns, so `;` separates them"),
         );
     }
     if semi_cols > 1 {
+        if comma_cols > 1 && comma_unbal == 0 && semi_unbal > 0 {
+            return (b',', None);
+        }
         let pick_semi = if semi_total > 0 || comma_total > 0 {
-            semi_ok > comma_ok || (semi_ok == comma_ok && semi_cols > comma_cols)
+            (semi_unbal < comma_unbal && semi_ok >= comma_ok)
+                || (semi_unbal <= comma_unbal
+                    && (semi_ok > comma_ok || (semi_ok == comma_ok && semi_cols > comma_cols)))
         } else {
-            semi_cols > comma_cols
+            semi_unbal <= comma_unbal && semi_cols > comma_cols
         };
         if pick_semi {
             return (
@@ -2270,7 +2350,8 @@ pub(crate) fn stream_raw_file_chunks(
                 stream_jsonl_chunks(chained, parse, on_chunk)?
             }
             "csv" => {
-                let (delimiter, delim_warn) = detect_csv_delimiter(head_slice);
+                let is_truncated = head.len() >= 64 * 1024;
+                let (delimiter, delim_warn) = detect_csv_delimiter(head_slice, is_truncated);
                 let chained = Cursor::new(head_slice).chain(reader);
                 let mut m = stream_delimited_chunks(chained, delimiter, strict, on_chunk)?;
                 if let Some(note) = delim_warn {
@@ -2288,10 +2369,18 @@ pub(crate) fn stream_raw_file_chunks(
                 stream_jsonl_chunks(chained, parse, on_chunk)?
             }
             _ => {
-                // Single JSON array/object or plain text document: read remaining stream bounded by
-                // `SafeArchiveReader`.
+                // Single JSON array/object or plain text document: cap buffered read at 2 GiB so
+                // a compressed archive cannot exhaust RAM.
                 let mut bytes = head_slice.to_vec();
-                reader.read_to_end(&mut bytes)?;
+                let remaining_cap = MAX_BUFFERED_ARCHIVE_BYTES.saturating_sub(bytes.len() as u64);
+                reader
+                    .take(remaining_cap.saturating_add(1))
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_BUFFERED_ARCHIVE_BYTES {
+                    bail!(
+                        "the archive holds more than {MAX_BUFFERED_ARCHIVE_BYTES} bytes. If you trust it, expand it yourself first"
+                    );
+                }
                 let (text, odd_bytes) = decode(bytes)?;
                 let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
                 let mut file = read_text_rows(text, &name, strict, parse)?;
@@ -2706,7 +2795,7 @@ pub(crate) fn read_text_rows(
     };
     let file = match format.as_str() {
         "csv" => {
-            let (delimiter, delim_warn) = detect_csv_delimiter(text.as_bytes());
+            let (delimiter, delim_warn) = detect_csv_delimiter(text.as_bytes(), false);
             let mut file = read_delimited_rows(text, delimiter, strict)?;
             if let Some(note) = delim_warn {
                 file.warnings.push(note.to_string());
@@ -2790,6 +2879,8 @@ pub(crate) fn unpacked(path: &Path) -> (PathBuf, Option<&'static str>) {
 
 /// Hard streaming cap on expanded bytes from compressed archives (16 GiB).
 const MAX_EXPANDED_BYTES: u64 = 16 << 30;
+/// Hard cap on buffered in-memory reads of compressed archives (2 GiB, matching pre-streaming cap).
+pub(crate) const MAX_BUFFERED_ARCHIVE_BYTES: u64 = 2 << 30;
 /// Above this expanded size (64 MiB), check the compression ratio to catch decompression bombs.
 const RATIO_CHECK_MIN_BYTES: u64 = 64 << 20;
 /// Maximum allowed expanded / compressed ratio once above `RATIO_CHECK_MIN_BYTES`.
@@ -2902,12 +2993,25 @@ pub(crate) type SharedSha256 = Arc<Mutex<Sha256>>;
 pub(crate) type DataStream = (Box<dyn Read>, Option<SharedSha256>);
 
 /// Opens `path` as a streaming reader (decompressed transparently when `.gz`/`.zst`) with
-/// decompression-bomb protection, optional raw-file SHA-256 hashing, and optional progress tracking.
+/// decompression-bomb protection (`MAX_EXPANDED_BYTES` = 16 GiB), optional raw-file SHA-256
+/// hashing, and optional progress tracking.
 pub(crate) fn open_data_stream(
     path: &Path,
     packing: Option<&str>,
     hash_raw: bool,
     progress: Option<ProgressBar>,
+) -> Result<DataStream> {
+    open_data_stream_with_limit(path, packing, hash_raw, progress, MAX_EXPANDED_BYTES)
+}
+
+/// Like [`open_data_stream`], with an explicit hard expanded-byte limit (e.g.
+/// [`MAX_BUFFERED_ARCHIVE_BYTES`] = 2 GiB for callers that buffer the full payload in memory).
+pub(crate) fn open_data_stream_with_limit(
+    path: &Path,
+    packing: Option<&str>,
+    hash_raw: bool,
+    progress: Option<ProgressBar>,
+    hard_limit: u64,
 ) -> Result<DataStream> {
     let file = File::open(path)?;
     let compressed_size = file.metadata()?.len();
@@ -2926,13 +3030,13 @@ pub(crate) fn open_data_stream(
         Some("gz") => Box::new(SafeArchiveReader::new(
             flate2::read::MultiGzDecoder::new(tracked),
             compressed_size,
-            MAX_EXPANDED_BYTES,
+            hard_limit,
             true,
         )),
         Some(_) => Box::new(SafeArchiveReader::new(
             zstd::Decoder::new(tracked)?,
             compressed_size,
-            MAX_EXPANDED_BYTES,
+            hard_limit,
             true,
         )),
     };
@@ -5746,7 +5850,7 @@ impl DatasetSplitter {
             let fname = format!("{split_name}.jsonl");
             let fpath = out_dir.join(&fname);
             let mut split_sha = String::new();
-            replace_file(&fpath, |buf_writer| {
+            write_file_atomic_or_direct(&fpath, |buf_writer| {
                 let mut hw = HashingWriter::new(buf_writer);
                 for chunk in assigned.chunks(STREAM_BATCH_ROWS) {
                     let lines: Vec<Vec<u8>> = chunk
@@ -5866,7 +5970,7 @@ impl DatasetSplitter {
         };
 
         let manifest_path = out_dir.join("dataset_manifest.json");
-        replace_file(&manifest_path, |out| {
+        write_file_atomic_or_direct(&manifest_path, |out| {
             Ok(serde_json::to_writer_pretty(out, &manifest)?)
         })?;
         Ok(manifest)
@@ -6905,7 +7009,7 @@ impl VerifyStream {
         questions: &BTreeMap<String, Question>,
         split_names: Vec<String>,
         time_cuts: Option<&TimeCuts>,
-        use_staging_for_lsh: bool,
+        lsh_stage_dir: Option<&Path>,
     ) -> Result<Self> {
         if questions.is_empty() {
             bail!("Question schema cannot be empty for dataset verification");
@@ -7034,8 +7138,8 @@ impl VerifyStream {
         let num_splits = split_names.len();
         let track_cross_split = num_splits > 1;
         let use_lsh = track_cross_split && config.dedup_sim > 0.0 && config.dedup_sim <= 1.0;
-        let lsh_staging = if use_lsh && use_staging_for_lsh {
-            Some(StagingFile::create_in(&std::env::temp_dir(), "verify")?)
+        let lsh_staging = if use_lsh && let Some(dir) = lsh_stage_dir {
+            Some(StagingFile::create_in(dir, "verify")?)
         } else {
             None
         };
@@ -8381,7 +8485,7 @@ impl DatasetVerifier {
             questions,
             split_names.clone(),
             manifest.as_ref().and_then(|m| m.time_cuts.as_ref()),
-            true,
+            Some(split_dir),
         )?;
         let import_cfg = ImportConfig::reading(Some(questions));
         let transform = item_transform();
@@ -8456,7 +8560,7 @@ impl DatasetVerifier {
         questions: &BTreeMap<String, Question>,
     ) -> Result<DatasetVerifyReport> {
         let mut acc =
-            VerifyStream::new(config, questions, vec!["dataset".to_string()], None, false)?;
+            VerifyStream::new(config, questions, vec!["dataset".to_string()], None, None)?;
         let import_cfg = ImportConfig::reading(Some(questions));
         let transform = item_transform().for_file(file_path)?;
         let stem = unpacked(file_path)
@@ -8487,7 +8591,7 @@ impl DatasetVerifier {
         questions: &BTreeMap<String, Question>,
     ) -> Result<DatasetVerifyReport> {
         let mut acc =
-            VerifyStream::new(config, questions, vec![split_name.to_string()], None, false)?;
+            VerifyStream::new(config, questions, vec![split_name.to_string()], None, None)?;
         for (chunk_i, chunk) in items.chunks(STREAM_BATCH_ROWS).enumerate() {
             acc.push_batch(0, chunk, chunk_i * STREAM_BATCH_ROWS)?;
         }
@@ -8509,7 +8613,7 @@ impl DatasetVerifier {
             questions,
             split_names,
             manifest.and_then(|m| m.time_cuts.as_ref()),
-            false,
+            None,
         )?;
         for (split_idx, slice) in split_slices.iter().enumerate() {
             acc.begin_split(split_idx);
@@ -8734,5 +8838,59 @@ mod tests {
             assert_eq!(labels["default"], names[1]);
             assert_eq!(labels["stars"], 1);
         }
+    }
+
+    #[test]
+    fn hf_split_name_sanitization_prevents_path_traversal() {
+        let base_dir = Path::new("/tmp/lemmata_hf_out");
+        let base_file = Path::new("/tmp/lemmata_hf_out/data.jsonl");
+        for (raw, expected) in [
+            ("train", "train"),
+            ("validation", "val"),
+            ("../../etc/passwd", "etc_passwd"),
+            ("foo/bar\\baz", "foo_bar_baz"),
+            ("..", "split"),
+            (".", "split"),
+            ("///", "split"),
+            ("dev.v2", "dev_v2"),
+        ] {
+            let canon = canonical_hf_split_name(raw);
+            assert_eq!(canon, expected, "raw={raw}");
+            let (dir_p, _) = hf_split_output_path(base_dir, raw);
+            assert_eq!(dir_p.parent(), Some(base_dir), "escaped dir for {raw}");
+            assert!(!dir_p.to_string_lossy().contains(".."), "{dir_p:?}");
+            let (file_p, sibling) = hf_split_output_path(base_file, raw);
+            assert!(sibling);
+            assert_eq!(
+                file_p.parent(),
+                base_file.parent(),
+                "escaped file for {raw}"
+            );
+            assert!(!file_p.to_string_lossy().contains(".."), "{file_p:?}");
+        }
+    }
+
+    #[test]
+    fn detect_csv_delimiter_handles_quoted_semicolons_and_truncated_tail() {
+        // Valid RFC-4180 comma CSV with quoted semicolons must stay comma-delimited.
+        let quoted_semi = b"id,\"a;b;c;d\"\n1,\"hello;world;foo;bar\"\n2,\"foo;bar;baz;qux\"\n";
+        assert_eq!(detect_csv_delimiter(quoted_semi, false).0, b',');
+
+        // Header-only comma CSV with quoted semicolons must also stay comma-delimited.
+        let hdr_only = b"id,\"notes;a;b\"";
+        assert_eq!(detect_csv_delimiter(hdr_only, false).0, b',');
+
+        // Mixed `;` and `,` header (`id;text;team,notes`) still picks `;`.
+        let mixed = b"id;text;team,notes\n1;billing issue;billing\n2;server down;technical\n";
+        assert_eq!(detect_csv_delimiter(mixed, false).0, b';');
+
+        // Truncated 64 KiB peek cut mid-row must ignore the incomplete final line.
+        let truncated = b"id;text;team,notes\n1;hello;billing\n2;partial_cut_with,commas,only";
+        assert_eq!(detect_csv_delimiter(truncated, true).0, b';');
+    }
+
+    #[test]
+    fn buffered_archive_cap_stays_at_2_gib() {
+        assert_eq!(MAX_BUFFERED_ARCHIVE_BYTES, 2u64 << 30);
     }
 }
