@@ -111,7 +111,7 @@ curl -s http://127.0.0.1:8080/v1/systemone \
 Response:
 
 ```json
-{"model":"convaiinnovations/laya-multilingual+ft:...","latency_ms":28.3,"answers":{"department":{"type":"choice","choice":"billing","probabilities":{"billing":0.97,"technical":0.02,"sales":0.01}}}}
+{"model":"convaiinnovations/laya-multilingual+ft:...","latency_ms":28.3,"answers":{"department":{"type":"choice","choice":"billing","probabilities":{"billing":0.97,"technical":0.02,"sales":0.01}}},"usage":{"input_tokens":14,"truncated":false,"state_tokens_dropped":0}}
 ```
 
 `lemmata serve` binds to `127.0.0.1` by default, checks `Host` and `Origin`, logs no request text, and requires an API key from an environment variable on any non-loopback address.

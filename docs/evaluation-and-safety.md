@@ -55,7 +55,7 @@ Computes accuracy, macro-F1, NLL, ECE, Brier score, AURC (risk-coverage area), p
 
 - **Confidence intervals:** the terminal table and HTML report display 95% cluster-bootstrap intervals (`accuracy_ci95`, 1,000 resamples, seed 42, clustered by `metadata.leakage_group_id`), while `--json` also includes `accuracy_wilson95`.
 - **Ordinal `score` questions:** `ece` is reported as `null` (`-` in tables) and `reliability` is empty because ordinal scores evaluate error via `score_mae` and `nll` rather than top-class calibration bins.
-- **Slices (`--slice-by`):** `auto` splits on item ID prefixes (before `_` or `:`), `prefix` groups by ID prefix, `length` buckets inputs by estimated token count (`<=128t`, `129-512t`, `513-2048t`, `>2048t`), `script` groups by dominant Unicode script, and `field:<name>` slices by `metadata.<name>`.
+- **Slices (`--slice-by`):** `auto` splits on item ID prefixes (before `_` or `-`), `prefix` groups by ID prefix, `length` buckets inputs by estimated token count (`<=128t`, `129-512t`, `513-1024t`, `>1024t`), `script` groups by dominant Unicode script, and `field:<name>` slices by `metadata.<name>`.
 
 ```bash
 lemmata eval --file data/customer_support.jsonl --schema schema/questions.json
