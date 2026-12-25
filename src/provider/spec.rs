@@ -106,7 +106,7 @@ pub fn remote_run(run: &FinetuneRunArgs, max_len: Option<u32>) -> Result<RemoteR
                 .clone()
                 .context("The bundle has no archive")?,
             train_args,
-            hardware: hardware(run, &prepare, &bundle.bundle_dir)?,
+            hardware: hardware(run, &prepare, &bundle)?,
             hf_token,
             resume_from: Vec::new(),
         },
@@ -121,7 +121,7 @@ pub fn remote_run(run: &FinetuneRunArgs, max_len: Option<u32>) -> Result<RemoteR
 }
 
 #[derive(Debug)]
-struct DirLock(File);
+pub struct DirLock(File);
 
 impl Drop for DirLock {
     fn drop(&mut self) {
@@ -130,9 +130,9 @@ impl Drop for DirLock {
     }
 }
 
-/// Lets only one process train into `out`: a second one would start a second machine for the same
-/// run.
-fn lock_dir(out: &Path) -> Result<DirLock> {
+/// Lets only one process train or attach into `out`: a second one would race on `remote_job.json`,
+/// `artifacts/`, or start a second machine for the same run.
+pub fn lock_dir(out: &Path) -> Result<DirLock> {
     std::fs::create_dir_all(out).with_context(|| format!("Cannot create {}", out.display()))?;
     let path = out.join(".lock");
     let file = File::create(&path).with_context(|| format!("Cannot write {}", path.display()))?;
@@ -149,7 +149,17 @@ fn lock_dir(out: &Path) -> Result<DirLock> {
 }
 
 /// What the job needs. A bundle for another trainer names its machine itself.
-fn hardware(run: &FinetuneRunArgs, prep: &PrepareOptions, dir: &Path) -> Result<JobHardwareSpec> {
+fn hardware(
+    run: &FinetuneRunArgs,
+    prep: &PrepareOptions,
+    bundle: &PrepareReport,
+) -> Result<JobHardwareSpec> {
+    let dir = &bundle.bundle_dir;
+    let dataset_bytes = std::fs::metadata(dir.join("data/train.jsonl"))
+        .map(|m| m.len())
+        .ok();
+    let dataset_rows = Some(bundle.train_rows);
+    let estimated_tokens = dataset_bytes.map(|b| (b / 4).max(bundle.train_rows as u64));
     let instance_type = run.remote.on.instance_type.clone();
     let path = dir.join("external.json");
     if !path.exists() {
@@ -159,6 +169,9 @@ fn hardware(run: &FinetuneRunArgs, prep: &PrepareOptions, dir: &Path) -> Result<
             qlora: false,
             expected_minutes: None,
             instance_type,
+            dataset_bytes,
+            dataset_rows,
+            estimated_tokens,
         });
     }
     finetune::check_external_run(run)?;
@@ -176,6 +189,9 @@ fn hardware(run: &FinetuneRunArgs, prep: &PrepareOptions, dir: &Path) -> Result<
         qlora: run.prepare.qlora,
         expected_minutes: None,
         instance_type,
+        dataset_bytes,
+        dataset_rows,
+        estimated_tokens,
     })
 }
 
@@ -202,6 +218,10 @@ fn params_billion(prep: &PrepareOptions) -> Option<f64> {
 }
 
 impl RemoteRun {
+    pub fn prepare_options(&self) -> &PrepareOptions {
+        &self.prepare
+    }
+
     /// What [`finetune::run`] returns for a training on this host: verified artifacts, or that it
     /// stopped and can go on. Every other end is an error.
     pub fn outcome(&self, end: &JobOutcome) -> Result<RunOutcome> {

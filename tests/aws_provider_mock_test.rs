@@ -10,8 +10,8 @@ use lemmata::provider::aws::{
     Attach, AwsConfig, AwsOptions, AwsProvider, InitOptions, KillTarget, LogCursor, worker_policy,
 };
 use lemmata::provider::{
-    ComputeProvider, DispatchOpts, JobHardwareSpec, JobState, ModelKind, PackMode, RemoteJobSpec,
-    ReservationState, RunRequest, Secret, Stop, run_jobs,
+    ComputeProvider, DispatchOpts, INFRA_OVERHEAD_HOURLY_USD, JobHardwareSpec, JobState, ModelKind,
+    PackMode, RemoteJobSpec, ReservationState, RunRequest, Secret, Stop, run_jobs,
 };
 #[cfg(target_os = "linux")]
 use lemmata::provider::{JobHandle, JobTelemetryUpdate, spec::remote_run};
@@ -107,6 +107,37 @@ case "${0##*/}" in
       "s3api head-object")
         [ -f "$dir/$4/$6" ] || fail 'An error occurred (404) when calling the HeadObject operation: Not Found'
         echo '{}' ;;
+      "s3api get-object")
+        if [ -e "$dir/answers/$1.$2.$n.err" ] || [ -e "$dir/answers/$1.$2.err" ]; then answer "$1.$2" "$n"; fi
+        shift 2
+        bucket= key= range= outfile=
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --bucket) bucket=$2; shift 2 ;;
+            --key) key=$2; shift 2 ;;
+            --range) range=$2; shift 2 ;;
+            --output|--region|--profile|--cli-connect-timeout|--cli-read-timeout) shift 2 ;;
+            -*) shift ;;
+            *) outfile=$1; shift ;;
+          esac
+        done
+        object="$dir/$bucket/$key"
+        [ -f "$object" ] || fail 'An error occurred (NoSuchKey) when calling the GetObject operation: The specified key does not exist.'
+        size=$(wc -c < "$object" | tr -d ' ')
+        if [ -n "$range" ] && [ ! -e "$dir/force-full-200" ]; then
+          start=${range#bytes=}
+          start=${start%-*}
+          if [ "$size" -eq 0 ] || [ "$start" -ge "$size" ]; then
+            fail 'An error occurred (InvalidRange) when calling the GetObject operation: The requested range is not satisfiable'
+          fi
+          tail -c "+$((start + 1))" "$object" > "$outfile"
+          end=$((size - 1))
+          len=$((size - start))
+          echo "{\"AcceptRanges\":\"bytes\",\"ContentLength\":$len,\"ContentRange\":\"bytes $start-$end/$size\"}"
+        else
+          cp "$object" "$outfile"
+          echo "{\"AcceptRanges\":\"bytes\",\"ContentLength\":$size}"
+        fi ;;
       ec2\ *) fake_ec2 "$2" "$n" ;;
       *) answer "$1.$2" "$n" || echo '{}' ;;
     esac ;;
@@ -422,6 +453,9 @@ impl Fake {
                 qlora: false,
                 expected_minutes: None,
                 instance_type: None,
+                dataset_bytes: None,
+                dataset_rows: None,
+                estimated_tokens: None,
             },
             hf_token: None,
             resume_from: vec![],
@@ -602,8 +636,8 @@ fn a_launch_is_bounded_tagged_and_private() {
 
     let r = &aws.budget().reservations().unwrap()[0];
     assert_eq!(r.state, ReservationState::Launched);
-    // 3 minutes, and 2 for the boot.
-    assert!((r.reserved_usd - 0.8048 * 5.0 / 60.0).abs() < 1e-9);
+    // 3 minutes, and 2 for the boot, including EBS root disk + public IPv4 overhead.
+    assert!((r.reserved_usd - (0.8048 + INFRA_OVERHEAD_HOURLY_USD) * 5.0 / 60.0).abs() < 1e-9);
     assert_eq!(r.hourly_usd, 0.42);
     assert_eq!((handles[0].spot, handles[0].hourly_usd), (true, 0.42));
 }
@@ -703,7 +737,10 @@ fn a_launch_without_a_clear_answer_never_starts_twice_and_keeps_its_budget() {
         "the same request with the same token"
     );
     let held = aws.budget().committed_usd("default").unwrap();
-    assert!((held - 0.8048 * 5.0 / 60.0).abs() < 1e-9, "{held}");
+    assert!(
+        (held - (0.8048 + INFRA_OVERHEAD_HOURLY_USD) * 5.0 / 60.0).abs() < 1e-9,
+        "{held}"
+    );
 
     // The same run is not launched again while that instance may start, and `kill` says for how long.
     std::fs::remove_file(fake.dir.join("answers/ec2.run-instances.err")).unwrap();
@@ -804,15 +841,15 @@ fn a_budget_refuses_before_anything_starts() {
         budget_usd: Some(usd),
         ..opts()
     };
-    // Two jobs may cost 2 x $0.8048 for 3 minutes and 2 of boot: $0.1341 together.
+    // Two jobs may cost 2 x ($0.8048 + EBS/IPv4 overhead) for 3 minutes + 2 of boot: ~$0.1372.
     let jobs = [fake.job("a"), fake.job("b")];
-    let e = format!("{:#}", aws.submit(&jobs, &limit(0.134)).unwrap_err());
+    let e = format!("{:#}", aws.submit(&jobs, &limit(0.137)).unwrap_err());
     assert!(e.contains("budget"), "{e}");
     assert!(fake.calls("ec2", "run-instances").is_empty());
     assert_eq!(aws.budget().committed_usd("default").unwrap(), 0.0);
-    aws.submit(&jobs, &limit(0.1342)).unwrap();
+    aws.submit(&jobs, &limit(0.138)).unwrap();
     // Nothing is left of it for a third job.
-    let e = aws.submit(&[fake.job("c")], &limit(0.1342)).unwrap_err();
+    let e = aws.submit(&[fake.job("c")], &limit(0.138)).unwrap_err();
     assert!(e.to_string().contains("budget"), "{e}");
     assert_eq!(fake.calls("ec2", "run-instances").len(), 2);
 
@@ -922,8 +959,8 @@ fn kill_stops_only_what_lemmata_started() {
     let stopped = aws.kill(KillTarget::Job("job-a")).unwrap();
     assert_eq!(stopped[0].instance_id, Some(packed));
     assert!(
-        (stopped[0].cost_usd.unwrap() - 4.6).abs() < 0.01,
-        "an hour, from its price tag"
+        (stopped[0].cost_usd.unwrap() - (4.6 + INFRA_OVERHEAD_HOURLY_USD)).abs() < 0.01,
+        "an hour, from its price tag plus EBS/IPv4 overhead"
     );
     let left: Vec<String> = aws
         .list_active()
@@ -942,6 +979,7 @@ fn kill_stops_only_what_lemmata_started() {
 fn gc_stops_what_is_past_its_limit_or_silent() {
     let fake = Fake::new("gc");
     let aws = fake.provider();
+    let owner = aws.owner_id().unwrap();
     let (past, future) = ((now() - 3600).to_string(), (now() + 3600).to_string());
     let start = |n, age, job: &str, expires: &str| {
         fake.instance(
@@ -949,6 +987,7 @@ fn gc_stops_what_is_past_its_limit_or_silent() {
             age,
             &[
                 ("ManagedBy", "lemmata"),
+                ("LemmataOwner", &owner),
                 ("lemmata-jobs", job),
                 ("lemmata-expires", expires),
             ],
@@ -1141,8 +1180,12 @@ fn an_instance_that_outlives_its_limit_is_terminated_by_the_launcher() {
     let stopped = fake.calls("ec2", "terminate-instances");
     assert_eq!(arg(&stopped[0], "--instance-ids"), id("i", 1));
     let spent = aws.budget().committed_usd("default").unwrap();
+    let want = 10.0 * (0.42 + INFRA_OVERHEAD_HOURLY_USD);
     for usd in [ends[0].cost_usd, spent] {
-        assert!((usd - 4.2).abs() < 0.01, "ten hours at $0.42: {usd}");
+        assert!(
+            (usd - want).abs() < 0.01,
+            "ten hours at $0.42 + infra: {usd}"
+        );
     }
 }
 
@@ -1161,7 +1204,8 @@ fn a_launch_that_ran_past_its_limit_costs_what_it_ran() {
     fake.change_instance(&h.instance_id, &change);
     aws.gc(Duration::from_secs(3600)).unwrap();
     let spent = aws.budget().committed_usd("default").unwrap();
-    assert!((spent - 4.2).abs() < 0.01, "{spent}");
+    let want = 10.0 * (0.42 + INFRA_OVERHEAD_HOURLY_USD);
+    assert!((spent - want).abs() < 0.01, "{spent}");
 }
 
 /// Spot stopped the first instance after a checkpoint, and the second one before.
@@ -1247,7 +1291,8 @@ fn a_job_that_is_fetched_late_costs_what_it_ran() {
     (h.launched_at, h.max_secs) = (now() - 86_400, 7200);
     let uptime = || {
         let update = aws.poll_events(std::slice::from_ref(&h)).unwrap().remove(0);
-        assert!((update.cost_usd / update.uptime_secs as f64 * 3600.0 - h.hourly_usd).abs() < 1e-9);
+        let rate = update.cost_usd / update.uptime_secs as f64 * 3600.0;
+        assert!((rate - (h.hourly_usd + INFRA_OVERHEAD_HOURLY_USD)).abs() < 1e-9);
         update.uptime_secs
     };
     fake.heartbeat(&h.job_id, "completed", 86_400 - 1000);
@@ -1418,7 +1463,7 @@ fn the_provider_commands_print_what_they_did() {
             ("lemmata-expires", &limit),
         ],
     );
-    shows(&["ls"], &[&i, "job-a", "1 h 0 min", "$0.80", "On-Demand"]);
+    shows(&["ls"], &[&i, "job-a", "1 h 0 min", "$0.82", "On-Demand"]);
     shows(
         &["status"],
         &["my-bucket", "role my-worker", "g6.xlarge $0.420"],
@@ -2670,4 +2715,826 @@ mod worker {
             }
         }
     }
+
+    #[test]
+    fn l5_multipart_checkpoint_uploads_and_resumes_cleanly() {
+        for fake in both("l5_mp_ckpt") {
+            std::fs::write(fake.dir.join("uv-exit"), "75").unwrap();
+            let aws = fake.provider();
+            let first = submit(&aws, fake.job("mpckpt"));
+            let worker_key = format!("runs/launches/{}/worker.sh", first.launch_id);
+            // Force a small chunk size (4096 bytes) so a real tar checkpoint (~10 KB) spans
+            // multiple parts (3 parts) while staying within MAX_CHECKPOINT_PARTS (8).
+            let script = fake.object(&worker_key);
+            let shrunk = script
+                .replace("PART_BYTES=1T", "PART_BYTES=4096")
+                .replace("PART_BYTES=5000M", "PART_BYTES=4096");
+            assert_ne!(script, shrunk);
+            fake.store(&worker_key, &shrunk);
+            let ud_path = fake.dir.join("user-data.1");
+            let ud = std::fs::read_to_string(&ud_path).unwrap();
+            let ud = ud.replace(
+                &sha256_hex(script.as_bytes()),
+                &sha256_hex(shrunk.as_bytes()),
+            );
+            std::fs::write(&ud_path, ud).unwrap();
+            assert_bounded(&boot(&fake, 1));
+            // Polling sweeps launch 1's worker.sh and confirms interruption.
+            assert_eq!(poll(&aws, &first).state, JobState::Interrupted);
+            // Checkpoint tar (~10 KB) split at 4096B must produce multiple parts + manifest in S3.
+            let ckpt_prefix = format!("runs/checkpoints/{}/last.tar.", first.job_id);
+            let parts: Vec<String> = fake
+                .objects()
+                .into_iter()
+                .filter(|o| o.starts_with(&ckpt_prefix))
+                .collect();
+            assert!(
+                parts.len() > 1,
+                "expected multi-part checkpoint upload in S3, got: {parts:?}"
+            );
+            let meta_key = format!("runs/checkpoints/{}/last.parts", first.job_id);
+            assert!(fake.objects().contains(&meta_key), "missing {meta_key}");
+
+            // Second launch resumes from all parts and finishes cleanly.
+            std::fs::write(fake.dir.join("uv-exit"), "0").unwrap();
+            let again = RemoteJobSpec {
+                resume_from: vec![first.job_id.clone()],
+                ..fake.job("mpckpt")
+            };
+            let second = submit(&aws, again);
+            assert_bounded(&boot(&fake, 2));
+            assert_eq!(poll(&aws, &second).state, JobState::Completed);
+            let log = log_of(&aws, &second);
+            assert!(
+                log.contains("resumed from step 1"),
+                "resumed job should restore multi-part checkpoint: {log}"
+            );
+            assert_private(&fake);
+        }
+
+        // Overflow beyond MAX_CHECKPOINT_PARTS logs a clear actionable warning instead of failing silently.
+        let fake = Fake::new("l5_mp_ckpt_overflow");
+        fake.without_role(60);
+        std::fs::write(fake.dir.join("uv-exit"), "75").unwrap();
+        let aws = fake.provider();
+        let h = submit(&aws, fake.job("hugeckpt"));
+        let worker_key = format!("runs/launches/{}/worker.sh", h.launch_id);
+        let script = fake.object(&worker_key);
+        let tiny = script.replace("PART_BYTES=5000M", "PART_BYTES=1024");
+        fake.store(&worker_key, &tiny);
+        let ud_path = fake.dir.join("user-data.1");
+        let ud = std::fs::read_to_string(&ud_path).unwrap();
+        let ud = ud.replace(&sha256_hex(script.as_bytes()), &sha256_hex(tiny.as_bytes()));
+        std::fs::write(&ud_path, ud).unwrap();
+        assert_bounded(&boot(&fake, 1));
+        let log = log_of(&aws, &h);
+        assert!(
+            log.contains("ERROR:")
+                && log.contains("at most 8 can be stored")
+                && log.contains("WARNING:"),
+            "expected clear non-silent warning on checkpoint overflow:\n{log}"
+        );
+    }
+
+    /// End-to-end `--detach` followed by `provider aws attach <job-id>`:
+    /// 1. Detached launch exits 0 while instance runs, writing metadata atomically.
+    /// 2. Terminating the detached instance mid-training (Spot OR user termination) after saving a
+    ///    checkpoint causes `attach` to relaunch, resume from the last S3 checkpoint, stream live
+    ///    progress, download artifacts, and run full 5-layer verification.
+    #[test]
+    fn l5_detach_then_attach_verifies_artifacts_and_recovers_from_termination() {
+        let fake = Fake::new("l5_detach_attach_recover");
+        let commit = "0123456789abcdef".repeat(3)[..40].to_string();
+        let write = |path: &str, body: &[u8]| {
+            let path = fake.dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        let json_to = |path: &str, v: Value| write(path, v.to_string().as_bytes());
+        json_to(
+            "models/hf/acme--any-4b/config.json",
+            json!({"model_type": "llama", "architectures": ["LlamaForCausalLM"]}),
+        );
+        write("models/hf/acme--any-4b/tokenizer.json", b"{}");
+        json_to(
+            "models/hf/acme--any-4b/lemmata_source.json",
+            json!({"schema_version": 1, "repo_id": "acme/any-4b", "revision": commit,
+                   "downloaded_at_utc": "", "files": {}}),
+        );
+        let tensor = json!({"dtype": "F32", "shape": [1, 2], "data_offsets": [0, 8]});
+        let header = json!({"base_model.model.q_proj.lora_A.weight": tensor}).to_string();
+        let length = (header.len() as u64).to_le_bytes();
+        let weights = [&length, header.as_bytes(), &[0, 0, 128, 63, 0, 0, 0, 64]].concat();
+        write("adapter/adapter_model.safetensors", &weights);
+        json_to(
+            "adapter/adapter_config.json",
+            json!({"peft_type": "LORA", "r": 8, "lora_alpha": 16, "target_modules": ["q_proj"]}),
+        );
+
+        let mut flags = fake.finetune();
+        let base = flags.iter().position(|f| f == "multilingual").unwrap();
+        flags[base] = "hf:acme/any-4b".into();
+        let adapter = fake.dir.join("adapter").display().to_string();
+        let trainer = format!("cp {adapter}/* \"$LEMMATA_OUTPUT_DIR\"/");
+        flags.extend(
+            [
+                "--max-hours",
+                "0.05",
+                "--trainer-cmd",
+                &trainer,
+                "--instance-type",
+                "g6e.xlarge",
+                "--budget-usd",
+                "10",
+                "--detach",
+            ]
+            .map(String::from),
+        );
+        let arg_refs: Vec<&str> = flags.iter().map(String::as_str).collect();
+        let launch_out = fake.lemmata(&arg_refs).output().unwrap();
+        let launch_stdout = String::from_utf8_lossy(&launch_out.stdout);
+        let launch_stderr = String::from_utf8_lossy(&launch_out.stderr);
+        assert_eq!(
+            launch_out.status.code(),
+            Some(0),
+            "detach launch failed:\n{launch_stdout}\n{launch_stderr}"
+        );
+        let job_id = launch_stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("Next: lemmata provider aws attach "))
+            .unwrap_or_else(|| panic!("missing Next attach line:\n{launch_stdout}"))
+            .trim()
+            .to_string();
+        assert!(
+            launch_stdout.contains("Status: lemmata provider aws ls")
+                && launch_stdout.contains(&format!("lemmata provider aws logs {job_id} --follow")),
+            "{launch_stdout}"
+        );
+        // Detached job metadata must exist in config dir with zero stray tmp files.
+        let job_meta = fake
+            .dir
+            .join("config/lemmata/jobs")
+            .join(format!("{job_id}.json"));
+        assert!(job_meta.exists(), "missing detached job metadata");
+
+        // Simulate instance 1 saving a valid checkpoint tar to S3 and then being terminated mid-run!
+        let ckpt_src = fake.dir.join("ckpt_src");
+        std::fs::create_dir_all(&ckpt_src).unwrap();
+        std::fs::write(ckpt_src.join("state"), "step 1\n").unwrap();
+        let ckpt_dst = fake
+            .dir
+            .join(format!("my-bucket/runs/checkpoints/{job_id}/last.tar.00"));
+        std::fs::create_dir_all(ckpt_dst.parent().unwrap()).unwrap();
+        assert!(
+            Command::new("tar")
+                .args([
+                    "-C",
+                    ckpt_src.to_str().unwrap(),
+                    "-cf",
+                    ckpt_dst.to_str().unwrap(),
+                    "."
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fake.end_instance(&id("i", 1), "Client.UserInitiatedShutdown");
+
+        // Now run `lemmata provider aws attach <job-id>` while a background thread boots
+        // the replacement instance 2 so it trains and stores valid artifacts.
+        std::os::unix::fs::symlink("/usr/bin/python3", fake.dir.join("bin/python3")).unwrap();
+        fake.play("uvx");
+        let attach_out = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !fake.dir.join("user-data.2").exists() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert_bounded(&boot(&fake, 2));
+            });
+            fake.lemmata(&["provider", "aws", "attach", &job_id, "--progress", "jsonl"])
+                .output()
+                .unwrap()
+        });
+        let out_text = String::from_utf8_lossy(&attach_out.stdout).into_owned()
+            + &String::from_utf8_lossy(&attach_out.stderr);
+        assert_eq!(
+            attach_out.status.code(),
+            Some(0),
+            "attach + recovery + verification failed:\n{out_text}"
+        );
+        // Must have launched replacement instance 2 resuming from job 1's S3 checkpoint.
+        assert_eq!(fake.calls("ec2", "run-instances").len(), 2, "{out_text}");
+        let worker2 = fake
+            .objects()
+            .into_iter()
+            .filter(|o| o.ends_with("worker.sh"))
+            .map(|o| fake.object(&o))
+            .collect::<String>();
+        let expected_resume = format!("runs/checkpoints/{job_id}/last.tar.00");
+        assert!(
+            worker2.contains(&expected_resume)
+                || std::fs::read_to_string(fake.dir.join("run/remote_job.json"))
+                    .unwrap()
+                    .contains(&job_id),
+            "replacement job did not reference checkpoint of {job_id}"
+        );
+        // 5-layer verification ran and verified training_manifest.json with pinned revision.
+        let manifest: Value = serde_json::from_slice(
+            &std::fs::read(fake.dir.join("run/artifacts/training_manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["base_model"]["hf_revision"], commit);
+        assert!(
+            out_text.contains("VERIFIED") || out_text.contains("✅"),
+            "{out_text}"
+        );
+    }
+
+    /// Verifies that `provider aws attach <job-id>` runs the same 5-layer verification as attached
+    /// `finetune run` and rejects missing/tampered artifacts.
+    #[test]
+    fn l5_attach_rejects_unverified_artifacts_like_attached_finetune() {
+        let fake = Fake::new("l5_attach_verify_fail");
+        let mut flags = fake.finetune();
+        flags.extend(["--max-hours".into(), "0.05".into(), "--detach".into()]);
+        let arg_refs: Vec<&str> = flags.iter().map(String::as_str).collect();
+        let launch = fake.lemmata(&arg_refs).output().unwrap();
+        assert_eq!(launch.status.code(), Some(0));
+        let launch_stdout = String::from_utf8_lossy(&launch.stdout);
+        let job_id = launch_stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("Next: lemmata provider aws attach "))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Boot fake uv worker: it writes adapter_model.safetensors WITHOUT training_manifest.json.
+        assert_bounded(&boot(&fake, 1));
+        let attach = fake
+            .lemmata(&["provider", "aws", "attach", &job_id, "--progress", "none"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&attach.stderr);
+        assert_eq!(attach.status.code(), Some(1), "{err}");
+        assert!(
+            err.contains("training_manifest.json"),
+            "attach must run 5-layer artifact verification: {err}"
+        );
+    }
+}
+
+#[test]
+fn l5_incremental_event_log_reads_only_new_bytes() {
+    let fake = Fake::new("l5_inc_events");
+    let aws = fake.provider();
+    let h = aws.submit(&[fake.job("a")], &opts()).unwrap().remove(0);
+    let key = format!("runs/jobs/{}/live/events.jsonl", h.job_id);
+    fake.heartbeat(&h.job_id, "running", 0);
+
+    // Poll 1: one complete line plus an incomplete trailing line.
+    let first = "{\"step\":1}\n{\"st";
+    fake.store(&key, first);
+    let u1 = aws.poll_events(std::slice::from_ref(&h)).unwrap().remove(0);
+    assert_eq!(u1.events, ["{\"step\":1}"]);
+
+    // Poll 2: server ignores Range and sends HTTP 200 OK (full object, no ContentRange header).
+    // Must still emit ONLY the new line (no duplicates) and advance offset accurately to 22.
+    let second = "{\"step\":1}\n{\"step\":2}\n";
+    fake.store(&key, second);
+    std::fs::write(fake.dir.join("force-full-200"), "").unwrap();
+    let u2 = aws.poll_events(std::slice::from_ref(&h)).unwrap().remove(0);
+    std::fs::remove_file(fake.dir.join("force-full-200")).unwrap();
+    assert_eq!(u2.events, ["{\"step\":2}"]);
+
+    // Poll 3: unchanged file (416 InvalidRange) yields no events and no error.
+    let u3 = aws.poll_events(std::slice::from_ref(&h)).unwrap().remove(0);
+    assert!(u3.events.is_empty());
+
+    // Poll 4: incomplete multi-byte UTF-8 sequence without newline is held back.
+    let mut partial_utf8 = second.as_bytes().to_vec();
+    partial_utf8.extend_from_slice(b"{\"note\":\"\xF0\x9F");
+    std::fs::write(fake.dir.join("my-bucket").join(&key), &partial_utf8).unwrap();
+    let u4 = aws.poll_events(std::slice::from_ref(&h)).unwrap().remove(0);
+    assert!(u4.events.is_empty());
+
+    // Poll 5: UTF-8 sequence finishes with trailing newline and decodes cleanly.
+    let mut full_utf8 = second.as_bytes().to_vec();
+    full_utf8.extend_from_slice("{\"note\":\"🚀\"}\n".as_bytes());
+    std::fs::write(fake.dir.join("my-bucket").join(&key), &full_utf8).unwrap();
+    let u5 = aws.poll_events(std::slice::from_ref(&h)).unwrap().remove(0);
+    assert_eq!(u5.events, ["{\"note\":\"🚀\"}"]);
+
+    // Must have used s3api get-object with incremental --range offsets, NOT full s3 cp!
+    let range_calls = fake.calls("s3api", "get-object");
+    assert!(
+        range_calls.len() >= 5,
+        "expected incremental s3api get-object calls, got {}",
+        range_calls.len()
+    );
+    let ranges: Vec<&str> = range_calls.iter().map(|c| arg(c, "--range")).collect();
+    assert_eq!(
+        ranges,
+        [
+            "bytes=0-",
+            "bytes=11-",
+            "bytes=22-",
+            "bytes=22-",
+            "bytes=22-"
+        ]
+    );
+    let full_event_copies: Vec<_> = fake
+        .calls("s3", "cp")
+        .into_iter()
+        .filter(|c| c.iter().any(|a| a.ends_with("events.jsonl")))
+        .collect();
+    assert!(
+        full_event_copies.is_empty(),
+        "must not download full events.jsonl via s3 cp: {full_event_copies:?}"
+    );
+}
+
+#[test]
+fn l5_detach_and_attach_cli_workflow() {
+    let fake = Fake::new("l5_detach");
+    let mut args = fake.finetune();
+    args.extend(["--max-hours".into(), "0.5".into(), "--detach".into()]);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = fake.lemmata(&arg_refs).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "detached launch should exit 0:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("Next: lemmata provider aws attach "),
+        "missing Next: attach command:\n{stdout}"
+    );
+    assert!(
+        fake.dir.join("run/remote_job.json").exists(),
+        "detached launch must write remote_job.json"
+    );
+}
+
+#[test]
+fn l5_aws_cli_calls_have_timeout_flags_and_kill_hung_process() {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = Fake::new("l5_timeout");
+    let aws = fake.provider();
+    aws.identity().unwrap();
+    let calls = fake.calls("sts", "get-caller-identity");
+    assert_eq!(calls.len(), 1);
+    assert!(
+        calls[0].iter().any(|a| a == "--cli-connect-timeout"),
+        "expected --cli-connect-timeout on aws call: {:?}",
+        calls[0]
+    );
+    assert!(
+        calls[0].iter().any(|a| a == "--cli-read-timeout"),
+        "expected --cli-read-timeout on aws call: {:?}",
+        calls[0]
+    );
+
+    // Replace `aws` with a sleeping mock script that hangs for 30 seconds and verify it is killed
+    // promptly when the hard timeout expires, returning a clear actionable error.
+    let sleepy = fake.dir.join("bin/sleepy-aws");
+    std::fs::write(&sleepy, "#!/bin/sh\nsleep 30\n").unwrap();
+    std::fs::set_permissions(&sleepy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let slow_aws = AwsProvider::open(AwsOptions {
+        aws_program: Some(sleepy),
+        cli_timeout: Some(Duration::from_millis(250)),
+        ..fake.options()
+    })
+    .unwrap();
+    let started = std::time::Instant::now();
+    let err = format!("{:#}", slow_aws.identity().unwrap_err());
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "hung aws process was not killed promptly (took {elapsed:?}): {err}"
+    );
+    assert!(
+        err.contains("timed out") && err.contains("terminated"),
+        "expected clear actionable timeout error, got: {err}"
+    );
+}
+
+#[test]
+fn l5_owner_id_tags_instances_and_scopes_kill_all_and_gc() {
+    let fake = Fake::new("l5_owner");
+    let aws = fake.provider();
+    let h = aws.submit(&[fake.job("mine")], &opts()).unwrap().remove(0);
+
+    // Every launched instance and volume must carry LemmataOwner=<16 hex chars>.
+    let call = &fake.calls("ec2", "run-instances")[0];
+    let tags: Value = serde_json::from_str(arg(call, "--tag-specifications")).unwrap();
+    let mut owner_val = None;
+    for kind in ["instance", "volume"] {
+        let spec = tags
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["ResourceType"] == kind)
+            .unwrap();
+        let owner = spec["Tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["Key"] == "LemmataOwner")
+            .and_then(|t| t["Value"].as_str())
+            .unwrap_or_else(|| panic!("missing LemmataOwner tag on {kind}: {spec}"));
+        assert_eq!(owner.len(), 16, "expected 16 hex chars, got {owner:?}");
+        assert!(
+            owner
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "owner must be lowercase hex: {owner:?}"
+        );
+        owner_val = Some(owner.to_string());
+    }
+    let my_owner = owner_val.unwrap();
+    // Must never embed username or hostname.
+    for env_key in ["USER", "LOGNAME", "HOSTNAME"] {
+        if let Ok(val) = std::env::var(env_key)
+            && val.len() >= 4
+        {
+            assert!(
+                !my_owner.contains(&val),
+                "owner leaked {env_key}: {my_owner}"
+            );
+        }
+    }
+
+    // Add another installation's instance, an untagged legacy instance, and a non-job instance.
+    let past = (now() - 3600).to_string();
+    let other = fake.instance(
+        10,
+        7200,
+        &[
+            ("ManagedBy", "lemmata"),
+            ("LemmataOwner", "deadbeefcafebabe"),
+            ("lemmata-jobs", "other-job"),
+            ("lemmata-expires", &past),
+        ],
+    );
+    let legacy = fake.instance(
+        11,
+        7200,
+        &[
+            ("ManagedBy", "lemmata"),
+            ("lemmata-jobs", "legacy-job"),
+            ("lemmata-expires", &past),
+        ],
+    );
+    let non_job = fake.instance(12, 7200, &[("ManagedBy", "lemmata")]);
+
+    // Default `gc` must NOT terminate other-owner or legacy untagged instances.
+    let gc = aws.collect(Duration::from_secs(3600), true).unwrap();
+    let doomed: Vec<&str> = gc.terminated.iter().map(|(i, _)| i.as_str()).collect();
+    assert!(
+        !doomed.contains(&other.as_str()),
+        "gc touched other owner: {gc:?}"
+    );
+    assert!(
+        !doomed.contains(&legacy.as_str()),
+        "gc touched untagged: {gc:?}"
+    );
+
+    // `gc --all-owners` targets BOTH other-owner and legacy job instances, while sparing non-job.
+    let gc_all = aws
+        .collect_owners(Duration::from_secs(3600), true, true)
+        .unwrap();
+    let doomed_all: Vec<&str> = gc_all.terminated.iter().map(|(i, _)| i.as_str()).collect();
+    assert!(
+        doomed_all.contains(&other.as_str()),
+        "gc --all-owners missed other: {gc_all:?}"
+    );
+    assert!(
+        doomed_all.contains(&legacy.as_str()),
+        "gc --all-owners missed legacy: {gc_all:?}"
+    );
+    assert!(
+        !doomed_all.contains(&non_job.as_str()),
+        "gc --all-owners touched non-job: {gc_all:?}"
+    );
+
+    // Default `kill --all` stops ONLY our instance, sparing other, legacy, and non-job.
+    let stopped = aws.kill(KillTarget::All).unwrap();
+    assert_eq!(
+        stopped.len(),
+        1,
+        "expected only our instance stopped: {stopped:?}"
+    );
+    assert_eq!(
+        stopped[0].instance_id.as_deref(),
+        Some(h.instance_id.as_str())
+    );
+
+    // CLI `provider aws gc --all-owners --dry-run` and `provider aws kill --all --all-owners`.
+    let cli_gc = fake
+        .lemmata(&["provider", "aws", "gc", "--all-owners", "--dry-run"])
+        .output()
+        .unwrap();
+    let cli_gc_out = String::from_utf8_lossy(&cli_gc.stdout);
+    assert_eq!(cli_gc.status.code(), Some(0), "{cli_gc_out}");
+    assert!(
+        cli_gc_out.contains(&other) && cli_gc_out.contains(&legacy),
+        "CLI gc --all-owners missed expected instances:\n{cli_gc_out}"
+    );
+    let cli_kill = fake
+        .lemmata(&["provider", "aws", "kill", "--all", "--all-owners"])
+        .output()
+        .unwrap();
+    let cli_kill_out = String::from_utf8_lossy(&cli_kill.stdout);
+    assert_eq!(cli_kill.status.code(), Some(0), "{cli_kill_out}");
+    assert!(
+        cli_kill_out.contains(&other) && cli_kill_out.contains(&legacy),
+        "CLI kill --all --all-owners missed expected instances:\n{cli_kill_out}"
+    );
+    // Non-job instance must still be alive.
+    let left: Vec<String> = aws
+        .list_active()
+        .unwrap()
+        .into_iter()
+        .map(|i| i.instance_id)
+        .collect();
+    assert_eq!(left, vec![non_job]);
+
+    // Check owner ID is persisted and reused across AwsProvider::open calls.
+    let id_file = fake.dir.join("installation_id");
+    assert!(id_file.exists(), "installation_id must be persisted");
+    assert_eq!(std::fs::read_to_string(&id_file).unwrap().trim(), my_owner);
+    assert_eq!(fake.provider().owner_id().unwrap(), my_owner);
+}
+
+#[test]
+fn l5_launched_file_is_written_atomically() {
+    use std::os::unix::fs::MetadataExt;
+    let fake = Fake::new("l5_atomic_launched");
+    let aws = fake.provider();
+    let out_dir = fake.dir.join("run");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let launched_path = out_dir.join("remote_job.json");
+    // Seed a valid stopped remote_job.json and hold an open FD so the OS cannot reuse its inode.
+    let seed = json!({
+        "name": "old",
+        "job_id": "old-1",
+        "launch_id": "launch-old",
+        "instance_id": "i-00000000000000000",
+        "instance_type": "g6.xlarge",
+        "spot": true,
+        "hourly_usd": 0.42,
+        "jobs_on_instance": 1,
+        "launched_at": 0,
+        "max_secs": 60,
+        "fingerprint": "old-fp",
+        "stopped": true,
+        "resume_from": []
+    });
+    std::fs::write(&launched_path, seed.to_string()).unwrap();
+    let _hold = std::fs::File::open(&launched_path).unwrap();
+    let ino_before = std::fs::metadata(&launched_path).unwrap().ino();
+
+    let req = RunRequest {
+        spec: fake.job("atomic"),
+        out_dir: out_dir.clone(),
+        fingerprint: "fp1".into(),
+    };
+    let fast = DispatchOpts {
+        poll_every: Duration::ZERO,
+        ..opts()
+    };
+    let _ = run_jobs(&aws, &[req], &fast, &mut |_| ControlFlow::Break(Stop::All)).unwrap();
+    let ino_after = std::fs::metadata(&launched_path).unwrap().ino();
+    assert_ne!(
+        ino_before, ino_after,
+        "remote_job.json was overwritten in place instead of atomically replaced via rename"
+    );
+    let tmp_files: Vec<_> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(tmp_files.is_empty(), "stray tmp files left: {tmp_files:?}");
+}
+
+#[test]
+fn l5_budget_includes_ebs_disk_and_public_ipv4() {
+    // 1 hour total (58 min max_secs + 2 min boot) on g6.xlarge ($0.8048/h).
+    // Compute-only is $0.8048; with 120 GB gp3 (~$0.0132/h) + public IPv4 ($0.005/h),
+    // worst_case_usd must include ~2% overhead ($0.82295).
+    let compute = 0.8048;
+    let est = lemmata::provider::worst_case_usd(compute, 3600 - 120);
+    let overhead_pct = (est - compute) / compute * 100.0;
+    assert!(
+        (1.5..=3.0).contains(&overhead_pct),
+        "expected ~2% EBS+IPv4 overhead above ${compute}, got ${est:.5} ({overhead_pct:.2}%)"
+    );
+}
+
+#[test]
+fn l5_sizing_prints_rationale_on_finetune_launch() {
+    let fake = Fake::new("l5_sizing_cli");
+    let aws = fake.provider();
+
+    // Verify 1 GB dataset upgrades a 0.3B encoder from g6.xlarge to g6.2xlarge (fitting $8/8h!)
+    // in submit(), while a 7B model already on g6e.xlarge upgrades to g6e.2xlarge.
+    let mut big = fake.job("one_gb");
+    big.hardware.dataset_bytes = Some(1_024 * 1024 * 1024);
+    big.hardware.dataset_rows = Some(2_200_000);
+    big.hardware.estimated_tokens = Some(250_000_000);
+    let (chosen, why) = aws.explain_instance(&big.hardware).unwrap();
+    assert_eq!(chosen, "g6.2xlarge");
+    assert!(
+        why.contains("upgraded from g6.xlarge") && why.contains("32 GB") && why.contains("1.00 GB"),
+        "{why}"
+    );
+    let hourly = aws.estimate_hourly_usd(&big.hardware).unwrap();
+    let eight_h_worst = lemmata::provider::worst_case_usd(hourly, 8 * 3600);
+    assert!(
+        eight_h_worst <= 8.0,
+        "1 GB encoder on g6.2xlarge 8h worst-case (${eight_h_worst:.4}) must fit $8 budget"
+    );
+    let h = aws.submit(&[big], &opts()).unwrap().remove(0);
+    assert_eq!(h.instance_type, "g6.2xlarge");
+    let call = &fake.calls("ec2", "run-instances")[0];
+    assert_eq!(arg(call, "--instance-type"), "g6.2xlarge");
+
+    // Verify CLI launch prints the one-line rationale.
+    let mut args = fake.finetune();
+    args.extend([
+        "--max-hours".into(),
+        "0.05".into(),
+        "--budget-usd".into(),
+        "5".into(),
+        "--detach".into(),
+    ]);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = fake.lemmata(&arg_refs).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("==> Machine: g6.xlarge") && stdout.contains("train data"),
+        "expected machine selection rationale on stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn l5_launch_detached_polls_live_state_and_recovers_on_server_internal_error() {
+    use lemmata::provider::launch_detached;
+    let fake = Fake::new("l5_detached_poll");
+    let aws = fake.provider();
+    let req = RunRequest {
+        spec: fake.job("det"),
+        out_dir: fake.dir.join("run"),
+        fingerprint: "fp-det".into(),
+    };
+    let fast = DispatchOpts {
+        poll_every: Duration::ZERO,
+        ..opts()
+    };
+
+    // 1. First detached launch starts instance 1.
+    let (h1, already) = launch_detached(&aws, &req, &fast).unwrap();
+    assert!(!already);
+    assert_eq!(fake.calls("ec2", "run-instances").len(), 1);
+
+    // 2. While instance 1 is running, re-running launch_detached returns already_running=true.
+    let (h_same, already2) = launch_detached(&aws, &req, &fast).unwrap();
+    assert!(already2);
+    assert_eq!(h_same.job_id, h1.job_id);
+    assert_eq!(fake.calls("ec2", "run-instances").len(), 1);
+
+    // 3. When instance 1 completed, launch_detached refuses to relaunch and prints `attach`.
+    fake.heartbeat(&h1.job_id, "completed", 0);
+    let err = format!("{:#}", launch_detached(&aws, &req, &fast).unwrap_err());
+    assert!(
+        err.contains(&format!("lemmata provider aws attach {}", h1.job_id)),
+        "expected attach command on completed job: {err}"
+    );
+    assert_eq!(fake.calls("ec2", "run-instances").len(), 1);
+
+    // 4. When instance 1 dies from an explicit EC2 hardware failure (Server.InternalError ->
+    //    JobState::Lost with "The instance ended (...)"), both `launch_detached` and `run_jobs`
+    //    recognize it as ended (not invisible) and launch a replacement resuming from h1!
+    std::fs::remove_file(fake.dir.join(format!(
+        "my-bucket/runs/jobs/{}/live/status.json",
+        h1.job_id
+    )))
+    .unwrap();
+    fake.store(&format!("runs/checkpoints/{}/last.tar.00", h1.job_id), "x");
+    fake.end_instance(&h1.instance_id, "Server.InternalError");
+    let (h2, already3) = launch_detached(&aws, &req, &fast).unwrap();
+    assert!(!already3);
+    assert_ne!(h2.job_id, h1.job_id);
+    assert_eq!(fake.calls("ec2", "run-instances").len(), 2);
+    let w2 = fake.object(&format!("runs/launches/{}/worker.sh", h2.launch_id));
+    assert!(
+        w2.contains(&format!("runs/checkpoints/{}/last.tar.00", h1.job_id)),
+        "replacement detached job must resume from h1's checkpoint:\n{w2}"
+    );
+
+    // Also verify `run_jobs` recovers cleanly from `Server.InternalError` when taking over h2.
+    fake.end_instance(&h2.instance_id, "Server.InternalError");
+    let ends = run_jobs(&aws, &[req], &fast, &mut |u| {
+        if let Some(u) = u
+            && u.job_id != h2.job_id
+        {
+            return ControlFlow::Break(Stop::All);
+        }
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(fake.calls("ec2", "run-instances").len(), 3);
+    assert_eq!(ends[0].job_ids.len(), 2);
+    assert_eq!(ends[0].job_ids[0], h2.job_id);
+}
+
+#[test]
+fn l5_attach_preserves_aws_overrides_locks_dir_and_avoids_double_cost() {
+    let fake = Fake::new("l5_attach_opts_lock");
+    // Use an unpriced instance type (`p5.48xlarge`) whose price is supplied ONLY via
+    // `--aws-hourly-usd` at `--detach` launch time; `attach` (without CLI overrides) must reuse it.
+    let mut args = fake.finetune();
+    args.extend([
+        "--max-hours".into(),
+        "0.05".into(),
+        "--budget-usd".into(),
+        "20".into(),
+        "--instance-type".into(),
+        "p5.48xlarge".into(),
+        "--aws-hourly-usd".into(),
+        "p5.48xlarge=60".into(),
+        "--aws-s3-bucket".into(),
+        "my-bucket".into(),
+        "--detach".into(),
+    ]);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let launch = fake.lemmata(&arg_refs).output().unwrap();
+    let stdout = String::from_utf8_lossy(&launch.stdout);
+    let stderr = String::from_utf8_lossy(&launch.stderr);
+    assert_eq!(launch.status.code(), Some(0), "{stdout}\n{stderr}");
+    let job_id = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("Next: lemmata provider aws attach "))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Verify non-secret CLI overrides were persisted in DetachedJob JSON.
+    let meta_path = fake
+        .dir
+        .join("config/lemmata/jobs")
+        .join(format!("{job_id}.json"));
+    let meta: Value = serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+    assert_eq!(meta["aws_s3_bucket"], "my-bucket");
+    assert_eq!(meta["aws_hourly_usd"], json!([["p5.48xlarge", 60.0]]));
+
+    // While `<out_dir>/.lock` is held, `provider aws attach` must refuse rather than racing.
+    let lock = lemmata::provider::spec::lock_dir(&fake.dir.join("run")).unwrap();
+    let blocked = fake
+        .lemmata(&["provider", "aws", "attach", &job_id, "--progress", "none"])
+        .output()
+        .unwrap();
+    let blocked_err = String::from_utf8_lossy(&blocked.stderr);
+    assert_eq!(blocked.status.code(), Some(1), "{blocked_err}");
+    assert!(
+        blocked_err.contains("Another lemmata process trains into"),
+        "expected lock refusal: {blocked_err}"
+    );
+    drop(lock);
+
+    // Terminate instance 1 and refuse launch 2 at EC2 so `attach` (with NO `--aws-hourly-usd` flag)
+    // proves: (1) it reused `p5.48xlarge=60` from DetachedJob to reach `run-instances` #2, and
+    // (2) the live dashboard `cost` event did NOT double-count launch 1's $5.00 reservation!
+    fake.end_instance(&id("i", 1), "Client.UserInitiatedShutdown");
+    fake.refuse("ec2.run-instances.2", "DryRunOperation");
+    let attach = fake
+        .lemmata(&["provider", "aws", "attach", &job_id, "--progress", "jsonl"])
+        .output()
+        .unwrap();
+    let jsonl = String::from_utf8_lossy(&attach.stderr);
+    // Launch 2 must have reached EC2 `run-instances` for `p5.48xlarge` (not failed on unknown price).
+    let launches = fake.calls("ec2", "run-instances");
+    assert_eq!(
+        launches.len(),
+        2,
+        "attach should reuse saved --aws-hourly-usd for replacement launch:\n{jsonl}"
+    );
+    assert_eq!(arg(&launches[1], "--instance-type"), "p5.48xlarge");
+    let cost_events: Vec<Value> = jsonl
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["event"] == "cost")
+        .collect();
+    assert!(!cost_events.is_empty(), "expected cost events:\n{jsonl}");
+    // Launch 1 reserved ~$5.00 (5 mins at $60/h), while actual uptime is ~0s: first `spent_usd`
+    // must NOT include the $5.00 open reservation on top of live cost.
+    let first_spent = cost_events[0]["cost"]["spent_usd"].as_f64().unwrap();
+    assert!(
+        first_spent < 1.0,
+        "live dashboard double-counted open reservation in spent_usd: {first_spent} ({cost_events:?})"
+    );
 }

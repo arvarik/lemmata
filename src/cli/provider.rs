@@ -46,27 +46,42 @@ pub enum AwsCommands {
         #[arg(short, long)]
         follow: bool,
     },
-    /// Open a shell on the machine of a job (needs the session-manager-plugin), or follow its log
+    /// Attach to a detached training job (streaming progress, recovering from interruptions, and
+    /// downloading and verifying artifacts on completion), or open a shell / follow the log of any job
     Attach {
-        /// Job id, from `provider aws ls`
+        /// Job id, from `finetune run --detach` or `provider aws ls`
         job_id: String,
+        /// How to show the progress of an attached training job on stderr
+        #[arg(long, value_enum, default_value_t)]
+        progress: crate::ui::progress::ProgressMode,
+        /// Open an interactive SSM shell on the instance (needs the session-manager-plugin) instead
+        /// of attaching to a detached training job
+        #[arg(long)]
+        shell: bool,
     },
     /// Terminate the instance of a job, and record what it cost
     Kill {
         /// Job id, or instance id when several jobs share the instance
         #[arg(required_unless_present = "all")]
         target: Option<String>,
-        /// Every instance that lemmata started for a job in this account and region, also those of
-        /// other people
+        /// Every instance that this installation started for a job in this account and region
+        /// (add --all-owners to include instances started by other installations)
         #[arg(long, conflicts_with = "target")]
         all: bool,
+        /// With --all: also stop instances started by other installations or without a LemmataOwner tag
+        #[arg(long, requires = "all")]
+        all_owners: bool,
     },
-    /// Terminate instances past their time limit, and old ones whose worker went silent, also those
-    /// that other people in the account started with lemmata
+    /// Terminate instances of this installation past their time limit, and old ones whose worker
+    /// went silent (add --all-owners to include instances started by other installations)
     Gc {
         /// Age from which a silent instance is terminated, such as 90m, 6h, or 2d
         #[arg(long, default_value = "6h", value_parser = duration)]
         older_than: Duration,
+        /// Also terminate expired or silent instances started by other installations or without a
+        /// LemmataOwner tag
+        #[arg(long)]
+        all_owners: bool,
         /// Only show what would be terminated
         #[arg(long)]
         dry_run: bool,
@@ -193,6 +208,11 @@ pub struct FinetuneRemoteArgs {
     /// With --provider: refuse to start when this run could cost more than this in total
     #[arg(long, requires = "provider", value_name = "USD")]
     pub budget_usd: Option<f64>,
+
+    /// With --provider: launch the training instance, write job metadata atomically, print the
+    /// job id and `attach` command, and exit while the instance trains
+    #[arg(long, requires = "provider")]
+    pub detach: bool,
 }
 
 fn price(s: &str) -> Result<(String, f64), String> {

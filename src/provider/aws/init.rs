@@ -471,7 +471,8 @@ impl AwsProvider {
         if steps.dry_run {
             return Ok(());
         }
-        let save = || -> std::io::Result<()> {
+        let save = || -> Result<()> {
+            use std::io::Write;
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
             }
@@ -479,9 +480,8 @@ impl AwsProvider {
             if path.exists() {
                 std::fs::copy(path, path.with_extension("toml.bak"))?;
             }
-            let new = path.with_extension("toml.new");
-            std::fs::write(&new, self.config.to_toml())?;
-            std::fs::rename(new, path)
+            let text = self.config.to_toml();
+            crate::engine::cache::replace_file(path, |out| Ok(out.write_all(text.as_bytes())?))
         };
         save().with_context(|| format!("Cannot write {}", path.display()))
     }

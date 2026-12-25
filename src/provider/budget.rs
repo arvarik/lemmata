@@ -24,9 +24,22 @@ use super::now_secs;
 /// comes 60 to 90 seconds later.
 pub(super) const BOOT_SECS: u64 = 120;
 
-/// The most that one launch can cost: its boot and its whole time limit.
+/// Extra hourly cost of a 120 GB gp3 root volume ($0.08/GB-month ≈ $0.0132/h) and one public
+/// IPv4 address ($0.005/h) — about 2% on top of a `g6.xlarge` ($0.8048/h).
+pub const EBS_ROOT_GB: f64 = 120.0;
+pub const EBS_GP3_USD_PER_GB_MONTH: f64 = 0.08;
+pub const PUBLIC_IPV4_HOURLY_USD: f64 = 0.005;
+pub const INFRA_OVERHEAD_HOURLY_USD: f64 =
+    PUBLIC_IPV4_HOURLY_USD + EBS_ROOT_GB * EBS_GP3_USD_PER_GB_MONTH / 730.0;
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// The most that one launch can cost: its boot and its whole time limit, including EBS root disk
+/// and public IPv4 address overhead.
 pub fn worst_case_usd(hourly_usd: f64, max_secs: u64) -> f64 {
-    hourly_usd * (BOOT_SECS + max_secs) as f64 / 3600.0
+    (hourly_usd + INFRA_OVERHEAD_HOURLY_USD) * (BOOT_SECS + max_secs) as f64 / 3600.0
 }
 
 /// Where the ledger lives, next to `runs/ledger.jsonl`.
@@ -57,6 +70,9 @@ pub struct Reservation {
     pub reserved_usd: f64,
     /// The price that turns billed time into dollars. Before the launch, the highest possible.
     pub hourly_usd: f64,
+    /// Hourly overhead for attached EBS root volume and public IPv4 address.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub infra_hourly_usd: f64,
     /// The instance's time limit.
     pub max_secs: u64,
     pub created_at: u64,
@@ -169,8 +185,13 @@ impl BudgetLedger {
             if let Some(limit) = limit_usd
                 && held + r.reserved_usd > limit + 1e-9
             {
+                let infra = if r.infra_hourly_usd > 0.0 {
+                    format!(" + ${:.4}/h disk/IPv4", r.infra_hourly_usd)
+                } else {
+                    String::new()
+                };
                 bail!(OverBudget(format!(
-                    "Not launched: ${held:.2} is spent or reserved, and this {} may cost ${:.2} (its boot and {:.2} h at ${:.4}/h), which passes the budget of ${limit:.2}. Raise the budget or lower the time limit.",
+                    "Not launched: ${held:.2} is spent or reserved, and this {} may cost ${:.2} (its boot and {:.2} h at ${:.4}/h{infra}), which passes the budget of ${limit:.2}. Raise the budget or lower the time limit.",
                     r.instance_type,
                     r.reserved_usd,
                     r.max_secs as f64 / 3600.0,
@@ -232,7 +253,9 @@ impl BudgetLedger {
         self.update(id, |r| {
             if r.is_open() {
                 let spent = match billed_secs {
-                    Some(secs) => r.hourly_usd * secs.max(60) as f64 / 3600.0,
+                    Some(secs) => {
+                        (r.hourly_usd + r.infra_hourly_usd) * secs.max(60) as f64 / 3600.0
+                    }
                     None => r.reserved_usd,
                 };
                 r.state = ReservationState::Settled;
@@ -317,7 +340,10 @@ impl BudgetLedger {
         }
         let known = |v: f64| v.is_finite() && v >= 0.0;
         if let Some(r) = file.reservations.iter().find(|r| {
-            !known(r.reserved_usd) || !known(r.hourly_usd) || !r.spent_usd.is_none_or(known)
+            !known(r.reserved_usd)
+                || !known(r.hourly_usd)
+                || !known(r.infra_hourly_usd)
+                || !r.spent_usd.is_none_or(known)
         }) {
             bail!("launch {} has an amount that is not a cost", r.id);
         }
@@ -350,6 +376,7 @@ pub(super) fn worst_case(
         instance_type: instance_type.to_string(),
         reserved_usd: worst_case_usd(hourly_usd, max_secs),
         hourly_usd,
+        infra_hourly_usd: INFRA_OVERHEAD_HOURLY_USD,
         max_secs,
         created_at: now_secs(),
         state: ReservationState::Reserved,
@@ -371,10 +398,10 @@ mod tests {
         BudgetLedger::new(dir.join(".budget_reservations.json"))
     }
 
-    /// One hour at `usd`, with its boot.
+    /// One synthetic hour at `usd`, without infrastructure overhead, for ledger locking tests.
     fn hour(id: &str, usd: f64) -> Reservation {
         let opts = DispatchOpts::default();
-        worst_case(
+        let mut r = worst_case(
             id.into(),
             &opts,
             "us-west-2",
@@ -382,7 +409,42 @@ mod tests {
             "g6.xlarge",
             usd,
             3600 - BOOT_SECS,
-        )
+        );
+        r.infra_hourly_usd = 0.0;
+        r.reserved_usd = usd;
+        r
+    }
+
+    #[test]
+    fn worst_case_and_settle_include_ebs_and_ipv4_overhead() {
+        let g6 = 0.8048;
+        let est = worst_case_usd(g6, 3600 - BOOT_SECS);
+        let pct = (est - g6) / g6 * 100.0;
+        assert!(
+            (1.5..=3.0).contains(&pct),
+            "expected ~2% EBS+IPv4 overhead, got {pct:.2}% (${est:.5})"
+        );
+        let ledger = temp_ledger("infra_overhead");
+        let opts = DispatchOpts::default();
+        let r = worst_case(
+            "l-infra".into(),
+            &opts,
+            "us-west-2",
+            vec!["job-1".into()],
+            "g6.xlarge",
+            g6,
+            3600 - BOOT_SECS,
+        );
+        assert!((r.reserved_usd - est).abs() < 1e-12);
+        assert!((r.infra_hourly_usd - INFRA_OVERHEAD_HOURLY_USD).abs() < 1e-12);
+        ledger.reserve(r, Some(1.0)).unwrap();
+        ledger.begin_launch("l-infra").unwrap();
+        ledger.launched("l-infra", "i-1", now_secs(), 0.42).unwrap();
+        let settled = ledger.settle("l-infra", Some(3600)).unwrap();
+        assert!(
+            (settled - (0.42 + INFRA_OVERHEAD_HOURLY_USD)).abs() < 1e-9,
+            "{settled}"
+        );
     }
 
     #[test]
