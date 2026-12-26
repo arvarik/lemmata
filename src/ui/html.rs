@@ -670,6 +670,19 @@ body.compact main:has(> .folded:last-child) + footer.next-step {
   table.stack-table td.action-col { color: var(--muted); }
   table.stack-table td.heat { background: transparent; padding: 0; }
   table.stack-table td[data-label]::before { content: attr(data-label) ": "; color: var(--muted); font-weight: 400; }
+  table.matrix { width: 100%; table-layout: fixed; }
+  table.matrix thead th,
+  table.matrix tbody th,
+  table.matrix tbody td,
+  table.matrix th:last-child,
+  table.matrix td:last-child {
+    padding: 4px 3px;
+    font-size: 12px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  table.matrix td.heat,
+  table.matrix td.heat a { min-width: 0; }
   .example-row, .diff-item { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .time-row { grid-template-columns: 1fr auto; }
   .time-row > span:first-child { grid-column: 1; grid-row: 1; }
@@ -791,15 +804,19 @@ pub fn ident(s: &str) -> String {
         if idx > 0 {
             out.push(' ');
         }
-        let long = part.len() > 24;
-        let bytes = part.as_bytes();
+        let long = part.chars().count() > 24;
         for (pos, ch) in part.char_indices() {
             let next_pos = pos + ch.len_utf8();
             out.push(ch);
-            // Only break between real identifier/path characters (never inside HTML entities or `</tag>`).
-            let at_end = next_pos >= bytes.len();
-            let prev_alnum = pos > 0 && bytes[pos - 1].is_ascii_alphanumeric();
-            let next_alnum = !at_end && bytes[next_pos].is_ascii_alphanumeric();
+            // Only break between real identifier/path characters (Unicode alnum, never inside HTML entities or `</tag>`).
+            let prev_alnum = part[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+            let next_alnum = part[next_pos..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
             let after_break =
                 prev_alnum && next_alnum && (ch == '_' || (long && (ch == '/' || ch == '-')));
             if after_break {
@@ -2244,7 +2261,7 @@ pub fn confusion_matrix(m: &ConfusionMatrix) -> String {
     for lbl in &m.labels {
         let _ = write!(
             out,
-            "<th scope=\"col\" class=\"col-lbl\">{}</th>",
+            "<th scope=\"col\" class=\"col-lbl\" dir=\"auto\">{}</th>",
             ident(lbl)
         );
     }
@@ -2252,7 +2269,11 @@ pub fn confusion_matrix(m: &ConfusionMatrix) -> String {
     for (r, truth) in m.labels.iter().enumerate() {
         let row = &m.counts[r];
         let sum: usize = row.iter().sum();
-        let _ = write!(out, "<tr><th scope=\"row\">{}</th>", ident(truth));
+        let _ = write!(
+            out,
+            "<tr><th scope=\"row\" dir=\"auto\">{}</th>",
+            ident(truth)
+        );
         for (c, pred) in m.labels.iter().enumerate() {
             let count = row.get(c).copied().unwrap_or(0);
             let share = if sum > 0 {
@@ -4140,6 +4161,8 @@ mod tests {
             "needs_<wbr/>human_<wbr/>review"
         );
         assert_eq!(ident("_leading_"), "_leading_");
+        assert_eq!(ident("חיוב_כפול"), "חיוב_<wbr/>כפול");
+        assert_eq!(ident("بطاقة_الدفع"), "بطاقة_<wbr/>الدفع");
         // Never inserts <wbr/> after `/` inside an escaped HTML closing tag.
         let escaped_tag = ident("long_prefix_before_closing</script>tag_name");
         assert!(!escaped_tag.contains("/<wbr/>script"));
@@ -4176,7 +4199,7 @@ mod tests {
         assert!(hostile.contains("<span class=\"nu\">95.0 %</span>"));
         assert_eq!(
             ident_bidi("تصنيف_التذاكر_العربية_لورا_9988aabb5544 · multilingual"),
-            "<bdi>تصنيف_التذاكر_العربية_لورا</bdi>_<wbr/>9988aabb5544 · multilingual"
+            "<bdi>تصنيف_<wbr/>التذاكر_<wbr/>العربية_<wbr/>لورا</bdi>_<wbr/>9988aabb5544 · multilingual"
         );
         let rtl_trunc = fit_svg_text("تصنيف_التذاكر_العربية_لورا", 100.0);
         assert!(

@@ -1462,7 +1462,7 @@ fn stress_long_rtl_scatter_labels_prose_wrapping_and_shared_kit_polish() {
         "missing Arabic RTL Pareto dot label with RLM ellipsis in scatter SVG: {scatter_svg}"
     );
     assert!(
-        html.contains("<bdi>تصنيف_التذاكر_العربية_لورا</bdi>_<wbr/>9988aabb5544"),
+        html.contains("<bdi>تصنيف_<wbr/>التذاكر_<wbr/>العربية_<wbr/>لورا</bdi>_<wbr/>9988aabb5544"),
         "expected isolated <bdi> around Arabic run ID before ASCII hash suffix"
     );
     assert!(
