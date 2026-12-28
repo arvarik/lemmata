@@ -5,7 +5,7 @@
 #   "transformers>=5.27.1,<6",
 #   "peft>=0.22.0,<1",
 #   "safetensors>=0.8.0",
-#   "huggingface-hub>=2.7.0",
+#   "huggingface-hub>=2.8.0",
 # ]
 # ///
 """Write tests/fixtures/{rank,span,extract}_parity.json: PyTorch logits of rank, span, and extract

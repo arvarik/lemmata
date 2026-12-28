@@ -6,7 +6,7 @@
 # ]
 #
 # [tool.uv]
-# exclude-newer = "2026-12-15T00:00:00Z"  # pins what the packages above bring along
+# exclude-newer = "2026-12-28T00:00:00Z"  # pins what the packages above bring along
 #
 # [[tool.uv.index]]
 # name = "pytorch"
