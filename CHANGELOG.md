@@ -2,7 +2,7 @@
 
 All notable changes to lemmata are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [0.3.0] - Unreleased
+## [0.3.0] - 2026-12-28
 
 Scaling to 1 GB datasets on one GPU with upfront time and cost previews, one offline design across all seven HTML reports and every terminal command, `lemmata serve`, upgraded `climb` and `teacher round` workflows, a shorter path from CSV to a served model, and removal of the v0.1 command names.
 
@@ -474,6 +474,7 @@ The first release.
 - `learn` runs every lesson without model downloads, and `guide --samples` writes the sample data and schemas that the recipes use.
 - Prebuilt binaries for Linux (x86_64 glibc and musl, ARM64) and macOS (Intel and Apple Silicon) with build provenance attestations, and a container image on GHCR.
 
+[0.3.0]: https://github.com/arvarik/lemmata/releases/tag/v0.3.0
 [0.2.0]: https://github.com/arvarik/lemmata/releases/tag/v0.2.0
 [0.1.5]: https://github.com/arvarik/lemmata/releases/tag/v0.1.5
 [0.1.4]: https://github.com/arvarik/lemmata/releases/tag/v0.1.4
