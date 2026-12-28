@@ -17,20 +17,25 @@ permissions:
 
 jobs:
   audit:
-    name: Cargo Audit
+    name: Cargo Audit & Licenses
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@cargo-audit
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny
 
       - name: Run Cargo Audit Check
         run: cargo audit --deny warnings
 
+      - name: Check crate licenses and sources
+        run: cargo deny check licenses sources
+
   python-audit:
-    name: Python Audit (train.py, teacher.py)
+    name: Python Audit & Wheel Matrix
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -44,11 +49,20 @@ jobs:
           set -eu
           for script in $(git grep -lE '^# /// script' -- 'src/*.py'); do
             echo "== $script"
+            # The log bridge has no dependencies, and says so.
+            if grep -qx '# dependencies = \[\]' "$script"; then continue; fi
             # Advisories name the plain version of torch, not its +cpu and +cu126 builds.
             uv export --quiet --script "$script" --no-hashes --no-annotate --no-header |
               sed -E 's/[+](cpu|cu[0-9]+)//' | sort -u > "$RUNNER_TEMP/requirements.txt"
-            # The log bridge has no dependencies, and says so.
-            if grep -qx '# dependencies = \[\]' "$script"; then continue; fi
             test -s "$RUNNER_TEMP/requirements.txt"
             uvx pip-audit --disable-pip --no-deps -r "$RUNNER_TEMP/requirements.txt"
+            # Scripts that switch wheel indices at run time (Blackwell cu129, CPU) must resolve on each.
+            if grep -q '/whl/cu126' "$script"; then
+              for backend in cu129 cpu; do
+                copy="$RUNNER_TEMP/$(basename "$script" .py)-${backend}.py"
+                sed "s#/whl/cu126#/whl/${backend}#g" "$script" > "$copy"
+                uv export --quiet --script "$copy" --no-hashes --no-annotate --no-header > /dev/null
+                echo "   resolved $backend wheels"
+              done
+            fi
           done
