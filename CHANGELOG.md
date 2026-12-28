@@ -2,6 +2,18 @@
 
 All notable changes to lemmata are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.2] - 2026-12-28
+
+Dependency and security updates across Rust crates and embedded Python scripts, checkpoint resume wall-time preservation, and hardened CI.
+
+### Changed
+- **Rust & embedded Python dependency updates.** Updated `flate2` to `1.2.0`, `ureq` to `3.6.1` (`ureq-proto` `0.7.3`), `libc` to `0.2.192`, and 23 lockfile entries including security and soundness fixes in `smallvec` (`1.16.7`) and `rustix` (`1.1.7`). Advanced worker `exclude-newer` pins to `2026-12-28` (picking up `pyyaml` `6.0.5` / CVE-2026-142207, `filelock` `4.7.0`, `huggingface-hub` `2.8.0`, and `kernels` `0.19.3`) and bumped `train.py`'s `huggingface-hub` floor to `>=2.8.0`.
+- **CI hardening and speedups.** Added `cargo deny` license/source enforcement (`.cargo/deny.toml`), Rust `1.94` MSRV checks, multi-index (`cu126`/`cu129`/`cpu`) Python wheel resolution checks, `.github/*.sh` shellcheck, path-aware change gating, `cargo nextest`, native musl/ARM64 builds, cached PR CUDA builds, single-process Python self-tests, and a dedicated post-merge `macos.yml` workflow.
+
+### Fixed
+- **Checkpoint resume wall-time accounting.** Preserved interrupted manifest `wall_time_secs` across checkpoint resumes (`train.py`).
+- **macOS clippy cleanliness.** Gated the Linux-only `sha256_hex` import in `tests/aws_provider_mock_test.rs`.
+
 ## [0.3.1] - 2026-12-28
 
 Restores automatic crates.io publishing via Trusted Publishing (OIDC) and fixes a flaky AWS mock test race in CI.
