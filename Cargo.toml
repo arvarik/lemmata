@@ -1,6 +1,6 @@
 [package]
 name = "lemmata"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.94"
 authors = ["Lemmata Developers"]
@@ -10,6 +10,7 @@ readme = "README.md"
 repository = "https://github.com/arvarik/lemmata"
 keywords = ["cli", "machine-learning", "decision-models", "routing", "classification"]
 categories = ["command-line-utilities", "science"]
+exclude = [".github/", "install.sh"]
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive", "env"] }

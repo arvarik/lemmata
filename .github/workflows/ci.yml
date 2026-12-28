@@ -44,6 +44,18 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --no-deps --all-features
 
+      - name: Check crate packaging (crates.io)
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          set -eu
+          cargo package --locked --config 'profile.dev.package."*".opt-level=0'
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          crate="target/package/lemmata-${version}.crate"
+          size=$(stat -c%s "$crate")
+          echo "$crate: $size bytes"
+          test "$size" -lt 10485760
+
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

@@ -56,7 +56,8 @@ fake_s3() {
 fake_ec2() {
   case "$1" in
     run-instances)
-      cat > "$dir/user-data.$2"
+      cat > "$dir/user-data.$2.new.$$"
+      mv "$dir/user-data.$2.new.$$" "$dir/user-data.$2"
       answer "ec2.$1" "$2" && return
       id=i-$(printf '%017x' "$2")
       line=$(tail -n 1 "$dir/mine.$$")
@@ -65,7 +66,8 @@ fake_ec2() {
       case "$line" in *'"MarketType":"spot"'*) life='"InstanceLifecycle":"spot",' ;; *) life= ;; esac
       case "$line" in *--iam-instance-profile*) role='"IamInstanceProfile":{"Arn":"arn"},' ;; *) role= ;; esac
       mkdir -p "$dir/instances"
-      echo "{\"InstanceId\":\"$id\",\"InstanceType\":\"any\",$life$role\"ClientToken\":\"$token\",\"State\":{\"Name\":\"running\"},\"LaunchTime\":\"$(cat "$dir/launch-time" 2> /dev/null || date -u +%Y-%m-%dT%H:%M:%S+00:00)\",\"Tags\":$tags}" > "$dir/instances/$id"
+      echo "{\"InstanceId\":\"$id\",\"InstanceType\":\"any\",$life$role\"ClientToken\":\"$token\",\"State\":{\"Name\":\"running\"},\"LaunchTime\":\"$(cat "$dir/launch-time" 2> /dev/null || date -u +%Y-%m-%dT%H:%M:%S+00:00)\",\"Tags\":$tags}" > "$dir/instance.new.$$"
+      mv "$dir/instance.new.$$" "$dir/instances/$id"
       echo "{\"Instances\":[$(cat "$dir/instances/$id")]}" ;;
     describe-instances)
       answer "ec2.$1" "$2" && return
