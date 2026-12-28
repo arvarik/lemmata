@@ -2,6 +2,18 @@
 
 All notable changes to lemmata are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-28
+
+Restores automatic crates.io publishing via Trusted Publishing (OIDC) and fixes a flaky AWS mock test race in CI.
+
+### Added
+- **Automated crates.io publishing.** `.github/workflows/release.yml` publishes `lemmata` to crates.io via Trusted Publishing (`rust-lang/crates-io-auth-action`) after all release binary, CUDA 12, and GHCR jobs pass.
+- **Crate packaging verification in CI.** `Lint, Format & Docs` runs `cargo package --locked` and enforces the 10 MiB crates.io archive limit.
+
+### Fixed
+- **Atomic writes in `aws_provider_mock_test`.** `fake_ec2()` now writes `user-data` and instance state files via temporary files and `mv`, fixing a race where the detach/attach recovery test could read an empty `user-data.2` before flush.
+- **Crate tarball contents.** Whitelisted `tests/fixtures/bert_tiny.safetensors` in `.gitignore` and excluded `.github/` and `install.sh` in `Cargo.toml` so `cargo package --locked` packages cleanly.
+
 ## [0.3.0] - 2026-12-28
 
 Scaling to 1 GB datasets on one GPU with upfront time and cost previews, one offline design across all seven HTML reports and every terminal command, `lemmata serve`, upgraded `climb` and `teacher round` workflows, a shorter path from CSV to a served model, and removal of the v0.1 command names.
@@ -474,6 +486,7 @@ The first release.
 - `learn` runs every lesson without model downloads, and `guide --samples` writes the sample data and schemas that the recipes use.
 - Prebuilt binaries for Linux (x86_64 glibc and musl, ARM64) and macOS (Intel and Apple Silicon) with build provenance attestations, and a container image on GHCR.
 
+[0.3.1]: https://github.com/arvarik/lemmata/releases/tag/v0.3.1
 [0.3.0]: https://github.com/arvarik/lemmata/releases/tag/v0.3.0
 [0.2.0]: https://github.com/arvarik/lemmata/releases/tag/v0.2.0
 [0.1.5]: https://github.com/arvarik/lemmata/releases/tag/v0.1.5

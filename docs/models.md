@@ -229,8 +229,8 @@ curl -fsSL https://raw.githubusercontent.com/arvarik/lemmata/main/install.sh | L
 ### Other Install Methods
 
 ```bash
-# Prebuilt binary via cargo-binstall (point at GitHub for latest releases)
-cargo binstall --git https://github.com/arvarik/lemmata lemmata
+# Prebuilt binary via cargo-binstall
+cargo binstall lemmata
 
 # Docker image on GHCR
 docker run --rm ghcr.io/arvarik/lemmata:latest classify --text "Refund my duplicate charge" --labels "billing,tech,sales"
@@ -239,7 +239,7 @@ docker run --rm ghcr.io/arvarik/lemmata:latest classify --text "Refund my duplic
 gh attestation verify lemmata-x86_64-unknown-linux-musl.tar.gz --repo arvarik/lemmata
 
 # Build from source (add CUDA_COMPUTE_CAP=75 RUSTFLAGS="--cfg lemmata_cuda" on CUDA 12 Linux)
-cargo install --git https://github.com/arvarik/lemmata.git
+cargo install lemmata --locked
 ```
 
 ### Shell Completions

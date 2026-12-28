@@ -12,6 +12,7 @@ target/
 /models/
 models/
 *.safetensors
+!/tests/fixtures/bert_tiny.safetensors
 *.bin
 *.onnx
 *.pt
