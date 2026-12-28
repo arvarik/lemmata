@@ -6,7 +6,7 @@
 #   "transformers>=5.27.1,<6",
 #   "peft>=0.22.0,<1",
 #   "safetensors>=0.8.0",
-#   "huggingface-hub>=2.7.0",
+#   "huggingface-hub>=2.8.0",
 #   "sentencepiece>=0.2.3",
 #   "protobuf>=6.31.1",
 # ]
