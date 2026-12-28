@@ -3,6 +3,7 @@
 //! the user data runs with a PATH that has no real `shutdown`.
 #![cfg(unix)]
 
+#[cfg(target_os = "linux")]
 use lemmata::engine::dataset::sha256_hex;
 use lemmata::engine::metrics::format_utc_secs;
 use lemmata::model::Question;
