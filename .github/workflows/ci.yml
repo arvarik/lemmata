@@ -248,7 +248,8 @@ jobs:
           key: arm-musl
 
       - name: Build static ARM64 musl binary
-        run: cargo build --locked --target aarch64-unknown-linux-musl --config 'profile.dev.package."*".opt-level=0'
+        # Keep Cargo.toml's dep opt-level (gemm-f16 inline asm fails on aarch64 at opt-level=0).
+        run: cargo build --locked --target aarch64-unknown-linux-musl
 
       - name: Verify the binary is statically linked
         run: |
