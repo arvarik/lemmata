@@ -4959,7 +4959,14 @@ def train(args: argparse.Namespace, monitor: Any, events: Events, on_batch: Any 
                 torch.cuda.set_rng_state(st["cuda_rng_all"][0], device)
             if device.type == "mps" and st.get("mps_rng") is not None:
                 torch.mps.set_rng_state(st["mps_rng"])
-            events.started -= st["elapsed_wall_secs"]
+            prev_wall = float(st["elapsed_wall_secs"])
+            manifest_path = artifacts_dir / "training_manifest.json"
+            if manifest_path.exists():
+                with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
+                    prev_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    if prev_manifest.get("status") == "interrupted_resumable":
+                        prev_wall = max(prev_wall, float(prev_manifest["environment"]["wall_time_secs"]))
+            events.started -= prev_wall
             if isinstance(st.get("activity_secs"), dict):
                 activity = ActivityTracker(st["activity_secs"])
             start_events(progress.global_step)
@@ -5991,11 +5998,16 @@ def self_test_resume() -> int:
             "hyperparameters": {**manifest["hyperparameters"], "cuda_wheel": "cu129"},
         }
         (root / "new_host" / "bundle_manifest.json").write_text(json.dumps(other), encoding="utf-8")
+        # Simulate checkpoint fsync adding wall time after trainer_state.pt recorded elapsed_wall_secs.
+        saved_manifest_path = saved / "artifacts" / "training_manifest.json"
+        saved_manifest = json.loads(saved_manifest_path.read_text(encoding="utf-8"))
+        saved_manifest["environment"]["wall_time_secs"] = 1200.0
+        saved_manifest_path.write_text(json.dumps(saved_manifest), encoding="utf-8")
         torch.save({**state, "elapsed_wall_secs": 1000.0}, state_path)
         extra = ("--resume", "--grad-checkpointing", "on")
         assert train_tiny(base, root / "new_host", saved, *flags, *extra) == 0
         assert outcome(saved) == whole
-        assert read_manifest(saved)["environment"]["wall_time_secs"] > 1000.0
+        assert read_manifest(saved)["environment"]["wall_time_secs"] > 1200.0
         assert not (saved / "checkpoints" / "last").exists(), "a complete run keeps no checkpoint"
 
         # A direct classifier's heads start random, so they are never the baseline to beat. Bad evals
